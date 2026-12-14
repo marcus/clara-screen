@@ -97,6 +97,62 @@ export function parseAxText(text: string): AxNode[] {
  * only exact match is the row around it. Ties keep the tree's order, so the result is the same every time.
  */
 export function matchAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchOptions = {}): AxNode[] {
+  return rankAxNodes(nodes, query, options).map(r => r.node)
+}
+
+/** How many of their lines come back when a name is not one element. */
+export const AX_CANDIDATES = 8
+/** An element as the tree writes it, without its indent. The first word is a ref that can be used at once. */
+export const axLine = (node: AxNode): string => `${node.ref} ${node.role} "${node.label}"${node.rest ? ` ${node.rest}` : ''}`
+
+/**
+ * The best match, and with it every match the order cannot tell from it: one of the same role, as exact, in the
+ * same open surface. One node back is the answer to the query. More are the candidates, and taking the first of
+ * them would be a guess: three tabs each have a `Close` button. A role in `prefer` is looked for first (a field,
+ * when a value is being set). Elements of different roles are never alike: a flat read lists a row and the text
+ * inside it as two matches of one label, and the order already says which of them a press means.
+ */
+export function bestAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchOptions & { prefer?: readonly string[] } = {}): AxNode[] {
+  const ranked = rankAxNodes(nodes, query, options)
+  const best = (options.prefer ? ranked.find(r => options.prefer!.includes(normaliseRole(r.node.role))) : undefined) ?? ranked[0]
+  if (!best) return []
+  const role = normaliseRole(best.node.role), seen = new Set<string>()
+  const alike = ranked.filter(r => normaliseRole(r.node.role) === role && r.exact === best.exact && r.surface === best.surface)
+  // A read can list one element twice (a dialog under `open surfaces:` and again in the tree).
+  return alike.filter(r => !seen.has(r.node.ref) && seen.add(r.node.ref)).map(r => r.node)
+}
+
+/** The element a name stands for, with its line where the read has one. */
+export interface AxFound { ref: string; line?: string }
+/** Why a name is not one element: what to say, how many it fits, and up to AX_CANDIDATES of their lines. */
+export interface AxUnresolved { message: string; detail: { matches: number; truncated?: boolean; candidates?: string[] } }
+/** A read by exact name, as the helper answered it. */
+export interface AxNamedRead { window: number; text: string; refs: number; truncated: boolean; uniqueRef?: string; generation?: number; cached?: boolean; timedOut?: boolean }
+
+/**
+ * The one element an exact name stands for, or why there is not one. The name is the whole label, and it is one
+ * element only in a read that is fresh, whole and of the window asked for, with a generation to hold an act to.
+ * A read that falls short of that says neither "none" nor "one" and is refused in the words it always was. A whole
+ * read says which: no element has the name, or this many do. The lines of the ones it counted come back with it.
+ */
+export function exactAxTarget(read: AxNamedRead, query: { window: number; exactName: string; role?: string }): AxFound | AxUnresolved {
+  const lines = parseAxText(read.text).map(axLine)
+  const here = read.window === query.window
+  const whole = here && !read.truncated && !read.timedOut && !read.cached && Number.isInteger(read.generation)
+  if (whole && read.refs === 1 && read.uniqueRef) {
+    const line = lines.find(l => l.startsWith(`${read.uniqueRef} `))
+    return { ref: read.uniqueRef, ...(line ? { line } : {}) }
+  }
+  const named = `named ${JSON.stringify(query.exactName)}${query.role ? ` with role ${query.role}` : ''}`
+  const message = here && read.refs > 1 ? `${read.refs}${read.truncated || read.timedOut ? ' or more' : ''} elements are ${named}. Aim at one by its ref${query.role ? '' : ', or narrow by role'}.`
+    : whole && read.refs === 0 ? `No element is ${named}. An exact name is the whole label, in the same case. Read the window for what is there.`
+    : 'No unique AX target. Read the window and narrow by role or use a ref.'
+  // A read that counted nothing has no candidates, whatever its text is (a page's outline, where there is no tree).
+  return { message, detail: { matches: read.refs, truncated: read.truncated, ...(read.refs > 0 && lines.length ? { candidates: lines.slice(0, AX_CANDIDATES) } : {}) } }
+}
+
+/** matchAxNodes, with what set each match's place. */
+function rankAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchOptions) {
   const want = fold(query.name ?? query.text ?? '')
   const role = query.role ? normaliseRole(query.role) : undefined
   const pool = nodes.filter(n => !role || normaliseRole(n.role) === role)
@@ -106,12 +162,12 @@ export function matchAxNodes(nodes: readonly AxNode[], query: AxQuery, options: 
   }
   type Ranked = ReturnType<typeof rank>
   const order = (a: Ranked, b: Ranked): number => b.top - a.top || a.tier - b.tier || Number(b.exact) - Number(a.exact) || b.surface - a.surface || a.index - b.index
-  if (!want) return role ? pool.map((n, i) => rank(n, i, true)).sort(order).map(r => r.node) : []
+  if (!want) return role ? pool.map((n, i) => rank(n, i, true)).sort(order) : []
   const has = (n: AxNode, test: (s: string) => boolean): boolean => test(fold(n.label)) || (n.value !== undefined && test(fold(n.value)))
   const ranked = pool.flatMap((n, i) => has(n, s => s === want) ? [rank(n, i, true)] : has(n, s => s.includes(want)) ? [rank(n, i, false)] : []).sort(order)
   const best = ranked.find(r => r.exact)
-  if (!best) return ranked.map(r => r.node)
-  return ranked.filter(r => r.exact || r.top > best.top || (r.top === best.top && r.tier < best.tier)).map(r => r.node)
+  if (!best) return ranked
+  return ranked.filter(r => r.exact || r.top > best.top || (r.top === best.top && r.tier < best.tier))
 }
 
 export class AxBackend implements CapabilityBackend {
@@ -149,6 +205,30 @@ export class AxBackend implements CapabilityBackend {
 
   async find(window: number, query: AxQuery, options: { menubar?: boolean; fresh?: boolean } = {}): Promise<AxNode | undefined> {
     return (await this.findAll(window, query, options))[0]
+  }
+
+  /** The one element with exactly this name, read fresh, or why there is not one (see exactAxTarget). */
+  async named(window: number, exactName: string, role?: string): Promise<AxFound | AxUnresolved> {
+    const query = { window, exactName, ...(role ? { role } : {}) }
+    const reply = await this.helper.axTree({ ...query, fresh: true })
+    return exactAxTarget({ ...reply, cached: reply.raw.cached === true, timedOut: reply.raw.timed_out === true }, query)
+  }
+
+  /**
+   * The one element a query means: its best match, when no other match is like it (see bestAxNodes). Nothing when
+   * nothing matches. When several are alike, none of them is taken: they come back as lines to choose from.
+   */
+  async only(window: number, query: AxQuery, options: { menubar?: boolean; fresh?: boolean; prefer?: readonly string[] } = {}): Promise<AxFound | AxUnresolved | undefined> {
+    if (query.ref) return { ref: query.ref }
+    const found = await this.findAll(window, query, options)
+    const alike = bestAxNodes(found, query, { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}) })
+    const best = alike[0], words = query.name ?? query.text
+    if (!best) return undefined
+    if (alike.length === 1) return { ref: best.ref, line: axLine(best) }
+    return {
+      message: words ? `${alike.length} ${best.role} elements match ${JSON.stringify(words)}. Aim at one by its ref.` : `${alike.length} elements have role ${best.role}. Aim at one by its ref, or add a name.`,
+      detail: { matches: alike.length, candidates: alike.slice(0, AX_CANDIDATES).map(axLine) },
+    }
   }
 
   press(window: number, ref: string, lease?: string): Promise<ActResult> {

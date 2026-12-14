@@ -163,7 +163,7 @@ const STEP = {
 export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
-    description: `Do something to a window and let the engine pick how. Verbs: click, drag, set_field, menu, scroll_until. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
+    description: `Do something to a window and let the engine pick how. Verbs: click, drag, set_field, menu, scroll_until. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. A target can be {exactName, role?}, the whole label of one element, as on desktop_act. A name that fits several elements of one kind presses none of them and lists them in error.detail.candidates. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['window'],
       properties: {
@@ -536,14 +536,14 @@ const POINT_AIM = ['ref', 'point', 'shot', 'x', 'y', 'shotPoint']
 const ACT_TARGET = [...POINT_AIM, 'exactName', 'role']
 /** The keys of each way to aim an act, in the order actTargetOf reads them: the first a target has is its aim. */
 const ACT_AIMS = [['exactName', 'role'], ['ref'], ['point'], ['shotPoint'], ['shot', 'x', 'y'], ['x', 'y']]
-const INTENT_TARGET = ['ref', 'role', 'name', 'text', 'selector', 'point', 'shotPoint', 'description', 'shot', 'x', 'y']
+const INTENT_TARGET = ['ref', 'role', 'name', 'exactName', 'text', 'selector', 'point', 'shotPoint', 'description', 'shot', 'x', 'y']
 const REGION = ['x', 'y', 'width', 'height', 'w', 'h']
 const NO_PROGRESS = Object.keys(VLA_CONTROLS.noProgress.properties)
 
 /**
  * Refuses a key a target does not take, in it and in the point or shot point it holds. A suggestion is made only
- * where taking it gives a target: beside an aim, only that aim's own keys. An intent's name is not offered for an
- * exact name: it also matches a label that only holds the words.
+ * where taking it gives a target: beside an aim, only that aim's own keys. An act's exactName is offered for a name.
+ * An intent takes both, and they differ: its name also fits a label that only holds the words.
  */
 function targetKeys(value: unknown, what: string, accepted: readonly string[]): void {
   if (!isObject(value)) return
@@ -586,19 +586,24 @@ export function actTargetOf(value: unknown, what = 'target'): Record<string, unk
 
 /**
  * A desktop_intent target in either spelling. A string is a name unless it starts with `ref:`, `point:`, `shot:`,
- * `selector:`, `text:`, `name:`, `role:` or `description:`. An object is a target spec; `{shot, x, y}` and `{x, y}`
- * are taken as the shot point and the point they plainly are.
+ * `selector:`, `text:`, `name:`, `exactName:`, `role:` or `description:`. An object is a target spec; `{shot, x, y}`
+ * and `{x, y}` are taken as the shot point and the point they plainly are. An exact name is the whole aim, with a
+ * role at most: refused beside another, in the router's words (IntentRouter.invalid) and before the session is asked.
  */
 export function intentTargetOf(value: unknown, what = 'target'): unknown {
+  const alone = (): ScreenRefusal => bad(`${what}: exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree`)
+  const words = (v: unknown): boolean => typeof v === 'string' && v.trim() !== ''
   if (typeof value === 'string') {
-    const m = /^(ref|point|shot|selector|text|name|role|description):(.*)$/s.exec(value)
+    const m = /^(ref|point|shot|selector|text|name|exactName|role|description):(.*)$/s.exec(value)
     if (!m) return value
     if (m[1] === 'point') return { point: pointOf(m[2], what) }
     if (m[1] === 'shot') { const s = shotXy(m[2]!); if (!s) throw bad(`${what}: a shot point is "shot:<id>:x,y"`); return { shotPoint: s } }
+    if (m[1] === 'exactName') { if (!words(m[2])) throw alone(); return { exactName: m[2]!.trim() } }
     return { [m[1]!]: m[2] }
   }
   if (!isObject(value)) throw bad(`${what} is a name, or an object with any of ref, role, name, text, selector, point, shotPoint, description`)
   targetKeys(value, what, INTENT_TARGET)
+  if (value.exactName !== undefined && (!words(value.exactName) || (value.role !== undefined && !words(value.role)) || Object.keys(value).some(k => k !== 'exactName' && k !== 'role' && value[k] !== undefined))) throw alone()
   const { shot, x, y, ...rest } = value
   const out: Record<string, unknown> = typeof shot === 'string' ? { ...rest, shotPoint: { shot, x, y } } : finite(x) && finite(y) && rest.point === undefined ? { ...rest, point: { x, y } } : { ...value }
   if (out.point !== undefined) out.point = pointOf(out.point, what)
@@ -802,7 +807,7 @@ function actNeeds(args: Args): void {
 function intentNeeds({ verb, hint, text, path, targetText, ...intent }: Args): void {
   const aims = (key: string): boolean => {
     const t = intent[key]
-    return typeof t === 'string' ? !!t : isObject(t) && ['ref', 'name', 'text', 'role', 'selector', 'point', 'shotPoint', 'description'].some(part => t[part])
+    return typeof t === 'string' ? !!t : isObject(t) && ['ref', 'exactName', 'name', 'text', 'role', 'selector', 'point', 'shotPoint', 'description'].some(part => t[part])
   }
   if (verb === 'click' && !aims('target') && !hint) throw bad('click needs a target: a ref, a name, text, a selector, a point, or a hint for a pointer model')
   if (verb === 'drag' && !(aims('from') && aims('to')) && !hint) throw bad('drag needs from and to, or a hint for a pointer model')

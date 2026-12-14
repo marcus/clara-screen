@@ -67,6 +67,12 @@ class Desktop implements HelperPort {
         const text = f.menubar ? (typeof this.menubar === 'function' ? this.menubar() : this.menubar[Math.min(this.menuReads++, this.menubar.length - 1)]!) : typeof this.tree === 'function' ? this.tree(f.window) : this.tree
         // Like the helper: a query keeps the lines that contain it.
         const lines = f.query ? text.split('\n').filter(l => l.toLowerCase().includes(String(f.query).toLowerCase())) : text.split('\n')
+        // And an exact name keeps the elements whose whole label it is, and names the one that is alone.
+        if (f.exact_name) {
+          const role = (r: unknown) => String(r).replace(/^AX/, '').toLowerCase()
+          const named = text.split('\n').map(l => l.trim()).filter(l => l.split('"')[1] === f.exact_name && (!f.role || role(l.split(' ')[1]) === role(f.role)))
+          return { text: named.join('\n'), refs: named.length, truncated: false, cached: false, window: f.window, generation: 1, ...(named.length === 1 ? { unique_ref: named[0]!.split(' ')[0] } : {}) }
+        }
         return { text: lines.join('\n'), refs: lines.length, truncated: false, window: f.window, generation: 1 }
       }
       case 'capture': return { path: `/tmp/shot-${f.target.window}.jpg`, size: { width: 1600, height: 1200 }, scale: 2, frame: this.windows.find(w => w.window === f.target.window)!.frame, window: f.target.window, generation: 1 }
@@ -176,6 +182,118 @@ test('click takes the first route that works: accessibility when the element is 
   assert.equal(result.detail?.ref, 'e3')
   assert.ok(result.elapsedMs >= 0)
   assert.equal(model.connections, 0, 'the pointer model is not even asked when an earlier route works')
+})
+
+// A ferry timetable: two tabs and the window each have a button that closes something, and every sailing has a Book button.
+const TIMETABLE = [
+  'e1 AXWindow "Timetable"',
+  '  e10 AXButton "Close" press @328,6 16×16',
+  '  e11 AXButton "Close" press @566,6 16×16',
+  '  e12 AXButton "close" press @12,13 14×14',
+  '  e20 AXButton "Close all tabs" press @700,6 90×16',
+  '  e30 AXRow "Harbour line"',
+  '    e31 AXStaticText "Harbour line"',
+  '  e40 AXTextField "From" value="" @20,60 200×24',
+  '  e41 AXTextField "To" value="" @240,60 200×24',
+  '  e50 AXButton "Search" press @460,60 70×24',
+  '  e51 AXButton "Search again" press @540,60 110×24',
+].join('\n')
+const CLOSERS = ['e10 AXButton "Close" press @328,6 16×16', 'e11 AXButton "Close" press @566,6 16×16', 'e12 AXButton "close" press @12,13 14×14']
+
+test('a name that fits several elements of one kind stops the intent with their lines, and no route guesses', async () => {
+  const { model, vla } = pointerModel()
+  const page = fakePage()
+  const { desktop, router } = setup({ vla, page: page.cdp })
+  desktop.tree = TIMETABLE
+  const several = await router.click(MAIL, 'Close')
+  assert.deepEqual([several.ok, several.error?.code, several.triedBackends, several.backendUsed], [false, 'not_found', ['ax'], undefined])
+  assert.equal(several.error?.message, '3 AXButton elements match "Close". Aim at one by its ref.')
+  assert.deepEqual(several.error?.detail, { matches: 3, candidates: CLOSERS })
+  assert.equal(desktop.of('act').length, 0, 'the first of the three is not pressed')
+  assert.deepEqual([model.instructions, page.log], [[], []], 'and neither the page nor the pointer model is asked to pick one')
+  // Every route that reads the tree answers the same way, whichever is pinned.
+  for (const strategy of ['ax', 'event', 'foreground'] as const) {
+    const pinned = await router.click(MAIL, { name: 'Close', role: 'AXButton' }, { strategy })
+    assert.deepEqual([pinned.error?.code, pinned.triedBackends.length, pinned.error?.detail?.matches], ['not_found', 1, 3], strategy)
+  }
+  assert.equal(desktop.of('act').length, 0)
+  // A candidate's ref can be used at once.
+  const [second] = (several.error!.detail!.candidates as string[])[1]!.split(' ')
+  assert.equal((await router.click(MAIL, { ref: second })).ok, true)
+  assert.deepEqual(desktop.of('act'), [{ act: 'press', window: MAIL, target: { ref: 'e11' }, method: 'ax' }])
+
+  // What a name meant before, it still means when one element is best.
+  desktop.calls = []
+  const pressed = async (target: Parameters<typeof router.click>[1]) => { const r = await router.click(MAIL, target); return [r.ok, desktop.of('act').at(-1)?.target.ref] }
+  assert.deepEqual(await pressed('Search'), [true, 'e50'], 'an exact label wins over one that holds the words, and is not called ambiguous')
+  assert.deepEqual(await pressed('again'), [true, 'e51'], 'words that only one label holds')
+  assert.deepEqual(await pressed('Harbour line'), [true, 'e30'], 'a row and the text in it are one thing: the row, as before')
+  assert.deepEqual(await pressed({ role: 'AXWindow' }), [true, 'e1'], 'a role that one element has')
+
+  // The same for a field, for both ends of a drag and for what a scroll is aimed at.
+  desktop.calls = []
+  const fields = await router.setField(MAIL, { role: 'AXTextField' }, 'Quay 4')
+  assert.deepEqual([fields.ok, fields.error?.code, fields.triedBackends], [false, 'not_found', ['ax']])
+  assert.equal(fields.error?.message, '2 elements have role AXTextField. Aim at one by its ref, or add a name.')
+  assert.deepEqual(fields.error?.detail, { matches: 2, candidates: ['e40 AXTextField "From" value="" @20,60 200×24', 'e41 AXTextField "To" value="" @240,60 200×24'] })
+  const drag = await router.drag(MAIL, 'Harbour line', 'Close', { strategy: 'foreground' })
+  assert.deepEqual([drag.error?.code, drag.error?.detail?.matches], ['not_found', 3])
+  const scroll = await router.scrollUntil(MAIL, 'Close', 'Sailing 40', { strategy: 'event' })
+  assert.deepEqual([scroll.error?.code, scroll.error?.detail?.matches], ['not_found', 3])
+  assert.equal(desktop.of('act').length, 0)
+  assert.equal((await router.setField(MAIL, { role: 'AXTextField', name: 'To' }, 'Quay 4')).ok, true)
+  assert.deepEqual(desktop.of('act').map(f => [f.act, f.target.ref]), [['set_value', 'e41']])
+
+  // More than eight: eight lines, and how many there are.
+  desktop.tree = Array.from({ length: 12 }, (_, i) => `e${60 + i} AXButton "Book" press @700,${90 + i * 30} 60×22`).join('\n')
+  const many = await router.click(MAIL, 'Book')
+  assert.deepEqual([many.error?.detail?.matches, (many.error?.detail?.candidates as string[]).length, (many.error?.detail?.candidates as string[])[7]], [12, 8, 'e67 AXButton "Book" press @700,300 60×22'])
+})
+
+test('an intent target takes exactName as a named act does: the whole label of one element, in a fresh read', async () => {
+  const { model, vla } = pointerModel()
+  const page = fakePage()
+  const { desktop, router } = setup({ vla, page: page.cdp })
+  desktop.tree = TIMETABLE
+  // The window's own button, which a name could not tell from the two on the tabs.
+  const one = await router.click(MAIL, { exactName: 'close', role: 'AXButton' })
+  assert.deepEqual([one.ok, one.backendUsed, one.detail?.ref], [true, 'ax', 'e12'])
+  assert.deepEqual(desktop.of('ax_tree').map(f => [f.exact_name, f.role, f.fresh, f.query]), [['close', 'AXButton', true, undefined]])
+  assert.deepEqual(desktop.of('act'), [{ act: 'press', window: MAIL, target: { ref: 'e12' }, method: 'ax' }])
+  // The words alone are not enough: "Close all tabs" holds them, and is not named them.
+  const two = await router.click(MAIL, { exactName: 'Close' })
+  assert.deepEqual([two.ok, two.error?.code, two.triedBackends], [false, 'not_found', ['ax']])
+  assert.equal(two.error?.message, '2 elements are named "Close". Aim at one by its ref, or narrow by role.')
+  assert.deepEqual(two.error?.detail, { matches: 2, truncated: false, candidates: CLOSERS.slice(0, 2) })
+  const none = await router.click(MAIL, { exactName: 'Clos', role: 'button' })
+  assert.deepEqual([none.ok, none.error?.code, none.triedBackends], [false, 'not_found', ['ax']], 'no other route reads the same tree again')
+  assert.equal(none.error?.message, 'No element is named "Clos" with role button. An exact name is the whole label, in the same case. Read the window for what is there.')
+  assert.deepEqual(none.error?.detail, { matches: 0, truncated: false })
+  assert.equal(desktop.of('act').length, 1)
+
+  // On every verb and every route that aims through the tree.
+  desktop.calls = []
+  desktop.only('event', 'foreground')
+  const viaEvent = await router.click(MAIL, { exactName: 'Search' })
+  assert.deepEqual([viaEvent.ok, viaEvent.backendUsed, viaEvent.triedBackends], [true, 'window_event', ['ax', 'window_event']])
+  desktop.onAct = f => ({ method_used: f.method ?? 'auto' })
+  assert.equal((await router.setField(MAIL, { exactName: 'To', role: 'AXTextField' }, 'Quay 4')).ok, true)
+  assert.equal((await router.drag(MAIL, { exactName: 'From' }, { exactName: 'To' })).backendUsed, 'foreground')
+  assert.equal((await router.scrollUntil(MAIL, { exactName: 'Harbour line', role: 'AXRow' }, 'Sailing 40', { strategy: 'event', maxSteps: 1 })).error?.detail?.reason, 'max_steps')
+  assert.deepEqual(desktop.of('act').map(f => [f.act, f.method, f.target.ref, f.path?.[0]?.ref]), [
+    ['press', 'ax', 'e50', undefined], ['click', 'event', 'e50', undefined], ['set_value', 'ax', 'e41', undefined], ['drag', 'foreground', 'e40', 'e41'], ['scroll', 'event', 'e30', undefined],
+  ])
+  assert.ok(desktop.of('ax_tree').filter(f => f.exact_name).every(f => f.fresh === true))
+
+  // An exact name is the whole aim. Beside another one, which of the two a route took would depend on the route.
+  desktop.calls = []
+  for (const target of [{ exactName: 'close', name: 'close' }, { exactName: 'close', ref: 'e12' }, { exactName: 'close', point: { x: 1, y: 2 } }, { exactName: 'close', description: 'the red dot' }, { exactName: ' ' }, { exactName: 7 }, { exactName: 'close', role: ' ' }, { exactName: 'close', role: 7 }] as never[]) {
+    const bad = await router.click(MAIL, target)
+    assert.deepEqual([bad.error?.code, bad.error?.message, bad.triedBackends], ['bad_request', 'target: exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree', []], JSON.stringify(target))
+  }
+  assert.equal((await router.drag(MAIL, 'Harbour line', { exactName: 'To', text: 'To' } as never)).error?.message, 'to: exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree')
+  assert.equal(desktop.calls.length, 0)
+  assert.deepEqual([model.instructions, page.log], [[], []], 'a page and a pointer model are never asked for an exact name')
 })
 
 test('click with Dexter healthy falls back ax > cdp > vla, and past it to events and the foreground when the model fails too', async () => {
@@ -1830,6 +1948,23 @@ test('a checked pointer model miss cannot automatically replay the click via win
   const result = await session.intent(alice, { window: MAIL, verb: 'click', target: { point: { x: 10, y: 10 } }, hint: 'Click Save',
     expect: { ax: { role: 'button', exactName: 'Save', focused: true }, waitMs: 0 } })
   assert.deepEqual([result.ok, result.triedBackends, result.verification?.outcome, desktop.acts()], [false, ['vla'], 'failed', ['click:event']])
+  await session.close()
+})
+
+test('a name that is not one element was never sent, so its postcondition is not read and nothing waits for it', async () => {
+  const { session, desktop } = sessionFor()
+  desktop.tree = TIMETABLE
+  const expect = { ax: { exactName: 'Close all tabs', exists: false }, waitMs: 5000 }
+  for (const target of ['Close', { exactName: 'Close' }, { exactName: 'Clos' }]) {
+    const t0 = Date.now()
+    const result = await session.intent(alice, { window: MAIL, verb: 'click', target, expect })
+    assert.deepEqual([result.ok, result.error?.code, result.triedBackends, 'verification' in result, desktop.acts()], [false, 'not_found', ['ax'], false, []], JSON.stringify(target))
+    assert.equal(result.error?.retryable, undefined)
+    assert.ok(Date.now() - t0 < 2000, 'the wait budget of a postcondition is for an act that was sent')
+  }
+  // The same target, once it is one element, is checked as before: the exact name is also what expect looks for.
+  const one = await session.intent(alice, { window: MAIL, verb: 'click', target: { exactName: 'close' }, expect: { ax: { exists: true }, waitMs: 0 } })
+  assert.deepEqual([one.ok, one.verification?.outcome, one.verification?.ref, desktop.acts()], [true, 'verified', 'e12', ['press:ax']])
   await session.close()
 })
 

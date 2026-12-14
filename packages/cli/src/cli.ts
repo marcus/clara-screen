@@ -110,6 +110,8 @@ Commands
   mcp                                   serve MCP on stdio (same as clara-screen-mcp)
 
 A target T is a name ("Save"), or ref:e12, point:120,40, shot:<id>:x,y, selector:#save, text:Save, or JSON.
+A name fits a label that holds the words. exactName:Go Back, or '{"exactName":"Go Back","role":"button"}', is the whole
+label of one element. A name that fits several elements of one kind acts on none: the error lists them, each with its ref.
 An act target P is ref:e12 (or e12), point:120,40 (or 120,40), shot:<id>:x,y, or JSON.
 For a unique fresh AX match use --target "name:Go Back" or --target '{"exactName":"Go Back","role":"button"}'.
 
@@ -136,7 +138,7 @@ const POINTER_MODEL = ['roi', 'trace', 'no-progress-ms', 'no-progress-calls']
 /** An aim given as an option of its own goes in --target, on the command whose target takes it. */
 const AIMS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   act: Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'exact-name', 'role'].map(name => [name, 'target'])),
-  intent: Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'name', 'role', 'selector', 'description'].map(name => [name, 'target'])),
+  intent: Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'name', 'exact-name', 'role', 'selector', 'description'].map(name => [name, 'target'])),
 }
 /** The word each command takes after its name. The others take none. */
 const WORDS: Readonly<Record<string, string>> = {

@@ -1293,6 +1293,88 @@ test('an exact-name act uses a fresh unique ref and generation, never asks for f
   rt.session.close()
 })
 
+test('a named act says which element it found, and tells none from several with the lines of the candidates', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const press = { act: 'press', window: 11, target: 'name:Book' }
+  // A ferry timetable with a Book button on every sailing.
+  const lines = Array.from({ length: 10 }, (_, i) => `e${40 + i} AXButton "Book" press @700,${90 + i * 30} 60×22`)
+  const read = { generation: 7, cached: false, truncated: false }
+  helper.tree = () => ({ ...read, text: lines[2], refs: 1, unique_ref: 'e42' })
+  const done = await callTool(rt, 'desktop_act', press) as any
+  assert.deepEqual(done.found, { ref: 'e42', line: lines[2] }, 'the ref it resolved to and the line it stands on')
+  assert.deepEqual(helper.of('act').map(f => f.target), [{ ref: 'e42' }])
+  // A batch that leaves out the raw reply keeps it.
+  const batch = await callTool(rt, 'desktop_batch', { compact: true, steps: [{ tool: 'desktop_act', args: press }] }) as any
+  assert.deepEqual([batch.results[0].result.found.ref, 'raw' in batch.results[0].result], ['e42', false])
+
+  helper.tree = () => ({ ...read, text: lines.join('\n'), refs: 10 })
+  const several = await refusal(callTool(rt, 'desktop_act', press))
+  assert.deepEqual([several.code, several.message], ['stale_ref', '10 elements are named "Book". Aim at one by its ref, or narrow by role.'])
+  assert.deepEqual(several.detail, { window: 11, matches: 10, truncated: false, candidates: lines.slice(0, 8) })
+  helper.tree = () => ({ ...read, text: lines.slice(0, 2).join('\n'), refs: 2 })
+  assert.equal((await refusal(callTool(rt, 'desktop_act', { ...press, target: { exactName: 'Book', role: 'AXButton' } }))).message, '2 elements are named "Book" with role AXButton. Aim at one by its ref.')
+  helper.tree = () => ({ ...read, text: '', refs: 0 })
+  const none = await refusal(callTool(rt, 'desktop_act', press))
+  assert.deepEqual([none.code, none.message, none.detail], ['stale_ref', 'No element is named "Book". An exact name is the whole label, in the same case. Read the window for what is there.', { window: 11, matches: 0, truncated: false }])
+  // A read that was cut short cannot say either, and is refused in the words it always was.
+  helper.tree = () => ({ ...read, text: `${lines[0]}\n… truncated at 8192 bytes; use query, role, ref, or raise maxBytes`, refs: 1, truncated: true })
+  const cut = await refusal(callTool(rt, 'desktop_act', press))
+  assert.deepEqual([cut.code, cut.message, cut.detail], ['stale_ref', 'No unique AX target. Read the window and narrow by role or use a ref.', { window: 11, matches: 1, truncated: true, candidates: [lines[0]] }])
+  assert.equal(helper.of('act').length, 2, 'nothing was pressed for a name that is not one element')
+  rt.session.close()
+})
+
+test('an intent target takes exactName in every spelling, and a name that fits several comes back with its candidates', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const lines = ['e10 AXButton "Close" press @328,6 16×16', 'e11 AXButton "Close" press @566,6 16×16', 'e12 AXButton "close" press @12,13 14×14']
+  helper.tree = f => f.exact_name
+    ? { text: lines.filter(l => l.includes(`"${f.exact_name}"`)).join('\n'), refs: lines.filter(l => l.includes(`"${f.exact_name}"`)).length, generation: 3, cached: false, truncated: false, ...(f.exact_name === 'close' ? { unique_ref: 'e12' } : {}) }
+    : { text: lines.join('\n'), refs: 3, generation: 3, truncated: false }
+
+  // The spellings: JSON on the command line, a string with the key in front, an object over MCP.
+  const json = toolCall(['intent', 'click'], { window: '11', target: '{"exactName":"close","role":"AXButton"}' })
+  assert.deepEqual(json.args.target, { exactName: 'close', role: 'AXButton' })
+  assert.deepEqual(toolCall(['intent', 'click'], { window: '11', target: 'exactName: close ' }).args.target, { exactName: 'close' })
+  for (const target of [json.args.target, 'exactName:close', { exactName: 'close' }]) {
+    const result = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target }) as any
+    assert.deepEqual([result.ok, result.backendUsed, result.detail.ref], [true, 'ax', 'e12'], JSON.stringify(target))
+  }
+  assert.deepEqual(helper.of('ax_tree').map(f => [f.exact_name, f.role, f.fresh]), [['close', 'AXButton', true], ['close', undefined, true], ['close', undefined, true]])
+  assert.deepEqual(helper.of('act').map(f => f.target), [{ ref: 'e12' }, { ref: 'e12' }, { ref: 'e12' }])
+
+  // Several: the intent fails with their lines, over MCP as an error result, and presses nothing.
+  const server = new McpServer(rt)
+  const call = async (args: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_intent', arguments: { verb: 'click', window: 11, ...args } } }))!.result as any
+  const named = await call({ target: 'Close' })
+  assert.deepEqual([named.isError, named.structuredContent.error.code, named.structuredContent.error.message], [true, 'not_found', '3 AXButton elements match "Close". Aim at one by its ref.'])
+  assert.deepEqual(named.structuredContent.error.detail, { matches: 3, candidates: lines })
+  const exact = await call({ target: { exactName: 'Close' } })
+  assert.deepEqual([exact.isError, exact.structuredContent.error.message, exact.structuredContent.error.detail], [true, '2 elements are named "Close". Aim at one by its ref, or narrow by role.', { matches: 2, truncated: false, candidates: lines.slice(0, 2) }])
+  assert.equal(helper.of('act').length, 3)
+
+  // An exact name is the whole aim: refused beside another, before the helper hears of it, and before step one of a batch.
+  const before = helper.calls.length
+  const said = async (target: unknown, key = 'target') => { const e = await refusal(callTool(rt, 'desktop_intent', key === 'target' ? { verb: 'click', window: 11, target } : { verb: 'drag', window: 11, from: 'Card', to: target })); assert.equal(e.code, 'bad_request'); return e.message }
+  const only = 'exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree'
+  for (const target of [{ exactName: 'close', name: 'close' }, { exactName: 'close', ref: 'e12' }, { exactName: 'close', point: { x: 1, y: 2 } }, { exactName: 'close', x: 1, y: 2 }, { exactName: ' ' }, { exactName: 7 }, { exactName: 'close', role: '' }, { exactName: 'close', role: 7 }, 'exactName:', 'exactName:  ']) {
+    assert.equal(await said(target), `target: ${only}`, JSON.stringify(target))
+  }
+  assert.equal(await said({ exactName: 'Done', text: 'Done' }, 'to'), `to: ${only}`)
+  assert.equal(await said({ exactName: 'close', rol: 'AXButton' }), 'target does not take rol (did you mean role?). It takes ref, role, name, exactName, text, selector, point, shotPoint, description, shot, x, y')
+  const batch = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }, { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: { exactName: 'close', name: 'close' } } }] }))
+  assert.equal(batch.message, `steps[1]: target: ${only}`)
+  assert.equal(helper.calls.length, before)
+  const cli = await run(...OFF, 'intent', 'click', '--window', '11', '--target', '{"exactName":"close","name":"close"}')
+  assert.deepEqual([cli.code, cli.out], [2, ''])
+  assert.match(cli.err, /--target: exactName goes with role and nothing else/)
+  // The help and the tool table say so.
+  assert.match((await run('help')).out, /exactName:Go Back/)
+  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /\{exactName, role\?\}.*error\.detail\.candidates|error\.detail\.candidates.*\{exactName, role\?\}/)
+  rt.session.close()
+})
+
 test('windows --on-screen-only reaches the helper and filters a legacy listing in the session too', async () => {
   assert.deepEqual(toolCall(['windows'], { 'on-screen-only': true }), { name: 'desktop_windows', args: { onScreenOnly: true } })
   assert.match((await run('help')).out, /--on-screen-only/)
@@ -1919,10 +2001,10 @@ test('targets, points and regions refuse a key of their own that they do not tak
   assert.equal(await act({ target: { point: { x: 1, y: 2, screen: true } } }), 'target.point does not take screen. It takes x, y')
   assert.equal(await act({ target: { shotPoint: { shot: 'shot_ab12', x: 1, y: 2, scale: 2 } } }), 'target.shotPoint does not take scale. It takes shot, x, y')
   const intent = (args: Record<string, unknown>) => said('desktop_intent', { verb: 'drag', window: 11, ...args })
-  const spec = 'It takes ref, role, name, text, selector, point, shotPoint, description, shot, x, y'
+  const spec = 'It takes ref, role, name, exactName, text, selector, point, shotPoint, description, shot, x, y'
   assert.equal(await intent({ from: { name: 'Card', rle: 'row' }, to: 'Done' }), `from does not take rle (did you mean role?). ${spec}`)
-  // An intent's name also matches a label that only holds the words, so it is not offered for an exact name.
-  assert.equal(await intent({ from: 'Card', to: { exactName: 'Done', role: 'button' } }), `to does not take exactName. ${spec}`)
+  // An intent target takes an exact name as an act's does, and the same key beside it.
+  assert.equal(await intent({ from: 'Card', to: { exactName: 'Done', rle: 'button' } }), `to does not take rle (did you mean role?). ${spec}`)
   assert.equal(await intent({ verb: 'scroll_until', targetText: 'Sailing 9', container: { ref: 'e7', point: { x: 1, y: 2, z: 3 } } }), 'container.point does not take z. It takes x, y')
   const region = 'It takes x, y, width, height, w, h'
   assert.equal(await said('desktop_look', { window: 11, crop: { x: 0, y: 0, widht: 100, height: 50 } }), `crop does not take widht (did you mean width?). ${region}`)
@@ -2446,10 +2528,10 @@ test('a command refuses an option it does not take, with the nearest it does, an
   assert.match(await stray('intent', 'click', '--window', '11', '--name', 'Save', '--role', 'button'), /intent does not take --name \(did you mean --target\?\), --role \(did you mean --target\?\)\. It takes /)
   assert.match(await stray('act', 'press', '--window', '11', '--exact-name', 'Save', '--role', 'button'), /act does not take --exact-name \(did you mean --target\?\), --role \(did you mean --target\?\)\. It takes /)
   assert.match(await stray('intent', 'click', '--window', '11', '--selector', '#save', '--description', 'the blue button'), /intent does not take --selector \(did you mean --target\?\), --description \(did you mean --target\?\)\. It takes /)
-  // And not where it does not: an act target has no selector, an intent target no exact name.
+  assert.match(await stray('intent', 'click', '--window', '11', '--exact-name', 'Save'), /intent does not take --exact-name \(did you mean --target\?\)\. It takes --window, --target, /)
+  // And not where it does not: an act target has no selector and no description.
   assert.match(await stray('act', 'click', '--window', '11', '--selector', '#save'), /act does not take --selector\. It takes --window, --target, /)
   assert.match(await stray('act', 'click', '--window', '11', '--description', 'the blue button'), /act does not take --description\. It takes --window, --target, /)
-  assert.match(await stray('intent', 'click', '--window', '11', '--exact-name', 'Save'), /intent does not take --exact-name\. It takes --window, --target, /)
   assert.match(await stray('look', '--window', '11', '--ref', 'e5'), /look does not take --ref\. It takes --window, --out, /)
   assert.match(await stray('look', '--window', '11', '--querry', 'Save'), /look does not take --querry\. It takes --window, --out, /)
   assert.match(await stray('health', '--window', '11'), /health does not take --window\. It takes --force and the options every command does/)

@@ -15,6 +15,7 @@ import { normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
+import { exactAxTarget } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
@@ -182,6 +183,8 @@ export interface SessionActResult extends ActResult {
   verification?: Verification
   ok?: boolean
   error?: ReturnType<ScreenRefusal['toJSON']>
+  /** For a target given by exactName: the ref it stood for, and its line in the read where there is one. */
+  found?: { ref: string; line?: string }
 }
 export interface LookOptions {
   window: number; out?: string; quality?: number; annotate?: boolean
@@ -1224,6 +1227,7 @@ export class DesktopSession {
     let result: SessionActResult | undefined
     try {
       let resolved: ActTarget | undefined
+      let found: SessionActResult['found']
       if (isObject(target) && 'exactName' in target) {
         if (method === 'cdp' || request.window < 0 || typeof target.exactName !== 'string' || !target.exactName.trim()
             || Object.keys(target).some(k => k !== 'exactName' && k !== 'role')
@@ -1232,12 +1236,11 @@ export class DesktopSession {
         }
         const lookup = { window: info.window, exactName: target.exactName, role: target.role, fresh: true }
         const tree = guarded ? await this.readAx({ ...lookup, agent: caller }) : await this.ax(caller, lookup)
-        if (tree.window !== info.window || !tree.uniqueRef || tree.refs !== 1 || tree.truncated || tree.timedOut || tree.cached || !Number.isInteger(tree.generation)) {
-          throw new ScreenRefusal('stale_ref', 'No unique AX target. Read the window and narrow by role or use a ref.', {
-            detail: { window: info.window, matches: tree.refs, truncated: tree.truncated },
-          })
-        }
-        resolved = { ref: tree.uniqueRef }
+        // One element or none: which it is, and the lines of the ones it could be, are the router's answer too.
+        const named = exactAxTarget(tree, lookup)
+        if (!('ref' in named)) throw new ScreenRefusal('stale_ref', named.message, { detail: { window: info.window, ...named.detail } })
+        found = named
+        resolved = { ref: named.ref }
         rest.generation ??= tree.generation
       } else if (target) resolved = this.target(target, info)
       const points = {
@@ -1262,6 +1265,7 @@ export class DesktopSession {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
         result = { methodUsed: 'unknown', raw: {}, error: { ...error.toJSON(), retryable: false } }
       }
+      if (found) result.found = found
       if ((request.act === 'click' || request.act === 'press') && !request.mods?.some(m => ['ctrl', 'control'].includes(m))) {
         result = clickEvidence(result, request.button, info.systemChrome)
       }

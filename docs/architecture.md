@@ -38,6 +38,8 @@ The [route table](../packages/core/src/router/types.ts) orders candidates. Inapp
 
 Use `--strategy ax`, `cdp`, `event`, `vla` or `foreground` to constrain an intent. Native background event drags are unreliable, so automatic drags skip that route. A page attached without a native window uses a negative window number. Keep DevTools endpoints private.
 
+A target name stands for one element, or the call is refused. On `desktop_intent` and `desktop_act`, `{exactName, role?}` is the whole label of one element in a fresh read, in the same case. An intent also takes a bare name, which fits a label that holds the words. An exact label comes before one that only holds them, and a control before the structure around it. When several elements of one role fit equally well, none of them is acted on and no other route is tried. The intent ends as `not_found` and a named act as `stale_ref`. `error.detail` has `matches` and up to 8 `candidates`: lines of the tree, each starting with a ref that can be used at once. A named act that ran reports `found`, the ref and the line it resolved to.
+
 ## Interfaces
 
 | Task | CLI | MCP | Shared implementation |

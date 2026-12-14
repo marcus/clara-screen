@@ -14,6 +14,7 @@ import {
 import type { CaptureRect, VlaObs, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
 import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
 import { DesktopSession, IntentRouter } from '../src/router/index.ts'
+import { AX_CANDIDATES, bestAxNodes, exactAxTarget } from '../src/capabilities/ax-backend.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { WindowInfo } from '../src/types.ts'
 
@@ -1215,6 +1216,157 @@ test('ranking is the same every time, and a menu-bar read is left in tree order'
   assert.deepEqual((await ax.findAll(11, { name: 'View' }, { menubar: true })).map(n => n.ref), ['m1', 'm9'])
   assert.deepEqual((await ax.findAll(11, { name: 'View' })).map(n => n.ref), ['m9', 'm1'], 'in a window, the open menu is on top')
   assert.equal((await ax.find(11, { name: 'View' }))?.ref, 'm9')
+})
+
+test('an exact label comes before one that only holds the words, whatever the order of the tree', () => {
+  // A control, something that is neither, and structure: the three kinds the order knows.
+  for (const role of ['AXButton', 'AXLink', 'AXTextField', 'AXImage', 'AXCell', 'AXRow', 'AXStaticText']) {
+    assert.deepEqual(refs(`e1 ${role} "Mix tape"\ne2 ${role} "Mix"\ne3 ${role} "Remix"`, { name: 'Mix' }), ['e2'], `${role}: the exact one alone, though it is listed second`)
+    assert.deepEqual(refs(`e1 ${role} "Mix"\ne2 ${role} "Mix tape"`, { name: 'Mix' }), ['e1'], role)
+    assert.deepEqual(refs(`e1 ${role} "Mix tape"\ne2 ${role} "Remix"`, { name: 'Mix' }), ['e1', 'e2'], `${role}: nothing exact, so the words alone match, in tree order`)
+  }
+  // Between kinds the kind decides first. This is the one place where the words alone come before an exact label.
+  assert.deepEqual(refs('e1 AXRow "Mix"\ne2 AXButton "Mix tape"', { name: 'Mix' }), ['e2', 'e1'])
+  assert.deepEqual(refs('e1 AXImage "Mix"\ne2 AXButton "Mix tape"', { name: 'Mix' }), ['e2', 'e1'])
+  // Never the other way round: structure that only holds the words is left out beside an exact control.
+  assert.deepEqual(refs('e1 AXRow "Mix tape"\ne2 AXButton "Mix"', { name: 'Mix' }), ['e2'])
+})
+
+// One element, or the ones a name could mean
+
+const best = (text: string, query: { name?: string; text?: string; role?: string }, options: { surfaces?: boolean; prefer?: readonly string[] } = {}) => bestAxNodes(parseAxText(text), query, options).map(n => n.ref)
+const FIELDS = ['textfield', 'textarea', 'searchfield', 'combobox', 'securetextfield']
+// A ferry timetable in a browser: a tab for each line, each with a button that closes it, and the window's own.
+const TABS = [
+  'e1 AXWindow "Timetable"',
+  'e10 AXButton "Close" press @328,6 16×16 in Group "Harbour line"',
+  'e11 AXButton "Close" press @566,6 16×16 in Group "Island line"',
+  'e12 AXButton "close" press @12,13 14×14',
+  'e20 AXButton "Close all tabs" press @700,6 90×16',
+].join('\n')
+
+test('the best match stands alone, or comes back with the others like it', () => {
+  // Nothing in the order tells the three apart, so taking the first of them would be a guess.
+  assert.deepEqual(best(TABS, { name: 'Close' }), ['e10', 'e11', 'e12'])
+  assert.deepEqual(best(TABS, { name: 'close', role: 'button' }), ['e10', 'e11', 'e12'], 'the role they share tells nothing more')
+  // An exact label is alone beside labels that only hold the words, and so are words that one label holds.
+  assert.deepEqual(best('e1 AXButton "Search" press\ne2 AXButton "Search again" press', { name: 'Search' }), ['e1'])
+  assert.deepEqual(best(TABS, { name: 'all tabs' }), ['e20'])
+  assert.deepEqual(best(TABS, { name: 'Timetable' }), ['e1'])
+  // The words alone, held by two of a kind.
+  assert.deepEqual(best('e1 AXButton "Book 08:15" press\ne2 AXButton "Book 09:30" press', { name: 'Book' }), ['e1', 'e2'])
+  // A role of its own: every element that has it, among those in front.
+  const panel = ['e1 AXTextField "Search" value=""', 'e5 AXTextField "Save As:" value="timetable" in Sheet', 'e6 AXTextField "Tags:" value="" in Sheet', 'e7 AXButton "Save" press in Sheet'].join('\n')
+  assert.deepEqual(best(panel, { role: 'AXTextField' }), ['e5', 'e6'], 'the two in the sheet, not the one behind it')
+  assert.deepEqual(best(panel, { role: 'button' }), ['e7'])
+  assert.deepEqual(best(panel, { role: 'AXTextField' }, { surfaces: false }), ['e1', 'e5', 'e6'])
+
+  // The order still chooses between kinds, and between what is on top and what is behind.
+  assert.deepEqual(best('e1 AXRow "Book"\ne2 AXButton "Book" press\ne3 AXRow "Book"', { name: 'Book' }), ['e2'], 'the one button, though two rows are named the same')
+  const cards = ['e20 AXButton "Install" press in Group "PhotoCraft"', 'e21 AXButton "Install" press in Group "ArtCraft Studio"', 'e91 AXButton "Install" press in Dialog "Install"'].join('\n')
+  assert.deepEqual(best(cards, { name: 'Install' }), ['e91'], 'the one in the dialog, though two more are behind it')
+  assert.deepEqual(best(cards.split('\n').slice(0, 2).join('\n'), { name: 'Install' }), ['e20', 'e21'])
+  // A row and the text in it are one thing to a person, and a flat read cannot say that one is in the other. Only
+  // elements of one role are held to be alike, so the row stands, as it did. Two rows are two.
+  assert.deepEqual(best('e1 AXRow "Harbour line"\n  e2 AXStaticText "Harbour line"', { name: 'Harbour line' }), ['e1'])
+  assert.deepEqual(best('e1 AXRow "Harbour line"\n  e2 AXStaticText "Harbour line"\ne3 AXRow "Harbour line"\n  e4 AXStaticText "Harbour line"', { name: 'Harbour line' }), ['e1', 'e3'])
+  assert.deepEqual(best('e1 AXButton "Search" press\ne2 AXSearchField "Search" value=""', { name: 'Search' }), ['e1'], 'a button and a field are not alike')
+
+  // A field is looked among first when a value is what is being set.
+  assert.deepEqual(best('e1 AXButton "Search" press\ne2 AXSearchField "Search" value=""', { name: 'Search' }, { prefer: FIELDS }), ['e2'])
+  assert.deepEqual(best('e1 AXButton "Name" press\ne2 AXTextField "Name" value=""\ne3 AXTextField "Name" value=""', { name: 'Name' }, { prefer: FIELDS }), ['e2', 'e3'])
+  assert.deepEqual(best('e1 AXButton "Search" press\ne2 AXButton "Search" press', { name: 'Search' }, { prefer: FIELDS }), ['e1', 'e2'], 'no field at all: whatever is best')
+  // An element a read lists twice is one element.
+  const dialog = ['open surfaces:', 'e70 AXWindow "Export"', 'e1 AXButton "Export" press', 'e70 AXWindow "Export"', '  e71 AXButton "Export" press'].join('\n')
+  assert.deepEqual(best(dialog, { name: 'Export', role: 'AXWindow' }), ['e70'])
+  assert.deepEqual(best(dialog, { name: 'Export' }), ['e71'])
+  assert.deepEqual(best(TABS, { name: 'Sailings' }), [])
+  assert.deepEqual(best(TABS, {}), [])
+  // The first of them is always what matchAxNodes puts first, and asking again of its answer changes nothing.
+  for (const [text, query] of [[TABS, { name: 'Close' }], [panel, { role: 'AXTextField' }], [cards, { name: 'Install' }], [dialog, { name: 'Export' }]] as const) {
+    const nodes = parseAxText(text), found = matchAxNodes(nodes, query)
+    assert.equal(bestAxNodes(nodes, query)[0], found[0])
+    assert.deepEqual(bestAxNodes(found, query), bestAxNodes(nodes, query))
+  }
+})
+
+test('an exact name is one element in a fresh, whole read, and what is not says whether there are none or several', () => {
+  const read = { window: 11, generation: 4, truncated: false, cached: false }
+  const back = 'e31 AXButton "Go Back" press @20,52 28×28'
+  assert.deepEqual(exactAxTarget({ ...read, text: back, refs: 1, uniqueRef: 'e31' }, { window: 11, exactName: 'Go Back' }), { ref: 'e31', line: back })
+  // An older or a scripted helper that sends no text still names the element.
+  assert.deepEqual(exactAxTarget({ ...read, text: '', refs: 1, uniqueRef: 'e31' }, { window: 11, exactName: 'Go Back' }), { ref: 'e31' })
+
+  assert.deepEqual(exactAxTarget({ ...read, text: '', refs: 0 }, { window: 11, exactName: 'Back', role: 'AXButton' }), {
+    message: 'No element is named "Back" with role AXButton. An exact name is the whole label, in the same case. Read the window for what is there.',
+    detail: { matches: 0, truncated: false },
+  })
+  const sailings = Array.from({ length: 12 }, (_, i) => `e${40 + i} AXButton "Book" press @700,${90 + i * 30} 60×22`)
+  assert.deepEqual(exactAxTarget({ ...read, text: sailings.join('\n'), refs: 12 }, { window: 11, exactName: 'Book' }), {
+    message: '12 elements are named "Book". Aim at one by its ref, or narrow by role.',
+    detail: { matches: 12, truncated: false, candidates: sailings.slice(0, AX_CANDIDATES) },
+  })
+  assert.equal(AX_CANDIDATES, 8)
+  // With a role given there is nothing left to narrow by, and a line that is a note is not a candidate.
+  const menu = `${sailings[0]}\nopen menu:\n  e90 AXMenuItem "Book" cancel,press,pick\n… menu truncated; raise maxBytes`
+  assert.deepEqual(exactAxTarget({ ...read, text: menu, refs: 2, truncated: true }, { window: 11, exactName: 'Book', role: 'button' }), {
+    message: '2 or more elements are named "Book" with role button. Aim at one by its ref.',
+    detail: { matches: 2, truncated: true, candidates: [sailings[0], 'e90 AXMenuItem "Book" cancel,press,pick'] },
+  })
+  assert.equal((exactAxTarget({ ...read, text: 'e1 AXButton "Say \\"when\\""\ne2 AXButton "Say \\"when\\""', refs: 2 }, { window: 11, exactName: 'Say "when"' }) as { message: string }).message, '2 elements are named "Say \\"when\\"". Aim at one by its ref, or narrow by role.')
+
+  // A read that cannot say there is only one: cut short, out of time, from the cache, of another window, without a
+  // generation to hold the act to, or with a count and no element. None of them is "none", and none is "one".
+  const unsure = 'No unique AX target. Read the window and narrow by role or use a ref.'
+  for (const [flaw, refs] of [[{ truncated: true }, 1], [{ timedOut: true }, 1], [{ cached: true }, 1], [{ window: 12 }, 1], [{ generation: undefined }, 1], [{ uniqueRef: undefined }, 1], [{ truncated: true }, 0], [{ timedOut: true }, 0]] as const) {
+    const text = refs ? back : ''
+    assert.deepEqual(exactAxTarget({ ...read, text, refs, uniqueRef: 'e31', ...flaw }, { window: 11, exactName: 'Go Back' }), {
+      message: unsure, detail: { matches: refs, truncated: 'truncated' in flaw, ...(refs ? { candidates: [back] } : {}) },
+    }, JSON.stringify(flaw))
+  }
+  // Several in a read that ran out of time are at least that many. Several in another window are not said to be here.
+  const two = { text: sailings.slice(0, 2).join('\n'), refs: 2 }
+  assert.equal((exactAxTarget({ ...read, ...two, timedOut: true }, { window: 11, exactName: 'Book' }) as { message: string }).message, '2 or more elements are named "Book". Aim at one by its ref, or narrow by role.')
+  assert.deepEqual(exactAxTarget({ ...read, ...two, window: 12 }, { window: 11, exactName: 'Book' }), { message: unsure, detail: { matches: 2, truncated: false, candidates: sailings.slice(0, 2) } })
+  // A read that counted no element has no candidates, whatever text it holds: a page's outline is not a list of matches.
+  assert.deepEqual(exactAxTarget({ window: 11, truncated: false, refs: 0, text: 'e1 AXButton "Search"\ne2 AXLink "Fares"' }, { window: 11, exactName: 'Book' }), { message: unsure, detail: { matches: 0, truncated: false } })
+})
+
+test('the backend reads an exact name fresh, and takes words or a role to an element only when one is best', async () => {
+  const port = new MemoryHelper((op, fields) => {
+    if (op !== 'ax_tree') return { method_used: 'ax' }
+    if (fields.exact_name === 'close') return { text: 'e12 AXButton "close" press @12,13 14×14', refs: 1, unique_ref: 'e12', generation: 4, truncated: false, window: 11, cached: false }
+    if (fields.exact_name) return { text: '', refs: 0, generation: 4, truncated: false, window: 11, cached: fields.exact_name === 'stale' }
+    return { text: TABS, refs: 5, truncated: false, window: 11 }
+  })
+  const ax = new AxBackend(new HelperClient(port))
+  assert.deepEqual(await ax.named(11, 'close', 'button'), { ref: 'e12', line: 'e12 AXButton "close" press @12,13 14×14' })
+  assert.deepEqual(port.of('ax_tree').map(f => [f.window, f.exact_name, f.role, f.fresh, f.query]), [[11, 'close', 'button', true, undefined]])
+  assert.match((await ax.named(11, 'Clos') as { message: string }).message, /^No element is named "Clos"\. /)
+  assert.match((await ax.named(11, 'stale') as { message: string }).message, /^No unique AX target/)
+  assert.equal(port.of('ax_tree').at(-1)!.role, undefined)
+
+  assert.deepEqual(await ax.only(11, { name: 'all tabs' }), { ref: 'e20', line: 'e20 AXButton "Close all tabs" press @700,6 90×16' })
+  assert.deepEqual(await ax.only(11, { name: 'Close' }), {
+    message: '3 AXButton elements match "Close". Aim at one by its ref.',
+    detail: { matches: 3, candidates: ['e10 AXButton "Close" press @328,6 16×16 in Group "Harbour line"', 'e11 AXButton "Close" press @566,6 16×16 in Group "Island line"', 'e12 AXButton "close" press @12,13 14×14'] },
+  })
+  assert.deepEqual(await ax.only(11, { role: 'button' }), {
+    message: '4 elements have role AXButton. Aim at one by its ref, or add a name.',
+    detail: { matches: 4, candidates: TABS.split('\n').slice(1) },
+  })
+  assert.equal(await ax.only(11, { name: 'Sailings' }), undefined)
+  assert.deepEqual(await ax.only(11, { ref: 'e9', name: 'whatever' }), { ref: 'e9' }, 'a ref is taken as given')
+  assert.equal(port.of('act').length, 0)
+
+  // The one it takes is the one find() puts first, in a window and in the menu bar, where the order is another.
+  const bar = ['m1 AXMenuBarItem "View" press in MenuBar', 'm9 AXMenuItem "View" press in Menu "Window"', 'm2 AXMenuBarItem "View Options" press in MenuBar'].join('\n')
+  const menus = new AxBackend(new HelperClient(new MemoryHelper(op => op === 'ax_tree' ? { text: bar, refs: 3, truncated: false, window: 11 } : {})))
+  for (const options of [{ menubar: true }, {}]) {
+    const only = await menus.only(11, { name: 'View' }, options) as { ref: string }
+    assert.equal(only.ref, (await menus.find(11, { name: 'View' }, options))!.ref, JSON.stringify(options))
+  }
+  assert.deepEqual([(await menus.only(11, { name: 'View' }, { menubar: true }) as { ref: string }).ref, (await menus.only(11, { name: 'View' }) as { ref: string }).ref], ['m1', 'm9'])
 })
 
 // Round 4: live foreground pointer
