@@ -202,7 +202,8 @@ const shot = (over: Partial<Shot> = {}): Shot => ({ id: 's1', caller: 'a', kind:
 const win = { window: 7, frame: { x: 100, y: 50, width: 400, height: 300 } }
 
 test('Shots stores, refuses unknown ids, caps its size and prunes by age', () => {
-  const shots = new Shots({ max: 2, keepMs: 100 })
+  let now = 95
+  const shots = new Shots({ max: 2, keepMs: 100, now: () => now })
   shots.add(shot({ id: 'a', at: 0 }))
   shots.add(shot({ id: 'b', at: 50 }))
   shots.add(shot({ id: 'c', at: 90 }))
@@ -213,6 +214,25 @@ test('Shots stores, refuses unknown ids, caps its size and prunes by age', () =>
   shots.prune(151)
   assert.throws(() => shots.get('b'), refused('no_shot'))
   assert.equal(shots.get('c').id, 'c')
+})
+
+test('a picture past its age is gone by its id as it is for newest, and the next look sweeps it, with nobody calling prune', () => {
+  let now = 1_000
+  const shots = new Shots({ keepMs: 100, now: () => now })
+  shots.add(shot({ id: 'early', at: 1_000 }))
+  shots.add(shot({ id: 'late', at: 1_060 }))
+  now = 1_100
+  assert.deepEqual([shots.get('early').id, shots.newest('a', 7)?.id, shots.size], ['early', 'late', 2])
+  // One rule for both: at 101 ms the early one cannot be aimed by, and it is not kept for later.
+  now = 1_101
+  assert.throws(() => shots.get('early'), refused('no_shot'))
+  assert.deepEqual([shots.newest('a', 7)?.id, shots.get('late').id, shots.size], ['late', 'late', 1])
+  // A long-lived process does not collect them: each new picture drops the ones that expired.
+  now = 5_000
+  assert.equal(shots.size, 1)
+  shots.add(shot({ id: 'now', at: 5_000 }))
+  assert.equal(shots.size, 1)
+  assert.throws(() => shots.get('late'), refused('no_shot'))
 })
 
 test('the newest picture a caller took of a window is found by time, among live window shots of that caller', () => {

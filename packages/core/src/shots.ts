@@ -87,7 +87,12 @@ export class Shots {
   /** Where shots are kept between processes, if anywhere. */
   get file(): string | undefined { return this.path }
 
+  /** How long a picture can be used: one rule, by its id, as the newest of its window, and from the file. */
+  private live(shot: Shot, now = this.clock()): boolean { return now - shot.at <= this.keepMs }
+
   add(shot: Shot): Shot {
+    // Each new picture sweeps the ones that expired, so a process that lives long does not collect them.
+    this.prune(this.clock())
     this.shots.delete(shot.id)
     this.shots.set(shot.id, shot)
     while (this.shots.size > this.max) this.shots.delete(this.shots.keys().next().value!)
@@ -97,6 +102,7 @@ export class Shots {
 
   get(id: unknown): Shot {
     let shot = typeof id === 'string' ? this.shots.get(id) : undefined
+    if (shot && !this.live(shot)) { this.shots.delete(shot.id); shot = undefined }
     // Not taken by this process: another one may have, and left it in the file.
     if (!shot && typeof id === 'string' && this.path) {
       shot = this.load().get(id)
@@ -114,7 +120,7 @@ export class Shots {
     const now = this.clock()
     const pick = (shots: Iterable<Shot>): Shot | undefined => {
       let found: Shot | undefined
-      for (const s of shots) if (s.kind === 'window' && s.window === window && s.caller === caller && now - s.at <= this.keepMs && (!found || s.at >= found.at)) found = s
+      for (const s of shots) if (s.kind === 'window' && s.window === window && s.caller === caller && this.live(s, now) && (!found || s.at >= found.at)) found = s
       return found
     }
     let shot = pick(this.shots.values())
@@ -131,7 +137,7 @@ export class Shots {
     this.save(shot)
   }
 
-  prune(now: number): void { for (const [id, s] of this.shots) if (now - s.at > this.keepMs) this.shots.delete(id) }
+  prune(now: number): void { for (const [id, s] of this.shots) if (!this.live(s, now)) this.shots.delete(id) }
 
   /** The file's shots that have not expired, oldest first. A missing or damaged file is no shots. */
   private load(): Map<string, Shot> {
@@ -142,7 +148,7 @@ export class Shots {
     const now = this.clock()
     for (const raw of Array.isArray(list) ? list : []) {
       const shot = revived(raw)
-      if (shot && now - shot.at <= this.keepMs) found.set(shot.id, shot)
+      if (shot && this.live(shot, now)) found.set(shot.id, shot)
     }
     return found
   }
