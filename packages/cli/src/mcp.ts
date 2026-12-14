@@ -16,7 +16,7 @@ import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
   SocketHelperPort, VlaBackend, callerColour, countingSent, hexColour, listedAs, parsePolicyConfig, refuseUnknownKeys, strayKeys,
 } from '../../core/src/index.ts'
-import { InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, validateExpectation, waitBudget, waitsOnPage } from '../../core/src/router/session.ts'
+import { DIALOG_KINDS, InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, validateExpectation, waitBudget, waitsOnPage } from '../../core/src/router/session.ts'
 import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.ts'
 import { chooses, optionText } from '../../core/src/router/target-facts.ts'
 import { ELSEWHERE, HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
@@ -297,6 +297,7 @@ export const TOOLS: readonly ToolDef[] = [
         expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match.' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
         method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
         mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Keys in order, such as ["cmd+a","delete"]. A string is a list of one. Commas and spaces separate combinations. Write space for the space bar.' }, name: { type: 'string', description: 'For dialog: accept or dismiss. For act "action": choose with text for a dropdown option, an action the element lists, or a state verb that reaches a state and reads it back (already: true when it was so): check, uncheck, expand, collapse, clear, scroll_to, select (the element\'s own selected state: a row, a tab, a cell through its row; not a dropdown\'s option).' },
+        dialog: { type: 'string', enum: [...DIALOG_KINDS], description: 'For dialog: the kind the answer is for. With another kind open nothing is answered (dialog_changed).' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
         generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since. Refused over DevTools (method cdp, or a headless page), where no act is held to one.' },
         settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Ms to wait before the effect is read (default 200). Raise it when a window that is slow to show a change, such as a browser window, reads no_effect. Over DevTools (method cdp, or a headless page) no effect is read, so a wait is refused there: use expect with waitMs.' },
@@ -1143,7 +1144,7 @@ export const KINDS: Readonly<Record<string, { by: string; takes: Readonly<Record
   desktop_act: {
     by: 'act',
     takes: {
-      press: ['target', 'button', 'count', 'mods'], action: ['target', 'name'], dialog: ['name', 'text'], click: ['target', 'button', 'count', 'mods'],
+      press: ['target', 'button', 'count', 'mods'], action: ['target', 'name'], dialog: ['name', 'text', 'dialog'], click: ['target', 'button', 'count', 'mods'],
       drag: ['target', 'to', 'path', 'button', 'mods'], scroll: ['target', 'dx', 'dy', 'unit'], type: ['target', 'text', 'confirm'],
       keys: ['target', 'keys', 'text', 'mods'], set_value: ['target', 'text', 'confirm'], focus: ['target'],
     } satisfies Record<ActKind, readonly string[]>,
@@ -1441,7 +1442,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
     }
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
-      const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive', 'afterShot'])
+      const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dialog', 'dx', 'dy', 'unit', 'confirm', 'sensitive', 'afterShot'])
       // One string is a list of one, for the helper and a page alike. The helper reads a string itself and a page
       // pressed it letter by letter. It is not split here: how a written sequence divides is the helper's to say.
       if (args.act === 'keys' && typeof picked.keys === 'string') picked.keys = [picked.keys]

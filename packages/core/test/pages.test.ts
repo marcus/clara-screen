@@ -1837,6 +1837,34 @@ test('a person asked to approve an answer is told which answer and what kind of 
     ['bad_request', false, { reason: 'dialog_changed', dialog: SIGN_OUT }, ['accept confirm'], false, SIGN_OUT])
 })
 
+test('an answer that names the kind of dialog it is for is given to that kind only, and nobody is asked about another', async () => {
+  const dialog = { type: 'confirm', message: 'Cancel the booking?' }
+  // Under a rule that asks a person first, and under one that asks nobody.
+  for (const asks of [true, false]) {
+    const asked: string[] = []
+    const approvals = { requestApproval: async (request: { targetDescription?: string }) => { asked.push((request.targetDescription ?? '').replace(/ in .*$/, '')); return { approved: true } } }
+    const { socket, session, window, trail } = watched(dialogPage(), asks ? { policy: { bundles: { 'com.example.harbor': 'prompt' } }, approvals } : {})
+    await session.ax(agent, { window })
+    socket.event('Page.javascriptDialogOpening', dialog)
+    socket.calls()
+    const refused = await session.act(agent, { act: 'dialog', window, name: 'accept', dialog: 'prompt' }).then(() => undefined, (error: unknown) => error as ScreenRefusal)
+    assert.deepEqual([refused?.code, refused?.retryable, refused?.sent, refused?.detail, socket.calls(), asked], ['bad_request', false, false, { reason: 'dialog_changed', dialog }, [], []], String(asks))
+    assert.match(refused!.message, /^the page shows a JavaScript confirm, and this answer is for a prompt\. Nothing was answered\. /)
+    // On the trail it is a refused answer, with nothing the dialog said.
+    const [effect, reason, detail] = acts(trail).at(-1)!
+    assert.deepEqual([effect, reason, (detail as { answer?: unknown }).answer], ['refused', 'bad_request: dialog_changed', 'accept'], String(asks))
+    assert.equal(JSON.stringify(trail).includes('Cancel the booking'), false)
+    // Named as the kind it is, it is answered, and a person who is asked is asked now.
+    assert.deepEqual([(await session.act(agent, { act: 'dialog', window, name: 'accept', dialog: 'confirm' })).answered, asked], [{ ...dialog, accepted: true }, asks ? ['accept confirm'] : []])
+  }
+  // With no dialog open the answer is refused as it is without the word. No other act takes it, and no other word is a kind.
+  const { session, window } = watched()
+  const none = await session.act(agent, { act: 'dialog', window, name: 'accept', dialog: 'confirm' }).then(() => undefined, (error: unknown) => error as ScreenRefusal)
+  assert.deepEqual([none?.code, none?.retryable, none?.sent, none?.detail], ['bad_request', false, false, { reason: 'no_dialog' }])
+  await assert.rejects(session.act(agent, { act: 'click', window, target: { point: { x: 60, y: 22 } }, dialog: 'confirm' }), (error: unknown) => error instanceof ScreenRefusal && error.code === 'bad_request' && /^dialog names the kind of dialog that a dialog act answers, and act click answers none$/.test(error.message))
+  await assert.rejects(session.act(agent, { act: 'dialog', window, name: 'accept', dialog: 'sheet' as never }), (error: unknown) => error instanceof ScreenRefusal && error.code === 'bad_request' && /one of alert, confirm, prompt, beforeunload$/.test(error.message))
+})
+
 test('a dialog says its words up to a limit, a prompt accepted with no text still returns all of what it held, and the question before leaving a page says which answer leaves', async () => {
   const long = 'Sailing '.repeat(12_500)
   const { socket, page } = dialogPage()

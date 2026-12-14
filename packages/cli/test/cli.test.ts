@@ -6566,14 +6566,15 @@ test('a batch checks the keys of every step before step one: a typo in a later s
 const KINDS: Record<string, { by: string; always: string[]; base: Record<string, unknown>; value: Record<string, unknown>; idle: Record<string, unknown[]>; calls: Record<string, Record<string, unknown>[]> }> = {
   desktop_act: {
     by: 'act', always: ['act', 'window', 'method', 'expect', 'sensitive', 'generation', 'settleMs', 'afterShot'], base: { window: 11, sensitive: false, generation: 1, settleMs: 100, afterShot: false },
-    value: { target: 'ref:e3', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'right', count: 2, mods: ['shift'], text: 'Harbour', keys: ['return'], name: 'AXShowMenu', dx: 2, dy: 3, unit: 'pixel', confirm: true },
+    value: { target: 'ref:e3', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'right', count: 2, mods: ['shift'], text: 'Harbour', keys: ['return'], name: 'AXShowMenu', dialog: 'confirm', dx: 2, dy: 3, unit: 'pixel', confirm: true },
     idle: { path: [[]], button: ['left'], count: [1], mods: [[]], text: [''], keys: [[], ''], name: [''], dx: [0], dy: [0], unit: ['line'], confirm: [false] },
     calls: {
       press: [{ target: 'ref:e3', button: 'right', count: 2, mods: ['shift'] }],
       click: [{ target: 'point:4,5', button: 'right', count: 2, mods: ['cmd'] }],
       action: [{ target: 'ref:e3', name: 'AXShowMenu' }],
       // A dialog is answered on a page, where settleMs and generation are refused: every other kind here is sent to a window, which takes them.
-      dialog: [{ name: 'accept', text: 'Island', window: -1, settleMs: undefined, generation: undefined }],
+      // It may name the kind it answers. The page here says which dialog it answered and holds none open, so the word finds no other kind.
+      dialog: [{ name: 'accept', text: 'Island', dialog: 'prompt', window: -1, settleMs: undefined, generation: undefined }],
       drag: [{ target: 'point:4,5', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'left', mods: ['opt'] }],
       scroll: [{ target: 'point:4,5', dx: 0, dy: 3, unit: 'line' }],
       type: [{ target: 'ref:e3', text: 'Harbour', confirm: true }, { text: 'Harbour' }],
@@ -7211,6 +7212,8 @@ test('a batch checks every step in full before step one: a wrong value, kind, ta
     [intent({ verb: 'click', target: 'Search', text: 'ferry' }), /^steps\[1\]: verb click does not take text \(set_field, choose take it\)/],
     [act({ act: 'dialog', window: -1, name: 'yes' }), /^steps\[1\]: a dialog act needs name accept or dismiss/],
     [act({ act: 'dialog', window: -1, name: 'accept', method: 'ax' }), /^steps\[1\]: a dialog act goes to the page over DevTools/],
+    [act({ act: 'dialog', window: -1, name: 'accept', dialog: 'sheet' }), /^steps\[1\]: dialog is one of alert, confirm, prompt, beforeunload, not "sheet"$/],
+    [act({ act: 'click', target: 'ref:e3', dialog: 'confirm' }), /^steps\[1\]: act click does not take dialog \(dialog takes it\)/],
     [act({ act: 'action', name: 'choose', target: 'ref:e3' }), /^steps\[1\]: choose needs text/],
     [intent({ verb: 'choose', target: 'Deck', text: ' ' }), /^steps\[1\]: choose needs a target and text/],
     [intent({ verb: 'choose', target: 'Deck', text: 'Main\nUpper' }), /^steps\[1\]: choose takes one option/],
@@ -7534,7 +7537,7 @@ test('the options a command lists are the ones it reads, and each reaches its to
     window: '11', app: 'Timetable', url: 'https://example.com/page', x: '40', y: '60', width: '640', height: '480', display: 'main', action: 'close', 'timeout-ms': '500', out: 'shot.jpg', edge: '640', crop: '1,2,30,40', quality: '0.5',
     query: 'Save', role: 'button', 'exact-name': 'Save', ref: 'e3', in: 'web', 'title-contains': 'Order form', 'max-bytes': '4096', 'wait-ms': '100', target: 'ref:e3', from: 'ref:e4', to: 'ref:e5', container: 'ref:e6',
     text: 'Harbour', path: 'File>Export', 'target-text': 'Sailing 9', strategy: 'ax', hint: 'in the toolbar', button: 'right', count: '2', direction: 'down', 'max-steps': '5', step: '3',
-    expect: '{"window":{"titleChanged":true}}', roi: '1,2,30,40', 'no-progress-ms': '900', 'no-progress-calls': '4', method: 'event', keys: 'cmd+s', name: 'AXShowMenu', dx: '0', dy: '3', unit: 'line', mods: 'shift', 'settle-ms': '900',
+    expect: '{"window":{"titleChanged":true}}', roi: '1,2,30,40', 'no-progress-ms': '900', 'no-progress-calls': '4', method: 'event', keys: 'cmd+s', name: 'AXShowMenu', dialog: 'confirm', dx: '0', dy: '3', unit: 'line', mods: 'shift', 'settle-ms': '900',
     instruction: 'Click Save', 'end-rule': 'status', params: '{"ignoreCache":true}', steps: '[{"tool":"desktop_health"}]', args: '{"force":true}', class: 'act.background', bundle: 'com.example.timetable', for: 'agent-7', 'trust-tier': 'local', shot: 'shot_a1', languages: 'ja-JP,ko-KR',
   }
   const LINE: Record<string, string[]> = {
@@ -7564,6 +7567,7 @@ test('the options a command lists are the ones it reads, and each reaches its to
 
 test('a dialog act goes from the command line as it is written, and act names it among its kinds', async () => {
   assert.deepEqual(toolCall(['act', 'dialog'], { window: '-1', name: 'accept', text: 'Bo Reed' }), { name: 'desktop_act', args: { act: 'dialog', window: -1, name: 'accept', text: 'Bo Reed' } })
+  assert.deepEqual(toolCall(['act', 'dialog'], { window: '-1', name: 'dismiss', dialog: 'confirm' }), { name: 'desktop_act', args: { act: 'dialog', window: -1, name: 'dismiss', dialog: 'confirm' } })
   const none = await run(...OFF, 'act', '--window', '-1')
   assert.deepEqual([none.code, /set_value, focus or dialog$/m.test(none.err)], [2, true])
   assert.deepEqual((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.act as { enum: string[] }).enum.at(-1), 'dialog')

@@ -197,6 +197,8 @@ Commands
          until it is answered. Only the connection that saw it open can answer: a single command dismisses a
          dialog it leaves open where it may answer one (dismissedOnExit), and says which it left and why
          (leftOpenOnExit), so to accept one, act and answer in one batch or over the MCP server
+         act dialog --dialog alert|confirm|prompt|beforeunload says which kind the answer is for: with another
+         kind open nothing is answered (dialog_changed)
          act action --target ref:e12 --name check|uncheck|expand|collapse|select|clear|scroll_to reaches that state
          and reads it back as checked, expanded, selected or visible. already: true means it was so: nothing needed doing
          (scroll_to always asks the app to scroll, so it never says already)
@@ -324,7 +326,7 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
   ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone'],
   intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'expect', ...POINTER_MODEL],
-  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms'],
+  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dialog', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms'],
   vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
   cdp: ['window', 'method', 'params'], batch: ['steps', 'expect', 'continue-on-error', 'hold-foreground', 'compact-steps'],
   lease: ['window'], call: ['args'], clipboard: ['window', 'text', 'types'],
@@ -537,7 +539,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         args: defined({
           // `--from` is what intent drag calls the start, so act takes it too.
           act: sub.replace(/-/g, '_'), window, expect, target: actTarget(text(flags, 'target') ?? text(flags, 'from'), text(flags, 'target') !== undefined ? 'target' : 'from'), to: actTarget(text(flags, 'to'), 'to'), method: text(flags, 'method'),
-          text: text(flags, 'text'), keys: keySequence(text(flags, 'keys')), name: text(flags, 'name'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
+          text: text(flags, 'text'), keys: keySequence(text(flags, 'keys')), name: text(flags, 'name'), dialog: text(flags, 'dialog'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
           unit: text(flags, 'unit'), button: text(flags, 'button'), count: number(flags, 'count'), confirm: flags.confirm, sensitive: flags.sensitive,
           mods: text(flags, 'mods')?.split(',').map(s => s.trim()).filter(Boolean),
           settleMs: settleFlag(flags),

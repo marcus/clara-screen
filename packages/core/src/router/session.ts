@@ -295,6 +295,8 @@ export interface ClipboardResult {
   clipboardChanged?: boolean
 }
 
+/** The kinds of JavaScript dialog a page shows (PageDialog.type), as a `dialog` act may name the one it answers. */
+export const DIALOG_KINDS: readonly PageDialog['type'][] = ['alert', 'confirm', 'prompt', 'beforeunload']
 /**
  * settleMs is the wait before an act's effect is read. Nothing reads one on a page, so a wait asked for there would be
  * dropped: it is refused, with the ways to wait that work there. See `waitsOnPage` for the two values that pass.
@@ -325,6 +327,11 @@ export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' |
    * or the page.
    */
   afterShot?: boolean
+  /**
+   * For a `dialog` act: the kind of dialog the answer is for (DIALOG_KINDS). The answer is given to a dialog of
+   * that kind only. With another kind open nothing is answered, and the act is refused as `dialog_changed`.
+   */
+  dialog?: PageDialog['type']
 }
 /** A JavaScript dialog a page was showing as its caller left, with the page's window. */
 export interface ExitDialog extends PageDialog { window: number }
@@ -3478,7 +3485,7 @@ export class DesktopSession {
     }
     const info = await this.windowInfo(request.window)
     // Whether the helper may paste is the policy's to say (pasteRule). A request that states it is not read.
-    const { sensitive, targetDescription, method, target, to, path, expect, afterShot, paste: _stated, ...rest } = request as SessionActRequest & { paste?: unknown }
+    const { sensitive, targetDescription, method, target, to, path, expect, afterShot, paste: _stated, dialog: meant, ...rest } = request as SessionActRequest & { paste?: unknown }
     const foreground = method === 'foreground'
     // A picture afterwards: this act asked for one, or the session takes one after every act. Only of an act that
     // was let through to the helper or the page (`handed`, below): one refused before that (its arguments, the
@@ -3492,6 +3499,10 @@ export class DesktopSession {
     const answering = request.act === 'dialog' ? this.registry.cdpFor(request.window)?.dialog : undefined
     const what = request.act === 'dialog' && (rest.name === 'accept' || rest.name === 'dismiss') ? `${rest.name} ${answering?.type ?? 'dialog'}` : request.act
     const describe = targetDescription ?? `${what} in ${info.app ?? info.title ?? `window ${request.window}`}`
+    // An answer may name the kind of dialog it is for. With another kind open it is for a dialog that is not there:
+    // nothing is answered, and nobody is asked to approve it.
+    const otherKind = (open: PageDialog | undefined): ScreenRefusal | undefined => request.act !== 'dialog' || meant === undefined || !open || open.type === meant ? undefined
+      : new ScreenRefusal('bad_request', `the page shows a JavaScript ${open.type}, and this answer is for a ${meant}. Nothing was answered. Read what the page shows (windows lists a dialog), then answer that`, { retryable: false, detail: { reason: 'dialog_changed', dialog: open } })
     const guarded = this.policy.requiresFacts
     // What this act aims by is settled before a person is asked, and the pictures among it are checked again each
     // time something was waited for: the answer, the window's lease, the foreground. What the owner did to the
@@ -3501,6 +3512,10 @@ export class DesktopSession {
     if (request.act === 'dialog') {
       if (request.name !== 'accept' && request.name !== 'dismiss') throw new ScreenRefusal('bad_request', 'a dialog act needs name accept or dismiss, and takes text for a prompt')
       if (method && method !== 'cdp') throw new ScreenRefusal('bad_request', `a dialog act goes to the page over DevTools: it takes no method but cdp, and ${method} was given`)
+    }
+    if (meant !== undefined && (request.act !== 'dialog' || !DIALOG_KINDS.includes(meant))) {
+      throw new ScreenRefusal('bad_request', request.act !== 'dialog' ? `dialog names the kind of dialog that a dialog act answers, and act ${request.act} answers none`
+        : `dialog is the kind of dialog the answer is for, one of ${DIALOG_KINDS.join(', ')}`)
     }
     const pictures = aims.some(t => 'shot' in t)
     let current = info
@@ -3515,6 +3530,8 @@ export class DesktopSession {
       await this.authorize(caller, actionClass, info, describe, undefined, undefined, () => {
         try {
           stillGood()
+          const other = otherKind(answering)
+          if (other) throw other
         } catch (error) {
           this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: actRefusal(request, error), detail: actAudit(request, guarded) })
           throw error
@@ -3617,6 +3634,9 @@ export class DesktopSession {
         const was = answering ? 'the dialog this answer was for is no longer the one the page shows' : 'the page showed no dialog when this answer was asked for'
         throw new ScreenRefusal('bad_request', `${was}${page.dialog ? `: it shows a JavaScript ${page.dialog.type} now` : ''}. Nothing was answered. Read what the page shows (windows lists a dialog), then answer that`, { retryable: false, detail: { reason: 'dialog_changed', ...(page.dialog ? { dialog: page.dialog } : {}) } })
       }
+      // It is the dialog the answer was asked for. An answer that names another kind is not for it.
+      const other = otherKind(answering)
+      if (other) throw other
       // A scroll, or an accessibility action that scrolls (scroll_to brings an element into view), moves what the window's pictures show.
       const scrolls = request.act === 'scroll' || (request.act === 'action' && /scroll/i.test(rest.name ?? ''))
       handed = true
