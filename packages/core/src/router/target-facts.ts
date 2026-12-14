@@ -14,6 +14,9 @@ function field(value: unknown): string {
   return value
 }
 
+/** The helper's own spelling of an action name, so `Choose` and `choose` are one verb here as they are there. */
+const chooses = (request: ActRequest): boolean => request.act === 'action' && typeof request.name === 'string' && request.name.toLowerCase().replace(/[- ]/g, '_') === 'choose'
+
 function names(value: unknown): readonly string[] {
   if (!Array.isArray(value) || !value.length || value.length > 16) unavailable()
   return Object.freeze(value.map(field))
@@ -49,6 +52,8 @@ async function read(helper: HelperClient, info: WindowInfo, request: ActRequest)
       window, act, target, to: destination, generation, method, mods, name,
       expected_pid: info.pid, expected_bundle: info.bundle ?? '',
       ...(act === 'keys' ? { keys, ...(keys === undefined ? { text } : {}) } : {}),
+      // The option is part of what is approved, so the helper checks it with the target. Typed text never goes.
+      ...(chooses(request) ? { text } : {}),
     }, 2500)])
   } catch (error) {
     if (error instanceof ScreenRefusal && ['stale_ref', 'stale_generation', 'hidden_app'].includes(error.code)) {
@@ -72,11 +77,15 @@ async function read(helper: HelperClient, info: WindowInfo, request: ActRequest)
 
 export async function pinAction(helper: HelperClient, info: WindowInfo, request: ActRequest, authorize: (facts: TargetFacts) => Promise<void>) {
   const { act, text, name, method } = request
+  // What a dropdown is brought to is the act, the way a menu path is: the host sees it, and nothing is read for a request without one.
+  if (chooses(request) && (typeof text !== 'string' || !text.trim())) throw new ScreenRefusal('bad_request', 'choose needs text: the option to choose')
+  const option = chooses(request) ? field(text) : undefined
   const before = await read(helper, info, request)
   const { pid, ...target } = before
   await authorize(Object.freeze({
     ...target, act, method: method ?? 'auto',
     ...(act === 'action' ? { action: field(name) } : {}),
+    ...(option !== undefined ? { option } : {}),
     ...(act === 'type' || act === 'set_value' ? {
       textLength: text?.length ?? 0, hasNewline: /[\r\n\u2028\u2029]/.test(text ?? ''), confirm: !!request.confirm,
     } : {}),

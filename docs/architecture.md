@@ -35,8 +35,29 @@ The [route table](../packages/core/src/router/types.ts) orders candidates. Inapp
 | `set_field` | AX → CDP → window event → foreground |
 | `menu` | AX → VLA → foreground |
 | `scroll_until` | AX → CDP → window event → foreground |
+| `choose` | AX → foreground |
 
 Use `--strategy ax`, `cdp`, `event`, `vla` or `foreground` to constrain an intent. Native background event drags are unreliable, so automatic drags skip that route. A page attached without a native window uses a negative window number. Keep DevTools endpoints private.
+
+## Choose in a dropdown
+
+`choose` brings a control to one of its options by the option's text. It works on a pop-up button, a page's `<select>`, a combo box and a list. `set_field` does not set a pop-up. Use `intent choose --window 123 --target "Deck" --text "Upper deck"`, or `{"verb":"choose","window":123,"target":"Deck","text":"Upper deck"}` over MCP. Both routes send one [helper action](../native/Sources/ScreenCore/ChooseOption.swift), which is also `act action --name choose --text "Upper deck" --target ref:e12`.
+
+The helper reads the control first. An option that is already chosen comes back with `already: true` and nothing is sent. The text is matched against what the control offers: exactly, then ignoring case and spacing, then as the one option that starts with it or contains it. Two matches are a `bad_request` that names the candidates. No match is `not_found` with up to 20 options in `error.detail.options`, and whatever the call opened is closed again first. After a choice the control is read back. `detail` has `chosen`, `valueAfter`, `verified`, `delivery` and, where a list had to open, `opened`. A choice that left the control showing its old value fails as `no_effect` and is not tried a second way. Read the window before choosing again.
+
+| Control | In the background | With the window in front |
+| --- | --- | --- |
+| A pop-up or menu button that lists its items while closed | The item is pressed. No menu opens | The same |
+| A pop-up or menu button that lists nothing until it opens | Left closed: `needs_foreground` with `reason: opens_menu` | The menu is opened, the item pressed and anything left open closed |
+| A page's `<select>` | The shortest start that no other option shares is typed into the closed control (`delivery: type_ahead`). Where typing cannot tell the options apart, the listed option is pressed. Where neither applies it is left closed as above | The menu is opened only when neither worked |
+| A combo box, or a button with a list the page draws | Opened by accessibility or a key sent to the window, filtered by the text where it has a field, then the option is pressed | The same |
+| A list, or a table used as one | The row is pressed or selected. Nothing opens | The same |
+
+A native menu takes the keyboard of the whole desktop while it is up, so the background route never opens one on purpose. If a press put one up anyway, the call closes it and says so: `tookFocus` is true and `focusRestored` reports whether the menu is gone. `AXShowMenu` is never sent inside web content, where it opens the browser's context menu. Type-ahead passes through any earlier option that starts with the same letters, so a page that reacts to every change sees those too. Text typed into a free-text field is not a choice: fill an input that only suggests values with `set_field`. With `--strategy ax` no key or pointer event is sent at all.
+
+A press that was accepted is never followed by a second press or a click on the same option, because an option can be a command. The one exception is a page's `<select>`, whose options are values: after a press that changed nothing, the foreground route opens its menu and presses the option there. A menu button's items are commands: one is pressed once and comes back with `verified: false`, since the button shows no choice to read back.
+
+A list that a page draws somewhere else, and that the control does not name, is taken to be the list that came up when the control was opened. All of its options are read, so a miss names them. Where what came up is not a list, only elements that carry the wanted text can be found, and a miss lists no options. Many lists mark the row that a key or typed text highlights as selected. A selected row therefore counts as already chosen in a list that is the control itself. In a list that opened for the call it counts only while the call has typed nothing and sent no key, and the control does not show another of its options.
 
 ## Interfaces
 

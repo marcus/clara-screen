@@ -134,7 +134,7 @@ export interface ActRequest {
   mods?: string[]
   text?: string
   keys?: string[]
-  /** For `action`: a named accessibility action such as `menu`, `scroll_to`, `expand`. */
+  /** For `action`: a named accessibility action such as `menu`, `scroll_to`, `expand`, or `choose` with the option in `text`. */
   name?: string
   dx?: number
   dy?: number
@@ -149,6 +149,26 @@ export interface BlockedBy { window?: number; title?: string; app?: string; bund
 
 export type ActEffect = 'changed' | 'no_effect' | 'unknown'
 export const ACT_EFFECTS: readonly ActEffect[] = ['changed', 'no_effect', 'unknown']
+
+/** What the action `choose` came to: the option it meant, how that was chosen, and what the control shows now. */
+export interface Choice {
+  /** The option in full, as the list writes it. */
+  chosen: string
+  /** What the control showed afterwards. */
+  valueAfter: string
+  /** The control was read back showing the option. False is a choice nobody saw land: look before choosing again. */
+  verified: boolean
+  /** `ax_press`, `type_ahead`, `ax_select` or `click`; `none` when the option was chosen already. */
+  delivery: string
+  /** The control showed the option before anything was sent. */
+  already?: true
+  /** How its list was opened, when it had to be: `ax_show_menu`, `ax_press`, `focus_key`, `focus` or `click`. */
+  opened?: string
+  /** Present, and false, only while something this act opened is still open. */
+  closed?: false
+  /** The option's text was typed into the control's field to narrow its list. */
+  filtered?: true
+}
 
 export interface ActResult {
   clipboardChanged?: boolean
@@ -172,6 +192,8 @@ export interface ActResult {
   /** A window in front that took the input instead. */
   blockedBy?: BlockedBy
   acted?: { role?: string; label?: string }
+  /** What `choose` chose. */
+  choice?: Choice
   /** The backend's reply as it came. */
   raw: Record<string, unknown>
 }

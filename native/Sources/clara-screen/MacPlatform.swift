@@ -190,6 +190,10 @@ final class MacPlatform: Platform {
     return El(e: p as! AXUIElement)
   }
   func children(_ e: El) -> [El] { AX.children(e.e).map(El.init) }
+  func linkedElements(_ e: El) -> [El] { AX.linked(e.e).map(El.init) }
+  func glance(_ e: El) -> (role: String, name: String, children: [El])? {
+    AX.glance(e.e).map { ($0.role, $0.name, $0.children.map(El.init)) }
+  }
   /// Selects `child` through the nearest of up to 6 ancestors that takes it: a table or outline's AXSelectedRows (with
   /// the child's row), AXSelectedCells (for a cell), or AXSelectedChildren (with the ancestor's own child on the way
   /// down). Only settable attributes are written, and a write counts once the selection reads back with the element.

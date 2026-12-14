@@ -20,6 +20,14 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 - Move or resize with `desktop_window` in global points. A display to the left can have negative X. Set `display` (CLI `--display main|secondary|id`) to center omitted axes and clamp placement to the visible work area.
 - For unlabeled controls, use `desktop_look` with a `crop` in window points. Target pixels in that returned image with `shot:<id>:x,y`. Never guess window coordinates. If `occluded: true`, macOS may have frozen the pixels. Use a fresh `desktop_ax` read instead.
 
+## Choose in a dropdown
+
+Use `desktop_intent` with `verb: "choose"`, the control as `target` and the option as `text` for a pop-up button, a page select, a combo box or a list. `set_field` does not set a pop-up, and pressing one in the background can open a menu that takes the keyboard of the whole desktop.
+
+- `detail.already` means the option was chosen before and nothing was sent. `detail.verified: false` means nobody saw the choice land: read the control before going on.
+- `not_found` lists what the control offers in `error.detail.options`. A `bad_request` names the options that all match. Send the full text of one.
+- A menu that has to open is left closed in the background and the intent moves to the foreground route. Check policy first, and check `tookFocus` and `focusRestored` afterwards.
+
 ## Find a menu or status item
 
 On an app window, `desktop_ax` with `menubar: true` (CLI `--menubar`) reads the left-side main menu bar, including File and Edit.

@@ -53,9 +53,15 @@ the destination. Point targets include `pointLabels` from the hit up to the
 selected control when labels are available. Menu items contribute their live ancestor path. Command
 shortcuts include a path when the app advertises an equivalent. Key names
 use canonical spellings. Text contributes its UTF-16 length and whether it
-contains a line break. Submission is a separate flag.
+contains a line break. Submission is a separate flag. The action `choose`
+contributes `option`, the option text the caller asked for, beside the
+dropdown's own role and label. The helper then chooses only an option that
+reads exactly so, apart from case and spacing. A text that names an option
+in part is refused, because the host approved the text and not the match.
 
 Secure labels are blank. The description omits typed content and AX values.
+An option text that looks like a URL or a path, or is longer than 512 units,
+is refused as `policy_denied` before anything is read.
 An HTTP or HTTPS window document contributes only its host when available.
 URL-like titles and labels are suppressed. Other visible labels or titles
 can still be private. Keep the facts ephemeral. Core omits them, custom

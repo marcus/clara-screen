@@ -52,14 +52,22 @@ Commands
                                         --wait-ms 5000 polls fresh reads for a query, role or exact name.
                                         The wait budget limits new reads and fails on timeout. CDP pages support --query for waits
                                         --max-bytes is the budget for the text (512 to 65536)
-  intent <click|drag|set_field|menu|scroll_until> --window N
+  intent <click|drag|set_field|menu|scroll_until|choose> --window N
          [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]
          [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--button right] [--count 2] [--submit]
+         intent choose --target "Deck" --text "Upper deck" brings a dropdown to that option: a pop-up button,
+         a page's select, a combo box or a list. set_field does not set one. The text is matched exactly,
+         then ignoring case, then as the one option it is part of. detail has chosen, valueAfter, verified
+         and already (nothing was touched). A miss is not_found with the options it offers in error.detail.options,
+         and what it opened is closed again. A list that only opens as a menu takes the keyboard of the whole
+         desktop, so the background route leaves it closed and the foreground route opens it
   act <press|action|click|drag|scroll|type|keys|set_value|focus> --window N
          [--target P] [--to P] [--method auto|ax|event|foreground|cdp] [--text s] [--keys cmd+s,return] [--name action]
          [--dx n] [--dy n] [--button right] [--count 2] [--confirm]
          native drag needs --method foreground. drag also takes --from P for --target. intent drag routes automatically
          for cells, one untargeted type sends real Tab and Return keys on macOS, e.g. --text $'Drink\\tPrice\\n'
+         act action --name choose --text "Upper deck" --target e12 is the one act behind intent choose. With no
+         method it stays in the background and answers needs_foreground where a menu has to open
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again
   act and intent accept --expect '{"ax":{"exactName":"Subject","focused":true},"waitMs":1500}'
@@ -260,7 +268,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
     }
     case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
     case 'intent': {
-      if (!sub) throw new UsageError('intent needs a verb: click, drag, set_field, menu or scroll_until')
+      if (!sub) throw new UsageError('intent needs a verb: click, drag, set_field, menu, scroll_until or choose')
       const path = text(flags, 'path')
       return {
         name: 'desktop_intent',

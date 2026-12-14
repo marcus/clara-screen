@@ -96,6 +96,9 @@ final class FakeMac: Platform {
   var parents: [String: String] = [:]
   func parent(_ e: String) -> String? { parents[e] }
   func children(_ e: String) -> [String] { parents.filter { $0.value == e }.map(\.key).sorted() }
+  /// What a control names as its own elsewhere in the tree: a combo box's list (aria-controls).
+  var linked: [String: [String]] = [:]
+  func linkedElements(_ e: String) -> [String] { linked[e] ?? [] }
   var selectChildResult: AXOutcome = .ok
   func selectChild(_ child: String, in parent: String) -> AXOutcome {
     log.append("select-child \(child) in \(parent)")

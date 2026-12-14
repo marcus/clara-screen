@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { ScreenRefusal } from '../types.ts'
 import type { Caller, DisplayInfo, Frame, ScreenErrorCode, Size, WindowInfo } from '../types.ts'
 import { ACT_EFFECTS, clamp, RoiPressGuard } from './types.ts'
-import type { ActEffect, ActRequest, ActResult, BlockedBy, CaptureRect, MouseButton, MouseState, VlaSurface, VlaSurfaceView } from './types.ts'
+import type { ActEffect, ActRequest, ActResult, BlockedBy, CaptureRect, Choice, MouseButton, MouseState, VlaSurface, VlaSurfaceView } from './types.ts'
 
 export const HELPER_SOCKET = join(homedir(), 'Library/Application Support/Clara Screen/screen.sock')
 export const HELPER_PROTOCOL_VERSION = 1
@@ -94,8 +94,27 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.count === 'number' ? { count: message.count } : {}),
       ...(typeof message.sent === 'number' ? { sent: message.sent } : {}),
       ...(typeof message.grammar === 'string' ? { grammar: message.grammar } : {}),
+      // A choose that chose nothing: what the control offers, what was opened for it, and whether the keyboard is back.
+      ...(Array.isArray(message.options) ? { options: message.options.filter((o: unknown) => typeof o === 'string') } : {}),
+      ...(typeof message.opened === 'string' ? { opened: message.opened } : {}),
+      ...(message.closed === false ? { closed: false } : {}),
+      ...(typeof message.value_after === 'string' ? { valueAfter: message.value_after } : {}),
+      ...(typeof message.took_focus === 'boolean' ? { tookFocus: message.took_focus } : {}),
+      ...(typeof message.focus_restored === 'boolean' ? { focusRestored: message.focus_restored } : {}),
     },
   })
+}
+
+/** What a reply to the action `choose` says about the option, in this library's names. */
+function choiceOf(reply: HelperReply): Choice | undefined {
+  if (typeof reply.chosen !== 'string' || typeof reply.delivery !== 'string') return undefined
+  return {
+    chosen: reply.chosen, valueAfter: typeof reply.value_after === 'string' ? reply.value_after : '', verified: reply.verified === true, delivery: reply.delivery,
+    ...(reply.already === true ? { already: true as const } : {}),
+    ...(typeof reply.opened === 'string' ? { opened: reply.opened } : {}),
+    ...(reply.closed === false ? { closed: false as const } : {}),
+    ...(reply.filtered === true ? { filtered: true as const } : {}),
+  }
 }
 
 interface Pending { resolve(value: HelperReply): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
@@ -443,6 +462,7 @@ export class HelperClient {
     const nums = (v: unknown): number[] | undefined => Array.isArray(v) && v.length && v.every(n => typeof n === 'number') ? v as number[] : undefined
     const chromeOpened = nums(reply.chrome_opened)
     const chromeClosed = nums(reply.chrome_closed)
+    const choice = choiceOf(reply)
     return {
       ...(typeof reply.restoration === 'string' ? { restoration: reply.restoration } : {}),
       ...(reply.clipboard_changed === true ? { clipboardChanged: true } : {}),
@@ -456,6 +476,7 @@ export class HelperClient {
       ...(chromeClosed ? { chromeClosed } : {}),
       ...(blockedBy ? { blockedBy } : {}),
       ...(reply.acted && typeof reply.acted === 'object' ? { acted: { role: reply.acted.role, label: reply.acted.label } } : {}),
+      ...(choice ? { choice } : {}),
       raw: reply,
     }
   }

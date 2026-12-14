@@ -160,6 +160,17 @@ export class AxBackend implements CapabilityBackend {
     return this.helper.act({ act: 'action', window, target: { ref }, name, method: 'ax', ...(lease ? { lease } : {}) })
   }
 
+  /**
+   * Brings a dropdown to the option `text` names: a pop-up button, a page's select, a combo box, a list. The helper
+   * reads the control first (an option already chosen is left alone), matches the text against what the control
+   * offers, and chooses the quiet way that control allows: a press on the option, type-ahead in a closed select,
+   * a row selected. No method is named, so it may send keys to the window; `axOnly` forbids them. Where the list
+   * can only open as a menu that takes the whole desktop's keyboard it refuses as `needs_foreground`.
+   */
+  choose(window: number, ref: string, text: string, options: { lease?: string; axOnly?: boolean } = {}): Promise<ActResult> {
+    return this.helper.act({ act: 'action', window, target: { ref }, name: 'choose', text, ...(options.axOnly ? { method: 'ax' as const } : {}), ...(options.lease ? { lease: options.lease } : {}) })
+  }
+
   setValue(window: number, ref: string, text: string, options: { lease?: string; confirm?: boolean } = {}): Promise<ActResult> {
     return this.helper.act({ act: 'set_value', window, target: { ref }, text, method: 'ax', ...(options.confirm ? { confirm: true } : {}), ...(options.lease ? { lease: options.lease } : {}) })
   }

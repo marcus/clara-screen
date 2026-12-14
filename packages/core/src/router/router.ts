@@ -20,7 +20,7 @@ import type { Point } from '../types.ts'
 import type { Verification } from './session.ts'
 import { AUTO_ROUTES } from './types.ts'
 import type {
-  ClickIntent, DragIntent, Intent, IntentResult, MenuIntent, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
+  ChooseIntent, ClickIntent, DragIntent, Intent, IntentResult, MenuIntent, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
   ScrollUntilIntent, SetFieldIntent, Strategy, TargetInput, TargetSpec,
 } from './types.ts'
 
@@ -63,6 +63,8 @@ const STRATEGY_STEPS: Readonly<Record<Exclude<Strategy, 'auto'>, readonly RouteS
   ax: ['ax'], cdp: ['cdp'], vla: ['vla', 'vla+cdp', 'vla+foreground'], event: ['window_event'], foreground: ['foreground'],
 }
 const FIELD_ROLES = ['textfield', 'textarea', 'searchfield', 'combobox', 'securetextfield']
+/** What a name most likely means when something is to be chosen in it: the dropdown, before a label of the same name. */
+const CHOICE_ROLES = ['popupbutton', 'combobox', 'menubutton', 'list', 'table', 'outline', 'textfield', 'searchfield']
 
 const spec = (target: TargetInput): TargetSpec => typeof target === 'string' ? { name: target } : target && typeof target === 'object' ? target : {}
 const words = (t: TargetSpec): string | undefined => t.name ?? t.text
@@ -133,6 +135,9 @@ export class IntentRouter {
   }
   setField(window: number, target: TargetInput, text: string, options: Omit<SetFieldIntent, 'verb' | 'window' | 'target' | 'text'> = {}, ctx?: RouteContext): Promise<IntentResult> {
     return this.run({ verb: 'set_field', window, target, text, ...options }, ctx)
+  }
+  choose(window: number, target: TargetInput, text: string, options: Omit<ChooseIntent, 'verb' | 'window' | 'target' | 'text'> = {}, ctx?: RouteContext): Promise<IntentResult> {
+    return this.run({ verb: 'choose', window, target, text, ...options }, ctx)
   }
   menu(window: number, path: string[], options: Omit<MenuIntent, 'verb' | 'window' | 'path'> = {}, ctx?: RouteContext): Promise<IntentResult> {
     return this.run({ verb: 'menu', window, path, ...options }, ctx)
@@ -243,6 +248,7 @@ export class IntentRouter {
     if (intent.verb === 'click' && empty(intent.target) && !intent.hint) return 'click needs a target: a ref, a name, text, a selector, a point, or a hint for a pointer model'
     if (intent.verb === 'drag' && (empty(intent.from) || empty(intent.to)) && !intent.hint) return 'drag needs from and to, or a hint for a pointer model'
     if (intent.verb === 'set_field' && (empty(intent.target) || typeof intent.text !== 'string')) return 'set_field needs a target and text'
+    if (intent.verb === 'choose' && (empty(intent.target) || typeof intent.text !== 'string' || !intent.text.trim())) return 'choose needs a target and text: the option to choose'
     if (intent.verb === 'menu' && (!Array.isArray(intent.path) || !intent.path.length || intent.path.some(p => typeof p !== 'string' || !p.trim()))) return 'menu needs a path of item names'
     if (intent.verb === 'scroll_until' && !intent.targetText?.trim()) return 'scroll_until needs targetText'
     return undefined
@@ -356,6 +362,7 @@ export class IntentRouter {
       case 'click': return this.clickRoutes(intent, ctx)
       case 'drag': return this.dragRoutes(intent, ctx)
       case 'set_field': return this.setFieldRoutes(intent, ctx)
+      case 'choose': return this.chooseRoutes(intent, ctx)
       case 'menu': return this.menuRoutes(intent, ctx)
       default: return this.scrollRoutes(intent, ctx)
     }
@@ -518,6 +525,46 @@ export class IntentRouter {
       },
       window_event: typeRoute('window_event', r.windowEvent),
       foreground: typeRoute('foreground', r.foreground),
+    }
+  }
+
+  // choose: the helper's own verb, in the background and then, where a menu has to open, with the window in front
+
+  private chooseRoutes(intent: ChooseIntent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
+    const { window, text } = intent, t = spec(intent.target), r = this.registry
+    const lease = ctx.lease ? { lease: ctx.lease } : {}
+    const route = (step: 'ax' | 'foreground', send: (ref: string) => Promise<ActResult>): Route => ({
+      step,
+      skip: () => this.noHelper(window, step === 'ax' ? r.ax : r.foreground, step) ?? (named(t) ? undefined : { reason: `${step} needs a ref, a role or a name`, code: 'bad_request' }),
+      run: async () => {
+        const ref = await this.axRef(window, t, { prefer: CHOICE_ROLES })
+        // Both routes look the same way, so one miss is the answer.
+        if (!ref) return { ...notFound(describeTarget(t) ?? 'the dropdown'), terminal: true }
+        let result: ActResult
+        try { result = await send(ref) } catch (thrown) {
+          // The helper names why nothing was chosen. Neither a missing option nor two that match is a reason to
+          // bring the window forward and look again: the list would be the same one.
+          const refused = this.fromThrown(thrown)
+          const reason = refused.ok || refused.code !== 'unavailable' ? undefined : refused.detail?.reason
+          if (reason === 'option_not_found') return { ...refused, code: 'not_found', terminal: true }
+          if (reason === 'option_ambiguous') return { ...refused, code: 'bad_request', terminal: true }
+          if (reason === 'disabled') return { ...refused, terminal: true }
+          return refused
+        }
+        const outcome = this.acted(result, { ref, ...result.choice })
+        const choice = result.choice
+        // Chosen, and the control still shows what it showed: not done, and not something to press again another way.
+        if (outcome.ok && choice?.verified === false && result.effect === 'no_effect') {
+          return { ok: false, code: 'no_effect', terminal: true, retryable: false, detail: outcome.detail,
+            message: `"${choice.chosen}" was chosen and the control still shows "${choice.valueAfter}". Read it before choosing again.` }
+        }
+        return outcome
+      },
+    })
+    return {
+      // Auto leaves the method to the helper, which may type ahead in a closed select. Pinned to ax it sends no keys.
+      ax: route('ax', ref => r.ax!.choose(window, ref, text, { ...lease, ...(intent.strategy === 'ax' ? { axOnly: true } : {}) })),
+      foreground: route('foreground', ref => r.foreground!.send({ act: 'action', name: 'choose', window, target: { ref }, text, ...lease })),
     }
   }
 

@@ -182,6 +182,12 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   const badKey = refusalFromHelper({ error: 'bad_request', detail: 'unknown key', reason: 'unknown_key', index: 1, count: 2, sent: 0, grammar: 'cmd+a' })
   assert.deepEqual([badKey.code, badKey.detail?.reason, badKey.detail?.index, badKey.detail?.count, badKey.detail?.sent, badKey.detail?.grammar],
     ['bad_request', 'unknown_key', 1, 2, 0, 'cmd+a'])
+  // A choose that found no such option: what is on offer, what was opened, and whether the keyboard is back.
+  const miss = refusalFromHelper({ error: 'failed', retryable: false, detail: 'no option matches "Lower"', reason: 'option_not_found', options: ['Main deck', 'Upper deck', 7],
+    opened: 'ax_press', closed: false, took_focus: true, focus_restored: false, value_after: 'Car deck' })
+  assert.deepEqual([miss.code, miss.detail?.reason, miss.detail?.options, miss.detail?.opened, miss.detail?.closed, miss.detail?.tookFocus, miss.detail?.focusRestored, miss.detail?.valueAfter],
+    ['unavailable', 'option_not_found', ['Main deck', 'Upper deck'], 'ax_press', false, true, false, 'Car deck'])
+  assert.equal('options' in refusalFromHelper({ error: 'failed', options: 'Main deck' }).detail!, false, 'a list or nothing')
 })
 
 test('the client names the ops, maps the replies and carries hidden bundles on every request', async () => {

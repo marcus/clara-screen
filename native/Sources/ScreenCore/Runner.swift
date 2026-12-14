@@ -133,6 +133,11 @@ public protocol Platform: AnyObject {
   func columnHeader(_ e: Element) -> ColumnHeaderState<Element>?
   func parent(_ e: Element) -> Element?
   func children(_ e: Element) -> [Element]
+  /// The elements a control names as its own though they sit elsewhere: a combo box's list (aria-controls, aria-owns).
+  func linkedElements(_ e: Element) -> [Element]
+  /// Role, name and children in one read, for a wide look through a page; nil when the element is gone. The name is
+  /// the title or description, or a static text's string: never the value of a field.
+  func glance(_ e: Element) -> (role: String, name: String, children: [Element])?
   /// Selects `child` through its table, outline or list's selected rows or children.
   func selectChild(_ child: Element, in parent: Element) -> AXOutcome
   /// The menu the app has open for `window` (a context menu or pop-up button's menu), or nil.
@@ -272,6 +277,11 @@ public extension Platform {
     return ShortcutInventory(ShortcutSource()).match(root: .init(ax: bar as! AXUIElement), combo: combo)
   }
 
+  func linkedElements(_ e: Element) -> [Element] { [] }
+  func glance(_ e: Element) -> (role: String, name: String, children: [Element])? {
+    guard let i = info(e) else { return nil }
+    return (i.role, i.label.isEmpty && i.role == "AXStaticText" ? i.value ?? "" : i.label, children(e))
+  }
   func columnHeader(_ e: Element) -> ColumnHeaderState<Element>? { nil }
   func liveInfo(_ e: Element) -> ElementRead { info(e).map(ElementRead.ok) ?? .gone }
   func elementPid(_ e: Element) -> Int32? { nil }
@@ -606,6 +616,7 @@ public final class Runner<P: Platform> {
     var targeted = false   // the action was aimed at the state read, so no change means no effect
     var acted = elementInfo   // what the action was aimed at, named in the reply
     let semantic = plan == .axAction ? a.action.flatMap(Semantic.parse) : nil
+    var menuReleased: Bool?   // choose put up a menu, which held the desktop's keyboard: whether it is closed again
     if let element, [.axPress, .axAction, .axSetValue, .axInsertText, .axFocus].contains(plan) { stateBefore = platform.state(element) }
     // Escape with a menu open: AXCancel closes it in the background, where a key event needs the key window.
     var openMenu: P.Element?
@@ -660,6 +671,18 @@ public final class Runner<P: Platform> {
       }
     }
     switch plan {
+    case .axAction where semantic == .choose:
+      // A dropdown brought to an option by its text: its own ladder, in ChooseOption.swift. With method foreground
+      // the window comes forward first, as for any foreground act, and the pointer goes back where it was.
+      if foreground {
+        methodUsed = "foreground"
+        focusReport.took = try bringForward(w, keyboard: true, d, agent: lease.agent.id, since: start)
+      }
+      defer { if let pointerBefore, !leases.userInputSince(start, window: a.window, foreground: true) { platform.warp(pointerBefore) } }
+      let r = try runChoose(a, element!, elementInfo!, window: w, start: start, foreground: foreground, d)
+      axEffect = r.effect; menuReleased = r.menuReleased
+      if r.sentEvents, !foreground { methodUsed = "event" }
+      for (k, v) in r.extra { extra[k] = v }
     case .axAction where semantic != nil:
       let r = try runSemantic(semantic!, element!, elementInfo!, before: stateBefore, window: w, d)
       axEffect = r.effect; for (k, v) in r.extra { extra[k] = v }
@@ -1113,9 +1136,16 @@ public final class Runner<P: Platform> {
         reply["blocked_by"] = b.json
       }
     }
-    reply["took_focus"] = focusReport.took
+    // A menu holds the whole desktop's keyboard while it is up, whichever app stays in front: that is focus taken
+    // too, and given back only once the menu is closed.
+    let tookFocus = focusReport.took || menuReleased != nil
+    reply["took_focus"] = tookFocus
     // Foreground focus belongs to the lease. Only foregroundEnded can report its handback.
-    if !foreground && focusReport.took { reply["focus_restored"] = focusReport.restored }
+    if !foreground && tookFocus {
+      let frontIsBack = !focusReport.took || focusReport.restored
+      let menuIsGone = menuReleased ?? true
+      reply["focus_restored"] = frontIsBack && menuIsGone
+    }
     for (k, v) in extra { reply[k] = v }
     return reply
   }
@@ -1928,6 +1958,9 @@ public final class Runner<P: Platform> {
       if info.secure { try write(r, "the value"); return (.unknown, [:]) }   // never read back
       guard try settle(r, { self.platform.state(e)?.value == "" }) else { throw ScreenError(.failed, "the element refused the value") }
       return (effect(), [:])
+    case .choose:
+      // run() sends choose to runChoose, which needs the request's text and method.
+      throw ScreenError(.badRequest, "choose needs text: the option to choose, as the list writes it")
     case .scrollTo:
       guard info.actions.contains("AXScrollToVisible") else {
         throw ScreenError(.failed, "\(AXTree.shortRole(info.role)) cannot scroll itself into view (no AXScrollToVisible); scroll its container instead",
@@ -1940,6 +1973,73 @@ public final class Runner<P: Platform> {
       let visible = after.map { $0.intersects(platform.window(w.id)?.frame ?? w.frame) } ?? false
       let moved: Effect = (frame == nil || after == nil) ? .unknown : (frame == after ? .noEffect : .changed)
       return (moved, ["visible": visible])
+    }
+  }
+
+  /// `choose`: brings a dropdown to the option `a.text` names. The match rule and the flow are OptionFlow's; this lends
+  /// the driver the runner's guards and senders. Method ax sends no key and no pointer event; method foreground has
+  /// the window in front already and may open a menu, which takes the keyboard. Returns the reply's fields, whether
+  /// events were sent, and whether a menu it put up is closed again (nil when none opened).
+  private func runChoose(_ a: ActRequest, _ e: P.Element, _ info: NodeInfo, window w: WindowInfo, start: Date, foreground: Bool, _ d: Delivery)
+      throws -> (effect: Effect, extra: JSON, sentEvents: Bool, menuReleased: Bool?) {
+    let want = try OptionFlow.wanted(a.text)
+    if info.secure { throw ScreenError(.failed, "choose does not act on a password field; nothing was done", retryable: false, extra: ["reason": "secure_field"]) }
+    let events = a.method != .ax
+    /// Keys and clicks as their own acts, through the same guards. The counts of a type or keys act are not this
+    /// verb's to report: its reply says how the option was chosen.
+    func send(_ edit: (inout ActRequest) throws -> Void) throws {
+      var c = a
+      c.target = nil; c.mods = []; c.confirm = false
+      try edit(&c)
+      let typed = d.typed, combos = d.combosSent
+      defer { d.typed = typed; d.combosSent = combos }
+      _ = try sendEvents(c, w, element: e, globalPoint: nil, start: start, foreground: foreground, d)
+    }
+    let hooks = AXOptionDriver<P>.Hooks(
+      willSend: { try self.checkCancelled(start, a, foreground); d.left = true },
+      refuseDenied: { try self.refuseDenied($0) },
+      keysReach: {
+        guard events else { throw ScreenError(.failed, "method ax sends no keys", retryable: false, extra: ["reason": "unsupported_action"]) }
+        if !foreground { return try self.checkKeyWindow(w) }
+        if w.systemChrome { return }
+        let owner = w.bundle == Stacking.openSavePanelBundle ? self.platform.keyboardFocusPid() : self.platform.focusedPid()
+        guard owner == w.pid, self.otherKeyWindow(w) == nil else {
+          throw ScreenError(.failed, "keyboard focus left window \(w.id) during input, so no more keys were sent", extra: ["reason": "focus_changed"])
+        }
+      },
+      type: { text in try send { $0.op = .type; $0.text = text } },
+      key: { name in
+        let combo = try Keys.parseCombo(name)
+        try send { $0.op = .keys; $0.keys = [combo] }
+      },
+      selectAll: {
+        guard events, (try? self.checkCancelled(start, a, foreground)) != nil,
+              let combo = (try? Keys.parseSequence("cmd+a"))?.first else { return false }
+        return self.platform.triggerMenuShortcut(pid: w.pid, combo: combo) != nil
+      },
+      click: { target, p in
+        guard events, self.inWindow(p, w) else { return false }
+        // Whatever is under the point takes the click: never a password field, and only the element meant.
+        let under = self.platform.pickCandidates(pid: w.pid, at: p).filter { $0.window == nil || $0.window == w.id }
+        try self.refuseSecure(under.map(\.info))
+        guard under.contains(where: { $0.element == target }) else { return false }
+        var c = a
+        c.op = .click; c.button = .left; c.count = 1; c.mods = []; c.confirm = false
+        try self.sendPointer(c, w, p, start: start, foreground: foreground, d)
+        return true
+      })
+    let driver = AXOptionDriver(platform: platform, window: w, element: e, info: info, want: want, foreground: foreground, hooks: hooks)
+    do {
+      // A host that approved this text approved one option: only an option that is the text is chosen.
+      let out = try OptionFlow.run(driver, want: want, exact: a.expectedFacts != nil)
+      return (out.effect, out.json, driver.sentEvents, driver.menuReleased)
+    } catch var refused as ScreenError {
+      // A menu this call put up held the keyboard, also when the option was not there.
+      if let released = driver.menuReleased {
+        refused.extra["took_focus"] = true
+        if !foreground, !released { refused.extra["focus_restored"] = false }
+      }
+      throw refused
     }
   }
 
@@ -2182,7 +2282,7 @@ public final class Runner<P: Platform> {
   func describe(_ a: ActRequest, _ w: WindowInfo, _ info: NodeInfo?) -> String {
     let verb: String = switch a.op {
     case .press, .click: a.button == .right ? "right-clicking" : (a.count == 2 ? "double-clicking" : "clicking")
-    case .action: "doing \(a.action.map { AXTree.shortAction($0) } ?? "an action") on"
+    case .action: a.action.flatMap(Semantic.parse) == .choose ? "choosing in" : "doing \(a.action.map { AXTree.shortAction($0) } ?? "an action") on"
     case .drag: "dragging"
     case .scroll: "scrolling"
     case .type: "typing into"

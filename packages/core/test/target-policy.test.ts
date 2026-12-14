@@ -69,6 +69,38 @@ test('Send by exact name in a batch exposes only facts to approval and pins deli
   await f.session.close()
 })
 
+test('choose shows the host the control and the option, and no option text that is not one line of words', async () => {
+  const choose = { window: 1, act: 'action', name: 'choose', target: { ref: 'e1' }, text: 'Delete account' } as const
+  const f = fixture('prompt')
+  await f.session.act(caller, choose)
+  const facts = f.approvals[0]?.facts
+  assert.deepEqual([facts?.act, facts?.action, facts?.option, facts?.label, facts?.ref], ['action', 'choose', 'Delete account', 'Send', 'e1'])
+  assert.equal(f.classified[0]?.option, 'Delete account')
+  assert.equal(f.reads[0]?.text, 'Delete account', 'the helper checks the same text it will be sent')
+  // The option is the request's own word, bound by the request: the helper compares what it reads from the screen.
+  assert.deepEqual([f.acts[0]?.text, f.acts[0]?.name, 'option' in (f.acts[0]?.expected_facts as object)], ['Delete account', 'choose', false])
+  assert.doesNotMatch(JSON.stringify(f.audit), /Delete account|Send|Compose/)
+
+  const intent = fixture('deny')
+  const refused = await intent.session.intent(caller, { window: 1, verb: 'choose', target: { ref: 'e1' }, text: 'Delete account' })
+  assert.deepEqual([refused.error?.code, intent.classified[0]?.option, intent.acts.length, intent.classified.length], ['policy_denied', 'Delete account', 0, 1])
+
+  // Other semantic verbs say nothing of an option, and one written another way is still choose.
+  const other = fixture('allow')
+  await other.session.act(caller, { window: 1, act: 'action', name: 'expand', target: { ref: 'e1' } })
+  assert.deepEqual([other.classified[0]?.action, 'option' in other.classified[0]!], ['expand', false])
+  await other.session.act(caller, { ...choose, name: 'Choose' })
+  assert.equal(other.classified[1]?.option, 'Delete account')
+
+  for (const [text, code] of [[undefined, 'bad_request'], ['', 'bad_request'], ['ferry.example/timetable', 'policy_denied'], ['x'.repeat(513), 'policy_denied']] as const) {
+    const bad = fixture('allow')
+    await assert.rejects(bad.session.act(caller, { ...choose, text } as never), { code }, String(text).slice(0, 30))
+    assert.deepEqual([bad.acts.length, bad.classified.length], [0, 0])
+    await bad.session.close()
+  }
+  await Promise.all([f, intent, other].map(x => x.session.close()))
+})
+
 test('menu denial is terminal across routes', async () => {
   const f = fixture('deny')
   const result = await f.session.intent(caller, { window: 1, verb: 'menu', path: ['Send'] })

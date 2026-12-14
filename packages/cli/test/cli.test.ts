@@ -108,6 +108,7 @@ test('help, version and tools need no helper, and a bad command line exits 2', a
   const help = await run('help')
   assert.equal(help.code, 0)
   for (const word of ['install-skill', 'health', 'policy show|profiles|check', 'windows', 'look', 'ax', 'intent', 'vla-check', '--vla-url']) assert.ok(help.out.includes(word), word)
+  for (const word of ['intent <click|drag|set_field|menu|scroll_until|choose>', 'intent choose --target "Deck" --text "Upper deck"', 'act action --name choose --text "Upper deck"', 'set_field does not set one']) assert.ok(help.out.includes(word), word)
   assert.equal((await run('--help')).code, 0)
   assert.match((await run('version')).out, /^\d+\.\d+\.\d+$/)
   const tools = await run('tools', '--compact')
@@ -303,6 +304,8 @@ test('command lines become the same tool calls MCP makes', () => {
   assert.deepEqual(toolCall(['intent', 'click'], { window: '11', target: 'Save', strategy: 'ax', button: 'right', count: '2' }), { name: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Save', strategy: 'ax', button: 'right', count: 2 } })
   assert.deepEqual(toolCall(['intent', 'drag'], { window: '11', from: 'text:Buy milk', to: 'selector:#done', hint: 'Drag the card' }).args, { verb: 'drag', window: 11, from: { text: 'Buy milk' }, to: { selector: '#done' }, hint: 'Drag the card' })
   assert.deepEqual(toolCall(['intent', 'set-field'], { window: '11', target: '{"role":"textfield","name":"Subject"}', text: 'Hello', submit: true }).args, { verb: 'set_field', window: 11, target: { role: 'textfield', name: 'Subject' }, text: 'Hello', submit: true })
+  assert.deepEqual(toolCall(['intent', 'choose'], { window: '11', target: 'Deck', text: 'Upper deck' }).args, { verb: 'choose', window: 11, target: 'Deck', text: 'Upper deck' })
+  assert.deepEqual(toolCall(['act', 'action'], { window: '11', target: 'e9', name: 'choose', text: 'Upper deck', method: 'foreground' }).args, { act: 'action', window: 11, target: { ref: 'e9' }, name: 'choose', text: 'Upper deck', method: 'foreground' })
   assert.deepEqual(toolCall(['intent', 'menu'], { window: '11', path: 'File > Export > PNG' }).args, { verb: 'menu', window: 11, path: ['File', 'Export', 'PNG'] })
   assert.deepEqual(toolCall(['intent', 'scroll_until'], { window: '-1', 'target-text': 'Chapter 9', container: 'ref:e7', 'max-steps': '10' }).args, { verb: 'scroll_until', window: -1, targetText: 'Chapter 9', container: { ref: 'e7' }, maxSteps: 10 })
   assert.deepEqual(toolCall(['intent', 'click'], { window: '11', target: 'point:120,40' }).args.target, { point: { x: 120, y: 40 } })
@@ -862,7 +865,10 @@ test('tools/list offers porcelain and plumbing with schemas', async () => {
   assert.deepEqual(intent.inputSchema.required, ['window'])
   assert.deepEqual((intent.inputSchema.properties.intent as { enum: string[] }).enum, (intent.inputSchema.properties.verb as { enum: string[] }).enum)
   await assert.rejects(callTool(rt, 'desktop_intent', { window: 11 }), /verb is one of/)
-  assert.deepEqual((intent.inputSchema.properties.verb as { enum: string[] }).enum, ['click', 'drag', 'set_field', 'menu', 'scroll_until'])
+  assert.deepEqual((intent.inputSchema.properties.verb as { enum: string[] }).enum, ['click', 'drag', 'set_field', 'menu', 'scroll_until', 'choose'])
+  assert.match(intent.description, /choose: ax > foreground/)
+  assert.match(intent.description, /Verbs: click, drag, set_field, menu, scroll_until, choose\./)
+  assert.match((intent.inputSchema.properties.text as { description: string }).description, /choose: the option/)
   assert.deepEqual((intent.inputSchema.properties.strategy as { enum: string[] }).enum, ['auto', 'ax', 'cdp', 'vla', 'event', 'foreground'])
   assert.match(intent.description, /click: ax > cdp > vla > window_event > foreground/)
   assert.match(intent.description, /drag: cdp > vla\+cdp > vla\+foreground > foreground/)
@@ -1369,6 +1375,32 @@ test('batch checks validate before input and compact receipts retain focus, evid
   assert.deepEqual([good.tookFocus, good.focusRestored, good.raw, good.verification.outcome], [true, undefined, undefined, 'verified'])
   assert.deepEqual([failed.tookFocus, failed.raw.diagnostic, failed.verification.outcome], [true, 'raw', 'failed'])
   assert.equal(helper.of('act').length, 2)
+  await rt.session.close()
+})
+
+test('choose reaches the helper from an intent and from an act, a compact receipt keeps what was chosen, and a miss keeps what is offered', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const sent: Record<string, any>[] = []
+  helper.tree = () => ({ text: 'e1 AXStaticText "Deck"\ne2 AXPopUpButton "Deck" value="Main deck"', refs: 2 })
+  helper.act = f => { sent.push(f); return { method_used: 'ax', effect: 'changed', took_focus: false, chosen: 'Upper deck', value_after: 'Upper deck', verified: true, delivery: 'ax_press' } }
+  const intent = await callTool(rt, 'desktop_intent', { verb: 'choose', window: 11, target: 'Deck', text: 'upper' }) as any
+  assert.deepEqual([intent.ok, intent.backendUsed, intent.detail.ref, intent.detail.chosen, intent.detail.valueAfter, intent.detail.verified], [true, 'ax', 'e2', 'Upper deck', 'Upper deck', true])
+  assert.deepEqual([sent[0]!.act, sent[0]!.name, sent[0]!.text, sent[0]!.target, sent[0]!.method], ['action', 'choose', 'upper', { ref: 'e2' }, undefined])
+  // Pinned to accessibility it may press and select, and sends no key.
+  await callTool(rt, 'desktop_intent', { intent: 'choose', window: 11, target: 'ref:e2', text: 'Upper deck', strategy: 'ax' })
+  assert.deepEqual([sent[1]!.method, sent[1]!.text], ['ax', 'Upper deck'])
+
+  const batch = await callTool(rt, 'desktop_batch', { compact: true, steps: [{ tool: 'desktop_act', args: { window: 11, act: 'action', name: 'choose', target: 'ref:e2', text: 'Upper deck' } }] }) as any
+  assert.deepEqual([batch.ok, batch.results[0].result.choice, batch.results[0].result.raw], [true, { chosen: 'Upper deck', valueAfter: 'Upper deck', verified: true, delivery: 'ax_press' }, undefined])
+
+  helper.act = () => { throw refusalFromHelper({ error: 'failed', retryable: false, detail: 'no option matches "Lower": it offers Main deck, Upper deck. Nothing was chosen.', reason: 'option_not_found', options: ['Main deck', 'Upper deck'] }) }
+  const miss = await callTool(rt, 'desktop_intent', { verb: 'choose', window: 11, target: 'Deck', text: 'Lower' }) as any
+  assert.deepEqual([miss.ok, miss.error.code, miss.error.detail.options, miss.triedBackends], [false, 'not_found', ['Main deck', 'Upper deck'], ['ax']])
+  const act = await callTool(rt, 'desktop_act', { window: 11, act: 'action', name: 'choose', target: 'ref:e2', text: 'Lower' }).catch(e => e) as ScreenRefusal
+  assert.deepEqual([act.code, act.detail?.reason, act.detail?.options], ['unavailable', 'option_not_found', ['Main deck', 'Upper deck']])
+  const blank = await callTool(rt, 'desktop_intent', { verb: 'choose', window: 11, target: 'Deck' }) as any
+  assert.deepEqual([blank.ok, blank.error.code, blank.error.message], [false, 'bad_request', 'choose needs a target and text: the option to choose'])
   await rt.session.close()
 })
 
