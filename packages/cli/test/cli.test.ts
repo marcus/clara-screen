@@ -1420,7 +1420,7 @@ test('a state verb that found nothing to do says already with the state it read,
     assert.match(named, new RegExp(`\\b${verb}\\b`), `name names ${verb}`)
     assert.match(help, new RegExp(`--name [^\\n]*\\b${verb}\\b`), `help names ${verb}`)
   }
-  assert.match(named, /already: true/)
+  assert.match(named, /already: true when it was so/)
   // What select is, where an agent might reach for it to pick from a dropdown.
   assert.match(named, /select \(the element's own selected state: a row, a tab, a cell through its row; not a dropdown's option\)/)
   assert.match(help, /select is the element's own selected state: a row, a tab, a cell through its row\. It does not bring a dropdown to an option/)
@@ -1463,10 +1463,10 @@ test('a state verb step that read back the state it names passes requireEffect: 
 
   // Said where a batch is written, and in the skill.
   const gate = ((TOOLS.find(t => t.name === 'desktop_batch')!.inputSchema.properties.steps as { items: { properties: Record<string, { description: string }> } }).items.properties.requireEffect!).description
-  const rule = /state verb goes by the state it read back instead: the one it names passes both \(already: true,\s+or visible: true after scroll_to, which always asks\), the other \(checked: false after check\) fails both/
+  const rule = /state verb goes by the state it read back(?: instead)?: the one it names passes both \(already: true,\s+or visible: true after scroll_to(?:, which always asks)?\), the other \(checked: false after check\) fails both/
   assert.match(gate, rule)
   assert.match((await run('help')).out, rule)
-  assert.match(skillSource, /`visible: true` after a `scroll_to` that moved nothing/)
+  assert.match(skillSource, /a step that read back the state its verb names passes `requireEffect`, and one that read back the other state fails it/)
 })
 
 test('a state verb step that read back the other state does not pass requireEffect, whatever the effect', async () => {
