@@ -964,6 +964,25 @@ const onePage = (call: PageCall): unknown => {
     : asked.includes('innerWidth') ? [800, 600, 1] : asked.includes('location.href') ? ['Ferry booking', 'https://ferry.example/book'] : 'button "Book" 10,10 120x24' } }
 }
 
+test('a cancelled direct page input stops after connection and before writing', async () => {
+  const cancel = new AbortController()
+  const { page, heard } = scriptedPage(onePage)
+  const registry = new CapabilityRegistry({ helper: new OneWindow() })
+  const window = registry.attachCdp(page)
+  const session = new DesktopSession({ registry, userActive: () => false })
+  const send = page.send.bind(page)
+  page.send = async (method, params, reply) => {
+    if (method === KEY) cancel.abort()
+    return send(method, params, reply)
+  }
+  try {
+    await assert.rejects(session.during(() => session.cdp(agent, {
+      window, method: KEY, params: { type: 'keyDown', key: 'a' },
+    }), cancel.signal), (error: unknown) => error instanceof ScreenRefusal && error.detail?.reason === 'cancelled')
+    assert.ok(!heard().flat().includes('down a'))
+  } finally { await session.close() }
+})
+
 test('a stop reaches input in flight on a page: text ends at its next character and a click before its press, for Stop on the agent, the stop key and a cancel', async () => {
   const kinds = [['Stop on the agent', 'agent_stopped', false], ['the stop key', 'all_stopped', false], ['a cancel', 'cancelled', true]] as const
   for (const [how, reason, retryable] of kinds) {

@@ -2907,8 +2907,8 @@ export class DesktopSession {
     if (!page) throw new ScreenRefusal('unavailable', `no DevTools target is attached to window ${request.window}`)
     const actionClass = this.actClass(info, false)
     await this.authorize(caller, actionClass, info, `${request.method} in ${info.title ?? 'a page'}`)
-    await this.lease(caller, request.window)
-    const result = await page.send(request.method, request.params ?? {}).catch(error => {
+    const lease = await this.lease(caller, request.window)
+    const result = await untilStopped(() => this.whyEnded(caller, [lease]), () => page.send(request.method, request.params ?? {})).catch(error => {
       if (raisedDialog(error) && page.dialog) return undefined
       throw error
     })
