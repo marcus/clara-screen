@@ -965,7 +965,9 @@ public final class Runner<P: Platform> {
     // always shows what is typed into it, so one that reads as before is a miss and the caller reads the window; a
     // text area need not (a terminal, a code editor), so it stays no_effect. When the keys did change the field,
     // the readback is checked for corruption (such as macOS Text Replacement expanding mid-stream, or dropped
-    // keys), repairing via selection when it was empty or failing honestly with value_mismatch.
+    // keys). A field that was empty is repaired through its selection, but only while the app names it as its
+    // keyboard focus: the repair writes the whole text, and keys that went on to another element have left part of
+    // it there. Anything else fails honestly with value_mismatch.
     // A Tab or Return can commit and clear the initial field. Its value cannot justify replaying a sequence.
     if a.op == .type, !pastedType, let text = a.text, !text.isEmpty,
        !text.contains(where: Self.movesFocus), let target = typeTarget, let before = target.before {
@@ -981,13 +983,16 @@ public final class Runner<P: Platform> {
         if (methodUsed == "event" || methodUsed == "foreground"),
            let current = after, !unchanged(),
            let wrong = TypedReadback.mismatch(before: before, typed: text, after: current, role: elementInfo?.role ?? "") {
-          if before.isEmpty, a.method != .event,
+          var watch = FieldWatch<P.Element>()
+          let focus = fieldFocus(target.element, pid: w.pid, &watch)
+          if before.isEmpty, a.method != .event, focus == .onField,
              platform.replaceTextViaSelection(target.element, text) == .ok, waitForText(target.element, text) {
             if !foreground { methodUsed = "ax"; extra["fallback"] = "selected_text" }
             extra["repaired"] = true
             after = platform.value(target.element)
           } else {
-            throw Self.valueMismatch(expected: text, actual: current, wrong)
+            let movedTo = focus == .elsewhere ? watch.other.flatMap { platform.info($0) }.map(Self.called) : nil
+            throw Self.valueMismatch(expected: text, actual: current, wrong, app: w.app, movedTo: movedTo)
           }
         }
         if after != nil { axEffect = unchanged() ? .noEffect : .changed }

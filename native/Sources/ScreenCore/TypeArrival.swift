@@ -326,15 +326,23 @@ extension Runner {
     return ScreenError(.failed, "\(what); \(next)", retryable: false, extra: extra)
   }
 
-  /// The failure for a field that changed and does not hold what was typed. Lengths only, never the text.
-  static func valueMismatch(expected: String, actual: String, _ wrong: TypedReadback.Mismatch) -> ScreenError {
+  /// The failure for a field that changed and does not hold what was typed. Lengths only, never the text. In the
+  /// `grew` and `lost` cases `expected_length` is an upper bound (what the field held plus what was typed), not the
+  /// length of the text, which is `typed_length`. `movedTo` is the element the app names as its keyboard focus now,
+  /// by role and label, when that is not the field: the keys went on to it, so that is what the reply says in place
+  /// of a guess about Text Replacement.
+  static func valueMismatch(expected: String, actual: String, _ wrong: TypedReadback.Mismatch, app: String = "", movedTo: String? = nil) -> ScreenError {
+    let e: ScreenError
     switch wrong {
-    case .differs: return valueMismatch(expected: expected, actual: actual)
-    case .grew(let most): return valueMismatch(expected: expected, actual: actual, maxExpected: most)
+    case .differs: e = valueMismatch(expected: expected, actual: actual)
+    case .grew(let most): e = valueMismatch(expected: expected, actual: actual, maxExpected: most)
     case .lost(let most):
       let typed = normalizeLineEnds(expected).count, now = normalizeLineEnds(actual).count
-      return ScreenError(.failed, "the field changed and does not hold the typed text (\(now) chars now, \(typed) typed); keys were dropped, or input formatting or macOS Text Replacement altered them",
-                         retryable: false, extra: ["reason": "value_mismatch", "expected_length": most, "actual_length": now, "typed_length": typed])
+      e = ScreenError(.failed, "the field changed and does not hold the typed text (\(now) chars now, \(typed) typed); keys were dropped, or input formatting or macOS Text Replacement altered them",
+                      retryable: false, extra: ["reason": "value_mismatch", "expected_length": most, "actual_length": now, "typed_length": typed])
     }
+    guard let movedTo, let cut = e.detail.range(of: "; ") else { return e }
+    let cause = "\(app) now has its keyboard focus on \(movedTo), so part of the text may have gone there; read the window before typing again"
+    return ScreenError(e.code, String(e.detail[..<cut.upperBound]) + cause, retryable: e.retryable, extra: e.extra)
   }
 }

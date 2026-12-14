@@ -698,6 +698,70 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(try act(.type, ref("area")) { $0.text = "abc" }["effect"] as? String, "changed")
   }
 
+  /// The case that landed the text twice: the page moves the keyboard to another field after the third key. The
+  /// named field holds the start of the text, and a whole-text write into it would add to what the other one got.
+  func testKeysThatWentOnToAnotherElementAreNotRepairedOnTopOfIt() throws {
+    mac.values["field"] = ""; mac.values["other"] = ""
+    mac.focused = "field"
+    mac.selectionResult = .ok   // the field would take a whole-text write through its selection
+    var downs = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      downs += 1
+      self.mac.values[downs <= 3 ? "field" : "other", default: ""] += s
+      if downs == 3 { self.mac.focused = "other" }
+    }
+    let e = error { try self.act(.type, self.ref("field")) { $0.text = "Aft cabin, deck two" } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["expected_length"] as? Int, 19)
+    XCTAssertEqual(e?.extra["actual_length"] as? Int, 3)
+    XCTAssertEqual(e?.extra["typed_chars"] as? Int, 19)
+    XCTAssertEqual(e?.detail, "the field value did not match expected text (3 chars vs 19 expected); Target now has its keyboard focus on textField \"Search\", so part of the text may have gone there; read the window before typing again")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") }, "the text is not written a second time")
+    XCTAssertEqual(mac.values["field"], "Aft")
+    XCTAssertEqual(mac.values["other"], " cabin, deck two")
+  }
+
+  func testOnlyAFieldTheAppStillNamesIsRepairedThroughItsSelection() throws {
+    /// A text replacement that expands what is typed, as macOS does with a shortcut of the user's.
+    func expanding() {
+      mac.onPost = { [unowned self] e in
+        guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+        var now = self.mac.values["field", default: ""] + s
+        if now.hasSuffix("omw") { now.removeLast(3); now += "on my way" }
+        self.mac.values["field"] = now
+      }
+    }
+    // The keyboard never left the field: the whole text is written through its selection, once.
+    mac.values["field"] = ""
+    mac.focused = "field"
+    mac.selectionResult = .ok
+    expanding()
+    let r = try act(.type, ref("field")) { $0.text = "omw" }
+    XCTAssertEqual(r["repaired"] as? Bool, true)
+    XCTAssertEqual(r["fallback"] as? String, "selected_text")
+    XCTAssertEqual(mac.values["field"], "omw")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("replace-selection ") }.count, 1)
+    // An app that does not name the field (it names nothing, or only the page) has not said that the keyboard is
+    // still there, so nothing is written on top of the keys: the mismatch is reported as it is.
+    for named in [nil, "web"] as [String?] {
+      setUp()
+      mac.nodes["web"] = NodeInfo(role: "AXWebArea", label: "Bookings")
+      mac.parents["field"] = "web"
+      mac.values["field"] = ""
+      mac.focused = named
+      mac.selectionResult = .ok
+      expanding()
+      let e = error { try self.act(.type, self.ref("field")) { $0.text = "omw" } }
+      XCTAssertEqual(e?.extra["reason"] as? String, "value_mismatch", named ?? "nothing")
+      XCTAssertEqual(e?.detail, "the field value did not match expected text (9 chars vs 3 expected); macOS Text Replacement or input formatting may have altered it")
+      XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") }, named ?? "nothing")
+      XCTAssertEqual(mac.values["field"], "on my way")
+    }
+  }
+
   func testAPasteThatWasPressedAndDoesNotShowIsNeverFollowedByKeys() throws {
     mac.values["field"] = "old"
     mac.focused = "field"
