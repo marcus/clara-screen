@@ -1218,6 +1218,10 @@ final class AXBorrowRunnerTests: XCTestCase {
   private func typed() -> String {
     mac.posted.compactMap { if case .key(let k) = $0, k.down { return k.unicode ?? "<\(k.keyCode)>" } else { return nil } }.joined()
   }
+  /// Marks a control as one of a Chromium page, where every element lists ChromeAXNodeId among its attributes. A
+  /// page's field without the mark is a WebKit one: its browser comes to the front when the field is given the
+  /// keyboard focus from the background.
+  private func chromium(_ e: String) { mac.webArea = [e]; mac.listed[e] = ["ChromeAXNodeId"] }
   /// A pop-up button "pop" that shows `value`. Its menu "pop.m" and items "pop.m.0"... are under it from the start
   /// when it lists them closed, else once a press opens it. A press on an item sets the value and closes the menu.
   private func popUp(_ items: [String], value: String, listsClosed: Bool = true, web: Bool = false, itemsPress: Bool = true) {
@@ -1269,8 +1273,11 @@ final class AXBorrowRunnerTests: XCTestCase {
   /// A page "page" with a button "btn" that names no list of its own. A press draws "menu" elsewhere in the page,
   /// as a list or (`asList` false) as a plain group, with rows "menu.0"... A press on a row writes its name on the
   /// button and takes the rows away. The page also has a line of text with an option's words in it and a list of
-  /// its own, both there all along. As it opens, the page gives the button the keyboard focus.
-  private func unlinkedDropdown(_ items: [String], shows: String, asList: Bool = true) {
+  /// its own, both there all along. As it opens, the page gives the button the keyboard focus. With `toggles`, a
+  /// press on the button while its rows are up takes them away, as a click on it does. With `answersWhenGone`, what
+  /// the page took away is out of the page and still answers when it is asked, rows and frames and all, as it does
+  /// in a browser on WebKit.
+  private func unlinkedDropdown(_ items: [String], shows: String, asList: Bool = true, toggles: Bool = false, answersWhenGone: Bool = false) {
     let below = { [slot] (n: Int) in slot.offsetBy(dx: 0, dy: CGFloat(30 * n)) }
     mac.nodes["page"] = NodeInfo(role: "AXWebArea", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
     mac.nodes["btn"] = NodeInfo(role: "AXPopUpButton", label: shows, actions: ["AXPress", "AXShowMenu"], frame: slot)
@@ -1283,10 +1290,12 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.states["btn"] = AXState(expanded: false)
     mac.onFocus = { [unowned self] e in mac.focused = e }
     let close = { [unowned self] in
-      for e in ["menu"] + items.indices.map({ "menu.\($0)" }) { mac.nodes[e] = nil; mac.parents[e] = nil }
+      if answersWhenGone { mac.parents["menu"] = nil }
+      else { for e in ["menu"] + items.indices.map({ "menu.\($0)" }) { mac.nodes[e] = nil; mac.parents[e] = nil } }
       mac.states["btn"] = AXState(expanded: false)
     }
     mac.onPress = { [unowned self] e in
+      if e == "btn", toggles, mac.parents["menu"] == "page" { close(); return }
       if e == "btn" {
         mac.nodes["menu"] = NodeInfo(role: asList ? "AXList" : "AXGroup", frame: below(1))
         mac.parents["menu"] = "page"
@@ -1335,43 +1344,322 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(mac.states["btn"]?.expanded, false)
   }
 
-  func testChooseFindsOptionsAPageDrawsWithoutAListByTheirText() throws {
-    // No list to read: what appeared when the button was pressed and carries the wanted text is the option.
+  func testWhatAPageDrawsWithoutAListIsNotReadAsOptions() {
+    // The button put up a group of texts and no list. An option is what the control offers in a list or a menu:
+    // text that appeared in the page and holds the wanted words is not one, so nothing of it is pressed. What the
+    // control offers was not read: that is the answer, with the way that is left.
     unlinkedDropdown(["None", "Breakfast", "Full board"], shows: "None", asList: false)
-    let r = try choose("btn", "full")
-    XCTAssertEqual(r["chosen"] as? String, "Full board")
-    XCTAssertEqual(r["verified"] as? Bool, true)
-    XCTAssertEqual(performed("menu.2"), 1)
-    XCTAssertEqual(performed("note"), 0, "a line that was in the page all along is not an option, so \"full\" fits one only")
-
-    unlinkedDropdown(["None", "Breakfast", "Full board"], shows: "None", asList: false)
-    mac.attrResults["AXExpanded"] = .unsupported("not settable")
-    // Nothing with that text appeared, and there is no list to read: what the control offers is not known, so the
-    // answer is not "no such option".
-    let e = error { try self.choose("btn", "Lunch") }
+    let e = error { try self.choose("btn", "full") }
     XCTAssertEqual(e?.extra["reason"] as? String, "options_unread")
     XCTAssertEqual(e?.extra["read"] as? Int, 0)
     XCTAssertEqual(e?.extra["options"] as? [String], [])
+    XCTAssertEqual(e?.extra["opened"] as? String, "ax_press")
     XCTAssertEqual(e?.retryable, false, "the button was pressed: not a call to send again as it is")
-    XCTAssertEqual(e?.detail, "no option matches \"Lunch\": the control listed no options, so what it offers could not be read. The list was closed again. Nothing was chosen.")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform menu") || $0.hasPrefix("perform note") }, "\(mac.log)")
+    XCTAssertTrue(mac.posted.isEmpty, "and nothing is clicked")
+    XCTAssertEqual(e?.detail, "no option matches \"full\": the control listed no options, so what it offers could not be read. "
+                     + "Open the control with a press or a click, read the window, and press the option by its ref. The list was closed again. Nothing was chosen.")
     XCTAssertEqual(mac.states["btn"]?.expanded, false)
   }
 
-  func testAPageIsLookedOverAFewTimesAtMostAndWhatWasSeenLastStands() throws {
-    // Under target policy the text must be an option in full, so the flow keeps looking for one. The page is not
-    // looked over more than a few times, and the refusal still names the option that holds the text.
-    unlinkedDropdown(["None", "Breakfast", "Full board"], shows: "None", asList: false)
+  func testAListThePageDrawsAgainWhereOneWasIsNotTheControls() {
+    // The page keeps a list of its own and draws it again every moment: a new element each time, in the same place
+    // and under the same name. One of its rows holds the wanted words. It did not come up for this call, so it is
+    // not the control's list, and what the button put up is no list.
+    unlinkedDropdown(["None", "Breakfast"], shows: "None", asList: false)
+    var drawn = 0
+    mac.onPause = { [unowned self] in
+      let old = drawn == 0 ? "nav" : "nav#\(drawn)"
+      drawn += 1
+      let new = "nav#\(drawn)"
+      for e in [old, old + ".0"] { mac.nodes[e] = nil; mac.parents[e] = nil }
+      mac.nodes[new] = NodeInfo(role: "AXList", frame: slot.offsetBy(dx: 0, dy: 270))
+      mac.nodes[new + ".0"] = NodeInfo(role: "AXStaticText", label: "Full board timetable", actions: ["AXPress"], frame: slot.offsetBy(dx: 0, dy: 270))
+      mac.parents[new] = "page"; mac.parents[new + ".0"] = new
+    }
+    let e = error { try self.choose("btn", "full") }
+    XCTAssertGreaterThan(drawn, 0)
+    XCTAssertEqual(e?.extra["reason"] as? String, "options_unread")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform nav") }, "\(mac.log)")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  /// A page "page" with a combo box "combo" that names no list of its own. Keys typed while the field has the
+  /// keyboard go into it, and `listAfter` pauses after the last of them the page draws the list "menu" with the
+  /// cabins that hold the text (never, when nil). A press on a row writes its words into the field and takes the
+  /// list away. The page also writes a line that holds the field's text, and draws that line again as a new
+  /// element at every pause. The page is a WebKit one unless `chromium`: a focus written to its field brings the
+  /// app to the front, and a selection written to the field is answered and changes nothing.
+  private func comboPage(_ cabins: [String], holds text: String = "", listAfter: Int? = 1, chromium: Bool = false, presses: Bool = true) {
+    let below = { [slot] (n: Int) in slot.offsetBy(dx: 0, dy: CGFloat(30 * n)) }
+    mac.nodes["page"] = NodeInfo(role: "AXWebArea", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.nodes["combo"] = NodeInfo(role: "AXComboBox", label: "Cabin class", value: text, actions: presses ? ["AXPress"] : [], frame: slot)
+    mac.parents["combo"] = "page"
+    mac.values["combo"] = text
+    mac.states["combo"] = AXState(expanded: false)
+    mac.webArea = ["combo"]
+    mac.listed["combo"] = chromium ? ["ChromeAXNodeId"] : nil
+    mac.stealFocusOnFocus = !chromium
+    mac.selectionResult = chromium ? .unsupported("no selection write") : .ok
+    mac.ignoresSelectionWrite = !chromium
+    mac.focused = nil
+    mac.onFocus = { [unowned self] e in mac.focused = e }
+    var ticks = 0, heardAt: Int?, line = "status"
+    let status = { [unowned self] in
+      mac.nodes[line] = nil; mac.parents[line] = nil
+      line = "status.\(ticks)"
+      mac.nodes[line] = NodeInfo(role: "AXStaticText", label: "status cabin=\(mac.values["combo"] ?? "") committed=", actions: ["AXPress"], frame: below(8))
+      mac.parents[line] = "page"
+    }
+    status()
+    mac.onPost = { [unowned self] ev in
+      guard case .key(let k) = ev, k.down, let u = k.unicode, mac.focused == "combo" else { return }
+      mac.values["combo", default: ""] += u
+      heardAt = ticks
+    }
+    mac.onPause = { [unowned self] in
+      ticks += 1
+      status()
+      guard let listAfter, let at = heardAt, ticks - at >= listAfter, mac.parents["menu"] == nil, let typed = mac.values["combo"] else { return }
+      mac.nodes["menu"] = NodeInfo(role: "AXList", frame: below(1))
+      mac.parents["menu"] = "page"
+      for (i, name) in cabins.enumerated() where name.lowercased().contains(typed.lowercased()) {
+        mac.nodes["menu.\(i)"] = NodeInfo(role: "AXStaticText", label: name, actions: ["AXPress"], frame: below(i + 1))
+        mac.parents["menu.\(i)"] = "menu"
+      }
+    }
+    mac.onPress = { [unowned self] e in
+      guard e.hasPrefix("menu."), let i = Int(e.dropFirst(5)) else { return }
+      mac.values["combo"] = cabins[i]
+      for gone in ["menu"] + cabins.indices.map({ "menu.\($0)" }) { mac.nodes[gone] = nil; mac.parents[gone] = nil }
+      heardAt = nil
+    }
+  }
+  private func inFront() throws {
+    try runner.setForegroundLease(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)), prompt: false)
+  }
+
+  func testTextThePageWritesIsNeverTakenForAnOption() throws {
+    // The field holds "Suite", typed and never chosen, and its page writes a line with the field's text in it,
+    // which it draws again every moment: text that is new each time the page is looked over, and that holds the
+    // wanted words. It is no option. The control listed nothing, so nothing but the control is pressed, nothing is
+    // clicked, and the refusal says what stands in the way: the text is in the field already.
+    comboPage(["Standard", "Suite"], holds: "Suite", listAfter: nil)
+    try inFront()
+    let e = error { try self.choose("combo", "Suite") { $0.method = .foreground } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform status") }, "\(mac.log)")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("perform") }, ["perform combo AXPress"])
+    XCTAssertTrue(mac.posted.isEmpty, "no click, and no key after text the field already holds")
+    XCTAssertEqual(e?.detail, "the field already held \"Suite\" and listed no options for it, and none came up when the same text was written again. "
+                     + "Empty the field first (set_field with no text), then choose again. Nothing was chosen.")
+
+    // The same line once this call has typed the text into an empty field: an echo of it, and no option either.
+    comboPage(["Standard", "Suite"], listAfter: nil)
+    mac.log = []; mac.posted = []
+    let echo = error { try self.choose("combo", "Suite") { $0.method = .foreground } }
+    XCTAssertEqual(typed(), "Suite")
+    XCTAssertEqual(echo?.extra["reason"] as? String, "options_unread")
+    XCTAssertEqual(echo?.extra["value_after"] as? String, "Suite", "the text could not be taken out again, and the refusal says so")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform status") }, "\(mac.log)")
+
+    // Where the field takes no selection write at all, the same refusal comes before anything is typed.
+    comboPage(["Standard", "Suite"], holds: "Suite", listAfter: nil, chromium: true)
+    mac.log = []; mac.posted = []
+    let plain = error { try self.choose("combo", "Suite") }
+    XCTAssertEqual(plain?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertTrue(plain?.detail.hasPrefix("the field already holds this text and lists no options for it, so nothing was typed into it.") == true, plain?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testAListThatComesUpAMomentAfterTheTypedTextIsRead() throws {
+    // The page draws the field's list a moment after the text is typed, and the field names no list of its own. So
+    // the page is looked over again after the typing, and not only after the ways of opening that came before it.
+    comboPage(["Inside cabin", "Outside cabin", "Suite"], listAfter: 4, chromium: true)
+    let r = try choose("combo", "Inside")
+    XCTAssertEqual(r["chosen"] as? String, "Inside cabin")
+    XCTAssertEqual(r["filtered"] as? Bool, true)
+    XCTAssertEqual(r["delivery"] as? String, "ax_press")
+    XCTAssertEqual(r["verified"] as? Bool, true, "the page wrote the option into the field")
+    XCTAssertEqual(typed(), "Inside")
+    XCTAssertEqual(performed("menu.0"), 1)
+    XCTAssertEqual(mac.values["combo"], "Inside cabin")
+    XCTAssertNil(r["opened"], "the press and the focus opened nothing")
+    XCTAssertNil(r["closed"])
+    XCTAssertTrue(mac.log.contains("focus combo"), "a field of a Chromium page takes the focus where it is")
+
+    // The same with the window in front, where a field of a WebKit page is given the focus too.
+    comboPage(["Inside cabin", "Outside cabin", "Suite"], listAfter: 4)
+    mac.log = []; mac.posted = []
+    try inFront()
+    let f = try choose("combo", "Suite") { $0.method = .foreground }
+    XCTAssertEqual(f["chosen"] as? String, "Suite")
+    XCTAssertEqual(f["method_used"] as? String, "foreground")
+    XCTAssertEqual(typed(), "Suite")
+    XCTAssertEqual(performed("menu.2"), 1)
+    XCTAssertEqual(f["verified"] as? Bool, false, "the field holds what this call typed")
+    XCTAssertEqual(f["effect"] as? String, "changed", "the list went away on the press")
+    XCTAssertTrue(mac.log.contains("focus combo"))
+  }
+
+  func testAPageIsLookedOverAFewTimesAfterEachThingThatCanBringAListUp() {
+    // A long page takes a while to look over, so it is not looked over at every wait: once after each way of
+    // opening and after the typed text, and then at widening gaps, six times at most after each.
+    comboPage(["Inside cabin"], listAfter: nil, chromium: true)
+    var atKeys: Int?
+    let heard = mac.onPost
+    mac.onPost = { [unowned self] ev in
+      if atKeys == nil { atKeys = mac.glanced["page"] ?? 0 }
+      heard?(ev)
+    }
+    let e = error { try self.choose("combo", "Inside") }
+    XCTAssertEqual(e?.extra["reason"] as? String, "options_unread")
+    XCTAssertEqual((mac.glanced["page"] ?? 0) - (atKeys ?? 0), 6, "after the typed text")
+    // Before it: one glance to find the page and one look before anything is sent, one look after the press, and
+    // four after the focus, while the flow waits 600 ms for a list.
+    XCTAssertEqual(atKeys, 7)
+  }
+
+  func testAFieldOfAWebKitPageIsNotGivenTheKeyboardFocusFromTheBackground() throws {
+    // A browser on WebKit comes to the front when a field of its page is given the keyboard focus through
+    // accessibility. A background route does not take the front: the focus is not written, nothing is typed, and
+    // the refusal names the call that does both. The press, which moves nothing to the front, is still tried.
+    comboPage(["Inside cabin", "Suite"])
+    var e = error { try self.choose("combo", "Suite") }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.extra["reason"] as? String, "takes_front")
+    XCTAssertFalse(mac.log.contains("focus combo"), "\(mac.log)")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") }, "nothing came to the front, so nothing is handed back")
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(performed("combo"), 1)
+    XCTAssertEqual(typed(), "")
+    XCTAssertEqual(mac.values["combo"], "")
+    XCTAssertEqual(e?.retryable, false, "the field was pressed on the way")
+    XCTAssertEqual(e?.detail, "the options of this comboBox could not be read in the background: no list came up for it, and what is left is to give its field the keyboard focus. "
+                     + "Written to a field of this page from the background, that brings Target to the front, so it was not written. Send choose again with method foreground. Nothing was chosen.")
+
+    // Nothing at all went out to a field that takes no press and no selection write: the same act works in front.
+    comboPage(["Inside cabin", "Suite"], presses: false)
+    mac.selectionResult = .unsupported("not settable")
+    mac.log = []
+    e = error { try self.choose("combo", "Suite") }
+    XCTAssertEqual(e?.extra["reason"] as? String, "takes_front")
+    XCTAssertEqual(e?.retryable, true, "nothing was sent, and the same act works with the window in front")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("focus") || $0.hasPrefix("attr") || $0.hasPrefix("activate") }, "\(mac.log)")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertTrue(e?.detail.hasSuffix("Send choose again with method foreground. Nothing was sent.") == true, e?.detail ?? "")
+
+    // Keys would not reach the window either: that comes first, and it sent nothing as well.
+    mac.keyWindow = 9
+    e = error { try self.choose("combo", "Suite") }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.extra["reason"] as? String, "key_window")
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("focus") || $0.hasPrefix("attr") || $0.hasPrefix("activate") }, "\(mac.log)")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertTrue(e?.detail.hasSuffix("So nothing was typed into the control. Send choose again with method foreground. Nothing was sent.") == true, e?.detail ?? "")
+
+    // Method ax sends no keys, and says so as before. The browser stays behind for it as well.
+    comboPage(["Inside cabin", "Suite"])
+    mac.keyWindow = 7; mac.log = []
+    e = error { try self.choose("combo", "Suite") { $0.method = .ax } }
+    XCTAssertEqual(e?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertTrue(e?.detail.contains("Send choose again without method ax.") == true, e?.detail ?? "")
+    XCTAssertFalse(mac.log.contains("focus combo"), "\(mac.log)")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") })
+
+    // A field that has the keyboard focus already needs none written: the text is typed where it is, behind.
+    comboPage(["Inside cabin", "Suite"])
+    mac.focused = "combo"; mac.log = []; mac.posted = []
+    let r = try choose("combo", "Suite")
+    XCTAssertEqual(r["chosen"] as? String, "Suite")
+    XCTAssertEqual(typed(), "Suite")
+    XCTAssertFalse(mac.log.contains("focus combo"), "\(mac.log)")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") })
+
+  }
+
+  func testAFieldOfAWindowThatIsInFrontAlreadyIsGivenTheFocusAsBefore() throws {
+    // The same field of a WebKit page, in a window that is the key window of the app in front: there is no front
+    // left to take, so the route that asks for none gives the field the focus and types.
+    comboPage(["Inside cabin", "Suite"])
+    mac.front = 200
+    let r = try choose("combo", "Inside")
+    XCTAssertEqual(r["chosen"] as? String, "Inside cabin")
+    XCTAssertEqual(r["method_used"] as? String, "event")
+    XCTAssertEqual(typed(), "Inside")
+    XCTAssertTrue(mac.log.contains("focus combo"))
+
+    // Another window of that app has the keyboard: the focus would bring this one over it, and is not written.
+    comboPage(["Inside cabin", "Suite"])
+    mac.values["combo"] = ""; mac.keyWindow = 9; mac.log = []; mac.posted = []
+    let e = error { try self.choose("combo", "Inside") }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertFalse(mac.log.contains("focus combo"), "\(mac.log)")
+    XCTAssertEqual(typed(), "")
+  }
+
+  func testAListThePageTookAwayIsNotCalledOpenBecauseItStillAnswers() throws {
+    // A browser on WebKit goes on answering for a list its page has taken out: the rows are there to ask, with
+    // frames. The list is closed all the same, for it is no longer among its parent's children.
+    unlinkedDropdown(["None", "Breakfast", "Full board"], shows: "None", answersWhenGone: true)
+    let r = try choose("btn", "Full board")
+    XCTAssertEqual(r["verified"] as? Bool, true)
+    XCTAssertEqual(performed("menu.2"), 1)
+    XCTAssertEqual(mac.nodes["menu.2"]?.frame?.width, 120, "the row still answers")
+    XCTAssertNil(r["closed"], "the page closed its list on the press")
+
+    // A browser can also be a moment late: the page took the choice and closed its list on the press, and the tree
+    // still has the list when the call looks right after. It gets that moment before the reply calls it open.
+    unlinkedDropdown(["None", "Breakfast", "Full board"], shows: "None")
+    mac.log = []
+    let press = mac.onPress
+    mac.onPress = { [unowned self] e in
+      guard e.hasPrefix("menu.") else { press?(e); return }
+      mac.nodes["btn"]!.label = "Full board"
+      var pauses = 0
+      mac.onPause = { pauses += 1; if pauses == 2 { press?(e) } }
+    }
+    let late = try choose("btn", "Full board")
+    XCTAssertEqual(late["verified"] as? Bool, true)
+    XCTAssertEqual(performed("menu.2"), 1)
+    XCTAssertNil(mac.nodes["menu"], "the list left the tree two pauses after the press")
+    XCTAssertNil(late["closed"], "and the reply does not call it open")
+  }
+
+  func testAListAPressPutUpIsTakenAwayByTheSamePressWhereNothingElseClosesIt() throws {
+    // The button's list takes no collapse, and keys would go to another window of the app. The press that put the
+    // list up, sent once more, takes it away again: it needs no keyboard.
+    unlinkedDropdown(["None", "Breakfast", "Full board"], shows: "None", toggles: true)
     mac.attrResults["AXExpanded"] = .unsupported("not settable")
-    var a = ActRequest(op: .action, window: 7); a.lease = "L"; a.action = "choose"; a.text = "Full"
-    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
-    a.target = .ref(runner.refs.ref(for: "btn", window: 7))
-    a.expectedFacts = try runner.describe(a)
-    let e = error { try self.runner.act(a) }
-    XCTAssertEqual(e?.extra["reason"] as? String, "option_inexact")
-    XCTAssertEqual(e?.extra["candidates"] as? [String], ["Full board"])
-    XCTAssertTrue(e?.detail.contains("named in full") == true, e?.detail ?? "")
-    XCTAssertEqual(performed("menu.2"), 0)
-    XCTAssertEqual(mac.states["btn"]?.expanded, false, "closed again")
+    mac.keyWindow = 9
+    let e = error { try self.choose("btn", "Lunch") }
+    XCTAssertEqual(e?.extra["reason"] as? String, "option_not_found")
+    XCTAssertEqual(e?.extra["options"] as? [String], ["None", "Breakfast", "Full board"])
+    XCTAssertEqual(performed("btn"), 2, "once to open, and once more to close")
+    XCTAssertNil(e?.extra["closed"])
+    XCTAssertEqual(mac.states["btn"]?.expanded, false)
+    XCTAssertTrue(mac.posted.isEmpty, "no key and no click")
+    XCTAssertTrue(e?.detail.hasSuffix("The list was closed again. Nothing was chosen.") == true, e?.detail ?? "")
+
+    // An option that reads as chosen once the list is up is not pressed, and the list is closed the same way.
+    unlinkedDropdown(["None", "Breakfast", "Full board"], shows: "Breakfast", toggles: true)
+    let draw = mac.onPress
+    mac.onPress = { [unowned self] e in
+      draw?(e)
+      if e == "btn", mac.nodes["menu.1"] != nil { mac.states["menu.1"] = AXState(selected: true) }
+    }
+    mac.log = []
+    let r = try choose("btn", "Breakfast")
+    XCTAssertEqual(r["delivery"] as? String, "none")
+    XCTAssertEqual(r["opened"] as? String, "ax_press")
+    XCTAssertNil(r["already"], "the list had to be opened to see")
+    XCTAssertNil(r["closed"])
+    XCTAssertEqual(performed("btn"), 2)
+    XCTAssertEqual(performed("menu.1"), 0)
+    XCTAssertTrue(mac.posted.isEmpty)
   }
 
   func testChoosePressesTheItemAPopUpListsWhileClosed() throws {
@@ -1404,7 +1692,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     let e = error { try self.choose("pop", "Upper deck") }
     XCTAssertEqual(e?.code, .needsForeground)
     XCTAssertEqual(e?.extra["reason"] as? String, "opens_menu")
-    XCTAssertEqual(e?.retryable, false, "the same call would be refused again: the refusal names the way that works")
+    XCTAssertEqual(e?.retryable, true, "nothing was sent, and the same act works with the window in front")
     XCTAssertTrue(e?.detail.hasSuffix("Send choose again with method foreground. Nothing was sent.") == true, e?.detail ?? "")
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") })
     XCTAssertTrue(mac.posted.isEmpty)
@@ -1652,7 +1940,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(e?.code, .needsForeground)
     XCTAssertEqual(e?.extra["reason"] as? String, "opens_menu")
     XCTAssertEqual(typed(), "", "no key is typed into the closed select")
-    XCTAssertEqual(e?.retryable, false, "sent again as it is, it is refused again")
+    XCTAssertEqual(e?.retryable, true, "nothing was sent, and the same act works with the window in front")
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("focus") || $0.hasPrefix("attr") }, "\(mac.log)")
     XCTAssertEqual(mac.values["pop"], "Main deck")
     XCTAssertTrue(e?.detail.hasSuffix("Send choose again with method foreground. Nothing was sent.") == true, e?.detail ?? "")
@@ -1665,7 +1953,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     e = error { try self.choose("pop", "Upper deck") }
     XCTAssertEqual(e?.code, .needsForeground)
     XCTAssertEqual(e?.extra["reason"] as? String, "opens_menu")
-    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.retryable, true)
     XCTAssertTrue(e?.detail.hasSuffix("Nothing was sent.") == true, e?.detail ?? "")
     XCTAssertNil(e?.extra["took_focus"])
     XCTAssertEqual(typed(), "")
@@ -1932,7 +2220,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.nodes["combo"] = NodeInfo(role: "AXComboBox", label: "Cabin", value: "", frame: slot)
     mac.nodes["list"] = NodeInfo(role: "AXList")
     mac.values["combo"] = ""
-    mac.webArea = ["combo"]
+    chromium("combo")
     mac.keyWindow = 9
     mac.selectionResult = .ok
     let cabins = ["Inside cabin", "Outside cabin", "Outside cabin with balcony"]
@@ -1979,7 +2267,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.nodes["list"] = NodeInfo(role: "AXList")
     mac.values["combo"] = "Suite"
     mac.states["combo"] = AXState(expanded: false)
-    mac.webArea = ["combo"]
+    chromium("combo")
     let cabins = ["Standard", "Suite"]
     let close = { [unowned self] in
       for i in cabins.indices { mac.nodes["list.\(i)"] = nil; mac.parents["list.\(i)"] = nil }
@@ -2017,7 +2305,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.nodes["list"] = NodeInfo(role: "AXList")
     mac.states["combo"] = AXState(expanded: false)
     mac.values["combo"] = ""
-    mac.webArea = ["combo"]
+    chromium("combo")
     mac.keyWindow = 9
     mac.selectionResult = .ok
     mac.onPause = { [unowned self] in
@@ -2034,7 +2322,8 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(e?.retryable, false, "the combo box was pressed and typed into")
     XCTAssertEqual(performed("combo"), 1)
     XCTAssertNil(e?.extra["opened"])
-    XCTAssertEqual(e?.detail, "no option matches \"Hammock\": the control listed no options, so what it offers could not be read. Nothing was chosen.")
+    XCTAssertEqual(e?.detail, "no option matches \"Hammock\": the control listed no options, so what it offers could not be read. "
+                     + "Open the control with a press or a click, read the window, and press the option by its ref. Nothing was chosen.")
     XCTAssertEqual(mac.values["combo"], "", "the text that found nothing is taken out again")
 
     var picked = false
@@ -2065,7 +2354,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.nodes["list"] = NodeInfo(role: "AXList")
     mac.states["combo"] = AXState(expanded: false)
     mac.values["combo"] = ""
-    mac.webArea = ["combo"]
+    chromium("combo")
     mac.keyWindow = 9
     mac.selectionResult = .ok
     let cabins = ["Outside cabin", "Outside cabin with balcony"]
@@ -2116,7 +2405,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.nodes["combo"] = NodeInfo(role: "AXComboBox", label: "Cabin", value: "", frame: slot)
     mac.nodes["list"] = NodeInfo(role: "AXList")
     closed(shows: "")
-    mac.webArea = ["combo"]
+    chromium("combo")
     mac.keyWindow = 9
     mac.selectionResult = .ok
     mac.onPause = { [unowned self] in
@@ -2198,7 +2487,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.nodes["combo"] = NodeInfo(role: "AXComboBox", label: "Extras", value: "", frame: slot)
     mac.nodes["list"] = NodeInfo(role: "AXList")
     mac.values["combo"] = ""
-    mac.webArea = ["combo"]
+    chromium("combo")
     mac.keyWindow = 9
     mac.selectionResult = .ok
     mac.onPause = { [unowned self] in
@@ -2294,9 +2583,9 @@ final class AXBorrowRunnerTests: XCTestCase {
   private var clicked: Bool { mac.posted.contains { if case .mouse = $0 { return true } else { return false } } }
 
   func testAnOptionThatTurnsOutDisabledIsNotPressedSelectedOrClicked() {
-    // No list to read, so the option is found by its text alone, and nothing says beforehand whether it is enabled.
-    // It is read again at the last moment: a disabled option takes no press, no selection and no click.
-    unlinkedDropdown(["None", "Breakfast", "Full board"], shows: "None", asList: false)
+    // The list the page drew has the option, and the option reads disabled: it takes no press, no selection and no
+    // click, though a click would land on it.
+    unlinkedDropdown(["None", "Breakfast", "Full board"], shows: "None")
     let draw = mac.onPress
     mac.onPress = { [unowned self] e in draw?(e); if e == "btn" { mac.nodes["menu.2"]!.enabled = false } }
     mac.candidates = [(element: "menu.2", info: NodeInfo(role: "AXStaticText", label: "Full board"), selectable: false, focusable: false, window: nil)]
@@ -2316,7 +2605,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     // once that is this field, and not before.
     mac.nodes["combo"] = NodeInfo(role: "AXComboBox", label: "Cabin", value: "", frame: slot)
     mac.values["combo"] = ""
-    mac.webArea = ["combo"]
+    chromium("combo")
     // The focus never comes to the field: nothing is typed.
     var e = error { try self.choose("combo", "Suite") }
     XCTAssertEqual(typed(), "")
@@ -2340,13 +2629,13 @@ final class AXBorrowRunnerTests: XCTestCase {
     // The same combo box in a window that does not have the keyboard: keys would go to the app's other window.
     mac.nodes["combo"] = NodeInfo(role: "AXComboBox", label: "Cabin", value: "", frame: slot)
     mac.values["combo"] = ""
-    mac.webArea = ["combo"]
+    chromium("combo")
     mac.onFocus = { [unowned self] e in mac.focused = e }
     mac.keyWindow = 9
     var e = error { try self.choose("combo", "Suite") }
     XCTAssertEqual(e?.code, .needsForeground)
     XCTAssertEqual(e?.extra["reason"] as? String, "key_window", "the word by which the route with the window in front goes on")
-    XCTAssertEqual(e?.retryable, false, "sent again as it is, it is refused again")
+    XCTAssertEqual(e?.retryable, false, "the field was given the focus on the way: not a call that sent nothing")
     XCTAssertTrue(e?.detail.contains("So nothing was typed into the control. Send choose again with method foreground.") == true, e?.detail ?? "")
     XCTAssertTrue(mac.posted.isEmpty)
 

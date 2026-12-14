@@ -15,6 +15,8 @@ final class FakeDropdown: OptionDriver {
   var cutAt: Int?                       // only this many of its options can be read
   var opensAt = "ax_press"
   var needsFront = false                // its list is a menu: left closed, and the flow is told why
+  var holdsBack: ScreenError?           // a way of opening it was left out, and the flow is told why; the others go on
+  var unlisted: ScreenError?            // why nothing was listed for the text: the field held it already
   var choosingSetsValue = true
   var staysListed = false               // a press leaves the list as it was
   var staysOpen = false                 // nothing closes it again
@@ -54,6 +56,7 @@ final class FakeDropdown: OptionDriver {
       heldBack = ScreenError(.needsForeground, "the list opens as a menu.", extra: ["reason": "opens_menu"])
       return false
     }
+    if let holdsBack { heldBack = holdsBack }
     if cannotOpen { return false }
     isOpen = true; opened = opensAt; touched = true
     return true
@@ -201,8 +204,44 @@ final class ChooseOptionTests: XCTestCase {
     XCTAssertEqual(d.value, "One way")
     XCTAssertFalse(d.sent)
     XCTAssertFalse(d.log.contains { $0.hasPrefix("choose") }, "\(d.log)")
-    XCTAssertEqual(e?.retryable, false, "the same call would be refused again: the reason names the way")
+    XCTAssertEqual(e?.retryable, true, "nothing was sent, and the same act works with the window in front")
     XCTAssertTrue(e?.detail.hasSuffix("Nothing was sent.") == true, e?.detail ?? "")
+  }
+
+  func testWhatWasHeldBackIsTheAnswerOnlyWhereNothingWasListed() {
+    // One way of opening was left for a call with the window in front, and another still brought the list up. It
+    // was read to its end, so the answer is what it offers and not that the window has to come forward.
+    let read = FakeDropdown(options: ["Standard", "Night boat"])
+    read.holdsBack = ScreenError(.needsForeground, "the focus was not written.", extra: ["reason": "takes_front"])
+    let miss = refusal { try OptionFlow.run(read, want: "Owner", waitMs: 0) }
+    XCTAssertEqual(miss?.code, .failed)
+    XCTAssertEqual(miss?.extra["reason"] as? String, "option_not_found")
+    XCTAssertEqual(miss?.extra["options"] as? [String], ["Standard", "Night boat"])
+
+    // Nothing came up: what was held back is the answer. Something had gone out by then (a press that opened
+    // nothing), so it is not a refusal that sent nothing.
+    let shut = FakeDropdown(options: ["Standard", "Night boat"]); shut.searchable = true
+    shut.holdsBack = ScreenError(.needsForeground, "the focus was not written.", extra: ["reason": "takes_front"])
+    let held = refusal { try OptionFlow.run(shut, want: "Owner", waitMs: 0) }
+    XCTAssertEqual(held?.code, .needsForeground)
+    XCTAssertEqual(held?.extra["reason"] as? String, "takes_front")
+    XCTAssertEqual(held?.retryable, false)
+    XCTAssertTrue(held?.detail.hasSuffix("Nothing was chosen.") == true, held?.detail ?? "")
+  }
+
+  func testAFieldThatHeldTheTextAlreadyIsRefusedAsThatWhereNothingWasListed() {
+    // The driver says that the field held the text before the call wrote it there. Where nothing was listed, that
+    // is the refusal, with its own way on; where something was, it is not.
+    let why = ScreenError(.failed, "the field already held the text. Empty the field first, then choose again", retryable: false, extra: ["reason": "unsupported_action"])
+    let field = FakeDropdown(value: "Suite", options: []); field.freeText = true; field.cannotOpen = true; field.unlisted = why
+    let e = refusal { try OptionFlow.run(field, want: "Suite", waitMs: 0) }
+    XCTAssertEqual(e?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertNil(e?.extra["options"])
+    XCTAssertEqual(e?.detail, "the field already held the text. Empty the field first, then choose again. Nothing was chosen.")
+
+    let listed = FakeDropdown(value: "", options: ["Standard", "Night boat"]); listed.unlisted = why
+    XCTAssertEqual(refusal { try OptionFlow.run(listed, want: "Suite", waitMs: 0) }?.extra["reason"] as? String, "option_not_found")
   }
 
   func testARefusalSaysWhatTheControlShowsWhenTheTypedTextCouldNotBeTakenOut() {
@@ -245,7 +284,7 @@ final class ChooseOptionTests: XCTestCase {
     let early = refusal { try OptionFlow.run(before, want: "Refund ticket") }
     XCTAssertEqual(early?.code, .needsForeground)
     XCTAssertEqual(early?.extra["reason"] as? String, "opens_menu")
-    XCTAssertEqual(early?.retryable, false)
+    XCTAssertEqual(early?.retryable, true, "nothing was sent, and the same act works with the window in front")
     XCTAssertTrue(early?.detail.hasSuffix("Nothing was sent.") == true, early?.detail ?? "")
   }
 
@@ -375,7 +414,8 @@ final class ChooseOptionTests: XCTestCase {
     XCTAssertEqual(unread?.extra["reason"] as? String, "options_unread")
     XCTAssertEqual(unread?.extra["read"] as? Int, 0)
     XCTAssertEqual(unread?.retryable, true)
-    XCTAssertEqual(unread?.detail, "no option matches \"Season\": the control listed no options, so what it offers could not be read. Nothing was sent.")
+    XCTAssertEqual(unread?.detail, "no option matches \"Season\": the control listed no options, so what it offers could not be read. "
+                     + "Open the control with a press or a click, read the window, and press the option by its ref. Nothing was sent.")
 
     // The list was cut where reading stops. The option may be further down: what was read comes back, and the
     // refusal does not say that the option is not there.
@@ -491,11 +531,27 @@ final class ChooseOptionTests: XCTestCase {
     XCTAssertEqual(late?.extra["reason"] as? String, "user_active")
     XCTAssertTrue(late?.detail.hasSuffix("The list was closed again. Nothing was chosen.") == true, late?.detail ?? "")
 
-    // Keys that could not reach the window: no reason came with it, and it gets one. It is refused again as asked.
+    // Keys that could not reach the window: no reason came with it, and it gets one. Nothing was sent, and the same
+    // act works with the window in front: that is what its flag says.
     let keys = FakeDropdown(value: "Actions", options: ["Actions", "Refund ticket"]); keys.listsWhileClosed = true
     keys.failChoosing = ScreenError(.needsForeground, "Target's key window is another window, so keys would go there; retry with foreground: true")
     let reach = refusal { try OptionFlow.run(keys, want: "Refund ticket") }
-    XCTAssertEqual([reach?.extra["reason"] as? String, reach?.retryable.map { "\($0)" }], ["key_window", "false"])
+    XCTAssertEqual([reach?.extra["reason"] as? String, reach?.retryable.map { "\($0)" }], ["key_window", "true"])
+    XCTAssertTrue(reach?.detail.hasSuffix("Nothing was sent.") == true, reach?.detail ?? "")
+
+    // Not once a list was opened on the way: part of the act went out.
+    let late2 = FakeDropdown(value: "Actions", options: ["Actions", "Refund ticket"])
+    late2.failChoosing = ScreenError(.needsForeground, "Target's key window is another window, so keys would go there; retry with foreground: true")
+    let after = refusal { try OptionFlow.run(late2, want: "Refund ticket") }
+    XCTAssertEqual([after?.extra["reason"] as? String, after?.retryable.map { "\($0)" }], ["key_window", "false"])
+    XCTAssertTrue(after?.detail.hasSuffix("Nothing was chosen.") == true, after?.detail ?? "")
+
+    // And not where a window in the way holds the keyboard: it holds it with this one in front as well.
+    let modal = FakeDropdown(value: "Actions", options: ["Actions", "Refund ticket"]); modal.listsWhileClosed = true
+    modal.failChoosing = ScreenError(.needsForeground, "a sheet is in front of window 7 and has its keyboard; act in window 9 instead", extra: ["blocked_by": ["window": 9]])
+    let blocked = refusal { try OptionFlow.run(modal, want: "Refund ticket") }
+    XCTAssertEqual(blocked?.code, .needsForeground)
+    XCTAssertEqual(blocked?.retryable, false)
 
     // A refusal that is not this verb's own (a lease, a lock) keeps what it says of itself.
     let lock = FakeDropdown(value: "Actions", options: ["Actions", "Refund ticket"]); lock.listsWhileClosed = true
