@@ -458,15 +458,28 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.states["row"] = AXState(expanded: false)
     mac.attrResults = ["AXDisclosing": .unsupported("x"), "AXExpanded": .unsupported("x")]
     mac.elementAttrResults["ok"] = .unsupported("AXError -25205")
-    for (e, name) in [("ok", "check"), ("radio", "uncheck"), ("box", "expand"), ("row", "expand"), ("row", "collapse"), ("ok", "clear"), ("ok", "scroll_to")] {
-      if name == "collapse" { mac.states["row"] = AXState(expanded: true) }
+    // Each sentence names the way that works: the same call never will.
+    mac.nodes["text"] = NodeInfo(role: "AXStaticText", label: "Berth", frame: mac.nodes["ok"]!.frame)
+    let said: [(e: String, name: String, detail: String)] = [
+      ("ok", "check", "check needs a checkbox, switch or radio button, not button; press it instead"),
+      ("field", "check", "check needs a checkbox, switch or radio button, not textField"),
+      ("radio", "uncheck", "a radio button is unchecked by checking another"),
+      ("box", "expand", "checkBox has no expanded state; press it instead"),
+      ("text", "collapse", "staticText has no expanded state and no press; aim at the control that opens it instead"),
+      ("row", "expand", "row cannot be expanded through accessibility; nothing was done. Click the control that opens it instead"),
+      ("row", "collapse", "row cannot be collapsed through accessibility; nothing was done. Click the control that closes it instead"),
+      ("ok", "clear", "the element refused the value; nothing was written. Where it takes typing, select its text and type over it instead"),
+      ("ok", "scroll_to", "button cannot scroll itself into view (no AXScrollToVisible); scroll its container instead"),
+    ]
+    for (e, name, detail) in said {
+      mac.states["row"] = AXState(expanded: name == "collapse")
       let refused = error { try self.verb(e, name) }
       XCTAssertEqual(refused?.code, .failed, "\(name) \(e)")
       XCTAssertEqual(refused?.retryable, false, "\(name) \(e)")
       XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action", "\(name) \(e): \(refused?.detail ?? "not refused")")
+      XCTAssertEqual(refused?.detail, detail, "\(name) \(e)")
     }
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
-    XCTAssertEqual(error { try self.verb("row", "collapse") }?.detail, "row cannot be collapsed")
 
     // A write the app took and then ignored was sent. With nothing left to press it fails as it did, with no such reason.
     mac.attrResults = [:]; mac.ignoredAttrs = ["AXValue"]; mac.nodes["box"]!.actions = []
@@ -476,7 +489,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     // The same box refusing the write outright: nothing was done.
     mac.ignoredAttrs = []; mac.attrResults["AXValue"] = .unsupported("AXError -25205")
     let refused = error { try self.verb("box", "check") }
-    XCTAssertEqual(refused?.detail, "the checkBox refused the value and has no press")
+    XCTAssertEqual(refused?.detail, "the checkBox refused the value and has no press; nothing was done. Click it instead")
     XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action")
     // A row whose write was taken and changed nothing is not one that cannot be expanded at all.
     mac.attrResults = [:]; mac.ignoredAttrs = ["AXDisclosing", "AXExpanded"]; mac.states["row"] = AXState(expanded: false)
@@ -487,15 +500,18 @@ final class AXBorrowRunnerTests: XCTestCase {
 
   func testAStateThatCouldNotBeReadIsNotAnElementWithoutIt() {
     // The app did not answer the read, so nothing is known about the element: nothing is sent, and the refusal is
-    // not the certain one. It may be sent again.
+    // not the certain one. It may be sent again, and it says why.
     mac.states["row"] = AXState(expanded: false)
     mac.unreadableStates = ["row", "ok"]
-    for (e, name) in [("row", "expand"), ("row", "collapse"), ("ok", "select")] {
+    // A cell is selected through its row: a row whose state does not read is not a cell that cannot be selected.
+    mac.nodes["cell"] = NodeInfo(role: "AXCell", frame: mac.nodes["ok"]!.frame)
+    mac.parents["cell"] = "row"
+    for (e, name) in [("row", "expand"), ("row", "collapse"), ("ok", "select"), ("cell", "select")] {
       let failed = error { try self.verb(e, name) }
       XCTAssertEqual(failed?.code, .failed, "\(name) \(e)")
       XCTAssertEqual(failed?.detail, "the element's state could not be read, so \(name) sent nothing; read the element before retrying", "\(name) \(e)")
       XCTAssertEqual(failed?.retryable, true, "\(name) \(e)")
-      XCTAssertNil(failed?.extra["reason"], "\(name) \(e)")
+      XCTAssertEqual(failed?.extra["reason"] as? String, "state_unknown", "\(name) \(e)")
     }
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("attr") || $0.hasPrefix("select-child") }, "nothing was sent")
   }
@@ -656,7 +672,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.states["row"] = AXState(selected: false)
     mac.attrResults["AXSelected"] = .unsupported("x")
     let none = error { try self.verb("row", "select") }
-    XCTAssertEqual(none?.detail, "row cannot be selected")
+    XCTAssertEqual(none?.detail, "row cannot be selected through accessibility; nothing was done. Click it instead")
     XCTAssertEqual(none?.extra["reason"] as? String, "unsupported_action")
     // One whose write was taken and changed nothing was sent: it fails as it did.
     mac.attrResults = [:]; mac.ignoredAttrs = ["AXSelected"]

@@ -1805,7 +1805,8 @@ public final class Runner<P: Platform> {
   /// `visible` once the element has come into view, or after half a second, and leaves it out where the frames of
   /// the element and its parents cannot say.
   /// An element that does not take the verb is refused with `reason: unsupported_action` and is never retryable:
-  /// nothing was done, and the same call would be refused again.
+  /// nothing was done, the same call would be refused again, and the sentence names the way that works. A state that
+  /// could not be read is refused before anything is sent with `reason: state_unknown`, and may be sent again.
   /// Follows vercel-labs/agent-desktop (Apache-2.0): toggle_state.rs, chain_disclosure_steps.rs, select/, scroll_into_view.rs.
   private func runSemantic(_ verb: Semantic, _ e: P.Element, _ info: NodeInfo, before: AXState?, window w: WindowInfo, _ d: Delivery) throws -> (effect: Effect, extra: JSON) {
     let name = verb.rawValue
@@ -1815,11 +1816,14 @@ public final class Runner<P: Platform> {
     func unsupported(_ detail: String) -> ScreenError {
       ScreenError(.failed, detail, retryable: false, extra: ["reason": "unsupported_action"])
     }
-    /// The element has no such state, so the verb is not for it. Where its state could not be read at all, nothing is
-    /// known about the element: that is not the certain refusal, and it may be sent again.
-    func noState(_ detail: String) -> ScreenError {
-      before == nil ? ScreenError(.failed, "the element's state could not be read, so \(name) sent nothing; read the element before retrying") : unsupported(detail)
+    /// The state could not be read, so nothing is known about the element and nothing was sent: not the certain
+    /// refusal. The same call may be sent again, and the reason says why.
+    func unread() -> ScreenError {
+      ScreenError(.failed, "the element's state could not be read, so \(name) sent nothing; read the element before retrying",
+                  retryable: true, extra: ["reason": "state_unknown"])
     }
+    let role = AXTree.shortRole(info.role)
+    let hasPress = info.actions.contains("AXPress")
     /// The verdict and the state under `key`, from one read of the element after the verb ran. Where the state did
     /// not read and so nothing says what the verb did, the answer names why: `reason: state_unknown`.
     func readBack(_ key: String, _ state: KeyPath<AXState, Bool?>) -> (effect: Effect, extra: JSON) {
@@ -1869,7 +1873,9 @@ public final class Runner<P: Platform> {
     }
     switch verb {
     case .check, .uncheck:
-      guard Self.toggles(info) else { throw unsupported("\(name) needs a checkbox, switch or radio button, not \(AXTree.shortRole(info.role))") }
+      guard Self.toggles(info) else {
+        throw unsupported("\(name) needs a checkbox, switch or radio button, not \(role)" + (hasPress ? "; press it instead" : ""))
+      }
       let want = verb == .check
       let reached = { self.platform.state(e)?.checked == want }
       if before?.checked == want { return (.noEffect, ["already": true, "checked": want]) }
@@ -1886,7 +1892,7 @@ public final class Runner<P: Platform> {
       if !(wrote && (blind() || waitFor(reached))) {
         guard try pressIfStill(reached, e, info) else {
           if wrote { throw ScreenError(.failed, "the \(AXTree.shortRole(info.role)) ignored the value and has no press") }
-          throw unsupported("the \(AXTree.shortRole(info.role)) refused the value and has no press")
+          throw unsupported("the \(role) refused the value and has no press; nothing was done. Click it instead")
         }
         if !blind() { _ = waitFor(reached) }   // the press is judged like the write: once it shows, or after half a second
       }
@@ -1895,7 +1901,8 @@ public final class Runner<P: Platform> {
       let want = verb == .expand
       let reached = { self.platform.state(e)?.expanded == want }
       guard let now = before?.expanded else {
-        throw noState("\(AXTree.shortRole(info.role)) has no expanded state; press it instead")
+        if before == nil { throw unread() }
+        throw unsupported("\(role) has no expanded state" + (hasPress ? "; press it instead" : " and no press; aim at the control that opens it instead"))
       }
       if now == want { return (.noEffect, ["already": true, "expanded": want]) }
       d.left = true
@@ -1932,8 +1939,9 @@ public final class Runner<P: Platform> {
         }
       }
       if !done, !reached(), !pressed {
-        let detail = "\(AXTree.shortRole(info.role)) cannot be \(want ? "expanded" : "collapsed")"
-        throw took ? ScreenError(.failed, detail) : unsupported(detail)
+        let detail = "\(role) cannot be \(want ? "expanded" : "collapsed")"
+        if took { throw ScreenError(.failed, detail) }
+        throw unsupported("\(detail) through accessibility; nothing was done. Click the control that \(want ? "opens" : "closes") it instead")
       }
       return readBack("expanded", \.expanded)
     case .select:
@@ -1945,7 +1953,8 @@ public final class Runner<P: Platform> {
       let own = { (s: AXState?) -> Bool? in s?.selected ?? (byValue ? s?.checked : nil) }
       // Nothing says whether it is selected: a press would be a click, not a selection, and nothing could be read back.
       guard own(before) != nil || rowBefore?.selected != nil else {
-        throw noState("\(AXTree.shortRole(info.role)) has no selected state; press it instead")
+        if before == nil || (row != nil && rowBefore == nil) { throw unread() }
+        throw unsupported("\(role) has no selected state" + (hasPress ? "; press it instead" : " and no press; aim at the row or the control it belongs to instead"))
       }
       let reached = { own(self.platform.state(e)) == true || (row.map { self.platform.state($0)?.selected == true } ?? false) }
       if own(before) == true || rowBefore?.selected == true { return (.noEffect, ["already": true, "selected": true]) }
@@ -1967,8 +1976,9 @@ public final class Runner<P: Platform> {
       if !done, let parent = parentEl { done = try wrote(platform.selectChild(e, in: parent)) }
       if !done {
         guard try pressIfStill(reached, e, info) else {
-          let detail = "\(AXTree.shortRole(info.role)) cannot be selected"
-          throw took ? ScreenError(.failed, detail) : unsupported(detail)
+          let detail = "\(role) cannot be selected"
+          if took { throw ScreenError(.failed, detail) }
+          throw unsupported("\(detail) through accessibility; nothing was done. Click it instead")
         }
         _ = waitFor(reached)
       }
@@ -1988,7 +1998,9 @@ public final class Runner<P: Platform> {
       let r = platform.setAttribute(e, "AXValue", .string(""))
       if info.secure { try write(r, "the value"); return (.unknown, [:]) }   // never read back
       let emptied = { self.platform.state(e)?.value == "" }
-      guard try settle(r, emptied) else { throw unsupported("the element refused the value") }
+      guard try settle(r, emptied) else {
+        throw unsupported("the element refused the value; nothing was written. Where it takes typing, select its text and type over it instead")
+      }
       // No value reads back: nothing to wait for, and the answer says why it is unknown.
       if platform.state(e)?.value == nil { return (.unknown, ["reason": "state_unknown"]) }
       _ = waitFor(emptied)
