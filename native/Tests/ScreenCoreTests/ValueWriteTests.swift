@@ -468,7 +468,7 @@ final class ValueWriteTests: XCTestCase {
     mac.selectionCovered = { _ in nil }
     let e = error { try self.set("seats", "15", .event) }
     XCTAssertEqual(e?.code, .failed)
-    XCTAssertEqual(e?.retryable, true)
+    XCTAssertEqual(e?.retryable, false, "the same call would find the same control: the refusal names its other actions")
     XCTAssertEqual(e?.extra["reason"] as? String, "selection_unconfirmed")
     XCTAssertTrue(e?.detail.contains("increment and decrement") == true, e?.detail ?? "")
     XCTAssertFalse(mac.log.contains("menu Edit > Select All"))
@@ -476,9 +476,11 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(mac.values["seats"], "3")
     // A number input edits text and says what is selected: it is replaced. That the app names it is not enough.
     mac.selectionCovered = { _ in false }
-    XCTAssertEqual(error { try self.set("seats", "15", .event) }?.extra["reason"] as? String, "selection_unconfirmed")
+    let unshown = error { try self.set("seats", "15", .event) }
+    XCTAssertEqual(unshown?.extra["reason"] as? String, "selection_unconfirmed")
+    XCTAssertEqual(unshown?.retryable, false, "a Select All went: the window is read before anything more is sent")
     XCTAssertTrue(mac.posted.isEmpty)
-    mac.selectionCovered = { _ in true }
+    mac.selectionCovered = nil; mac.allSelected = false   // from here it reports what a Select All leaves
     let r = try set("seats", "15", .event)
     XCTAssertEqual(r["effect"] as? String, "changed")
     XCTAssertEqual(r["method_used"] as? String, "event")
@@ -636,36 +638,140 @@ final class ValueWriteTests: XCTestCase {
     keysLand { "other" }   // the keyboard is in another field, and the app does not say so
     mac.values = ["field": "Ferry ticket", "other": "Ada"]
     mac.focused = nil
-    for answer in [Bool?.none, false] {
-      mac.selectionCovered = { _ in answer }
-      mac.log = []
-      let e = error { try self.set("field", "Pier 9", .event) }
-      XCTAssertEqual(e?.code, .failed)
-      XCTAssertEqual(e?.retryable, true)
-      XCTAssertEqual(e?.extra["reason"] as? String, "selection_unconfirmed")
-      XCTAssertFalse(e?.detail.contains("Pier 9") ?? true)
-      XCTAssertEqual(mac.log.filter { $0 == "menu Edit > Select All" }.count, 1)
-      XCTAssertTrue(mac.posted.isEmpty, "nothing followed the Select All")
-      XCTAssertEqual(mac.values["other"], "Ada", "what the keyboard was on is as it was")
-    }
+    // A field that does not say what is selected in it could not show that a Select All reached it: none is pressed.
+    mac.selectionCovered = { _ in nil }
+    let silent = error { try self.set("field", "Pier 9", .event) }
+    XCTAssertEqual(silent?.code, .failed)
+    XCTAssertEqual(silent?.retryable, false)
+    XCTAssertEqual(silent?.extra["reason"] as? String, "selection_unconfirmed")
+    XCTAssertTrue(silent?.detail.contains("no Select All was pressed and nothing was typed; click") == true, silent?.detail ?? "")
+    XCTAssertFalse(mac.log.contains("menu Edit > Select All"))
+    XCTAssertTrue(mac.posted.isEmpty)
+    // One that does say, and does not show the whole of its text selected after the Select All, was not reached.
+    mac.selectionCovered = { _ in false }
+    let e = error { try self.set("field", "Pier 9", .event) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false, "a Select All went: the window is read before anything more is sent")
+    XCTAssertEqual(e?.extra["reason"] as? String, "selection_unconfirmed")
+    XCTAssertFalse(e?.detail.contains("Pier 9") ?? true)
+    XCTAssertEqual(mac.log.filter { $0 == "menu Edit > Select All" }.count, 1)
+    XCTAssertTrue(mac.posted.isEmpty, "nothing followed the Select All")
+    XCTAssertEqual(mac.values["other"], "Ada", "what the keyboard was on is as it was")
     // Emptying a field is Select All and Delete, under the same rule.
     let cleared = error { try self.set("field", "", .event) }
     XCTAssertEqual(cleared?.extra["reason"] as? String, "selection_unconfirmed")
     XCTAssertTrue(mac.posted.isEmpty)
-    // A field that reports its text selected has the keyboard, whatever the app names.
+    // A field whose selection the Select All changed to the whole of its text has the keyboard, whatever the app
+    // names.
     keysLand { "field" }
-    mac.selectionCovered = { $0 == "field" }
+    mac.selectionCovered = nil; mac.allSelected = false
     XCTAssertEqual(try set("field", "Pier 9", .event)["effect"] as? String, "changed")
     XCTAssertEqual(mac.values["field"], "Pier 9")
     XCTAssertEqual(try set("field", "", .event)["effect"] as? String, "changed")
     XCTAssertEqual(mac.values["field"], "")
-    // So does one the app names as its focus, and its selection is not asked for.
+    // So does one the app names as its focus, before the Select All and after it, and its selection is not asked for.
     mac.values["field"] = "Ferry ticket"
     mac.focused = "field"
     mac.selectionCovered = { _ in nil }
     mac.log = []
     XCTAssertEqual(try set("field", "Pier 9", .event)["effect"] as? String, "changed")
     XCTAssertFalse(mac.log.contains("selection? field"))
+  }
+
+  func testAFieldThatReportedItsTextSelectedBeforehandIsNotTakenToHaveBeenReached() throws {
+    // The field kept a whole selection from before, as a web input does once it has lost the page's focus, and
+    // the keyboard is in another field that the app does not name. That the field reports the whole of its text
+    // selected after a Select All would show nothing then.
+    selectAllInTheMenu()
+    keysLand { "other" }
+    mac.values = ["field": "Ferry ticket", "other": "Ada"]
+    mac.focused = nil
+    mac.selectionCovered = { _ in true }   // and its caret cannot be moved (the fake refuses the write)
+    let kept = error { try self.set("field", "Pier 9", .event) }
+    XCTAssertEqual(kept?.code, .failed)
+    XCTAssertEqual(kept?.retryable, false)
+    XCTAssertEqual(kept?.extra["reason"] as? String, "selection_unconfirmed")
+    XCTAssertFalse(mac.log.contains("menu Edit > Select All"), "no Select All goes where its effect could not be told")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.values, ["field": "Ferry ticket", "other": "Ada"])
+    // Its caret is put at the end first, so the selection is the Select All's to make again. One that goes to the
+    // other field leaves this one as it is, and nothing is typed.
+    var collapsed = false
+    mac.onCaretToEnd = { _ in collapsed = true; return true }
+    mac.selectionCovered = { _ in !collapsed }
+    let missed = error { try self.set("field", "Pier 9", .event) }
+    XCTAssertEqual(missed?.extra["reason"] as? String, "selection_unconfirmed")
+    XCTAssertEqual(missed?.retryable, false)
+    XCTAssertEqual(mac.log.filter { $0 == "menu Edit > Select All" }.count, 1)
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.values, ["field": "Ferry ticket", "other": "Ada"])
+    // And where the Select All does reach it, it is replaced.
+    keysLand { "field" }
+    mac.selectionCovered = nil; mac.allSelected = true
+    mac.log = []
+    XCTAssertEqual(try set("field", "Pier 9", .event)["effect"] as? String, "changed")
+    XCTAssertTrue(mac.log.contains("caret-to-end field"))
+    XCTAssertEqual(mac.values, ["field": "Pier 9", "other": "Ada"])
+  }
+
+  /// The same on every keyboard way. The keyboard is in a document beside the field, which the app does not name,
+  /// and the field reports the whole of its text selected whatever is pressed. A Select All would go to the
+  /// document, and the paste, the keys or the Delete after it would replace all the document holds.
+  func testASelectionLeftInTheFieldLetsNoKeyboardWayThroughToTheDocumentBesideIt() throws {
+    let ways: [(name: String, target: String, text: String, method: InputMethod, namesGroup: Bool, ignored: Bool)] = [
+      ("the app names the group both are in", "field", "Pier 9", .event, true, false),
+      ("the keys repair a write that was ignored", "field", "Pier 9", .auto, false, true),
+      ("an empty text, which sends Delete", "field", "", .event, false, false),
+      ("in front, after a write that was ignored", "field", "Pier 9", .foreground, false, true),
+      ("a stepper's field", "seats", "12", .auto, false, true),
+    ]
+    for way in ways {
+      setUp()
+      mac.nodes["doc"] = NodeInfo(role: "AXTextArea", label: "Logbook", value: "", frame: CGRect(x: 150, y: 300, width: 300, height: 90))
+      mac.nodes["group"] = NodeInfo(role: "AXGroup", label: "Form")
+      mac.parents = ["field": "group", "seats": "group", "doc": "group"]
+      mac.values = ["field": "Ferry ticket", "seats": "3", "doc": "Monday: calm sea"]
+      mac.focused = way.namesGroup ? "group" : nil
+      mac.ignoreSetValue = way.ignored
+      mac.selectionCovered = { $0 == way.target }   // left from earlier; the fake refuses the caret write
+      selectAllInTheMenu()
+      keysLand { "doc" }
+      mac.onPaste = { [unowned self] text in self.mac.values["doc"] = text; return "Edit > Paste" }
+      if way.method == .foreground { try foregroundLease() }
+      let e = error { try self.set(way.target, way.text, way.method) }
+      XCTAssertEqual(e?.code, .failed, way.name)
+      XCTAssertEqual(e?.retryable, false, way.name)
+      XCTAssertEqual(e?.extra["reason"] as? String, "selection_unconfirmed", way.name)
+      XCTAssertTrue(e?.detail.contains("reported its text selected before any Select All") == true, "\(way.name): \(e?.detail ?? "nothing was refused")")
+      XCTAssertFalse(mac.log.contains("menu Edit > Select All"), "no Select All: \(way.name)")
+      XCTAssertFalse(mac.log.contains { $0.hasPrefix("paste ") }, "no paste: \(way.name)")
+      XCTAssertTrue(mac.posted.isEmpty, "no key and no Delete: \(way.name)")
+      XCTAssertEqual(mac.values["doc"], "Monday: calm sea", way.name)
+    }
+  }
+
+  func testASelectAllThatMovesTheFocusIsNotFollowedByAnything() {
+    // The app names the field, and pressing Edit > Select All moves its focus, as a menu press can.
+    selectAllInTheMenu()
+    mac.values = ["field": "Ferry ticket", "other": "Ada"]
+    mac.focused = "field"
+    mac.onMenuPress = { [unowned self] _ in self.mac.focused = "other" }
+    keysLand { [unowned self] in self.mac.focused }
+    let e = error { try self.set("field", "Pier 9", .event) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "selection_unconfirmed")
+    XCTAssertTrue(e?.detail.hasPrefix("after Select All Target has its keyboard focus on \(AXTree.shortRole("AXTextField")) \"Name\"") == true, e?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty, "the keys would have replaced what the other field holds")
+    XCTAssertEqual(mac.values, ["field": "Ferry ticket", "other": "Ada"])
+    // An app that names nothing afterwards no longer shows that the field has the keyboard.
+    mac.focused = "field"
+    mac.onMenuPress = { [unowned self] _ in self.mac.focused = nil }
+    let unnamed = error { try self.set("field", "Pier 9", .event) }
+    XCTAssertEqual(unnamed?.extra["reason"] as? String, "selection_unconfirmed")
+    XCTAssertEqual(unnamed?.retryable, false)
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.values, ["field": "Ferry ticket", "other": "Ada"])
   }
 
   func testAnEmptyFieldAskedToBeEmptyGetsNoKey() throws {

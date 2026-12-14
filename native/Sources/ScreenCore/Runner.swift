@@ -2529,25 +2529,52 @@ public final class Runner<P: Platform> {
   }
 
   /// Selects what the field holds, so that a paste, keys or Delete replace it. Select All goes to whatever has the
-  /// keyboard, and what follows it replaces everything there, so that has to be this field. A text field is taken
-  /// to be it when the app names it as its keyboard focus, or when after Select All the field itself reports the
-  /// whole of its text selected. A stepper's field has to report that selection, and is not given a Select All
-  /// when it reports none: on a control that does not edit text (a date's month), Select All selects the page
-  /// around it. Without that, nothing follows the Select All, which has changed a selection at most.
+  /// keyboard, and what follows it replaces everything there, so that has to be shown to be this field, in one of
+  /// two ways.
+  ///
+  /// A text field the app names as its keyboard focus is it, when the app still names it after the Select All: a
+  /// menu item pressed for it can move the focus.
+  ///
+  /// Anything else shows it by its own selection, which the Select All has to change: not the whole of its text
+  /// before, the whole of it after. A field that reports the whole selected beforehand says nothing by reporting
+  /// it afterwards, since it would with the keyboard somewhere else too, so its caret is put at the end first, and
+  /// one that keeps its selection then is not given a Select All. Neither is one that reports no selection at all:
+  /// on a control that does not edit text (a date's month), Select All selects the page around it. A stepper's
+  /// field always goes this way, since the app naming it does not show that it edits text.
+  ///
+  /// Where it is not shown, nothing follows the Select All, which has changed a selection at most.
   private func selectField(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, at point: CGPoint?, start: Date, clicked: Bool, _ d: Delivery) throws {
-    let text = AXTree.textRoles.contains(info.role)
     let focus = try replacementFocus(e, in: w, info, clicked: clicked, foreground: a.method == .foreground)
-    if !text, platform.selectionCovers(e) == nil { throw Self.selectionUnconfirmed(w, info, pressed: false) }
+    let named = AXTree.textRoles.contains(info.role) && focus == .onField
+    if !named {
+      switch platform.selectionCovers(e) {
+      case nil: throw Self.selectionUnconfirmed(w, info, .unreported)
+      case true?:
+        d.left = true
+        guard platform.caretToEnd(e), platform.selectionCovers(e) == false else { throw Self.selectionUnconfirmed(w, info, .kept) }
+      case false?: break
+      }
+    }
     guard try selectAll(a, w, e, at: point, start: start, d) else {
       throw ScreenError(.needsForeground, "\(w.app) has no Select All to press in the background, so the text in \(Self.called(info)) could not be replaced; nothing was typed; retry with method foreground",
                         retryable: true)
     }
-    if text, focus == .onField { return }
+    var watch = FieldWatch<P.Element>()
+    var after = fieldFocus(e, pid: w.pid, &watch)
+    // An app that named the field gets a moment to name it again after the press of a menu item.
+    if named { for _ in 0..<3 where after != .onField { platform.pause(0.03); after = fieldFocus(e, pid: w.pid, &watch) } }
+    if after == .elsewhere {
+      throw Self.selectionUnconfirmed(w, info, .wentElsewhere(watch.other.flatMap { platform.info($0) }.map(Self.called) ?? "another element"))
+    }
+    if named {
+      if after == .onField { return }
+      throw Self.selectionUnconfirmed(w, info, .unnamed)
+    }
     for look in 0..<4 {
       if platform.selectionCovers(e) == true { return }
       if look < 3 { platform.pause(0.03) }
     }
-    throw Self.selectionUnconfirmed(w, info, pressed: true)
+    throw Self.selectionUnconfirmed(w, info, .unshown)
   }
 
   /// The keyboard way of a set_value, once the keyboard is on the field and what the field held is selected

@@ -83,9 +83,12 @@ final class FakeMac: Platform {
     }
     return setValue(e, s)
   }
-  /// Whether a field reports its whole text selected, asked after a Select All; nil is a field that does not say.
-  var selectionCovered: (String) -> Bool? = { _ in true }
-  func selectionCovers(_ e: String) -> Bool? { log.append("selection? \(e)"); return selectionCovered(e) }
+  /// Whether a field reports its whole text selected; nil is a field that does not say. A test can answer for it.
+  /// Without that, every field reports what the last Select All left: the whole of its text from a Select All (the
+  /// menu item, or the key) until a key goes into the text or the caret is put at its end.
+  var selectionCovered: ((String) -> Bool?)?
+  var allSelected = false
+  func selectionCovers(_ e: String) -> Bool? { log.append("selection? \(e)"); return selectionCovered.map { $0(e) } ?? allSelected }
   func insertText(_ e: String, _ s: String) -> AXOutcome {
     log.append("insert \(e) \(s)"); if insertResult == .ok { values[e, default: ""] += s }; return insertResult
   }
@@ -156,10 +159,17 @@ final class FakeMac: Platform {
   func selectedText(_ e: String) -> String? { nodes[e]?.secure == true ? nil : selections[e] }
   /// Moving the caret to the end of a field's text: what the app answers, and anything the test does with it.
   var onCaretToEnd: ((String) -> Bool)?
-  func caretToEnd(_ e: String) -> Bool { log.append("caret-to-end \(e)"); return onCaretToEnd?(e) ?? false }
+  func caretToEnd(_ e: String) -> Bool {
+    log.append("caret-to-end \(e)")
+    let took = onCaretToEnd?(e) ?? false
+    if took { allSelected = false }
+    return took
+  }
   func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { candidates }
   func post(_ e: InputEvent, pid: Int32, window: WindowInfo, foreground: Bool) {
-    posted.append(e); log.append(foreground ? "fg-event" : "event"); onPost?(e)
+    posted.append(e); log.append(foreground ? "fg-event" : "event")
+    if case .key(let k) = e, k.down { allSelected = k.flags.contains(.maskCommand) ? (k.keyCode == 0 || allSelected) : false }
+    onPost?(e)
     if raiseOnPost { behindIt.formUnion(inFront); inFront = [] }
   }
   var owners: [String: Int32] = [:]
@@ -214,10 +224,15 @@ final class FakeMac: Platform {
     guard (replacementMenuPath ?? menu.first(where: { $0.0.matches(combo) })?.1) == path else { return nil }
     return triggerMenuShortcut(pid: pid, combo: combo)
   }
+  /// What a pressed menu item does besides being logged: a test can move the focus with it.
+  var onMenuPress: ((String) -> Void)?
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String? {
     menuPresses += 1
     guard let hit = menu.first(where: { $0.0.matches(combo) }) else { return nil }
-    log.append("menu \(hit.1)"); return hit.1
+    log.append("menu \(hit.1)")
+    if hit.1.hasSuffix("Select All") { allSelected = true }
+    onMenuPress?(hit.1)
+    return hit.1
   }
   /// Whether the app's focused element is a password field, asked after each Tab or Return too.
   var focusedSecure: () -> Bool = { false }
@@ -230,7 +245,9 @@ final class FakeMac: Platform {
   var onPaste: ((String) -> String?)?
   func pasteText(_ text: String, pid: Int32) -> String? {
     log.append("paste \(text)")
-    return onPaste?(text)
+    let pressed = onPaste?(text)
+    if pressed != nil { allSelected = false }
+    return pressed
   }
   /// Whole-text replacement through AXSelectedTextRange and AXSelectedText; refused unless a test allows it.
   var selectionResult: AXOutcome = .unsupported("no selection write")

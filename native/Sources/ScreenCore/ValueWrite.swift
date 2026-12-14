@@ -140,6 +140,20 @@ public enum ValueLadder {
 
 // MARK: the runner's refusals
 
+/// Why a Select All could not be shown to have selected the field it was meant for (Runner.selectField).
+public enum SelectionDoubt: Equatable {
+  /// The field reports no text selection, so nothing it could report afterwards would show it. No Select All went.
+  case unreported
+  /// It reported the whole of its text selected beforehand and kept that when its caret was moved. No Select All went.
+  case kept
+  /// Select All went, and the field does not report the whole of its text selected.
+  case unshown
+  /// Select All went, and the app, which named the field as its keyboard focus before, does not name it after.
+  case unnamed
+  /// Select All went, and the app names another element as its keyboard focus after it: that one, by role and label.
+  case wentElsewhere(String)
+}
+
 extension Runner {
   /// The refusal for a control that reads as it did before a write, with nothing else sent. The same call is safe
   /// to send again, and another way of sending the value is safe to try. In a web page the value may sit in a
@@ -197,16 +211,27 @@ extension Runner {
   }
 
   /// The refusal for a field whose text could not be shown to be selected, so that keys would replace it and
-  /// nothing else. `pressed`: Select All went, the app does not name the field as its keyboard focus, and the field
-  /// does not report its text selected. Not pressed: a stepper's field that reports no text selection at all.
-  /// What follows a Select All replaces everything in whatever has the keyboard, so nothing followed, and the same
-  /// call is safe to send again.
-  static func selectionUnconfirmed(_ w: WindowInfo, _ info: NodeInfo, pressed: Bool) -> ScreenError {
+  /// nothing else (SelectionDoubt). What follows a Select All replaces everything in whatever has the keyboard,
+  /// so nothing followed. The same call would end the same way, so it is not one to send again, and each case
+  /// names what to do: the field's other actions, a click on it, or a read of the window once a Select All went.
+  static func selectionUnconfirmed(_ w: WindowInfo, _ info: NodeInfo, _ doubt: SelectionDoubt) -> ScreenError {
     let field = called(info)
-    let what = pressed
-      ? "\(w.app) does not say that \(field) has the keyboard, and \(field) did not show its text selected after Select All, so nothing was typed over it; click \(field) and send the value again"
-      : "\(field) reports no text selection, so what it holds could not be selected and typed over; nothing was typed; \(ValueLadder.hint(role: info.role, subrole: info.subrole, actions: info.actions, method: .auto))"
-    return ScreenError(.failed, what, retryable: true, extra: ["reason": "selection_unconfirmed"])
+    let what: String
+    switch doubt {
+    case .unreported where !AXTree.textRoles.contains(info.role):
+      what = "\(field) reports no text selection, so what it holds could not be selected and typed over; nothing was typed; \(ValueLadder.hint(role: info.role, subrole: info.subrole, actions: info.actions, method: .auto))"
+    case .unreported:
+      what = "\(w.app) does not say that \(field) has the keyboard, and \(field) reports no text selection that would show it, so no Select All was pressed and nothing was typed; click \(field) and send the value again"
+    case .kept:
+      what = "\(field) reported its text selected before any Select All and kept that when its caret was moved, so a Select All could not be shown to reach it; none was pressed and nothing was typed; click \(field) and send the value again"
+    case .unshown:
+      what = "\(w.app) does not say that \(field) has the keyboard, and \(field) did not show its text selected after Select All, so nothing was typed over it; click \(field) and send the value again"
+    case .unnamed:
+      what = "\(w.app) named \(field) as its keyboard focus before Select All and does not after it, so nothing was typed; read the window, then click \(field) and send the value again"
+    case .wentElsewhere(let other):
+      what = "after Select All \(w.app) has its keyboard focus on \(other), not on \(field), so nothing was typed; read the window before sending anything more"
+    }
+    return ScreenError(.failed, what, retryable: false, extra: ["reason": "selection_unconfirmed"])
   }
 
   /// The refusal for a write that would reach a password field: the app names one as its focus, and a web page
