@@ -1619,9 +1619,11 @@ test('an app asked for by its bundle id is told from its Open and Save panels by
 })
 
 test('with the Mac\'s own launcher an app that is not installed is refused at once, and a near miss is named', { skip: process.platform === 'darwin' ? false : 'the launcher is for macOS' }, async () => {
-  // The real launcher is this one test's, so it is brought in here.
+  // The real launcher is this one test's, so it is brought in here. Only what it looks up is used: the session is
+  // given nothing to start or stop an app by, whatever a name turns out to be on the Mac this runs on.
   const { commandRunner, createMacLauncher, macLauncher } = await import('../src/router/session.ts')
-  const { session, desktop } = sessionFor()
+  const nothingStarts = (what: string): never => assert.fail(`this test starts nothing, and was about to ${what}`)
+  const { session, desktop } = sessionFor({ launcher: { bundleOf: macLauncher.bundleOf, installed: macLauncher.installed!, launch: async app => nothingStarts(`open ${app}`) } })
   const started = performance.now()
   await assert.rejects(session.open(alice, { app: 'Ferry Timetable Nine' }), (error: unknown) => {
     assert.ok(error instanceof ScreenRefusal)
@@ -1644,7 +1646,7 @@ test('with the Mac\'s own launcher an app that is not installed is refused at on
   // A lookup command that cannot run the script, as on a Mac where that component cannot be read, is a lookup that
   // failed, in the command's own words: no app is said to be missing, and none is suggested.
   const run = commandRunner()
-  const broken = sessionFor({ launcher: createMacLauncher((file, args) => run(file, file.endsWith('/osascript') ? ['-l', 'NoSuchLanguage', ...args.slice(2)] : args)) })
+  const broken = sessionFor({ launcher: createMacLauncher(async (file, args) => file.endsWith('/osascript') ? run(file, ['-l', 'NoSuchLanguage', ...args.slice(2)]) : nothingStarts(`run ${file}`)) })
   for (const call of [() => broken.session.open(alice, { app: 'Calculator' }), () => broken.session.quit(alice, { app: 'Calculater' })]) {
     await assert.rejects(call(), (error: unknown) => {
       assert.ok(error instanceof ScreenRefusal)
