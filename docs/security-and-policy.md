@@ -79,9 +79,13 @@ Interacting with a held window can pause or cancel input. Re-read state after `u
 
 **Stop** on an agent’s pill stops that one agent. A client that is running, such as an MCP server, then refuses as `stopped` whatever that agent would change: input, holding a window, the clipboard (reading it too), and starting or quitting an app. It can still read windows. This lasts until you re-arm or restart the client. Each CLI call is a new process and does not remember the stop. While everything is stopped, starting and quitting an app are refused too.
 
+A stop is checked before anything else. Nobody is asked to approve an act for an agent that is stopped, or while everything is stopped, and a yes given after the stop came sends nothing. A call that was waiting in line for a window is refused then too. The refusal is `stopped` with the reason: `agent_stopped`, `all_stopped`, or `cancelled` for a call its client cancelled.
+
+A stop covers a page driven over DevTools too, although that input does not pass through the helper. Text being typed ends at its next character, and a pointer model’s run at its next step. A key or a button that is down comes up, and a drag that has begun is finished. The refusal is the stop, with how much went out (`typedChars`, `combosSent`, `partialDelivery`). While everything is stopped, a page with no window of its own is refused like any window.
+
 When an MCP client cancels a call, that call ends and no other: a wait in it returns, the helper ends input it has in flight, and its remaining steps do not run. The client’s other calls go on, and it keeps the windows it holds.
 
-The MCP server ends a window lease after a minute without input. A lease that a call still running has used is not idle, so a long batch keeps the windows it works in and the one it opened them from. The foreground lease ends after two minutes however it is used, because taking the keyboard and pointer has to end. A batch with `holdForeground` that reaches that limit stops there: the refusal names the step, and the steps from it on go in another batch.
+The MCP server ends a window lease after a minute without input. A lease that a call still running has used is not idle, so a long batch keeps the windows it works in and the one it opened them from. That holds inside one server. Another MCP server or CLI process asks the helper, which keeps a window from other clients for no more than a minute after its holder’s last input or hold there: a window that a long batch has not touched for a minute can be taken by another client, and the batch’s next step in it is refused as `busy`. The foreground lease ends after two minutes however it is used, because taking the keyboard and pointer has to end. A batch with `holdForeground` that reaches that limit stops there: the refusal names the step, and the steps from it on go in another batch.
 
 ## Audit and approval hooks
 

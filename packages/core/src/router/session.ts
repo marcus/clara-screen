@@ -13,7 +13,7 @@ import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
-import { CdpVlaSurface, pagePoint, raisedDialog, sentPartWay } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, pagePoint, raisedDialog, sentPartWay, untilStopped } from '../capabilities/cdp-backend.ts'
 import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
 import type { PageFrame } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
@@ -1046,12 +1046,16 @@ export class DesktopSession {
 
   /** Policy says yes, or this throws the refusal. `approvedEarlier` is one intent's memory of what a person said yes to, so each class is asked about once. */
   private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts, approvedEarlier?: Set<ActionClass>, beforeAsking?: () => void): Promise<void> {
+    // A person is not asked about an act on behalf of a caller that is stopped. Reads go on.
+    if (isActClass(actionClass)) this.refuseStopped(caller)
     // When the live helper owns foreground handoff prompting, let `lease_set` decide (auto-pass if idle, show the
     // non-activating pill if the user is active) rather than pre-blocking or sleeping idleMs before asking.
     const foregroundHandoff = actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
     if (actionClass === 'act.foreground' && !foregroundHandoff && this.userActive() === undefined && this.watchingSince !== undefined && !this.options.userActive) {
       // Just connected: watch for input for the idle window instead of guessing either way.
       await sleep(Math.max(0, this.idleMs - (this.now() - this.watchingSince!)))
+      // The person may have used that time to stop the caller.
+      this.refuseStopped(caller)
     }
     const userActive = this.userActive()
     const request = {
@@ -1386,8 +1390,7 @@ export class DesktopSession {
 
     const description = window ? 'Copy selection from window ' + window : action + ' clipboard'
     // The clipboard is the person's. A stopped caller neither reads nor writes it, and nobody is asked on its behalf.
-    const stop = this.stopOf(caller)
-    if (stop) throw stop
+    this.refuseStopped(caller)
     await this.authorize(caller, 'clipboard', undefined, description)
     if (window) {
       const info = await this.windowInfo(window)
@@ -1452,6 +1455,7 @@ export class DesktopSession {
       || (display !== undefined && display !== 'main' && display !== 'secondary' && !id(display))) {
       throw new ScreenRefusal('bad_request', 'Supply a native window and at least one global coordinate, positive dimension or display (main, secondary or numeric id).')
     }
+    this.refuseStopped(caller)
     const info = await this.windowInfo(window)
     const actionClass = this.actClass(info, false)
     await this.authorize(caller, actionClass, info, 'Move or resize window ' + window)
@@ -1500,6 +1504,7 @@ export class DesktopSession {
     if (!Number.isInteger(window) || window <= 0 || window > 0xffffffff || !WINDOW_ACTIONS.includes(action)) {
       throw new ScreenRefusal('bad_request', `Supply a native window and an action: ${WINDOW_ACTIONS.join(', ')}.`)
     }
+    this.refuseStopped(caller)
     // Asked for now, past the cache: what the window was a moment ago decides whether the action changed it.
     const info = await this.helperWindow(window) ?? await this.windowInfo(window)
     if (action === 'close' && this.policy.requiresFacts) {
@@ -1545,7 +1550,8 @@ export class DesktopSession {
       } else this.leases.touch(window)
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect, detail: { window, action, ok, closed, minimized } })
       return { window, ok, action, closed, minimized, effect, ...(opened ? { windows: opened } : {}) }
-    } catch (error) {
+    } catch (thrown) {
+      const error = this.explain(caller, thrown, lease)
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: String(error), detail: { window, action } })
       throw error
     } finally {
@@ -1705,6 +1711,7 @@ export class DesktopSession {
    * under the hold is authorized like any other. The foreground has no app to judge by and is held as before.
    */
   async hold(caller: Caller, window: LeaseKey): Promise<Lease> {
+    this.refuseStopped(caller)
     if (window !== 'foreground') {
       const info = await this.windowInfo(window)
       const classes: ActionClass[] = this.actClass(info, false) === 'act.sensitive' ? ['act.sensitive'] : ['act.background', 'act.foreground']
@@ -1721,12 +1728,11 @@ export class DesktopSession {
   /** The caller's lease on a window, waiting behind whoever holds it. Input calls take it themselves. */
   async lease(caller: Caller, window: LeaseKey, timeoutMs = this.options.leaseTimeoutMs ?? 10_000, reason?: string): Promise<Lease> {
     // Every input takes a lease first, so a stopped caller is refused here whichever way the input would have gone.
-    const stop = this.stopOf(caller)
-    if (stop) throw stop
+    this.refuseStopped(caller)
     const call = calls.getStore()
     const previous = this.leases.get(window)
     // A cancelled call does not go on waiting in line, and one that was stopped while it waited hears the same as any other.
-    const lease = await this.leases.acquire(window, caller, timeoutMs, call?.cancelled).catch(error => { throw this.stopOf(caller) ?? error })
+    const lease = await this.leases.acquire(window, caller, timeoutMs, call?.cancelled).catch(error => { this.refuseStopped(caller); throw error })
     // The holder is about to use its lease, and it goes on resting on it for as long as the call this is part of runs.
     this.inUse(lease)
     call?.leases.add(lease)
@@ -1747,6 +1753,19 @@ export class DesktopSession {
       return new ScreenRefusal('stopped', `The user stopped ${caller.name}. It sends no input until the user re-arms screen control or this client is restarted`, { retryable: false, detail: { reason: 'agent_stopped' } })
     }
     return calls.getStore()?.cancelled?.aborted ? cancelledCall() : undefined
+  }
+  /**
+   * Refuses a caller that may change nothing now: the person stopped it, its client cancelled this call, or the
+   * helper this session is connected to says that everything is stopped. Everything that changes something asks
+   * this before anything else, and `authorize` asks it again before a person is asked, for a stop that came in
+   * the meantime: nobody is asked to approve what a stop refuses. The helper is asked nothing here. A stop this
+   * client has not heard of is the helper's to refuse, when the input reaches it.
+   */
+  private refuseStopped(caller: Caller): void {
+    const stop = this.stopOf(caller)
+    if (stop) throw stop
+    const helper = this.registry.helper?.port.state()
+    if (helper?.connected && helper.hello?.armed === false) throw allStopped()
   }
   /**
    * Starting and quitting an app go through the host, so no helper refuses them after a stop. They are refused here:
@@ -2279,6 +2298,7 @@ export class DesktopSession {
    * same `waitMs` passes `took`, and gets back in `bindingMs` the part that was the binding's own and is not to be
    * charged to that wait. */
   async watchOpened(caller: Caller, window: number, options: { foreground?: boolean; sensitive?: boolean } = {}): Promise<(waitMs?: number, took?: { bindingMs?: number }) => Promise<WindowInfo>> {
+    this.refuseStopped(caller)
     await this.authorize(caller, 'observe.metadata')
     const info = await this.windowInfo(window)
     if (window < 0 || !info.bundle || this.policy.access(info.bundle) === 'hidden') throw new ScreenRefusal('no_window', 'A new window needs a visible native owner.')
@@ -2650,6 +2670,7 @@ export class DesktopSession {
    * `ok: false`. A refusal before that (`no_window`, `policy_denied`) names none.
    */
   async act(caller: Caller, request: SessionActRequest): Promise<SessionActResult> {
+    this.refuseStopped(caller)
     const info = await this.windowInfo(request.window)
     const { sensitive, targetDescription, method, target, to, path, expect, ...rest } = request
     const foreground = method === 'foreground'
@@ -2762,7 +2783,7 @@ export class DesktopSession {
       const scrolls = request.act === 'scroll' || (request.act === 'action' && /scroll/i.test(rest.name ?? ''))
       try {
         result = method === 'cdp' || (page && request.window < 0) || request.act === 'dialog'
-          ? await this.actOnPage(caller, info, { ...rest, ...points })
+          ? await untilStopped(() => this.whyEnded(caller, [lease]), () => this.actOnPage(caller, info, { ...rest, ...points }))
           : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
       } catch (error) {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
@@ -2879,6 +2900,7 @@ export class DesktopSession {
    * and the page's window lists the dialog (`windows`).
    */
   async cdp(caller: Caller, request: { window: number; method: string; params?: Record<string, unknown> }): Promise<unknown> {
+    this.refuseStopped(caller)
     const info = await this.windowInfo(request.window)
     if (this.policy.requiresFacts) this.unsupportedTarget()
     const page = this.registry.cdpFor(request.window)
@@ -2897,6 +2919,7 @@ export class DesktopSession {
 
   /** The pointer model, driven directly: one instruction or several. Refuses as `vla_unavailable` when there is none to reach. */
   async vla(caller: Caller, request: VlaRequest): Promise<VlaRunResult[]> {
+    this.refuseStopped(caller)
     if (this.policy.requiresFacts) this.unsupportedTarget()
     const instructions = request.instructions ?? (request.instruction ? [request.instruction] : [])
     if (!instructions.length) throw new ScreenRefusal('bad_request', 'vla needs an instruction')
@@ -2923,7 +2946,9 @@ export class DesktopSession {
         window: request.window, lease: lease.id, method: foreground ? 'foreground' : 'event', foregroundLease, roi: request.roi,
       })
       const { endRule, timeoutMs, warmup, trace, noProgress } = request
-      results = await vla.runSequence(surface, instructions, { endRule, timeoutMs, warmup, trace, noProgress })
+      // A page takes the model's steps past the helper, so a stop is asked about before each of them here.
+      const onto = surface
+      results = await untilStopped(() => this.whyEnded(caller, [lease]), () => vla.runSequence(onto, instructions, { endRule, timeoutMs, warmup, trace, noProgress }))
       this.leases.touch(request.window)
       this.record('screen.vla', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: results.every(r => r.ok) ? 'ok' : 'failed', detail: { window: request.window, outcomes: results.map(r => r.outcome) } })
       return results
@@ -2965,6 +2990,7 @@ export class DesktopSession {
     const approved = new Set<ActionClass>()
     const approvedInFront = new Set<ActionClass>()
     try {
+      this.refuseStopped(caller)
       info = await this.windowInfo(intent.window)
       // Nothing an intent does is allowed here: say so once instead of once per route.
       const classes: ActionClass[] = this.actClass(info, false) === 'act.sensitive' ? ['act.sensitive'] : ['act.background', 'act.foreground']
@@ -3066,7 +3092,7 @@ export class DesktopSession {
         stillGood()
       }),
     }), { now: this.options.now }) : this.router
-    const result = await router.run(routed, ctx)
+    const result = await untilStopped(() => this.whyEnded(caller, [lease]), () => router.run(routed, ctx))
     // A failed intent says nothing about its point and uses nothing up: the hint is for input that went through.
     const hint = result.ok ? this.pointHint(caller, current, [aims.target, aims.from, aims.to, aims.container]) : undefined
     if (hint) result.hint = hint

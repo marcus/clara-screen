@@ -124,6 +124,15 @@ public final class LeaseTable {
     }
   }
 
+  /// The person's Stop on one agent: everything it holds ends. `announce` is called first, with what is about to
+  /// end, while all of it is still held. Input in flight ends when its lease does, and its client says that the
+  /// person stopped the agent only if it has heard so by then. Told afterwards, it can say no more than that a
+  /// lease went (`not_leased`). `announce` writes to sockets, so it is never called under the lock.
+  public func stop(agent id: String, announce: ([Lease]) -> Void) -> [Lease] {
+    announce(lock.withLock { leases.values.filter { $0.agent.id == id } })
+    return clear(agent: id)
+  }
+
   public func expire(now: Date) -> [Lease] {
     lock.withLock {
       let gone = leases.values.filter { $0.expires <= now }
