@@ -314,13 +314,13 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default. It stops too when the click says stillClosed, whatever effect stands beside it: the control still reads closed, so nothing shows where those keys would go. One that says already passes when it says focused too (the field had the keyboard), and stops when it says selected: nothing read says where the keys would go. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures, except after a step whose input went out and is not known to have done what was asked (delivery_unknown, wrong_field, or inconclusive). ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify: steps with no observed change, and clicks that said stillClosed. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
+    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default. It stops too when the click says stillClosed, whatever effect stands beside it: the control still reads closed, so nothing shows where those keys would go. One that says already passes when it says focused too (the field had the keyboard), and stops when it says selected: nothing read says where the keys would go. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures, except after a step whose input went out and is not known to have done what was asked (delivery_unknown, wrong_field, focus_changed, a count in typedChars or combosSent, or inconclusive) or that a password field stopped (secure_field). ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify: steps with no observed change, and clicks that said stillClosed. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['steps'],
       properties: {
         steps: { type: 'array', minItems: 1, items: STEP },
         holdForeground: { type: 'boolean', description: 'Focus the first native target before step one and hold through reads and input. Keys and type on that target default to foreground. Hand back once at the end unless already held.' },
-        expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean', description: 'A step whose input went out and is not known to have done what was asked still ends the batch: delivery unknown (detail.reason delivery_unknown), a value that went into another field (detail.reason wrong_field), or a check that could not be made (code inconclusive). Read the window first.' },
+        expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean', description: 'A step whose input went out and is not known to have done what was asked still ends the batch: delivery unknown (detail.reason delivery_unknown), a value that went into another field (detail.reason wrong_field), a check that could not be made (code inconclusive), or keys that stopped part-way (detail.reason focus_changed, or a count in detail.typedChars or detail.combosSent). A step that a password field stopped (detail.reason secure_field) ends it too. Read the window first.' },
         afterShot: { type: 'boolean', description: 'One picture when the batch ends or stops, of the window its last act or intent step went to: afterShot on the result, as on desktop_act. Where the last step that ran took one for itself, it is that one. A step asks for its own in args.' },
       },
     },
@@ -415,10 +415,17 @@ const isMutation = (tool: string) => tool === 'desktop_act' || tool === 'desktop
  * A step that failed after its input went out, so that the window may not be the one the steps after it were
  * planned for: its reply was lost (`delivery_unknown`), its value went into another field than the one named
  * (`wrong_field`), or the check that was to tell could not be made (`inconclusive`: an expect, or the look after a
- * submit). A tool throws it as a refusal, an act or an intent returns it in its result.
+ * submit). So is one that names what it sent before it was refused: the keyboard left the window while keys went
+ * (`focus_changed`), or a count of the characters typed or the keys pressed (`typedChars`, `combosSent`), which is
+ * part of a text, or a Select All that selected something else than the field, so that the next key would replace
+ * it. A step that a password field stopped (`secure_field`) ends the batch as well: the keyboard is where the
+ * steps after it were not planned to find it. These are the marks that end an intent before it tries another
+ * route. A tool throws its refusal, an act or an intent returns it in its result.
  */
+const READ_FIRST: ReadonlySet<unknown> = new Set(['delivery_unknown', 'wrong_field', 'focus_changed', 'secure_field'])
 const inputWent = (entry: BatchStepResult): boolean =>
-  [entry.error, isObject(entry.result) ? entry.result.error : undefined].some(e => isObject(e) && (e.code === 'inconclusive' || (isObject(e.detail) && (e.detail.reason === 'delivery_unknown' || e.detail.reason === 'wrong_field'))))
+  [entry.error, isObject(entry.result) ? entry.result.error : undefined].some(e => isObject(e) && (e.code === 'inconclusive'
+    || (isObject(e.detail) && (READ_FIRST.has(e.detail.reason) || Number(e.detail.typedChars) > 0 || Number(e.detail.combosSent) > 0))))
 const isOpened = (window: unknown) => window === '$new' || window === '$opened'
 
 function intentArgs(input: Args, prefix = ''): Args {
@@ -608,8 +615,9 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       results.push(entry)
       if (pictured) own = isMutation(call.tool) ? ownAfterShot(entry) : undefined
       // continueOnError is for a step that did nothing. One whose reply was lost may have run, and one whose check
-      // could not be made, or whose value went into another field, did run: the steps after it were planned for a
-      // window it may have changed, so the batch ends there. The step's error says what to read.
+      // could not be made, whose value went into another field, or that names keys it sent before it was refused,
+      // did run: the steps after it were planned for a window it may have changed, so the batch ends there. The
+      // step's error says what to read.
       if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true || inputWent(entry)) break }
     }
     // The one picture asked of the batch, of the window its last act or intent went to, taken before a foreground

@@ -1507,18 +1507,34 @@ test('set_field replaces by keys where the helper can, and stops when a value we
   await clicked.session.close()
 
   // A typing route that sent none of the text goes on in the same way: with the window in front the app can name
-  // the field, which the route behind it could not show.
-  const f = setup()
-  f.desktop.hello = { ...f.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }
-  f.desktop.onAct = act => {
-    if (act.method === 'foreground') return { method_used: 'foreground', effect: 'changed' }
-    const reason = act.method === 'event' ? 'selection_unconfirmed' : 'write_ignored'
-    throw new ScreenRefusal('unavailable', act.method === 'event' ? 'Mail does not say that textField "Subject" has the keyboard, and textField "Subject" did not show its text selected after Select All, so nothing was typed over it' : unwritten,
-      { retryable: false, detail: { helper: true, helperCode: 'failed', reason } })
+  // the field, which the route behind it could not show. No Select All was pressed for it.
+  const typing = (refusal: () => ScreenRefusal) => {
+    const made = setup()
+    made.desktop.hello = { ...made.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }
+    made.desktop.onAct = act => {
+      if (act.method === 'foreground') return { method_used: 'foreground', effect: 'changed' }
+      if (act.method === 'event') throw refusal()
+      throw new ScreenRefusal('unavailable', unwritten, { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'write_ignored' } })
+    }
+    return made
   }
-  let checks = 0
-  const wentOn = await f.router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Ada Harbour' }, { verify: async () => { checks++; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } } })
-  assert.deepEqual([wentOn.ok, wentOn.backendUsed, wentOn.triedBackends, f.desktop.acts(), checks], [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:auto', 'set_value:event', 'set_value:foreground'], 1])
+  const tried = async (made: ReturnType<typeof setup>) => {
+    let checks = 0
+    const result = await made.router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Ada Harbour' }, { verify: async () => { checks++; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } } })
+    return { result, checks }
+  }
+  const f = typing(() => new ScreenRefusal('unavailable', 'Mail does not say that textField "Subject" has the keyboard, and textField "Subject" reports no text selection that would show it, so no Select All was pressed and nothing was typed; click textField "Subject" and send the value again',
+    { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'selection_unconfirmed' } }))
+  const wentOn = await tried(f)
+  assert.deepEqual([wentOn.result.ok, wentOn.result.backendUsed, wentOn.result.triedBackends, f.desktop.acts(), wentOn.checks], [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:auto', 'set_value:event', 'set_value:foreground'], 1])
+  // One that pressed Select All and could not show that the field's text was what it selected names the key that
+  // went (`combosSent`). What it selected is selected wherever the keyboard was, and the keys of the route in front
+  // would replace that, so the intent ends there.
+  const g = typing(() => new ScreenRefusal('unavailable', 'Mail does not say that textField "Subject" has the keyboard, and textField "Subject" did not show its text selected after Select All, so nothing was typed over it; click textField "Subject" and send the value again',
+    { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'selection_unconfirmed', combosSent: 1 } }))
+  const selected = await tried(g)
+  assert.deepEqual([selected.result.ok, selected.result.error?.retryable, selected.result.error?.detail?.reason, selected.result.error?.detail?.combosSent, selected.result.triedBackends, g.desktop.acts()],
+    [false, false, 'selection_unconfirmed', 1, ['ax', 'window_event'], ['set_value:auto', 'set_value:event']])
 })
 
 test('set_field empties a field, and types over one that kept its text, on the typing routes of a helper that replaces by keys', async () => {
