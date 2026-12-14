@@ -997,6 +997,9 @@ export async function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream 
   }
 }
 
+/** A command line that cannot be read. The exit status is 2. */
+export class OptionError extends Error {}
+
 /** `--name value` and `--name=value` flags for the server's own command line. */
 export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions {
   const options: RuntimeOptions = {}
@@ -1007,7 +1010,8 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
     const eq = arg.indexOf('=')
     const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2)
     const value = eq > 0 ? arg.slice(eq + 1) : argv[i + 1]
-    if (value === undefined) continue
+    // An option with no value after it is left out, except the one whose absence would go unsaid.
+    if (value === undefined) { if (name === 'structured-content') throw new OptionError('--structured-content needs a value'); continue }
     const used = (): void => { if (eq < 0) i++ }
     switch (name) {
       case 'text': used(); break // A literal value may itself look like a runtime option.
@@ -1021,7 +1025,10 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
       case 'surface': options.surface = value as SurfaceTarget; used(); break
       case 'audit': options.auditPath = value; used(); break
       case 'shots-file': options.shotsPath = value; used(); break
-      case 'structured-content': if (value === 'on' || value === 'off') options.structuredContent = value === 'on'; used(); break
+      case 'structured-content':
+        // Any other word would be read as on, and a mistyped off would go on sending both copies unsaid.
+        if (value !== 'on' && value !== 'off') throw new OptionError('--structured-content expects on or off')
+        options.structuredContent = value === 'on'; used(); break
       default: break
     }
   }
@@ -1031,8 +1038,8 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
 
 if (import.meta.main) {
   process.title = 'clara-screen-mcp'
-  createRuntime(runtimeOptionsFromArgv(process.argv.slice(2))).then(runtime => serveStdio(runtime)).catch(error => {
+  Promise.resolve().then(() => createRuntime(runtimeOptionsFromArgv(process.argv.slice(2)))).then(runtime => serveStdio(runtime)).catch(error => {
     process.stderr.write(`clara-screen-mcp: ${error instanceof Error ? error.message : String(error)}\n`)
-    process.exitCode = 1
+    process.exitCode = error instanceof OptionError ? 2 : 1
   })
 }

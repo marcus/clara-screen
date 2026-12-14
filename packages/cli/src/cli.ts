@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HARNESSES, installSkill } from './install-skill.ts'
-import { TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
+import { OptionError, TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -372,12 +372,7 @@ export async function main(argv: readonly string[], out: (line: string) => void 
       print(report)
       return available ? 0 : 1
     }
-    if (command === 'mcp') {
-      // Any other word would be read as on, and a mistyped off would go on sending both copies unsaid.
-      if (flags['structured-content'] !== undefined && options.structuredContent === undefined) throw new UsageError('--structured-content expects on or off')
-      await serveStdio(await createRuntime(options))
-      return 0
-    }
+    if (command === 'mcp') { await serveStdio(await createRuntime(options)); return 0 }
     const call = toolCall(positional, flags)
     const runtime = await createRuntime(options)
     try {
@@ -386,7 +381,7 @@ export async function main(argv: readonly string[], out: (line: string) => void 
       return toolFailed(call.name, result) ? 1 : 0
     } finally { await closeRuntime(runtime) }
   } catch (error) {
-    if (error instanceof UsageError) { err(`clara-screen: ${error.message}`); err('Run clara-screen help for the commands.'); return 2 }
+    if (error instanceof UsageError || error instanceof OptionError) { err(`clara-screen: ${error.message}`); err('Run clara-screen help for the commands.'); return 2 }
     print({ error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } })
     return 1
   }

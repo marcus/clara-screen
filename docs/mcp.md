@@ -41,7 +41,7 @@ For a **source checkout**, run `npm ci` first. Use the absolute path from `node 
 
 ## Results
 
-Each tool result is sent twice, as the MCP specification recommends for structured results: as JSON in a text block and as `structuredContent`. Most clients hand their model one of the two. For a client that hands it both, or that leaves out the image of a `desktop_look` when `structuredContent` is present, add `--structured-content off` after `mcp` or set `CLARA_SCREEN_STRUCTURED_CONTENT=off`. Results then carry the text block alone, with the same JSON, the same failure mark and the image.
+Each tool result is sent twice, as the MCP specification recommends for structured results: as JSON in a text block and as `structuredContent`. Most clients hand their model one of the two. For a client that hands it both, or that leaves out the image of a `desktop_look` when `structuredContent` is present, add `--structured-content off` to the server's command line (`clara-screen mcp` and `clara-screen-mcp` both take it) or set `CLARA_SCREEN_STRUCTURED_CONTENT=off`. Results then carry the text block alone, with the same JSON, the same failure mark and the image. The value is `on` or `off`. A command line with any other word, or with no value after the option, is refused with exit status 2 before anything is served. A variable that is neither is not used, and `desktop_health` says so in `warnings`.
 
 ## Verify the connection
 

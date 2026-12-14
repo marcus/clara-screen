@@ -17,7 +17,7 @@ import { refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla,
 import type { BlockerInfo, HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
-import { MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
+import { MCP_PROTOCOL_VERSIONS, McpServer, OptionError, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const CLI = join(here, '../src/cli.ts'), MCP = join(here, '../src/mcp.ts')
@@ -907,8 +907,10 @@ test('--structured-content off sends each result as its text block alone: the sa
   assert.equal(COMMAND_OPTIONS.mcp!.includes('structured-content'), true)
   assert.equal((await run(...OFF, 'windows', '--structured-content', 'off')).code, 2, 'only the server takes it')
   // A word that is neither is not read as on: the command line refuses it before it serves anything.
+  const unreadable = (e: unknown) => e instanceof OptionError && e.message === '--structured-content expects on or off'
+  assert.throws(() => runtimeOptionsFromArgv(['--structured-content']), (e: unknown) => e instanceof OptionError && e.message === '--structured-content needs a value')
   for (const word of ['of', 'false', '0']) {
-    assert.deepEqual(runtimeOptionsFromArgv(['mcp', '--structured-content', word]), {}, word)
+    assert.throws(() => runtimeOptionsFromArgv(['mcp', '--structured-content', word]), unreadable, word)
     const mistyped = await run(...OFF, 'mcp', '--structured-content', word)
     assert.deepEqual([mistyped.code, mistyped.err.split('\n')[0], mistyped.out], [2, 'clara-screen: --structured-content expects on or off', ''], word)
   }
@@ -943,17 +945,32 @@ test('--structured-content off sends each result as its text block alone: the sa
   const look = await call(text.rt, 'desktop_look', { window: 11 })
   assert.deepEqual([look.content.map(c => c.type), look.content[1]!.data, 'structuredContent' in look], [['text', 'image'], '/9j/2Q==', false])
 
-  // The variable does the same for a client whose settings take an environment and no arguments.
-  const served = await new Promise<string>((resolve, reject) => {
-    const child = spawn(process.execPath, [MCP], { env: { ...ENV, CLARA_SCREEN_STRUCTURED_CONTENT: 'off' }, stdio: ['pipe', 'pipe', 'inherit'] })
-    let out = ''
-    child.stdout.on('data', chunk => { out += chunk })
+  // Each entry point is started with the option and asked one thing over real stdio. A server whose own list of
+  // options left this one out would refuse to start, and that fails here instead of at a client.
+  const serve = (file: string, args: readonly string[], env: object = {}) => new Promise<{ code: number | null; out: string; err: string }>((resolve, reject) => {
+    const child = spawn(process.execPath, [file, ...args], { env: { ...ENV, ...env }, stdio: ['pipe', 'pipe', 'pipe'] })
+    let out = '', err = ''
+    child.stdout.setEncoding('utf8').on('data', chunk => { out += chunk })
+    child.stderr.setEncoding('utf8').on('data', chunk => { err += chunk })
     child.on('error', reject)
-    child.on('close', () => resolve(out))
+    child.on('close', code => resolve({ code, out, err }))
+    // A server that refused its command line may be gone before the request is written.
+    child.stdin.on('error', () => {})
     child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_policy', arguments: { action: 'profiles' } } }) + '\n')
   })
-  const profiles = JSON.parse(served).result as Result
-  assert.deepEqual([Object.keys(profiles), Array.isArray(JSON.parse(profiles.content[0]!.text!).profiles)], [['content', 'isError'], true])
+  // The variable does the same for a client whose settings take an environment and no arguments.
+  for (const [file, args, env] of [[MCP, ['--structured-content', 'off'], {}], [CLI, ['mcp', '--structured-content=off'], {}], [MCP, [], { CLARA_SCREEN_STRUCTURED_CONTENT: 'off' }]] as const) {
+    const served = await serve(file, args, env)
+    assert.deepEqual([served.code, served.err], [0, ''], args.join(' '))
+    const profiles = JSON.parse(served.out).result as Result
+    assert.deepEqual([Object.keys(profiles), Array.isArray(JSON.parse(profiles.content[0]!.text!).profiles)], [['content', 'isError'], true], args.join(' '))
+  }
+  // The server's own entry refuses a word that is neither, and the option with nothing after it, as the command does.
+  for (const [args, why] of [[['--structured-content', 'of'], 'expects on or off'], [['--structured-content'], 'needs a value']] as const) {
+    assert.deepEqual(await serve(MCP, args), { code: 2, out: '', err: `clara-screen-mcp: --structured-content ${why}\n` }, args.join(' '))
+  }
+  const bare = await run(...OFF, 'mcp', '--structured-content')
+  assert.deepEqual([bare.code, bare.err.split('\n')[0], bare.out], [2, 'clara-screen: --structured-content needs a value', ''])
   await both.rt.session.close(); await text.rt.session.close()
 })
 
