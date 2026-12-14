@@ -132,6 +132,15 @@ function pasteboardOf(from: { restoration?: unknown; clipboardChanged?: unknown 
 
 export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: () => Promise<Verification>; systemChrome?: boolean }
 
+/**
+ * A helper refusal that is certain: the element has no such accessibility action, so nothing was done and another
+ * route may do it. A helper up to 0.1.6 said so in words only.
+ */
+function certainRefusal(detail: Record<string, unknown> | undefined, message: string): boolean {
+  if (detail?.helper !== true) return false
+  return detail.reason === 'unsupported_action' || (detail.reason === undefined && / is not supported here \(/.test(message))
+}
+
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
  * pre-delivery refusal makes another route safe while checking a mutation. A menu path that stopped before its
  * command says so itself (detail.pressed false). */
@@ -140,8 +149,38 @@ function possiblyDelivered(outcome: Outcome): boolean {
   if (outcome.detail?.pressed === false) return false
   if (outcome.code === 'not_found') return !!outcome.detail
   if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
-  if (outcome.detail?.helper && outcome.retryable === true) return false
+  if (outcome.detail?.helper && (outcome.retryable === true || certainRefusal(outcome.detail, outcome.message))) return false
   return !TERMINAL.has(outcome.code)
+}
+
+/** Whether a click that was refused once it was on its way may still have reached the app. */
+function mayHaveLanded(refusal: ScreenRefusal): boolean {
+  // Whoever sent it says so: the helper for a press the app did not confirm, its client for a reply that was lost,
+  // the DevTools backend for input a page did not answer. A page's refusal without that mark came before the write.
+  if (refusal.detail?.reason === 'delivery_unknown') return true
+  // A helper up to 0.1.6 gives no reason. There it is a failure or a timeout that is not marked retryable (nothing
+  // had left the helper) and is not a refusal that says what happened.
+  if (refusal.detail?.helper !== true || refusal.retryable === true) return false
+  if (refusal.code !== 'timeout' && refusal.detail.helperCode !== 'failed') return false
+  return refusal.detail.reason === undefined && !certainRefusal(refusal.detail, refusal.message)
+}
+
+/**
+ * A click that went out and was not confirmed: the app answered with an error after the input had left the helper,
+ * the press did not return in time, which is what a press that opens a dialog or a menu looks like, a page did not
+ * answer the click, or something broke while it was on its way. It may have happened, so the intent ends there
+ * instead of clicking the same control again by another route, and names the strategy to send it with once the
+ * window shows that it did not. `known` is what the route knew about its target, as a confirmed click reports it.
+ * Nothing for a refusal that says what happened: those go on as before.
+ */
+function unconfirmedClick(thrown: unknown, step: RouteStep, strategy: string, known: Record<string, unknown>): Outcome | undefined {
+  const refusal = thrown instanceof ScreenRefusal ? thrown : undefined
+  if (refusal && !mayHaveLanded(refusal)) return undefined
+  return {
+    ok: false, code: refusal?.code ?? 'failed', terminal: true, retryable: false,
+    message: `The click may have happened: ${step} sent it once and it was not confirmed. No other route was tried. Read the window again before sending more input. If it shows that nothing happened, send the click again with strategy "${strategy}". (${thrown instanceof Error ? thrown.message : String(thrown)})`,
+    detail: { ...known, ...refusal?.detail, reason: 'delivery_unknown' },
+  }
 }
 
 export class IntentRouter {
@@ -230,14 +269,21 @@ export class IntentRouter {
         outcome = this.fromThrown(thrown)
         blocker ??= blockerFromError(thrown, this.registry.surface)
       }
-      // Both a returned timeout and a thrown refusal can carry an interrupted drag.
-      if (!outcome.ok && outcome.detail?.partialDelivery === true) outcome = { ...outcome, terminal: true, retryable: false }
+      // Both a returned timeout and a thrown refusal can carry an interrupted drag. Input whose sender says that it may
+      // have landed (a press the app did not confirm, a reply that was lost) is not sent again by another route either.
+      if (!outcome.ok && (outcome.detail?.partialDelivery === true || outcome.detail?.reason === 'delivery_unknown')) outcome = { ...outcome, terminal: true, retryable: false }
       try {
         // Only a known pre-delivery miss can try another backend with a postcondition. A timed-out
         // model, a dropped response or a negative effect probe may all have delivered input.
         if (ctx.verify && attempted && possiblyDelivered(outcome)) {
           verification = await ctx.verify()
-          if (!outcome.ok) outcome = { ...outcome, terminal: true, retryable: false }
+          if (!outcome.ok) {
+            // For input that was sent and not confirmed, the message says what the check found. What that settles is
+            // the caller's to judge: only a check that nothing but the input can satisfy shows that it arrived.
+            const found = outcome.detail?.reason !== 'delivery_unknown' ? undefined
+              : verification.outcome === 'verified' ? 'passed' : verification.outcome === 'failed' ? 'failed' : 'was inconclusive'
+            outcome = { ...outcome, terminal: true, retryable: false, ...(found ? { message: `${outcome.message.replace(/[\s.]*$/, '')}. The check that was asked for ${found}.` } : {}) }
+          }
         }
       } finally {
         try { await after?.(outcome) } catch { /* a cleanup must not hide the outcome */ }
@@ -429,13 +475,32 @@ export class IntentRouter {
       return this.acted(checked, { ...extra, ...(checked.incidentalChange ? { incidentalChange: true } : {}) })
     }
     const instruction = intent.hint ?? (describeTarget(t) ? `${intent.button === 'right' ? 'Right-click' : (intent.count ?? 1) > 1 ? 'Double-click' : 'Click'} ${describeTarget(t)}` : undefined)
+    // The same intent would start with the same route again, so the message names the next route that can take this
+    // target, or the one that was used where there is no other.
+    const strategyAfter = (step: RouteStep): string => {
+      if (step === 'window_event' || step === 'foreground') return 'foreground'
+      return this.helperWindow(window) && (t.point || named(t)) ? 'event' : step
+    }
+    // A click goes out once per intent unless what comes back says that it did nothing. `known` is what the route
+    // knows about its target, such as the ref: it is in the answer either way, so a check after a click that was not
+    // confirmed looks where one after a confirmed click does.
+    const sent = async (step: RouteStep, click: Promise<ActResult | void>, known: Record<string, unknown> = {}): Promise<Outcome> => {
+      try {
+        const result = await click
+        return result ? clicked(result, known) : ok(known)
+      } catch (thrown) {
+        const unconfirmed = unconfirmedClick(thrown, step, strategyAfter(step), known)
+        if (unconfirmed) return unconfirmed
+        throw thrown
+      }
+    }
     const eventRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
       step,
       skip: () => this.noHelper(window, backend, step) ?? (t.point || named(t) ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' }),
       run: async () => {
         const target = await this.helperTarget(window, t)
         if (!target) return notFound(describeTarget(t) ?? 'the target')
-        return clicked(await backend!.click(window, target, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }))
+        return sent(step, backend!.click(window, target, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }))
       },
     })
     return {
@@ -447,7 +512,7 @@ export class IntentRouter {
         run: async () => {
           const ref = await this.axRef(window, t)
           if (!ref) return notFound(describeTarget(t) ?? 'the element')
-          return clicked(intent.button === 'right' ? await r.ax!.action(window, ref, 'menu', ctx.lease) : await r.ax!.press(window, ref, ctx.lease), { ref })
+          return sent('ax', intent.button === 'right' ? r.ax!.action(window, ref, 'menu', ctx.lease) : r.ax!.press(window, ref, ctx.lease), { ref })
         },
       },
       cdp: {
@@ -457,8 +522,7 @@ export class IntentRouter {
           const cdp = r.cdpFor(window)!
           const at = await cdp.locate(this.cdpQuery(t))
           if (!at) return notFound(describeTarget(t) ?? 'the element')
-          await cdp.click(at.x, at.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) })
-          return ok({ point: { x: at.x, y: at.y } })
+          return sent('cdp', cdp.click(at.x, at.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }), { point: { x: at.x, y: at.y } })
         },
       },
       vla: {

@@ -31,7 +31,34 @@ export interface CdpOptions {
 export interface CdpQuery { selector?: string; text?: string; name?: string; role?: string; point?: Point }
 export interface CdpLocated { x: number; y: number; frame: Frame; tag?: string; text?: string }
 
-interface Pending { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
+/** Input that was written to a page. `scroll`: it moves the view and presses nothing. */
+interface SentInput { method: string; scroll: boolean }
+interface Pending { input?: SentInput; resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
+
+/**
+ * What a call does to the page once it arrives, for when its reply is lost. Nothing for a call that only reads, and
+ * nothing for a pointer move with no button held: it presses nothing, and moving there again is the same move.
+ */
+function sentInput(method: string, params: Record<string, unknown>): SentInput | undefined {
+  if (!method.startsWith('Input.')) return undefined
+  const mouse = method === 'Input.dispatchMouseEvent' ? params.type : undefined
+  if (mouse === 'mouseMoved' && !params.buttons) return undefined
+  return { method, scroll: mouse === 'mouseWheel' }
+}
+
+/**
+ * A call that was written to the page's socket and got no reply: it timed out, or the connection went. A call that is
+ * no input (see `sentInput`) is safe to ask again. Input is not: the page may have taken the click, the keys or the
+ * scroll before the reply was lost (a click that opens an alert holds its reply), so the refusal is not retryable and
+ * says what to do first. It also names `delivery_unknown`, which keeps a caller from sending the same input another
+ * way. A scroll is the one input that does not name it: whoever scrolls reads the page before the next step, so
+ * scrolling on another way is safe. Nothing here applies to a call that was never written.
+ */
+function unanswered(input: SentInput | undefined, code: 'timeout' | 'unavailable', message: string): ScreenRefusal {
+  if (!input) return new ScreenRefusal(code, message, { retryable: true })
+  return new ScreenRefusal(code, `${message}. The input may have reached the page: read the page again before sending it again`,
+    { retryable: false, detail: { ...(input.scroll ? {} : { reason: 'delivery_unknown' }), method: input.method } })
+}
 
 const defaultFactory: WebSocketFactory = url => new WebSocket(url) as unknown as WebSocketLike
 
@@ -180,7 +207,7 @@ export class CdpBackend implements CapabilityBackend {
         if (this.socket !== socket) { failed('closed'); return }
         this.socket = undefined
         this.lastError = 'closed'
-        for (const p of [...this.pending.values()]) p.reject(new ScreenRefusal('unavailable', 'the DevTools connection closed', { retryable: true }))
+        for (const p of [...this.pending.values()]) p.reject(unanswered(p.input, 'unavailable', 'the DevTools connection closed'))
       })
       socket.addEventListener('message', event => this.receive(event?.data))
     })
@@ -202,10 +229,11 @@ export class CdpBackend implements CapabilityBackend {
     await this.connect()
     const socket = this.socket!
     const id = ++this.next
+    const input = sentInput(method, params)
     return new Promise<T>((resolve, reject) => {
       const settle = () => { this.pending.delete(id); clearTimeout(timer) }
-      const timer = setTimeout(() => { settle(); reject(new ScreenRefusal('timeout', `CDP ${method} did not answer within ${Math.round(this.timeoutMs / 1000)} s`, { retryable: true })) }, this.timeoutMs)
-      this.pending.set(id, { resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer })
+      const timer = setTimeout(() => { settle(); reject(unanswered(input, 'timeout', `CDP ${method} did not answer within ${Math.round(this.timeoutMs / 1000)} s`)) }, this.timeoutMs)
+      this.pending.set(id, { ...(input ? { input } : {}), resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer })
       socket.send(JSON.stringify({ id, method, params }))
     })
   }

@@ -1245,6 +1245,34 @@ test('a pointer model saying it is done scrolling is not believed without the ch
   assert.deepEqual([confirmed.ok, confirmed.backendUsed], [true, 'vla'])
 })
 
+test('a scroll that may have happened does not end scroll_until: the next route reads first and goes on from there', async () => {
+  // The helper's own lines for showing an element when the app did not confirm it. Showing it twice is the same as
+  // showing it once, so they keep their words and name no reason, and the events route takes over.
+  for (const [error, detail] of [
+    ['failed', 'scrolltovisible failed (AXError -25204); it may have happened, so read the element before retrying'],
+    ['timeout', 'scrolltovisible did not return within 2 s; read the element before retrying'],
+  ] as const) {
+    const { desktop, router } = setup()
+    desktop.onAct = f => {
+      if (f.name === 'scroll_to') throw new ScreenRefusal(error === 'timeout' ? 'timeout' : 'unavailable', detail, { retryable: false, detail: { helper: true, helperCode: error } })
+      return { method_used: f.method }
+    }
+    const shown = await router.scrollUntil(MAIL, undefined, 'Message 1')
+    assert.deepEqual([shown.ok, shown.backendUsed, shown.triedBackends, shown.detail, desktop.acts()], [true, 'window_event', ['ax', 'window_event'], { found: true, steps: 0 }, ['action:ax']], detail)
+  }
+
+  // A page that did not answer a wheel event: its backend does not name a reason for a scroll either, and events
+  // scroll on from wherever the page is now.
+  const lost = new ScreenRefusal('timeout', 'CDP Input.dispatchMouseEvent did not answer within 10 s. The input may have reached the page: read the page again before sending it again',
+    { retryable: false, detail: { method: 'Input.dispatchMouseEvent' } })
+  const page = setup({ page: Object.assign(fakePage().cdp, { wheel: async () => { throw lost } }), window: NOTES })
+  let scrolls = 0
+  page.desktop.onAct = f => { if (f.act === 'scroll') scrolls += 1; return { method_used: f.method } }
+  page.desktop.tree = () => ['e1 AXWindow "Notes"', ...(scrolls >= 2 ? ['  e9 AXStaticText "Chapter 9"'] : [])].join('\n')
+  const read = await page.router.scrollUntil(NOTES, undefined, 'Chapter 9')
+  assert.deepEqual([read.ok, read.backendUsed, read.triedBackends, read.detail, page.desktop.acts()], [true, 'window_event', ['ax', 'cdp', 'window_event'], { found: true, steps: 2 }, ['scroll:event', 'scroll:event']])
+})
+
 // Blockers
 
 test('a blocker is surfaced at once instead of working through every route', async () => {
@@ -1796,6 +1824,231 @@ test('a bad request is never escalated: the intent stops where it was refused', 
   // A request the router itself finds wrong still touches nothing.
   const none = await b.session.intent(alice, { verb: 'drag', window: MAIL, from: {}, to: {} })
   assert.deepEqual([none.ok, none.triedBackends, none.error?.code], [false, [], 'bad_request'])
+})
+
+test('a click that may have happened ends the intent: no other route clicks the same control again', async () => {
+  // The helper's own lines as the refusals the client makes of them: its `failed` has no core code and arrives as `unavailable`.
+  type Line = { error: 'failed' | 'timeout'; detail: string; retryable?: boolean; reason?: string }
+  const says = (line: Line) => new ScreenRefusal(line.error === 'timeout' ? 'timeout' : 'unavailable', line.detail,
+    { ...(line.retryable !== undefined ? { retryable: line.retryable } : {}), detail: { helper: true, helperCode: line.error, ...(line.reason ? { reason: line.reason } : {}) } })
+  const failedAfter: Line = { error: 'failed', detail: 'press failed (AXError -25204); it may have happened, so read the element before retrying', retryable: false }
+  const late: Line = { error: 'timeout', detail: 'press did not return within 2 s; read the element before retrying', retryable: false }
+  const unsupported: Line = { error: 'failed', detail: 'press is not supported here (AXError -25206)', retryable: false, reason: 'unsupported_action' }
+  const inWords: Line = { error: 'failed', detail: unsupported.detail, retryable: false }
+  const pressSays = (desktop: Desktop, line: Line) => { desktop.onAct = f => { if (f.method === 'ax') throw says(line); return { method_used: f.method } } }
+  const theClick = (step: string, strategy: string) => new RegExp(`^The click may have happened: ${step} sent it once and it was not confirmed\\. No other route was tried\\. Read the window again before sending more input\\. If it shows that nothing happened, send the click again with strategy "${strategy}"\\. \\(`)
+
+  // The press went out and the app answered with an error, or not in time because it opened a dialog: the events
+  // route would click the same button again, so the intent stops and says what to do. A helper up to 0.1.6 says so
+  // in words, this one names it as a reason too, and a failure that does not say whether anything left the helper
+  // is not taken for a miss either.
+  const unconfirmed: Line[] = [failedAfter, late, { ...failedAfter, reason: 'delivery_unknown' }, { ...late, reason: 'delivery_unknown' }, { error: 'failed', detail: 'The operation could not be completed' }]
+  for (const line of unconfirmed) {
+    const { desktop, router } = setup()
+    pressSays(desktop, line)
+    const click = await router.click(MAIL, 'Save')
+    assert.deepEqual([click.ok, click.triedBackends, click.error?.code, click.error?.retryable, click.error?.detail?.reason],
+      [false, ['ax'], line.error === 'timeout' ? 'timeout' : 'unavailable', false, 'delivery_unknown'], line.detail)
+    // The same intent would press it the same way again, so the answer names another way to send it.
+    assert.match(click.error!.message, theClick('ax', 'event'))
+    assert.ok(click.error!.message.endsWith(`(${line.detail})`), 'the helper\'s own words are kept')
+    assert.equal(click.error?.detail?.ref, 'e3', 'what the route knew about its target is in the answer, as after a confirmed press')
+    assert.deepEqual(desktop.acts(), ['press:ax'])
+  }
+
+  // So is a reply that was lost on its way back, once the client says so, and anything that broke while the press
+  // was on its way: neither says that nothing happened.
+  for (const [thrown, code] of [
+    [new ScreenRefusal('unavailable', 'Clara Screen went away: closed', { retryable: false, detail: { reason: 'delivery_unknown', op: 'act' } }), 'unavailable'],
+    [new TypeError('Cannot read properties of undefined'), 'failed'],
+  ] as const) {
+    const { desktop, router } = setup()
+    desktop.onAct = f => { if (f.method === 'ax') throw thrown; return { method_used: f.method } }
+    const click = await router.click(MAIL, 'Save')
+    assert.deepEqual([click.ok, click.triedBackends, click.error?.code, click.error?.retryable, click.error?.detail?.reason, desktop.acts()], [false, ['ax'], code, false, 'delivery_unknown', ['press:ax']])
+    assert.ok(click.error!.message.endsWith(`(${thrown.message})`))
+  }
+
+  // A right click is a menu asked for by accessibility: the same rule, one action.
+  const menu = setup()
+  menu.desktop.onAct = () => { throw says({ ...failedAfter, detail: 'menu failed (AXError -25204); it may have happened, so read the element before retrying' }) }
+  const right = await menu.router.click(MAIL, 'Save', { button: 'right' })
+  assert.deepEqual([right.ok, right.triedBackends, right.error?.detail?.reason, menu.desktop.acts()], [false, ['ax'], 'delivery_unknown', ['action:ax']])
+
+  // A refusal that is certain still moves on to events: the element has no such action (named by reason, or only in
+  // words by a helper up to 0.1.6), it is disabled, or nothing left the helper.
+  const certain: Line[] = [
+    unsupported,
+    inWords,
+    { error: 'failed', detail: 'e3 (button "Save") is disabled; nothing was done', retryable: false, reason: 'disabled' },
+    { error: 'failed', detail: 'the element has no accessibility action for this click', retryable: true, reason: 'unsupported_action' },
+    { error: 'failed', detail: 'Mail is still in front of the target after raising it', retryable: true },
+    { error: 'timeout', detail: 'Mail did not answer the accessibility check for e3', retryable: true },
+  ]
+  for (const line of certain) {
+    const { desktop, router } = setup()
+    pressSays(desktop, line)
+    const click = await router.click(MAIL, 'Save')
+    assert.deepEqual([click.ok, click.backendUsed, desktop.acts()], [true, 'window_event', ['press:ax', 'click:event']], line.detail)
+  }
+
+  // A click sent as events that the helper cannot confirm is not answered with the real pointer either. One sent
+  // with the real pointer has no other way left, so the same one is named: the same intent would start at the top.
+  for (const [step, tried, acts] of [
+    ['window_event', ['ax', 'window_event'], ['press:ax', 'click:event']],
+    ['foreground', ['ax', 'window_event', 'foreground'], ['press:ax', 'click:event', 'click:foreground']],
+  ] as const) {
+    const { desktop, router } = setup()
+    desktop.onAct = f => { throw says(f.method === 'ax' || (step === 'foreground' && f.method === 'event') ? unsupported : { error: 'failed', detail: 'the app stopped answering', retryable: false }) }
+    const click = await router.click(MAIL, 'Save')
+    assert.deepEqual([click.ok, click.triedBackends, click.error?.detail?.reason, desktop.acts()], [false, [...tried], 'delivery_unknown', [...acts]])
+    assert.match(click.error!.message, theClick(step, 'foreground'))
+  }
+
+  // A page that does not answer a click it was sent (one that opens an alert holds the reply) was clicked: events do
+  // not click the same place again. The page's backend says so itself, and only that is believed: a timeout it does
+  // not mark came before anything was written. That one, a page that could not be reached and a helper that is not
+  // there are misses.
+  const onPage = (methods: Partial<CdpBackend>) => {
+    const made = setup({ page: Object.assign(fakePage().cdp, methods) })
+    made.desktop.tree = 'e1 AXWindow "Inbox"'
+    return made
+  }
+  const unanswered = (code: 'timeout' | 'unavailable', said: string, method: string) => new ScreenRefusal(code, `${said}. The input may have reached the page: read the page again before sending it again`, { retryable: false, detail: { reason: 'delivery_unknown', method } })
+  for (const lost of [
+    unanswered('timeout', 'CDP Input.dispatchMouseEvent did not answer within 10 s', 'Input.dispatchMouseEvent'),
+    unanswered('unavailable', 'the DevTools connection closed', 'Input.dispatchMouseEvent'),
+  ]) {
+    const went: { x: number; y: number }[] = []
+    const { desktop, router } = onPage({ click: async (x: number, y: number) => { went.push({ x, y }); throw lost } })
+    const click = await router.click(MAIL, { name: 'Save', point: { x: 40, y: 30 } })
+    assert.deepEqual([click.ok, click.triedBackends, click.error?.code, click.error?.retryable, click.error?.detail?.reason, desktop.acts()], [false, ['ax', 'cdp'], lost.code, false, 'delivery_unknown', []])
+    assert.match(click.error!.message, theClick('cdp', 'event'))
+    assert.deepEqual([click.error?.detail?.point], went, 'where the click went is in the answer, as after a confirmed click')
+  }
+  // Events cannot aim at a selector, and a page with no helper window has no events route at all: the strategy named
+  // is one that can take the target, which there is the page again.
+  const closed = () => { throw unanswered('unavailable', 'the DevTools connection closed', 'Input.dispatchMouseEvent') }
+  const bySelector = await onPage({ click: async () => closed() }).router.click(MAIL, { selector: '#save' })
+  assert.deepEqual([bySelector.ok, bySelector.triedBackends, bySelector.error?.detail?.reason], [false, ['cdp'], 'delivery_unknown'])
+  assert.match(bySelector.error!.message, theClick('cdp', 'cdp'))
+  const alone = new CapabilityRegistry({ surface: 'headless-cdp' })
+  const tab = alone.attachCdp(Object.assign(fakePage().cdp, { click: async () => closed() }))
+  const onTab = await new IntentRouter(alone).click(tab, { name: 'Save' })
+  assert.deepEqual([onTab.ok, onTab.triedBackends, onTab.error?.detail?.reason], [false, ['cdp'], 'delivery_unknown'])
+  assert.match(onTab.error!.message, theClick('cdp', 'cdp'))
+  // The last line is a click whose first pointer move was not answered: nothing was pressed yet.
+  for (const miss of [
+    new ScreenRefusal('unavailable', 'the DevTools target at ws://page/1 is not reachable: closed', { retryable: true }),
+    new ScreenRefusal('timeout', 'the page is not answering DevTools', { retryable: true }),
+    new ScreenRefusal('timeout', 'CDP Input.dispatchMouseEvent did not answer within 10 s', { retryable: true }),
+  ]) {
+    const unreached = onPage({ click: async () => { throw miss } })
+    assert.deepEqual([(await unreached.router.click(MAIL, { name: 'Save', point: { x: 40, y: 30 } })).backendUsed, unreached.desktop.acts()], ['window_event', ['click:event']], miss.message)
+  }
+  const absent = setup()
+  absent.desktop.onAct = f => { if (f.method === 'ax') throw new ScreenRefusal('unavailable', 'Clara Screen is not running (ENOENT)', { retryable: true }); return { method_used: f.method } }
+  assert.deepEqual([(await absent.router.click(MAIL, 'Save')).backendUsed, absent.desktop.acts()], ['window_event', ['press:ax', 'click:event']])
+
+  // Input whose sender says that it may have landed ends any intent, not only a click: text put into a page whose
+  // reply was lost is not typed again by events.
+  const form = onPage({ insertText: async () => { throw unanswered('unavailable', 'the DevTools connection closed', 'Input.insertText') } })
+  const typed = await form.router.setField(MAIL, { name: 'Subject', point: { x: 40, y: 30 } }, 'Ada Harbour')
+  assert.deepEqual([typed.ok, typed.triedBackends, typed.error?.code, typed.error?.retryable, typed.error?.detail?.reason, form.desktop.acts()], [false, ['ax', 'cdp'], 'unavailable', false, 'delivery_unknown', []])
+
+  // A refusal that says what happened is left to the rules it already has: a password field under the point ends the intent with its own words.
+  const secure = setup()
+  secure.desktop.onAct = () => { throw says({ error: 'failed', detail: 'a password field is under that point; nothing was clicked', retryable: false, reason: 'secure_field' }) }
+  const guarded = await secure.router.click(MAIL, 'Save')
+  assert.deepEqual([guarded.triedBackends, guarded.error?.detail?.reason, guarded.error?.message], [['ax'], 'secure_field', 'a password field is under that point; nothing was clicked'])
+
+  // With a postcondition the same two rules hold. The unconfirmed press is checked once and ends the intent, and the
+  // answer says what the check found, in plain words: what that settles depends on the check. This one asks for a
+  // value that only the press can put in the window, so it tells a press that arrived from one that did not. A
+  // window that cannot be read afterwards settles nothing. A certain refusal is not a delivery, so events get their
+  // turn and are checked.
+  const saved = { ax: { exactName: 'Subject', value: 'saved' }, waitMs: 0 }
+  for (const [after, outcome, found] of [
+    [TREE.replace('value=""', 'value="saved"'), 'verified', 'passed'],
+    [TREE, 'failed', 'failed'],
+    [() => { throw new ScreenRefusal('timeout', 'Mail did not answer the accessibility read') }, 'inconclusive', 'was inconclusive'],
+  ] as const) {
+    const unsure = sessionFor()
+    unsure.desktop.onAct = f => {
+      if (f.method !== 'ax') return { method_used: f.method }
+      unsure.desktop.tree = after
+      throw says(late)
+    }
+    const checked = await unsure.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect: saved })
+    assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.detail?.reason, checked.verification?.outcome, unsure.desktop.acts()], [false, ['ax'], 'delivery_unknown', outcome, ['press:ax']])
+    assert.ok(checked.error!.message.endsWith(`(${late.detail}). The check that was asked for ${found}.`), checked.error!.message)
+  }
+  const expect = { ax: { exactName: 'Save', exists: true }, waitMs: 0 }
+  for (const line of [unsupported, inWords]) {
+    const sure = sessionFor()
+    pressSays(sure.desktop, line)
+    const moved = await sure.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect })
+    assert.deepEqual([moved.ok, moved.backendUsed, moved.verification?.outcome, sure.desktop.acts()], [true, 'window_event', 'verified', ['press:ax', 'click:event']])
+  }
+
+  // A session with target policy approves each delivery against its own target: the unconfirmed press is one
+  // delivery, and no second one is asked for.
+  const classified: string[] = []
+  const pinned = sessionFor({ policy: new PolicyEngine({}, { classify: facts => { classified.push(`${facts.act}:${facts.method}`); return 'allow' } }) })
+  const answer = pinned.desktop.request.bind(pinned.desktop)
+  pinned.desktop.request = async (op, fields) => op === 'describe'
+    ? { window: MAIL, pid: 1, bundle: 'com.apple.Mail', generation: 1, title: 'Inbox', role: 'AXButton', label: 'Save', secure: false, ref: 'e3' }
+    : answer(op, fields)
+  pressSays(pinned.desktop, failedAfter)
+  const once = await pinned.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([once.ok, once.triedBackends, once.error?.retryable, once.error?.detail?.reason, pinned.desktop.acts(), classified], [false, ['ax'], false, 'delivery_unknown', ['press:ax'], ['press:ax']])
+})
+
+test('a press whose reply was lost on the socket is not sent again by another route, once the client says that it was lost', async t => {
+  // The real socket client against a scripted helper: the press reaches the app, and the connection goes before the reply does.
+  const { createServer } = await import('node:net')
+  const { SocketHelperPort } = await import('../src/capabilities/index.ts')
+  const dir = await mkdtemp(join(tmpdir(), 'cs-lost-'))
+  const got: string[] = []
+  const server = createServer(socket => {
+    let buffer = ''
+    socket.setEncoding('utf8')
+    socket.on('error', () => {})
+    socket.on('data', chunk => {
+      buffer += chunk
+      for (let end = buffer.indexOf('\n'); end >= 0; end = buffer.indexOf('\n')) {
+        const message = JSON.parse(buffer.slice(0, end))
+        buffer = buffer.slice(end + 1)
+        const reply = (body: object) => socket.write(JSON.stringify({ id: message.id, ok: true, ...body }) + '\n')
+        if (message.op === 'hello') reply({ helper_version: '1.0.0', protocol: 1, grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true } })
+        else if (message.op === 'windows') reply({ windows: [{ window: MAIL, pid: 1, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }] })
+        else if (message.op === 'ax_tree') reply({ text: TREE, refs: 5, truncated: false, window: MAIL, generation: 1 })
+        else if (message.op !== 'act') reply({})
+        else {
+          got.push(`${message.act}:${message.method}`)
+          if (message.method === 'ax') socket.destroy()
+          else reply({ method_used: message.method, effect: 'changed' })
+        }
+      }
+    })
+  })
+  await new Promise<void>(listening => server.listen(join(dir, 's.sock'), listening))
+  const port = new SocketHelperPort({ path: join(dir, 's.sock') })
+  try {
+    // Telling a lost reply to an act from a lost reply to a read is the client's own change. Until it is in, the
+    // press comes back as a miss that may be retried, and there is nothing here to hold the router to.
+    const lost = await port.request('act', { act: 'press', window: MAIL, target: { ref: 'e3' }, method: 'ax' }).then(() => undefined, (e: unknown) => e as ScreenRefusal)
+    if (lost?.detail?.reason !== 'delivery_unknown') return t.skip('the helper client does not yet say when the reply to an act was lost')
+    got.length = 0
+    const router = new IntentRouter(new CapabilityRegistry({ helper: port }), { scrollSettleMs: 0, focusSettleMs: 0 })
+    const click = await router.click(MAIL, 'Save')
+    assert.deepEqual([click.ok, click.triedBackends, click.error?.retryable, click.error?.detail?.reason, got], [false, ['ax'], false, 'delivery_unknown', ['press:ax']])
+    assert.match(click.error!.message, /^The click may have happened: ax sent it once and it was not confirmed\./)
+  } finally {
+    port.close()
+    server.close()
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('a person refusing the foreground ends the intent: nothing else is tried, and the lease is not kept', async () => {

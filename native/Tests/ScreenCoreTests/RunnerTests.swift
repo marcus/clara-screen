@@ -1661,6 +1661,42 @@ final class SafetyTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
+  func testACertainRefusalOfAPressAndAnUncertainOneEachSayWhichTheyAre() throws {
+    // The app says the element has no such action here: nothing happened, and the reply names that for a caller.
+    mac.axResult = .unsupported("web")
+    let refused = error { try self.act(.click, self.ref("ok")) { $0.method = .ax } }
+    XCTAssertEqual(refused?.code, .failed)
+    XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertEqual(refused?.retryable, false, "the press left the helper, so the same call is not sent again")
+    XCTAssertEqual(Wire.failure(1, refused!)["reason"] as? String, "unsupported_action")
+    // An element with no press at all is refused before anything is sent, with the same reason.
+    mac.axResult = .ok
+    mac.nodes["ok"]!.actions = ["AXShowMenu"]
+    let none = error { try self.act(.click, self.ref("ok")) { $0.method = .ax } }
+    XCTAssertEqual(none?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertEqual(none?.retryable, true)
+    mac.nodes["ok"]!.actions = ["AXPress", "AXShowMenu"]
+    // A press that failed after it was sent, or has not returned, may have happened. It says so as a reason too,
+    // so a caller cannot take it for a refusal and press again another way.
+    mac.axResult = .failed("cannot complete")
+    let uncertain = error { try self.act(.click, self.ref("ok")) }
+    XCTAssertEqual(uncertain?.code, .failed)
+    XCTAssertEqual(uncertain?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(uncertain?.retryable, false)
+    XCTAssertEqual(Wire.failure(1, uncertain!)["reason"] as? String, "delivery_unknown")
+    mac.axResult = .stillRunning
+    let late = error { try self.act(.click, self.ref("ok")) }
+    XCTAssertEqual(late?.code, .timeout)
+    XCTAssertEqual(late?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(late?.retryable, false)
+    // A named action goes the same way: a menu that was asked for and may have opened.
+    mac.axResult = .failed("cannot complete")
+    let menu = error { try self.act(.action, self.ref("ok")) { $0.action = "AXShowMenu" } }
+    XCTAssertEqual(menu?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(menu?.retryable, false)
+    XCTAssertTrue(mac.posted.isEmpty, "none of them became an event click")
+  }
+
   func testShowMenuIsSkippedInsideAWebArea() throws {
     mac.webArea = ["ok"]
     let r = try act(.click, ref("ok")) { $0.button = .right; $0.method = .ax }
@@ -1855,6 +1891,30 @@ final class AuditActionTests: XCTestCase {
     mac.nodes["row"]!.actions = ["AXScrollToVisible"]
     _ = try verb("row", "scroll_to")
     XCTAssertTrue(mac.log.contains("perform row AXScrollToVisible"))
+  }
+
+  func testAScrollIntoViewThatMayHaveHappenedNamesNoReason() throws {
+    // Showing an element twice is the same as showing it once, so a caller may go on and scroll another way. The
+    // reply keeps its words and is still not the same call to send again, and it does not name delivery_unknown.
+    mac.nodes["row"] = NodeInfo(role: "AXRow", label: "Far", actions: ["AXScrollToVisible", "AXPress"], frame: f)
+    mac.performResults["AXScrollToVisible"] = .failed("cannot complete")
+    let failed = try XCTUnwrap(error { try self.verb("row", "scroll_to") })
+    XCTAssertEqual(failed.code, .failed)
+    XCTAssertEqual(failed.retryable, false)
+    XCTAssertNil(failed.extra["reason"])
+    XCTAssertNil(Wire.failure(1, failed)["reason"])
+    XCTAssertTrue(failed.detail.contains("it may have happened"), failed.detail)
+    mac.performResults["AXScrollToVisible"] = .stillRunning
+    let late = try XCTUnwrap(error { try self.verb("row", "scroll_to") })
+    XCTAssertEqual(late.code, .timeout)
+    XCTAssertEqual(late.retryable, false)
+    XCTAssertNil(late.extra["reason"])
+    // The app saying that the element has no such action is still a refusal that is certain.
+    mac.performResults["AXScrollToVisible"] = .unsupported("AXError -25206")
+    XCTAssertEqual(error { try self.verb("row", "scroll_to") }?.extra["reason"] as? String, "unsupported_action")
+    // A press of the same element that fails the same way did something that must not be done twice, and says so.
+    mac.performResults["AXPress"] = .failed("cannot complete")
+    XCTAssertEqual(error { try self.act(.click, self.ref("row")) }?.extra["reason"] as? String, "delivery_unknown")
   }
 
   func testARefWhoseElementSaysItIsInAnotherWindowIsStale() throws {

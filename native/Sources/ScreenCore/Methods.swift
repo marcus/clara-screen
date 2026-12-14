@@ -146,7 +146,7 @@ public enum Methods {
       if isRef {
         if plainLeft || a.op == .press, actions.contains("AXPress") { return .axPress }
         if plainRight, a.method == .ax, actions.contains("AXShowMenu") { return .axShowMenu }
-        if a.method == .ax { throw ScreenError(.failed, "the element has no accessibility action for this click") }
+        if a.method == .ax { throw ScreenError(.failed, "the element has no accessibility action for this click", extra: ["reason": "unsupported_action"]) }
         return .events
       }
       if isPoint, plainLeft || (plainRight && a.method == .ax) { return .pickThenEvents }

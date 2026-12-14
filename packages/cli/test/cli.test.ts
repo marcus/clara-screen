@@ -1866,6 +1866,27 @@ test('unchanged AX column headers fail acts and intents without retrying a possi
   await rt.session.close()
 })
 
+test('a press that may have happened stops a batch at its intent after one input, and an act names the same doubt', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  // What the helper answers when the app returned an error to a press and nothing visible changed.
+  helper.act = f => {
+    if (f.act !== 'press') return { method_used: f.method ?? 'auto' }
+    throw refusalFromHelper({ error: 'failed', detail: 'press failed (AXError -25204); it may have happened, so read the element before retrying', retryable: false, reason: 'delivery_unknown' })
+  }
+  const steps = [{ tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'ref:e3' } }, { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'after' } }]
+  const halted = await callTool(rt, 'desktop_batch', { steps }) as any
+  assert.deepEqual([halted.ok, halted.completed, halted.failedAt, halted.stopped, halted.results.length], [false, 0, 0, true, 1])
+  const click = halted.results[0].result
+  assert.deepEqual([click.ok, click.triedBackends, click.error.retryable, click.error.detail.reason], [false, ['ax'], false, 'delivery_unknown'])
+  assert.match(click.error.message, /^The click may have happened: ax sent it once and it was not confirmed\. No other route was tried\./)
+  assert.deepEqual(helper.of('act').map(a => a.act), ['press'], 'no click by another route, and the step after it never ran')
+  // The same press sent as an act carries the reason too, so a caller need not read the words.
+  await assert.rejects(callTool(rt, 'desktop_act', { window: 11, act: 'press', target: 'ref:e3', method: 'ax' }),
+    (e: unknown) => e instanceof ScreenRefusal && e.retryable === false && e.detail?.reason === 'delivery_unknown')
+  await rt.session.close()
+})
+
 test('clipboard CLI, MCP and API share authorization, leases, results and redaction', async t => {
   const auditPath = join(scratch, 'clipboard-audit')
   const { helper, rt } = await runtime({ profile: 'unattended', auditPath })
