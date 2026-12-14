@@ -11,7 +11,7 @@ npm ci
 make check
 ```
 
-This runs TypeScript checks, Node tests and Swift tests. The tests use fixtures for desktop input. Some browser tests run headless when Chrome is available. You can contribute without signing the helper or granting desktop access. The [native proofs](native/proof/README.md) and [desktop evals](evals/README.md) change the test environment and require separate setup.
+This runs TypeScript checks, Node tests and Swift tests. The tests use fixtures for desktop input. Some browser tests run headless when Chrome is available. The launcher tests look apps up on your Mac and start nothing. The two that hand a scratch app to Launch Services, one of which starts it with no window and stops it, are skipped unless `CI` is set or you ask for them with `CLARA_SCREEN_TEST_LAUNCH=1 npm test`. You can contribute without signing the helper or granting desktop access. The [native proofs](native/proof/README.md) and [desktop evals](evals/README.md) change the test environment and require separate setup.
 
 ## Pull requests
 

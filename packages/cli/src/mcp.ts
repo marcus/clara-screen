@@ -223,12 +223,12 @@ export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_open',
     description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled). unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. An app that policy hides or makes look-only is refused before it starts.',
-    inputSchema: { type: 'object', required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", or the path of its bundle.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
+    inputSchema: { type: 'object', required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", its bundle id or the full path of its bundle.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
   },
   {
     name: 'desktop_quit',
     description: 'Ask an app to quit, by name, and wait for it to stop and its windows to go. The app is asked, never killed: one that stops to ask about unsaved changes is still there at the deadline, and the reply has quit: false, timedOut and the windows it shows (the sheet or Save panel to answer). An app that was not running is quit: true at once. running is whether its process is still there. An app that policy hides or makes look-only is refused.',
-    inputSchema: { type: 'object', required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "TextEdit", or the path of its bundle.' }, timeoutMs: { type: 'integer', description: 'How long to wait for it to go (default 3000).' } } },
+    inputSchema: { type: 'object', required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "TextEdit", its bundle id or the full path of its bundle.' }, timeoutMs: { type: 'integer', description: 'How long to wait for it to go (default 3000).' } } },
   },
   {
     name: 'desktop_batch',

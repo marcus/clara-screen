@@ -35,6 +35,8 @@ Commands
                                         start an app behind what is in front and wait for its window; a splash
                                         screen is waited out. activated is what was asked, front what happened
                                         unexpectedActivation flags a background launch that came forward. Check focusRestored
+                                        --app is a name, a bundle id (com.apple.TextEdit) or the full path of the .app, for quit too
+                                        an app that is not installed is refused at once, with the closest installed names
   quit --app "TextEdit" [--timeout-ms n]
                                         ask an app to quit and wait for it to go. quit: false with timedOut means it
                                         is still there, usually asking about unsaved changes: windows is what it shows

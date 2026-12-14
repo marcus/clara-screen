@@ -8,8 +8,8 @@
  */
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
@@ -69,7 +69,7 @@ export interface SessionOptions {
   openSettleMs?: number
   /** Where page screenshots go. Helper shots go where the helper puts them. */
   shotDir?: string
-  /** How `open` and `quit` find, start and stop apps. Default: Launch Services on this Mac (`osascript`, `/usr/bin/open`). */
+  /** How `open` and `quit` find, start and stop apps. Default: `macLauncher`, Launch Services on this Mac (`osascript`, `/usr/bin/open`). */
   launcher?: AppLauncher
   now?(): number
 }
@@ -221,7 +221,7 @@ export interface AxResult {
 }
 export interface VlaRequest extends VlaControls { window: number; instruction?: string; instructions?: string[]; endRule?: VlaEndRule; timeoutMs?: number; foreground?: boolean; warmup?: boolean }
 export interface OpenRequest {
-  /** The app's name as Launch Services knows it (`Numbers`), or a path to its bundle. */
+  /** The app's name as Launch Services knows it (`Numbers`), its bundle id (`com.apple.iWork.Numbers`), or the full path of its bundle, starting with `/`. */
   app: string
   /** Bring it forward. Default: it opens behind whatever is in front. */
   activate?: boolean
@@ -244,7 +244,7 @@ export interface OpenResult {
   settled?: boolean
 }
 export interface QuitRequest {
-  /** The app's name as Launch Services knows it (`TextEdit`), or a path to its bundle. */
+  /** The app's name as Launch Services knows it (`TextEdit`), its bundle id (`com.apple.TextEdit`), or the full path of its bundle, starting with `/`. */
   app: string
   /** How long to wait for it to stop and its windows to go. */
   timeoutMs?: number
@@ -259,7 +259,12 @@ export interface QuitResult {
   windows: WindowInfo[]; waitedMs: number; timedOut?: boolean
 }
 export interface AppLauncher {
-  /** The bundle id of an app, by name or by the path of its bundle, without starting it. Undefined: no such app. */
+  /**
+   * The bundle id of an app, by its name, by the full path of its bundle or by the bundle id itself, without
+   * starting it and without asking a person anything. Undefined: no such app. A lookup that could not be made is
+   * not "no such app": it throws a refusal that says so (an app whose Info.plist cannot be read is one), as does an
+   * app bundle that has no bundle id.
+   */
   bundleOf(app: string): Promise<string | undefined>
   /** Starts it, or brings it forward when it runs already and `activate` is set. */
   launch(app: string, options: { activate: boolean }): Promise<void>
@@ -267,6 +272,11 @@ export interface AppLauncher {
   quit?(bundle: string): Promise<void>
   /** Whether the app with this bundle id is running. Asking does not start it. */
   isRunning?(bundle: string): Promise<boolean>
+  /**
+   * The names of the apps a person opens that are installed here, without the system's own agents. A name
+   * `bundleOf` does not know is refused with the closest of them that policy does not hide.
+   */
+  installed?(): Promise<string[]>
 }
 export interface SessionHealth { surface: SurfaceTarget; backends: HealthReport; blocker?: BlockerInfo; leases: { key: LeaseKey; caller: string; since: number }[]; profile: string }
 
@@ -284,6 +294,10 @@ const QUIT_TIMEOUT_MS = 3_000
 const APP_POLL_MS = 150
 /** AppKit's out-of-process Open and Save panels: windows of this service, shown under the name of the app that asked. */
 const PANEL_SERVICE_BUNDLE = 'com.apple.appkit.xpc.openandsavepanelservice'
+/** The longest file name and the longest path macOS takes: no app's name, bundle id or path is longer. */
+const APP_NAME_BYTES = 255, APP_PATH_BYTES = 1024
+/** How many of the nearest names a refusal looks up to learn which of them policy lets it name. */
+const SUGGESTION_LOOKUPS = 6
 const HELPER_LEASE_MS = 60_000
 const WINDOW_CACHE_MS = 1_500
 
@@ -293,33 +307,174 @@ const DOM_OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input
 const isShotPoint = (p: PointInput): p is ShotPoint => 'shot' in p
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 
-const run = (file: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> => new Promise(resolve => {
-  // No shell: an app name is one argument, whatever is in it.
-  execFile(file, args, { timeout: 15_000 }, (error, stdout, stderr) => resolve({ ok: !error, stdout: String(stdout), stderr: String(stderr).trim() || (error?.message ?? '') }))
+/** How a command went: whether it ended well, what it printed, and whether it was stopped for taking too long. */
+export interface Ran { ok: boolean; stdout: string; stderr: string; timedOut?: true }
+export type Run = (file: string, args: string[]) => Promise<Ran>
+/**
+ * Runs commands with no shell, so an app name is one argument whatever is in it. A command that cannot be started
+ * at all is an answer too.
+ */
+export const commandRunner = (timeoutMs = 15_000): Run => (file, args) => new Promise(resolve => {
+  try {
+    execFile(file, args, { timeout: timeoutMs }, (error, stdout, stderr) => resolve({
+      ok: !error, stdout: String(stdout), stderr: String(stderr).trim() || (error?.message ?? ''),
+      // Stopped at the time limit: killed, with no exit code of its own. Output past the buffer is killed too, and says why.
+      ...(error?.killed && error.code == null ? { timedOut: true as const } : {}),
+    }))
+  } catch (error) { resolve({ ok: false, stdout: '', stderr: error instanceof Error ? error.message : String(error) }) }
 })
-/** Launch Services on this Mac. Asking for an app's id does not start it. */
-export const macLauncher: AppLauncher = {
-  async bundleOf(app) {
-    const r = await run('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'return id of application (item 1 of argv)', '-e', 'end run', app])
-    return r.ok && r.stdout.trim() ? r.stdout.trim() : undefined
-  },
-  async launch(app, options) {
-    const r = await run('/usr/bin/open', [...(options.activate ? [] : ['-g']), '-a', app])
-    if (!r.ok) throw new ScreenRefusal('unavailable', `could not open ${app}: ${r.stderr}`, { detail: { reason: 'launch_failed' } })
-  },
-  async quit(bundle) {
-    // Not waiting for the app's answer: one that stops to ask about unsaved changes would hold this until it timed out.
-    const r = await run('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'ignoring application responses', '-e', 'tell application id (item 1 of argv) to quit', '-e', 'end ignoring', '-e', 'end run', bundle])
-    if (!r.ok) throw new ScreenRefusal('unavailable', `could not quit ${bundle}: ${r.stderr}`, { detail: { reason: 'quit_failed' } })
-  },
-  async isRunning(bundle) {
-    const r = await run('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'return application id (item 1 of argv) is running', '-e', 'end run', bundle])
-    return r.stdout.trim() === 'true'
-  },
+/**
+ * Finds an app for `macLauncher`. It always answers in JSON: `{"path","bundle"}` for an app, with an empty `bundle`
+ * for one that has no bundle id, `{"path","unreadable"}` for one whose Info.plist is there and could not be read,
+ * and `{}` for no app, so that an answer that is missing or is something else is known to be a lookup that failed.
+ * It runs in `osascript -l JavaScript` and asks NSWorkspace directly. No Apple event goes to any app, so there is
+ * nothing to draw and nothing to consent to, and an unknown name is answered at once. AppleScript's
+ * `id of application "<name>"` answered one with a Choose Application panel on the person's screen, and waited.
+ *
+ * A value that starts with a slash is the path of a bundle. One with a slash elsewhere is a relative path, and is
+ * no app: it would be read from whatever folder this process runs in. Anything else is a name, found by
+ * `fullPathForApplication:` as `open -a` finds it (any letter case, with or without `.app`), then a bundle id, then
+ * a running app by the name or bundle id its windows are listed under: Launch Services does not file every app that
+ * runs, and some run under a name their bundle is not filed under. Only an application bundle counts, so a folder
+ * or a framework is no app, and the id is the bundle's own, read at its real path.
+ */
+const FIND_APP = `ObjC.import('AppKit')
+function run(argv) {
+  const app = argv[0], ws = $.NSWorkspace.sharedWorkspace
+  const text = value => value.isNil() ? '' : ObjC.unwrap(value)
+  const same = value => text(value).toLowerCase() === app.toLowerCase()
+  if (!app.trim() || (app.includes('/') && !app.startsWith('/'))) return '{}'
+  let path = app.startsWith('/') ? app : text(ws.fullPathForApplication(app))
+  if (!path) { const url = ws.URLForApplicationWithBundleIdentifier(app); if (!url.isNil()) path = text(url.path) }
+  if (!path) for (const running of ObjC.unwrap(ws.runningApplications)) {
+    if ((same(running.localizedName) || same(running.bundleIdentifier)) && !running.bundleURL.isNil()) { path = text(running.bundleURL.path); break }
+  }
+  if (!path) return '{}'
+  const url = $.NSURL.fileURLWithPath(path).URLByResolvingSymlinksInPath, isApp = Ref()
+  if (!url.getResourceValueForKeyError(isApp, $.NSURLIsApplicationKey, null) || !ObjC.unwrap(isApp[0])) return '{}'
+  const bundle = $.NSBundle.bundleWithURL(url), id = bundle.isNil() ? '' : text(bundle.bundleIdentifier)
+  // No id read is "this app has none" only when the file that holds it was read, or is not there to read.
+  if (!id) for (const inside of ['Contents/Info.plist', 'Info.plist']) {
+    const file = url.URLByAppendingPathComponent(inside), error = $()
+    if (!$.NSData.dataWithContentsOfURLOptionsError(file, 0, error).isNil()) break
+    if (error.code !== $.NSFileReadNoSuchFileError) return JSON.stringify({ path: text(url.path), unreadable: text(file.path) })
+  }
+  return JSON.stringify({ path: text(url.path), bundle: id })
+}`
+interface FoundApp { bundle: string; path: string }
+/** A lookup that could not be made. That is not an app that is not there, and it is never said as one. */
+const lookupFailed = (app: string, why: string, retryable: boolean): ScreenRefusal =>
+  new ScreenRefusal('unavailable', `could not look up ${app}: ${why}`, { retryable, detail: { reason: 'lookup_failed' } })
+/** The app, undefined for none, or the refusal for a lookup that failed and for an app that has no bundle id. */
+async function findApp(exec: Run, app: string): Promise<FoundApp | undefined> {
+  // After `--` the app is an argument of the script, never an option of osascript.
+  const r = await exec('/usr/bin/osascript', ['-l', 'JavaScript', '-e', FIND_APP, '--', app])
+  if (r.timedOut) throw lookupFailed(app, 'the lookup did not answer in time', true)
+  if (!r.ok) throw lookupFailed(app, r.stderr.split('\n')[0]!.slice(0, 200) || 'the lookup could not be run', false)
+  let found: unknown
+  try { found = JSON.parse(r.stdout) } catch { /* not an answer: said below */ }
+  if (!isObject(found)) throw lookupFailed(app, 'the lookup gave no answer', false)
+  if (typeof found.path !== 'string') return undefined
+  // The app may well have a bundle id: the file it is written in could not be read. That is not a fact about the app.
+  if (typeof found.unreadable === 'string') throw lookupFailed(app, `${found.unreadable} could not be read, so the app's bundle id is not known`, false)
+  // Windows, policy and quitting all go by the bundle id, so an app without one cannot be told from the others.
+  if (typeof found.bundle !== 'string' || !found.bundle) throw new ScreenRefusal('unavailable', `${found.path} is an app with no bundle id, so it cannot be opened or quit here`, { detail: { reason: 'no_bundle_id' } })
+  return { bundle: found.bundle, path: found.path }
 }
+/**
+ * Where the apps a person opens by name are installed, each read with the folders inside it (Utilities): what
+ * `installed` lists, for the names a refusal suggests. CoreServices holds over a hundred agents nobody opens by
+ * name, so only its own Applications folder and the Finder are taken from it. Launch Services itself finds an app
+ * wherever it is.
+ */
+const APP_FOLDERS = ['/Applications', '/System/Applications', join(homedir(), 'Applications')]
+const CORE_SERVICES = '/System/Library/CoreServices'
+
+/**
+ * Launch Services on this Mac, over a way to run a command (a test hands in its own, to see a lookup fail). Looking
+ * an app up does not start it, and nothing here puts a window up or waits for a person.
+ */
+export function createMacLauncher(exec: Run = commandRunner()): AppLauncher {
+  /** What the last lookup found, for the launch that follows it. */
+  let lastFound: { app: string; found: FoundApp } | undefined
+  return {
+    async bundleOf(app) {
+      lastFound = undefined
+      const found = await findApp(exec, app)
+      lastFound = found && { app, found }
+      return found?.bundle
+    },
+    async launch(app, options) {
+      // By the path of the bundle the lookup found: the copy policy decided on is the copy that starts, a bundle id
+      // starts as a name does, and `open` is never left to find an app by itself.
+      const found = lastFound?.app === app ? lastFound.found : await findApp(exec, app)
+      lastFound = undefined
+      if (!found) throw new ScreenRefusal('unavailable', `could not open ${app}: there is no such app on this Mac`, { detail: { reason: 'no_such_app' } })
+      const r = await exec('/usr/bin/open', [...(options.activate ? [] : ['-g']), '-a', found.path])
+      if (!r.ok) throw new ScreenRefusal('unavailable', `could not open ${app}: ${r.stderr}`, { detail: { reason: 'launch_failed' } })
+    },
+    async quit(bundle) {
+      // Not waiting for the app's answer: one that stops to ask about unsaved changes would hold this until it timed out.
+      const r = await exec('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'ignoring application responses', '-e', 'tell application id (item 1 of argv) to quit', '-e', 'end ignoring', '-e', 'end run', bundle])
+      if (!r.ok) throw new ScreenRefusal('unavailable', `could not quit ${bundle}: ${r.stderr}`, { detail: { reason: 'quit_failed' } })
+    },
+    async isRunning(bundle) {
+      const r = await exec('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'return application id (item 1 of argv) is running', '-e', 'end run', bundle])
+      return r.stdout.trim() === 'true'
+    },
+    async installed() {
+      const names = new Set<string>()
+      const list = async (folder: string, inside: boolean): Promise<void> => {
+        for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
+          if (/\.app$/i.test(entry.name)) names.add(entry.name.slice(0, -4))
+          else if (inside && entry.isDirectory()) await list(join(folder, entry.name), false)
+        }
+      }
+      await Promise.all([...APP_FOLDERS.map(folder => list(folder, true)), list(join(CORE_SERVICES, 'Applications'), false)])
+      if (await stat(join(CORE_SERVICES, 'Finder.app')).then(found => found.isDirectory(), () => false)) names.add('Finder')
+      return [...names].sort((a, b) => a.localeCompare(b))
+    },
+  }
+}
+export const macLauncher: AppLauncher = createMacLauncher()
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
 /** `Numbers` from `Numbers`, `Numbers.app` or `/Applications/Numbers.app`: the name an app's windows are listed under. */
 const appNameOf = (app: string): string => app.replace(/\/+$/, '').replace(/^.*\//, '').replace(/\.app$/i, '')
+/** How many letters are added, dropped or changed to turn one word into the other. */
+function edits(a: string, b: string): number {
+  let row = Array.from({ length: b.length + 1 }, (_, j) => j)
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i]
+    for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j]! + 1, next[j - 1]! + 1, row[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1))
+    row = next
+  }
+  return row[b.length]!
+}
+/**
+ * The installed apps a name that was not found most likely meant, the nearest first: the same letters whatever the
+ * case and spacing (`text edit`), then a name whose words begin with the ones given or the other way round (`Ledger`
+ * for `Harbor Ledger`, `Calculator Pro` for `Calculator`), then one a slip of a letter or two away
+ * (`Calculater`). Letters inside another word are no match (`Culator` is not `Calculator`), and a name too short to
+ * guess from gets nothing.
+ */
+function closestApps(name: string, installed: readonly string[]): string[] {
+  // `Harbor Ledger`, `TextEdit` and `harbor.io` are two words each.
+  const words = (text: string): string[] => text.normalize('NFKD').replace(/\p{M}/gu, '').replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []
+  const begin = (some: string[], others: string[]): boolean => some.every(word => others.some(other => other.startsWith(word)))
+  const want = words(name), given = want.join('')
+  if (given.length < 3) return []
+  const near: [distance: number, app: string][] = []
+  for (const app of installed) {
+    const have = words(app), letters = have.join(''), apart = Math.abs(letters.length - given.length)
+    // A slip is one letter in a short name and two in a longer one, so the distance is only worked out between names
+    // whose lengths are that close: the work stays small however long the name given is.
+    const slips = Math.min(given.length, letters.length) < 6 ? 1 : 2
+    if (letters === given) near.push([0, app])
+    else if (begin(want, have) || (letters.length > 2 && begin(have, want))) near.push([1 + apart / 1000, app])
+    else if (apart <= slips) { const made = edits(given, letters); if (made <= slips) near.push([2 + made + apart / 1000, app]) }
+  }
+  return near.sort((a, b) => a[0] - b[0] || a[1].localeCompare(b[1])).map(([, app]) => app)
+}
 /** An op the helper on the other end does not have: an older helper, which is asked the way it does understand. */
 const isUnknownOp = (error: unknown): boolean => error instanceof ScreenRefusal && error.code === 'bad_request' && /unknown op/i.test(error.message)
 const isForegroundStep = (step: RouteStep): boolean => step === 'foreground' || step === 'vla+foreground'
@@ -537,14 +692,60 @@ export class DesktopSession {
    * The windows an app shows: its own that are not minimized, and the Open and Save panels macOS runs for it in
    * another process. Those are listed under the panel service's bundle id and name; the helper says whose each one
    * is (`panelFor`). A listing without it falls back to the window's app name.
+   *
+   * An app asked for by its bundle id gave no name to tell a panel by, so the app each panel is shown for is looked
+   * up instead. `hosts` keeps those answers for the length of one `open` or `quit`, which reads the list many times.
    */
-  private async appWindows(bundle: string, app: string): Promise<WindowInfo[]> {
-    const key = bundle.toLowerCase(), name = appNameOf(app).toLowerCase()
-    return (await this.listWindows({ ownerBundle: bundle })).filter(w => {
-      if (w.minimized) return false
-      const owner = w.bundle?.toLowerCase()
-      return owner === key || (owner === PANEL_SERVICE_BUNDLE && (w.panelFor ?? w.app)?.toLowerCase() === name)
-    })
+  private async appWindows(bundle: string, app: string, launcher: AppLauncher, hosts: Map<string, boolean>): Promise<WindowInfo[]> {
+    const key = bundle.toLowerCase(), name = appNameOf(app).toLowerCase(), byId = app.toLowerCase() === key
+    const shown: WindowInfo[] = []
+    for (const w of await this.listWindows({ ownerBundle: bundle })) {
+      if (w.minimized) continue
+      const owner = w.bundle?.toLowerCase(), host = w.panelFor ?? w.app
+      if (owner === key) shown.push(w)
+      else if (owner === PANEL_SERVICE_BUNDLE && host) {
+        if (byId && !hosts.has(host)) hosts.set(host, (await launcher.bundleOf(host).catch(() => undefined))?.toLowerCase() === key)
+        if (host.toLowerCase() === name || hosts.get(host)) shown.push(w)
+      }
+    }
+    return shown
+  }
+
+  /**
+   * The app a caller named, checked before anything is looked up: a name or a bundle id no longer than a file name
+   * can be, or the absolute path of a bundle. A relative path would be read from whatever folder this process runs
+   * in, and `~` means nothing here.
+   */
+  private appNamed(value: unknown, verb: 'open' | 'quit', example: string): string {
+    const app = typeof value === 'string' ? value.trim() : ''
+    // A NUL ends a file name and an argument alike, so no app has one in its name.
+    if (!app || app.startsWith('-') || app.includes('\0')) throw new ScreenRefusal('bad_request', `${verb} needs an app name such as "${example}"`)
+    const path = app.includes('/'), bytes = Buffer.byteLength(app)
+    if (bytes > (path ? APP_PATH_BYTES : APP_NAME_BYTES)) throw new ScreenRefusal('bad_request', `an app's name or bundle id is at most ${APP_NAME_BYTES} bytes long and its path at most ${APP_PATH_BYTES}: this one is ${bytes}`)
+    if (path && !app.startsWith('/')) throw new ScreenRefusal('bad_request', `the path of an app has to be absolute, starting with /: ${app} is a relative path, which is not followed, and ~ is not expanded`)
+    return app
+  }
+
+  /**
+   * A caller whose profile denies the act whatever the app is refused before anything is looked up for it, and so
+   * learns nothing about what is installed. The audit trail keeps what it asked for, as it was typed.
+   */
+  private refuseWhateverApp(caller: Caller, actionClass: ActionClass, asked: string): void {
+    const denial = this.policy.deniedWhateverApp(caller, actionClass, asked)
+    if (denial) throw refusalFor(denial)
+  }
+
+  /**
+   * The refusal for an app the launcher does not know, with the closest installed apps when the launcher can list
+   * them. An app that policy hides is never named: the nearest names are looked up, and only those whose bundle
+   * may be seen are kept, three at most.
+   */
+  private async noSuchApp(launcher: AppLauncher, app: string): Promise<ScreenRefusal> {
+    const near = closestApps(appNameOf(app), await launcher.installed?.().catch(() => []) ?? []).slice(0, SUGGESTION_LOOKUPS)
+    const bundles = await Promise.all(near.map(name => launcher.bundleOf(name).catch(() => undefined)))
+    const closest = near.filter((_, i) => bundles[i] && this.policy.access(bundles[i]) !== 'hidden').slice(0, 3)
+    const meant = closest.length > 1 ? `${closest.slice(0, -1).join(', ')} or ${closest.at(-1)}` : closest[0]
+    return new ScreenRefusal('unavailable', `there is no app named ${app} on this Mac${meant ? `. Did you mean ${meant}?` : ''}`, { detail: { reason: 'no_such_app', ...(meant ? { closest } : {}) } })
   }
 
   /** Whether macOS's own windows are listed and driven: the helper's setting when there is one, else the option or the policy. */
@@ -671,25 +872,27 @@ export class DesktopSession {
    * Starts an app and waits for a window of it to be listed. In the background unless `activate` is set, which is
    * a foreground act. The app's bundle id is found first, without starting it, so policy decides as it does for any
    * act on that app: a hidden or look-only app is refused before it runs, and one the policy file marks `prompt` is
-   * asked about. An app on the `sensitiveBundles` list, a system prompt's agent by default, is `act.sensitive`.
+   * asked about. An app on the sensitiveBundles list is act.sensitive. A caller whose profile denies
+   * the act for every app is refused before lookup. Missing apps get suggestions that policy allows.
    *
    * An app that was not showing a window gets `openSettleMs` after its first one appears, and the list is read
    * again: a splash screen that closed is replaced by the window that followed it. `activated` is what was asked;
    * `front` is what the window list shows afterwards.
    */
   async open(caller: Caller, request: OpenRequest): Promise<OpenResult> {
-    const app = typeof request.app === 'string' ? request.app.trim() : ''
-    if (!app || app.startsWith('-')) throw new ScreenRefusal('bad_request', 'open needs an app name such as "Numbers"')
+    const app = this.appNamed(request.app, 'open', 'Numbers')
     if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `apps cannot be opened on the ${this.registry.surface} surface from here`)
     const launcher = this.options.launcher ?? macLauncher
     const activate = request.activate === true
     await this.authorize(caller, 'observe.metadata')
+    this.refuseWhateverApp(caller, activate ? 'act.foreground' : 'act.background', `open ${app}`)
     const bundle = await launcher.bundleOf(app)
-    if (!bundle) throw new ScreenRefusal('unavailable', `there is no app named ${app} on this Mac`, { detail: { reason: 'no_such_app' } })
+    if (!bundle) throw await this.noSuchApp(launcher, app)
     const actionClass: ActionClass = activate ? 'act.foreground' : 'act.background'
     await this.authorize(caller, this.actionClassFor(actionClass, bundle), { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `open ${app}`)
     const started = this.now()
-    const matching = (): Promise<WindowInfo[]> => this.appWindows(bundle, app)
+    const hosts = new Map<string, boolean>()
+    const matching = (): Promise<WindowInfo[]> => this.appWindows(bundle, app, launcher, hosts)
     // Only an app with no window yet can be showing a splash screen next.
     const fresh = !(await matching()).length
     using watch = activate ? undefined : await this.registry.helper?.watchLaunch(bundle, caller)
@@ -737,7 +940,8 @@ export class DesktopSession {
 
   /**
    * Asks an app to quit and waits for it to stop and its windows to go. A background act on that app, decided by
-   * policy exactly as `open` is: a hidden or look-only app is refused, and one marked `prompt` is asked about.
+   * policy exactly as `open` is: a hidden or look-only app is refused, one marked `prompt` is asked about, and a
+   * caller that may not act at all is refused before the app is looked up.
    *
    * The app is asked, never killed. One that stops to ask about unsaved changes is still there at the deadline:
    * `quit` is false, `timedOut` is set, and `windows` holds what it shows (the sheet, or the Save panel macOS runs
@@ -747,20 +951,21 @@ export class DesktopSession {
    * prompt is one by default, and quitting it would dismiss the prompt.
    */
   async quit(caller: Caller, request: QuitRequest): Promise<QuitResult> {
-    const app = typeof request.app === 'string' ? request.app.trim() : ''
-    if (!app || app.startsWith('-')) throw new ScreenRefusal('bad_request', 'quit needs an app name such as "TextEdit"')
+    const app = this.appNamed(request.app, 'quit', 'TextEdit')
     if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `apps cannot be quit on the ${this.registry.surface} surface from here`)
     const launcher = this.options.launcher ?? macLauncher
     await this.authorize(caller, 'observe.metadata')
+    this.refuseWhateverApp(caller, 'act.background', `quit ${app}`)
     const bundle = await launcher.bundleOf(app)
-    if (!bundle) throw new ScreenRefusal('unavailable', `there is no app named ${app} on this Mac`, { detail: { reason: 'no_such_app' } })
+    if (!bundle) throw await this.noSuchApp(launcher, app)
     const actionClass: ActionClass = 'act.background'
     await this.authorize(caller, this.actionClassFor(actionClass, bundle), { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `quit ${app}`)
     const started = this.now()
+    const hosts = new Map<string, boolean>()
     // Without a launcher that can say whether the process runs, the app is there for as long as it shows a window.
     const read = async (): Promise<{ running?: boolean; windows: WindowInfo[] }> => {
       const running = await launcher.isRunning?.(bundle)
-      return { ...(running !== undefined ? { running } : {}), windows: await this.appWindows(bundle, app) }
+      return { ...(running !== undefined ? { running } : {}), windows: await this.appWindows(bundle, app, launcher, hosts) }
     }
     const there = (state: { running?: boolean; windows: WindowInfo[] }): boolean => state.running === true || state.windows.length > 0
     const before = launcher.isRunning ? { running: await launcher.isRunning(bundle), windows: [] } : await read()

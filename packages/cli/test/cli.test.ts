@@ -609,6 +609,52 @@ test('quit asks an app to stop from the command line and over MCP, and the help 
   assert.deepEqual([ran.ok, ran.completed], [true, 2], 'and its steps are ones the tools accept')
 })
 
+test('open and quit take a bundle id, and refuse an app that is not installed with the closest installed names', async () => {
+  const numbers = { window: 31, bundle: 'com.apple.iWork.Numbers', app: 'Numbers', title: 'Untitled', frame: { x: 0, y: 0, width: 900, height: 600 }, onscreen: true }
+  const IDS: Record<string, string> = { numbers: 'com.apple.iWork.Numbers', 'com.apple.iwork.numbers': 'com.apple.iWork.Numbers', calculator: 'com.apple.calculator' }
+  const helper = new MemoryHelper()
+  const app = { running: false, launches: [] as string[], quits: [] as string[] }
+  const launcher = {
+    bundleOf: async (name: string) => IDS[name.toLowerCase()],
+    launch: async (name: string) => { app.launches.push(name); app.running = true; helper.extraWindows = [numbers] },
+    isRunning: async () => app.running,
+    quit: async (bundle: string) => { app.quits.push(bundle); app.running = false; helper.extraWindows = [] },
+    installed: async () => ['Calculator', 'Numbers', 'TextEdit'],
+  }
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', launcher, openSettleMs: 0 })
+
+  // The bundle id a window is listed with names its app to open and quit, from the command line too.
+  assert.deepEqual(toolCall(['open'], { app: 'com.apple.iWork.Numbers' }), { name: 'desktop_open', args: { app: 'com.apple.iWork.Numbers' } })
+  const opened = await callTool(rt, 'desktop_open', { app: 'com.apple.iWork.Numbers' }) as { app: string; bundle: string; windows: { window: number }[] }
+  assert.deepEqual([opened.app, opened.bundle, opened.windows.map(w => w.window), app.launches], ['com.apple.iWork.Numbers', 'com.apple.iWork.Numbers', [31], ['com.apple.iWork.Numbers']])
+  const quit = await callTool(rt, 'desktop_quit', { app: 'com.apple.iWork.Numbers' }) as { bundle: string; quit: boolean }
+  assert.deepEqual([quit.bundle, quit.quit, app.quits], ['com.apple.iWork.Numbers', true, ['com.apple.iWork.Numbers']])
+
+  // An app that is not installed: the same refusal from either tool, as a failed step in a batch, and over MCP.
+  const refused = { code: 'unavailable', message: 'there is no app named Calculater on this Mac. Did you mean Calculator?', detail: { reason: 'no_such_app', closest: ['Calculator'] } }
+  for (const tool of ['desktop_open', 'desktop_quit']) {
+    await assert.rejects(callTool(rt, tool, { app: 'Calculater' }), (e: unknown) => { assert.deepEqual((e as ScreenRefusal).toJSON(), refused); return true }, tool)
+  }
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_open', args: { app: 'Calculater' } }, { tool: 'desktop_act', args: { act: 'type', window: 31, text: 'Q1' } }] }) as { ok: boolean; completed: number; results: { ok: boolean; error?: unknown }[] }
+  assert.deepEqual([batch.ok, batch.completed, batch.results[0]!.error], [false, 0, refused])
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_quit', arguments: { app: 'Calculater' } } })
+  assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent], [true, { error: refused }])
+  // A path is the full one: a relative path, or one under ~, is a bad request from either tool.
+  for (const [tool, path] of [['desktop_open', 'Numbers.app/'], ['desktop_quit', '~/Applications/Numbers.app']] as const) {
+    await assert.rejects(callTool(rt, tool, { app: path }), (e: unknown) => refusedAs('bad_request')(e) && /has to be absolute, starting with \//.test((e as ScreenRefusal).message), tool)
+  }
+  assert.deepEqual([app.launches.length, app.quits.length], [1, 1], 'none of those started or stopped anything')
+  rt.session.close()
+
+  // The tools and the help say what an app can be named by.
+  for (const name of ['desktop_open', 'desktop_quit']) {
+    const described = TOOLS.find(t => t.name === name)!.inputSchema.properties.app as { description: string }
+    assert.match(described.description, /its bundle id or the full path of its bundle/, name)
+  }
+  const help = (await run('help')).out
+  for (const words of ['--app is a name, a bundle id (com.apple.TextEdit) or the full path of the .app, for quit too', 'an app that is not installed is refused at once']) assert.ok(help.includes(words), words)
+})
+
 /** A helper whose windows, captures and act replies a test sets. */
 class ScriptedHelper extends MemoryHelper {
   tree?: (fields: Record<string, any>) => HelperReply
