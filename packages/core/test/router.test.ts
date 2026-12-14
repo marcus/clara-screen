@@ -3248,6 +3248,118 @@ test('one match in a read past the view that was cut short is not one element: i
   assert.deepEqual([hit.ok, hit.detail?.ref, hit.detail?.offscreen, hit.detail?.scrolledIntoView], [true, 'e40', true, true])
 })
 
+test('an element that stays out of view when asked to scroll there is not acted on by its name: the refusal has its line and its ref, and the ref still reaches it', async () => {
+  // A page parks what a person is not meant to see where no scroll reaches it (`left: -9999px`): a skip link, a
+  // field that traps scripts. The app takes the scroll, and the helper says the element is still outside the window.
+  const far = (below: string[], view: string[] = [], visible: boolean | 'unsaid' = false) => {
+    const rig = sessionFor()
+    const top = ['e1 AXWindow "Orders"', ...view].join('\n')
+    rig.desktop.tree = (_window, f) => f.offscreen ? [top, ...below].join('\n') : top
+    rig.desktop.outside = 5
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    rig.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { effect: 'no_effect', ...(visible === 'unsaid' ? {} : { visible }) } : {}) })
+    const router = new IntentRouter(rig.registry, { scrollSettleMs: 0, focusSettleMs: 0 })
+    return { ...rig, router }
+  }
+  const acts = (rig: ReturnType<typeof far>) => rig.desktop.of('act').map(x => [x.act, x.name, x.target.ref])
+  const said = (name: string, ref: string) => `${JSON.stringify(name)} is ${ref}, which is outside the visible part of the window and stayed there when asked to scroll into view, so nothing was sent to it. A page parks what a person is not meant to see that way. If it is the one meant, act on it by its ref.`
+  const link = '  e40 AXLink "Skip to fares" press offscreen @-9999,120 160×24'
+  const away = (line: string) => ({ reason: 'out_of_view', matches: 1, candidates: [line.trim()], ref: line.trim().split(' ')[0], offscreen: true, scrolledIntoView: false })
+
+  // By name, on every route that reads the tree: asked to scroll, and nothing after that.
+  for (const strategy of ['auto', 'ax', 'event', 'foreground'] as const) {
+    const a = far([link])
+    const refused = await a.router.click(MAIL, 'Skip to fares', { strategy })
+    assert.deepEqual([refused.ok, refused.error?.code, refused.error?.retryable, refused.triedBackends.length, refused.backendUsed], [false, 'not_found', false, 1, undefined], strategy)
+    assert.equal(refused.error?.message, said('Skip to fares', 'e40'), strategy)
+    assert.deepEqual(refused.error?.detail, away(link), strategy)
+    assert.deepEqual(acts(a), [['action', 'scroll_to', 'e40']], strategy)
+    // The ref in the refusal is the way on: no lookup, no scroll, and the press goes to the element where it is.
+    a.desktop.calls = []
+    const pressed = await a.router.click(MAIL, { ref: 'e40' })
+    assert.deepEqual([pressed.ok, pressed.backendUsed, 'offscreen' in pressed.detail!], [true, 'ax', false], strategy)
+    assert.deepEqual([a.desktop.of('ax_tree').length, acts(a)], [0, [['press', undefined, 'e40']]], strategy)
+    await a.session.close()
+  }
+
+  // A field parked the same way is not written into.
+  const trap = '  e41 AXTextField "Website" value="" offscreen @-9999,300 240×24'
+  const b = far([trap])
+  const unset = await b.router.setField(MAIL, { name: 'Website' }, 'https://ferry.example')
+  assert.deepEqual([unset.ok, unset.error?.code, unset.error?.retryable, unset.error?.message], [false, 'not_found', false, said('Website', 'e41')])
+  assert.deepEqual(unset.error?.detail, away(trap))
+  assert.deepEqual(acts(b), [['action', 'scroll_to', 'e41']])
+  await b.session.close()
+
+  // The very name parked, and in view a button that only holds the words: neither is pressed for the name.
+  const c = far(['  e42 AXButton "Subscribe" press offscreen @-9999,300 160×24'], ['  e3 AXButton "Subscribe to updates" press @20,60 200×24'])
+  const neither = await c.router.click(MAIL, 'Subscribe')
+  assert.deepEqual([neither.ok, neither.error?.detail?.reason, neither.error?.detail?.ref], [false, 'out_of_view', 'e42'])
+  assert.deepEqual(acts(c), [['action', 'scroll_to', 'e42']])
+  await c.session.close()
+
+  // An exact name, on an intent and on an act, is answered the same way.
+  const d = far([link])
+  const exact = await d.router.click(MAIL, { exactName: 'Skip to fares', role: 'AXLink' })
+  assert.deepEqual([exact.ok, exact.error?.code, exact.error?.retryable, exact.error?.message], [false, 'not_found', false, said('Skip to fares', 'e40')])
+  assert.deepEqual(exact.error?.detail, away(link))
+  d.desktop.calls = []
+  await assert.rejects(d.session.act(alice, { window: MAIL, act: 'press', target: { exactName: 'Skip to fares', role: 'AXLink' } }), (error: unknown) => {
+    assert.ok(error instanceof ScreenRefusal)
+    assert.deepEqual([error.code, error.retryable, error.message], ['stale_ref', false, said('Skip to fares', 'e40')])
+    assert.deepEqual(error.detail, { window: MAIL, ...away(link) })
+    return true
+  })
+  assert.deepEqual(acts(d), [['action', 'scroll_to', 'e40']])
+  // Its ref reaches it there too.
+  const byRef = await d.session.act(alice, { window: MAIL, act: 'press', target: { ref: 'e40' } })
+  assert.deepEqual([byRef.error, 'offscreen' in byRef, acts(d).at(-1)], [undefined, false, ['press', undefined, 'e40']])
+  // A role alone that one element out of view has is named by its role.
+  d.desktop.calls = []
+  const role = await d.router.click(MAIL, { role: 'AXLink' })
+  assert.equal(role.error?.message, said('x', 'e40').replace('"x" is e40', 'The one AXLink element is e40'))
+  await d.session.close()
+
+  // Where the frames cannot say whether it is in view, the helper says nothing about it and the act goes on as it
+  // did, with the word that it is not known to be in view. So does one that cannot scroll itself (see above).
+  const e = far([link], [], 'unsaid')
+  const unsure = await e.router.click(MAIL, 'Skip to fares')
+  assert.deepEqual([unsure.ok, unsure.detail?.ref, unsure.detail?.offscreen, unsure.detail?.scrolledIntoView], [true, 'e40', true, false])
+  assert.deepEqual(acts(e), [['action', 'scroll_to', 'e40'], ['press', undefined, 'e40']])
+  await e.session.close()
+
+  // Under a target policy nothing is scrolled, so nothing is known about where it would end up: the act is put to
+  // the person who approves it, as before.
+  const g = far([link])
+  const guarded = await g.router.run({ verb: 'click', window: MAIL, target: { name: 'Skip to fares' } }, { guarded: true })
+  assert.deepEqual([guarded.ok, guarded.detail?.offscreen, guarded.detail?.scrolledIntoView], [true, true, false])
+  assert.deepEqual(g.desktop.acts(), ['press:ax'])
+  await g.session.close()
+})
+
+test('a scroll into view that the app took makes earlier pictures of the window stale, whether or not the element is in view now', async () => {
+  const below = '  e9 AXButton "Send order" press offscreen @20,860 120×24'
+  for (const [visible, stale] of [[true, true], [false, true], [undefined, true], ['cannot', false]] as const) {
+    const rig = sessionFor()
+    rig.desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n${below}` : TREE
+    rig.desktop.outside = 5
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    rig.desktop.onAct = f => {
+      if (f.name !== 'scroll_to') return { method_used: f.method ?? 'ax' }
+      if (visible === 'cannot') throw new ScreenRefusal('unavailable', 'button cannot scroll itself into view (no AXScrollToVisible); scroll its container instead', { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'unsupported_action' } })
+      return { method_used: 'ax', ...(visible === undefined ? {} : { visible }) }
+    }
+    const picture = await rig.session.look(alice, { window: MAIL })
+    const press = rig.session.act(alice, { window: MAIL, act: 'press', target: { exactName: 'Send order', role: 'AXButton' } })
+    if (visible === false) await assert.rejects(press, (error: unknown) => error instanceof ScreenRefusal && error.detail?.reason === 'out_of_view')
+    else await press
+    const aimed = rig.session.act(alice, { window: MAIL, act: 'click', target: { shot: picture.shot, x: 100, y: 100 } })
+    if (stale) await assert.rejects(aimed, (error: unknown) => error instanceof ScreenRefusal && error.code === 'stale_shot', String(visible))
+    else assert.equal((await aimed).error, undefined, String(visible))
+    await rig.session.close()
+  }
+})
+
 test('scroll_until asks text that is in the tree but out of view to show itself, and believes only what is then in view', async () => {
   const rig = setup()
   rig.desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n    e40 AXStaticText "Message 40" offscreen` : TREE

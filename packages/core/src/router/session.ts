@@ -19,7 +19,7 @@ import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backen
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
 import type { AxTreeOptions, HelperReadTextReply, TextRow } from '../capabilities/helper-port.ts'
 import { CONNECTION_LOST, HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
-import { exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
+import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
 import { BLOCKER_BUNDLE_IDS, blockerFromWindow, blockerMessage } from '../capabilities/types.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
@@ -3046,10 +3046,15 @@ export class DesktopSession {
         // helper act is approved on its own, so none is added and the act goes to the element where it is.
         if (beyond && named.offscreen) {
           handed = true
-          const scrolledIntoView = !guarded && await revealAndTrack(
+          const shown = guarded ? undefined : await revealAndTrack(
             () => this.registry.ax!.reveal(info.window, named.ref, lease.id, rest.generation),
             () => this.shots.noteScroll(info.window, caller.id))
-          found = { offscreen: true, scrolledIntoView }
+          // Asked to come into view and still outside it: no scroll reaches it, so its name is not enough to act on it.
+          if (shown === 'away') {
+            const refused = awayFromView(named, { name: target.exactName })
+            throw new ScreenRefusal('stale_ref', refused.message, { retryable: false, detail: { window: info.window, ...refused.detail } })
+          }
+          found = { offscreen: true, scrolledIntoView: shown === 'shown' }
         }
       } else if (target) resolved = this.target(target, current, caller)
       else if (request.act === 'scroll') {

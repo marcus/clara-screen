@@ -1243,9 +1243,9 @@ test('offscreen and in go only to a helper whose hello says it reads them, and t
 test('a search that finds nothing in view looks once past it, for a caller that can act on what is there', async () => {
   const below = 'e9 AXButton "Send order" press offscreen @20,860 120×24\n'
   const note = '… at least 5 elements out of view not searched; scroll, or search with offscreen\n'
-  let visible: boolean | ScreenRefusal = true
+  let visible: boolean | 'unsaid' | ScreenRefusal = true
   const port = new MemoryHelper((op, f) => {
-    if (op === 'act') { if (visible instanceof ScreenRefusal) throw visible; return { method_used: 'ax', visible } }
+    if (op === 'act') { if (visible instanceof ScreenRefusal) throw visible; return { method_used: 'ax', ...(visible === 'unsaid' ? {} : { visible }) } }
     if (f.offscreen) return { text: f.query === 'Send order' ? below : '', refs: f.query === 'Send order' ? 1 : 0, truncated: false, window: 11 }
     if (f.query === 'Sailings') return { text: 'e2 AXHeading "Sailings"\n', refs: 1, truncated: false, window: 11, offscreen: 5 }
     // An older helper, and a window with nothing outside it, send no count.
@@ -1272,15 +1272,18 @@ test('a search that finds nothing in view looks once past it, for a caller that 
   assert.deepEqual(await ax.findAll(11, { name: 'Nowhere' }, { offscreen: true }), [])
   assert.equal(port.of('ax_tree').length, 1)
 
-  // Bringing a hit into view: true only when the helper says it is in the window afterwards.
+  // Bringing a hit into view: shown only when the helper says it is in the window afterwards.
   port.calls = []
-  assert.equal(await ax.reveal(11, 'e9', 'L1'), true)
+  assert.equal(await ax.reveal(11, 'e9', 'L1'), 'shown')
   assert.deepEqual(port.of('act'), [{ act: 'action', window: 11, target: { ref: 'e9' }, name: 'scroll_to', method: 'ax', lease: 'L1' }])
+  // The app took the scroll and the element is still outside: that is not the same as one that could not be asked.
   visible = false
-  assert.equal(await ax.reveal(11, 'e9'), false, 'it scrolled and is still outside')
+  assert.equal(await ax.reveal(11, 'e9'), 'away', 'no scroll reaches it')
+  visible = 'unsaid'
+  assert.equal(await ax.reveal(11, 'e9'), 'unsure', 'the frames could not say')
   // What the helper's `failed` comes through as.
   visible = refusalFromHelper({ error: 'failed', detail: 'link cannot scroll itself into view (no AXScrollToVisible); scroll its container instead', retryable: false, reason: 'unsupported_action' })
-  assert.equal(await ax.reveal(11, 'e9'), false, 'an element that cannot scroll itself stays where it is')
+  assert.equal(await ax.reveal(11, 'e9'), 'stayed', 'an element that cannot scroll itself stays where it is')
   visible = new ScreenRefusal('not_leased', 'window 11 is not held')
   await assert.rejects(ax.reveal(11, 'e9'), refusal('not_leased'), 'anything else is the act\'s own failure')
 })

@@ -205,6 +205,28 @@ export function bestAxNodes(nodes: readonly AxNode[], query: AxQuery, options: A
 /** The element a name stands for, with its line where the read has one. `offscreen`: it lies outside the visible part of the window. */
 export interface AxFound { ref: string; line?: string; offscreen?: true }
 /**
+ * What became of an element that was asked to scroll into view (AxBackend.reveal).
+ *   shown   the helper says it is in view now
+ *   away    the app took the scroll and the element is still outside the window, or outside a scroll area above
+ *           it: no scroll reaches it. A page parks a skip link or a trap field that way (`left: -9999px`)
+ *   unsure  the app took the scroll and the frames cannot say where the element is
+ *   stayed  it could not scroll itself there, and nothing moved
+ */
+export type AxReveal = 'shown' | 'away' | 'unsure' | 'stayed'
+/**
+ * Why an act by name is not sent to an element that stayed out of view when asked to scroll there (AxReveal
+ * `away`): a person cannot see it, so a name is not enough to act on it. Nothing was sent to it, the same call
+ * would end the same way, and its ref is the way on: `detail.candidates` holds its line, which starts with it.
+ */
+export function awayFromView(found: AxFound, named: { name?: string; role?: string }): { message: string; detail: { reason: 'out_of_view'; matches: 1; candidates?: string[]; ref: string; offscreen: true; scrolledIntoView: false } } {
+  const what = named.name ? `${JSON.stringify(named.name)} is ${found.ref}` : `The one ${named.role ?? ''} element is ${found.ref}`.replace('  ', ' ')
+  return {
+    message: `${what}, which is outside the visible part of the window and stayed there when asked to scroll into view, so nothing was sent to it. A page parks what a person is not meant to see that way. If it is the one meant, act on it by its ref.`,
+    detail: { reason: 'out_of_view', matches: 1, ...(found.line ? { candidates: [found.line] } : {}), ref: found.ref, offscreen: true, scrolledIntoView: false },
+  }
+}
+
+/**
  * Why a name is not one element: what to say, how many it fits, and up to AX_CANDIDATES of their lines.
  * `offscreen`: nothing in view matched, and these are what a look past the visible part of the window found.
  */
@@ -771,18 +793,17 @@ export class AxBackend implements CapabilityBackend {
   scrollTo(window: number, ref: string, lease?: string): Promise<ActResult> { return this.action(window, ref, 'scroll_to', lease) }
 
   /**
-   * Brings an element found outside the visible part of the window into view before an act on it. True when the
-   * helper says it is in the window afterwards. False when it is not, or when the element could not scroll itself
-   * there (it has no AXScrollToVisible, or the action failed): it stays where it is, where an accessibility act
-   * still reaches it and a pointer act says that it is outside the window. Any other refusal (a lost lease, a stale
-   * ref, a timeout) is the act's own.
+   * Asks an element found outside the visible part of the window to scroll into view before an act on it, and says
+   * what became of it (AxReveal). An element that could not scroll itself there (it has no AXScrollToVisible, or the
+   * action failed) stays where it is, where an accessibility act still reaches it and a pointer act says that it is
+   * outside the window. Any other refusal (a lost lease, a stale ref, a timeout) is the act's own.
    */
-  async reveal(window: number, ref: string, lease?: string, generation?: number): Promise<boolean> {
+  async reveal(window: number, ref: string, lease?: string, generation?: number): Promise<AxReveal> {
     try {
       const result = await this.helper.act({ act: 'action', window, target: { ref }, name: 'scroll_to', method: 'ax', ...(lease ? { lease } : {}), ...(generation !== undefined ? { generation } : {}) })
-      return result.raw.visible === true
+      return result.raw.visible === true ? 'shown' : result.raw.visible === false ? 'away' : 'unsure'
     } catch (error) {
-      if (error instanceof ScreenRefusal && error.detail?.helperCode === 'failed') return false
+      if (error instanceof ScreenRefusal && error.detail?.helperCode === 'failed') return 'stayed'
       throw error
     }
   }

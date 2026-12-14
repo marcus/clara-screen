@@ -5543,6 +5543,21 @@ test('act on a named target that is not in view finds it past the visible part, 
   assert.deepEqual(b.helper.of('ax_tree').slice(-1).map(t => [t.exact_name, t.offscreen]), [['Send order', true]])
   b.rt.session.close()
 
+  // It took the scroll and is still outside the window, where a page parks what a person is not meant to see: it is
+  // not pressed by its name. The refusal has its line and its ref, and the ref still reaches it.
+  const p = await rig()
+  p.helper.act = f => ({ method_used: 'ax', ...(f.name === 'scroll_to' ? { effect: 'no_effect', visible: false } : {}) })
+  const parked = await refusal(callTool(p.rt, 'desktop_act', press))
+  assert.deepEqual([parked.code, parked.retryable], ['stale_ref', false])
+  assert.deepEqual(parked.detail, { window: 11, reason: 'out_of_view', matches: 1, candidates: ['e9 AXButton "Send order" press offscreen'], ref: 'e9', offscreen: true, scrolledIntoView: false })
+  assert.equal(parked.message, '"Send order" is e9, which is outside the visible part of the window and stayed there when asked to scroll into view, so nothing was sent to it. A page parks what a person is not meant to see that way. If it is the one meant, act on it by its ref.')
+  assert.deepEqual(p.helper.of('act').map(x => [x.act, x.name]), [['action', 'scroll_to']])
+  const named = await callTool(p.rt, 'desktop_intent', { verb: 'click', window: 11, target: { exactName: 'Send order', role: 'AXButton' } }) as Record<string, any>
+  assert.deepEqual([named.ok, named.error.code, named.error.retryable, named.error.detail.reason, named.error.detail.ref, named.error.message], [false, 'not_found', false, 'out_of_view', 'e9', parked.message])
+  const byRef = await callTool(p.rt, 'desktop_act', { act: 'press', window: 11, target: 'ref:e9' }) as Record<string, any>
+  assert.deepEqual([byRef.error, 'offscreen' in byRef, p.helper.of('act').at(-1)!.act], [undefined, false, 'press'])
+  p.rt.session.close()
+
   // Two of that name outside the window: still no unique target, and the count says where it looked.
   const c = await rig()
   c.helper.tree = f => f.offscreen ? { text: line + 'e12 AXButton "Send order" press offscreen\n', refs: 2, truncated: false, generation: 1 } : { text: '', refs: 0, truncated: false, generation: 1, offscreen: 5 }
@@ -5583,7 +5598,7 @@ test('act on a named target that is not in view finds it past the visible part, 
   assert.deepEqual([taken.ok, taken.backendUsed, taken.detail?.ref, taken.detail?.offscreen, taken.detail?.scrolledIntoView], [true, 'ax', 'e9', true, true])
   assert.deepEqual(g.helper.of('ax_tree').map(t => t.offscreen ?? false), [false, true])
   assert.deepEqual(g.helper.of('act').map(x => [x.act, x.target.ref]), [['action', 'e9'], ['press', 'e9']])
-  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /A named target is looked for once past the visible part of the window unless a control of that very name is in view \(an exactName: unless an element in view has it\); a match from a look there that was cut short comes back as a candidate\./)
+  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /A named target is looked for once past the visible part of the window unless a control of that very name is in view \(an exactName: unless an element in view has it\); a match from a look there that was cut short comes back as a candidate, and one that stays out of view when asked to scroll there is refused with its ref \(reason out_of_view\)\./)
   g.rt.session.close()
 })
 
