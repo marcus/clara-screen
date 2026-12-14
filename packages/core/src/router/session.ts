@@ -1725,7 +1725,7 @@ export class DesktopSession {
     const call = calls.getStore()
     const previous = this.leases.get(window)
     // A cancelled call does not go on waiting in line, and one that was stopped while it waited hears the same as any other.
-    const lease = await this.leases.acquire(window, caller, timeoutMs, call?.cancelled).catch(error => { throw this.stopOf(caller) ?? error })
+    const lease = await this.leases.acquire(window, caller, timeoutMs, call?.cancelled).catch(error => { this.refuseStopped(caller); throw error })
     // The holder is about to use its lease, and it goes on resting on it for as long as the call this is part of runs.
     this.inUse(lease)
     call?.leases.add(lease)

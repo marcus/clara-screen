@@ -3639,11 +3639,19 @@ test('a stop that ends a lease while the helper is being told of it, between two
 
   // Stop on an agent that waits in line for a window somebody else holds.
   await session.lease(bob, MAIL)
+  const sent = desktop.of('act').length
   const queued = session.act(alice, press(MAIL))
   while (!session.leases.waiting(MAIL).length) await sleep(1)
   desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
   await assert.rejects(queued, (e: unknown) => stoppedAs('agent_stopped')(e) && (e as ScreenRefusal).message.includes('Agent A'))
   assert.equal(session.leases.holds(MAIL, bob.id), true, 'the holder keeps its window')
+  rearm()
+  // The stop key while it waits: the one in line is told that everything is stopped, with the reason, like the rest.
+  const again = session.act(alice, press(MAIL))
+  while (!session.leases.waiting(MAIL).length) await sleep(1)
+  stopKey()
+  await assert.rejects(again, stoppedAs('all_stopped'))
+  assert.equal(desktop.of('act').length, sent, 'neither of the two that waited was sent')
   await session.close()
 })
 
