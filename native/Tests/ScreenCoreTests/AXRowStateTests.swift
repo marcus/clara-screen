@@ -60,6 +60,18 @@ final class AXRowStateTests: XCTestCase {
       XCTAssertTrue(result.text.contains("1 more rows omitted"), result.text)
       XCTAssertTrue(result.text.contains("Order name"), result.text)
       XCTAssertTrue(result.text.contains("outer AXRow \"\" selected"), result.text)
+
+      // When the omission note cannot fit either, the whole listing stops. Nothing remains
+      // under the outer row, so it must be withdrawn with its mark and counted as omitted.
+      src.nodes["w"]!.1 = ["fill", "outer"]
+      src.nodes["fill"] = (NodeInfo(role: "AXStaticText", label: "x", frame: at(0)), [])
+      let cut = read(src, max: 60, options)
+      XCTAssertTrue(cut.truncated)
+      XCTAssertTrue(cut.text.hasPrefix("fill AXStaticText"), cut.text)
+      XCTAssertFalse(cut.text.contains("outer AXRow"), cut.text)
+      XCTAssertEqual(cut.refs, 1)
+      XCTAssertEqual(cut.marks.map(\.ref), ["fill"])
+      XCTAssertEqual(cut.omitted, 3, cut.text)
     }
   }
 

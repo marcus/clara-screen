@@ -1008,7 +1008,8 @@ public enum AXTree {
     var unreadRows = false   // a paged collection left children unread: `omitted` is a floor
     var matchRef: String?
     var lastRef: String?
-    var capHit = false   // a capped collection's share ran out; the collection notes what it left out
+    // Known missing lines at a collection cutoff, until its row notice fits or the whole listing ends.
+    var capped: Int?
     var capNoted = false   // such a note was written: rows were left out, so the read is not whole
     var outside = 0        // elements outside the viewport that a clipped walk met and did not go into
     var rowsOutside = 0    // rows of a paged collection left unread for lying outside it; counted in `omitted` too
@@ -1057,6 +1058,26 @@ public enum AXTree {
       pending.removeSubrange(index...)
       return taken
     }
+    // A row notice can overflow its enclosing collection or the whole listing. Unwind the
+    // state-only ancestors at each exhausted limit, preserving the count from the inner one.
+    func exhausted(_ limit: Int, missing: Int) {
+      let lost = missing + takeBack(limit: limit)
+      if limit < budget { capped = lost; return }
+      omitted += lost
+      truncated = true
+      counting = true
+    }
+    func collectionNote(_ note: String, limit: Int) {
+      let missing = capped ?? 0
+      capped = nil
+      if out.utf8.count + note.utf8.count <= limit {
+        appendLine(note)
+        capNoted = true
+      } else {
+        unreadRows = true  // The rest of the collection was not walked. The count is a lower bound.
+        exhausted(limit, missing: missing)
+      }
+    }
     // The elements the walk is under, the root's first: with `above`, the parents of the one it is looking at.
     var under: [Above] = []
     /// Out of view, by the one test for it. A walk with no clip (a menu bar, an open menu) has no view to be out of.
@@ -1071,7 +1092,7 @@ public enum AXTree {
     }
     func walk(_ e: S.Element, _ info: NodeInfo, depth: Int, raw: Int, indent: Int, limit: Int, parentLabel: String?, context: String?) {
       var info = info   // what its line says can hang on two things asked later: see `settle` and `rows`
-      if stopped || capHit { return }
+      if stopped || capped != nil { return }
       visited += 1
       if visited > nodeLimit { truncated = true; stopped = true; nodeHit = true; return }
       if options.expired() { truncated = true; stopped = true; timedOut = true; return }
@@ -1120,8 +1141,8 @@ public enum AXTree {
                 appendLine(note)
               } else {
                 // No room for the line: the listing ends here, as it does at a row that does not fit.
-                if limit < budget { capHit = true; return }
-                truncated = true; counting = true
+                exhausted(limit, missing: 0)
+                if capped != nil { return }
               }
             }
           }
@@ -1174,10 +1195,8 @@ public enum AXTree {
         if l.label?.byRoom == true || l.value?.byRoom == true { valueClipped = true }
         if out.utf8.count + l.text.utf8.count > limit {
           // A row or cell above it that is listed only for its state would be left with nothing under it.
-          let taken = takeBack(limit: limit)
-          if limit < budget { capHit = true; return }
-          // The byte limit: list nothing more, but keep walking to count what is left.
-          truncated = true; counting = true; omitted += 1 + taken
+          exhausted(limit, missing: 1)
+          if capped != nil { return }
         } else {
           let start = out.utf8.count
           let stateOnly = raw > 0 && !filtering && isEmptyRowOrCell(info)
@@ -1251,22 +1270,16 @@ public enum AXTree {
         let before = out.utf8.count
         walk(c, ci, depth: childDepth, raw: raw + 1, indent: nextIndent, limit: childLimit, parentLabel: childParentLabel, context: childContext)
         if stopped { return }
-        if capHit {
+        if capped != nil {
           // Only this collection's own cap is noted here; an outer one's (or none) passes up.
           guard cap, childLimit < limit else { return }
-          capHit = false
           // What the cap left out, in rows where the collection has rows: its other children (a web table's columns
           // and its header group) are none. The child it stopped in is one of them when nothing of it is listed.
           let rowsOnly = kids.contains { $0.1.role == "AXRow" }
           let counts = { (k: NodeInfo) in !rowsOnly || k.role == "AXRow" }
           let omittedRows = kids[(i + 1)...].filter { counts($0.1) }.count + (out.utf8.count > before || !counts(ci) ? 0 : 1)
           let note = String(repeating: "  ", count: min(nextIndent, 16)) + "… \(omittedRows) more rows omitted; use query or maxBytes\n"
-          if out.utf8.count + note.utf8.count > limit {
-            if limit < budget { capHit = true; return }
-            truncated = true; counting = true
-            return
-          }
-          appendLine(note); capNoted = true
+          collectionNote(note, limit: limit)
           return
         }
       }
@@ -1322,19 +1335,13 @@ public enum AXTree {
         if ci.role == "AXRow" { rowsWalked += 1 }
         let before = out.utf8.count
         walk(c, ci, depth: depth, raw: raw + 1, indent: indent, limit: childLimit, parentLabel: parentLabel, context: context)
-        if capHit {
+        if capped != nil {
           guard cap, childLimit < limit else { return }
-          capHit = false
           // The child the cap stopped in is left out too when nothing of it is listed.
           let rest = left()
           let omittedRows = rest.count + (out.utf8.count > before || (rest.rows && ci.role != "AXRow") ? 0 : 1)
           let note = String(repeating: "  ", count: min(indent, 16)) + "… \(omittedRows) more rows omitted; use query or maxBytes\n"
-          if out.utf8.count + note.utf8.count > limit {
-            if limit < budget { capHit = true; return }
-            truncated = true; counting = true
-            return
-          }
-          appendLine(note); capNoted = true
+          collectionNote(note, limit: limit)
           return
         }
       }
@@ -1372,7 +1379,7 @@ public enum AXTree {
         menuText = title + out + (menuTruncated ? "… menu truncated; raise maxBytes\n" : "")
         menuCuts = cuts.map { var l = $0; l.start += title.utf8.count; return l }
       }
-      out = ""; truncated = false; stopped = false; counting = false; capHit = false; visited = 0; omitted = 0; unreadRows = false
+      out = ""; truncated = false; stopped = false; counting = false; capped = nil; visited = 0; omitted = 0; unreadRows = false
       rowsOutside = 0
       removable.removeAll(); cuts.removeAll()
       nodeLimit = maxNodes; clip = windowClip
