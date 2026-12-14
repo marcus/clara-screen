@@ -6470,6 +6470,126 @@ test('a stop that ended a lease and is over since is said as the stop it was: an
   await session.close()
 })
 
+test('a step of a held batch whose lease the helper refuses to be told of again at the stop key says that stop, as an act does: with its reason, and not as a step to make again', async () => {
+  // What the helper says of a lease it is told of while everything is stopped: `stopped` in its own words, with no
+  // reason and no word on whether to ask again.
+  const WORDS = 'Screen control is stopped. The user can re-arm it'
+  const helperStopped = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'stopped', detail: WORDS })
+  // A step of a batch that holds the foreground tells the helper of its leases again once two thirds of the minute
+  // the helper was given have passed. `renewal` is what the helper does when it is told.
+  const step = async (renewal: (made: ReturnType<typeof sessionFor>, clock: { now: number }) => HelperReply) => {
+    const clock = { now: 1_000_000 }
+    const made = sessionFor({ now: () => clock.now, config: { defaultProfile: 'unattended' } })
+    made.desktop.onAct = f => ({ method_used: f.method ?? 'auto', ...(f.method === 'foreground' ? { took_focus: true } : {}) })
+    const ended: string[] = []
+    made.session.leases.onEnd((lease, reason) => { ended.push(`${lease.key} ${reason}`) })
+    const { told, asked } = await made.session.withForegroundHold(alice, async beforeStep => {
+      await beforeStep()
+      clock.now += 45_000
+      const before = made.desktop.of('lease_set').length
+      made.desktop.onLease = () => renewal(made, clock)
+      const told: unknown = await beforeStep().then(() => 'the step went on', (e: unknown) => e)
+      made.desktop.onLease = () => ({})
+      return { told, asked: made.desktop.of('lease_set').length - before }
+    }, undefined, MAIL)
+    await made.session.close()
+    const refused = told instanceof ScreenRefusal ? [told.code, told.detail?.reason, told.retryable, told.message] : [String(told)]
+    return { refused, asked, foreground: ended.find(end => end.startsWith('foreground ')) }
+  }
+  // The helper tells its clients of the stop key before it ends their leases, so this client has heard of the stop
+  // by the time the helper's refusal comes: the step says that stop.
+  const heard = await step(({ desktop }) => { desktop.hello = { ...desktop.hello, armed: false }; desktop.emit({ event: 'stop_key', reason: 'key' }); throw helperStopped() })
+  assert.deepEqual(heard, { refused: ['stopped', 'all_stopped', false, WORDS], asked: 1, foreground: 'foreground stopped' })
+  // The helper may also take the lease and the stop key come right behind it: by the time it answers, the lease has
+  // ended here. The step would say that the lease ended, and says why instead.
+  const behind = await step(({ desktop }) => { desktop.hello = { ...desktop.hello, armed: false }; desktop.emit({ event: 'stop_key', reason: 'key' }); return {} })
+  assert.deepEqual(behind, { refused: ['stopped', 'all_stopped', false, WORDS], asked: 1, foreground: 'foreground stopped' })
+  // A client that has not heard of a stop passes on what the helper said: it does not know which stop it was.
+  const unheard = await step(() => { throw helperStopped() })
+  assert.deepEqual([unheard.refused, unheard.asked], [['stopped', undefined, undefined, WORDS], 1])
+  // The foreground limit is not what the helper said: a refusal that is a stop is explained by a stop only.
+  const limited = await step(({ session }, clock) => {
+    // The leases are in use to the end, so none is idle: the foreground runs into its limit of two minutes.
+    clock.now += 121_000
+    session.leases.touch('foreground')
+    session.leases.touch(MAIL)
+    session.sweep()
+    throw helperStopped()
+  })
+  assert.deepEqual(limited, { refused: ['stopped', undefined, undefined, WORDS], asked: 1, foreground: 'foreground expired' })
+})
+
+test('a hold that a stop on its agent ended is told that everything is stopped while it is: armed again and then stopped by the stop key, its next step does not read that screen control has been re-armed', async () => {
+  const { desktop, session } = sessionFor({ config: { defaultProfile: 'unattended' } })
+  desktop.onAct = f => ({ method_used: f.method ?? 'auto', ...(f.method === 'foreground' ? { took_focus: true } : {}) })
+  const stopKey = (): void => { desktop.hello = { ...desktop.hello, armed: false }; desktop.emit({ event: 'stop_key', reason: 'key' }) }
+  const rearm = (): void => { desktop.hello = { ...desktop.hello, armed: true }; desktop.emit({ event: 'armed', armed: true }) }
+  // The code, the reason, whether it may be made again, and whether the sentence says that the stop is over.
+  const said = (e: unknown) => e instanceof ScreenRefusal ? [e.code, e.detail?.reason, e.retryable, e.message.includes('re-armed since')] : [String(e)]
+  const refusedAs = (run: Promise<unknown>) => run.then(() => ['no refusal'], said)
+  const told: unknown[][] = []
+  await session.withForegroundHold(alice, async beforeStep => {
+    await beforeStep()
+    // Stop on the agent ends the hold, and the person arms the helper again: that stop is over, the hold stays ended.
+    desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+    rearm()
+    told.push(await refusedAs(beforeStep()))
+    // Then the stop key. Everything is stopped, and a hold taken again would be refused: the step says so, in the
+    // words a new act hears at that moment.
+    stopKey()
+    told.push(await refusedAs(beforeStep()), await refusedAs(session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })))
+    await assert.rejects(beforeStep(), (e: unknown) => (e as ScreenRefusal).message === 'Screen control is stopped. The user can re-arm it')
+    // Armed once more, the step is told again which stop ended its hold.
+    rearm()
+    told.push(await refusedAs(beforeStep()))
+  }, undefined, MAIL)
+  assert.deepEqual(told, [
+    ['stopped', 'agent_stopped', false, true],
+    ['stopped', 'all_stopped', false, false],
+    ['stopped', 'all_stopped', false, false],
+    ['stopped', 'agent_stopped', false, true],
+  ])
+  await session.close()
+})
+
+test('a call that its client cancelled after some of its input went into a window is not one to make again whole, as on a page: the act and the intent say so, with what had gone out', async () => {
+  // The helper ends input in flight when the lease of a cancelled call is dropped, and its refusal says how far the
+  // input got. `sent` is what that refusal counts or marks.
+  const type = (s: DesktopSession): Promise<unknown> => s.act(alice, { act: 'type', window: MAIL, text: 'north pier' })
+  const cancelledAfter = async (sent: Record<string, unknown>, call: (s: DesktopSession) => Promise<unknown> = type) => {
+    const made = sessionFor({ config: { defaultProfile: 'unattended' } })
+    const stop = new AbortController()
+    made.desktop.onAct = f => {
+      // What an intent sends ahead of its text goes through.
+      if (typeof f.text !== 'string') return { method_used: f.method ?? 'auto' }
+      stop.abort()
+      throw new ScreenRefusal('not_leased', 'window 11 is not leased to this caller', { retryable: false, detail: { helper: true, helperCode: 'not_leased', ...sent } })
+    }
+    const ended: any = await made.session.during(() => call(made.session), stop.signal).then((r: any) => r?.error, (e: unknown) => e instanceof ScreenRefusal ? e.toJSON() : e)
+    await made.session.close()
+    return [ended?.code, ended?.detail?.reason, ended?.retryable, ended?.detail?.typedChars]
+  }
+  // Nothing had gone out: a cancelled call says that it can be made again, as before.
+  for (const sent of [{}, { typedChars: 0 }, { combosSent: 0 }, { tried: [{ method: 'ax_press', result: 'unsupported', delivered: false }] }] as Record<string, unknown>[]) {
+    assert.deepEqual(await cancelledAfter(sent), ['stopped', 'cancelled', true, sent.typedChars], JSON.stringify(sent))
+  }
+  // Some of it had: characters, key combinations, the click or press that put the keyboard in the field, part of a
+  // pointer gesture, or a way of clicking that was delivered. The same call would send that a second time.
+  for (const sent of [{ typedChars: 3 }, { combosSent: 1 }, { focusClick: true }, { focusPress: true }, { partialDelivery: true }, { tried: [{ method: 'ax_press', result: 'no_effect', delivered: true }] }] as Record<string, unknown>[]) {
+    assert.deepEqual(await cancelledAfter(sent), ['stopped', 'cancelled', false, sent.typedChars], JSON.stringify(sent))
+  }
+  // An intent answers with its refusal and throws none: its end says the same.
+  const field = (s: DesktopSession): Promise<unknown> => s.intent(alice, { verb: 'set_field', window: MAIL, target: 'Subject', text: 'north pier', strategy: 'event' })
+  assert.deepEqual(await cancelledAfter({ typedChars: 3 }, field), ['stopped', 'cancelled', false, 3])
+  // Only a cancel is read this way. What the helper says of other input reaches the caller of an intent as it came:
+  // whether that may be made again is the helper's to say.
+  const passed = sessionFor({ config: { defaultProfile: 'unattended' } })
+  passed.desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'stopped', detail: 'Screen control is stopped. The user can re-arm it', retryable: true, focus_click: true }) }
+  const click = await passed.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([click.ok, click.error?.code, click.error?.retryable, click.error?.detail?.reason, click.error?.detail?.focusClick], [false, 'stopped', true, undefined, true])
+  await passed.session.close()
+})
+
 test('the helper\'s own refusal while everything is stopped is said as that stop by a client that has heard of it, with what had been delivered', async () => {
   const helperStopped = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'stopped', detail: 'Screen control is stopped. The user can re-arm it', retryable: false, typed_chars: 3 })
   const type = { act: 'type', window: MAIL, text: 'north pier' } as const
