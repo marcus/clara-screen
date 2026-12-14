@@ -2222,6 +2222,8 @@ test('a window point placed in a real Chrome page lands on the element under it,
       proc.once('exit', code => { clearTimeout(timer); reject(new Error(`Chrome exited (${code}): ${stderr}`)) })
     })
     const page = cdp = await CdpBackend.discover(`http://127.0.0.1:${port}`)
+    // The synthetic AX window stays fixed, so keep Chrome's viewport stable through startup and navigation too.
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 800, height: 600, deviceScaleFactor: 1, mobile: false })
     // One button, 40 pixels in and 60 down, 120 by 40, and a note of every pointer event the page gets.
     const form = `<!doctype html><title>Bakery order form</title><body style="margin:0;height:3000px">
       <button id="rye" style="position:fixed;left:40px;top:60px;width:120px;height:40px">Order rye</button>
@@ -2230,7 +2232,7 @@ test('a window point placed in a real Chrome page lands on the element under it,
     for (let tries = 0; tries < 100 && !await page.evaluate('Array.isArray(window.__seen)').catch(() => false); tries++) await new Promise(r => setTimeout(r, 50))
     const seen = async (type: string): Promise<unknown[]> => (await page.evaluate<unknown[][]>('window.__seen')).filter(e => e[0] === type).map(e => e.slice(1))
     const view = await page.layout()
-    assert.deepEqual([view.zoom, view.scale, view.visible, view.title], [1, 1, true, 'Bakery order form'])
+    assert.deepEqual([view.width, view.height, view.zoom, view.scale, view.visible, view.title], [800, 600, 1, 1, true, 'Bakery order form'])
 
     // The window a person would see the page in: below 121 points of tabs and toolbar, right of a 60-point side strip.
     const origin = { x: 60, y: 121 }
