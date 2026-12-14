@@ -924,6 +924,42 @@ test('a window another client holds is busy here too: the holder and when its ho
   }
 })
 
+test('a hold is for a caller that could act in the window: one that policy lets do nothing there is refused, and keeps nobody out', async () => {
+  const asked: ApprovalRequest[] = []
+  const pointer = { name: 'pointer', effects: { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'deny', 'act.foreground': 'prompt', 'act.sensitive': 'deny', clipboard: 'deny' } } as const
+  const { desktop, session, audit } = sessionFor({
+    config: { bundles: { 'com.apple.Notes': 'look' }, callers: { 'agent-b': 'readonly', 'agent-c': 'pointer' }, profiles: { pointer } },
+    approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } },
+  })
+  // Bob only looks. His act in Mail is denied, and so is his hold on it, for the same reason.
+  await assert.rejects(session.act(bob, { act: 'press', window: MAIL, target: { ref: 'e3' } }), refusal('policy_denied'))
+  const denied = await session.hold(bob, MAIL).then(() => undefined, (e: ScreenRefusal) => e)
+  assert.deepEqual([denied?.code, denied?.detail, denied?.message], ['policy_denied', { profile: 'readonly', matchedRule: 'profile:readonly:act.background' },
+    'the profile bound to this caller (readonly) denies act.background. A window is held only by a caller that can act in it'])
+  // An app that is look-only by rule or for want of a bundle id, and a hidden one, are not held by anybody.
+  await assert.rejects(session.hold(alice, NOTES), refusal('look_only'))
+  await assert.rejects(session.hold(alice, NAMELESS), refusal('look_only'))
+  await assert.rejects(session.hold(alice, VAULT), refusal('hidden_app'))
+  assert.deepEqual([desktop.of('lease_set'), session.leases.all(), asked], [[], [], []], 'nothing reached the helper, nothing is held, nobody was asked')
+  assert.deepEqual(audit.filter(e => e.event === 'policy.decision' && e.effect === 'deny').map(e => [e.caller?.id, e.actionClass, e.bundle]),
+    [['agent-b', 'act.background', 'com.apple.Mail'], ['agent-b', 'act.background', 'com.apple.Mail'], ['agent-a', 'act.background', 'com.apple.Notes'], ['agent-a', 'act.background', undefined], ['agent-a', 'act.background', 'com.1password.1password']])
+
+  // Alice acts in Mail, so she holds it, as before.
+  const held = await session.hold(alice, MAIL)
+  assert.deepEqual([held.key, held.caller.id, desktop.of('lease_set').map(l => l.window)], [MAIL, 'agent-a', [MAIL]])
+  session.release(alice, MAIL)
+  // One kind of act is enough, and a hold asks nobody: the act under it does.
+  const carol: Caller = { id: 'agent-c', name: 'Agent C' }
+  assert.equal((await session.hold(carol, MAIL)).caller.id, 'agent-c')
+  assert.deepEqual(asked, [])
+  session.release(carol, MAIL)
+  // The foreground has no app to judge by. The helper asks the person for it, as it did.
+  assert.equal((await session.hold(alice, 'foreground')).key, 'foreground')
+  // Input calls take their lease themselves, after their own check: `lease` is not gated twice.
+  assert.equal((await session.lease(bob, SETTINGS)).key, SETTINGS)
+  await session.close()
+})
+
 test('the real pointer is one for everybody: foreground acts on different windows run one at a time', async () => {
   const { desktop, session } = sessionFor({ leaseTimeoutMs: 500 })
   desktop.actDelayMs = 25

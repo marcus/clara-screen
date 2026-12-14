@@ -335,7 +335,9 @@ test('the tool table drives a desktop: windows, ax, look, intent, act and leases
   const leases = await callTool(rt, 'desktop_lease') as { leases: { key: number; caller: string }[] }
   assert.deepEqual(leases.leases.map(l => [l.key, l.caller]), [[11, 'tester']])
   assert.deepEqual(await callTool(rt, 'desktop_lease', { action: 'release', window: 11 }), { released: true, key: 11 })
-  assert.equal((await callTool(rt, 'desktop_lease', { action: 'hold', window: 12 }) as { held: boolean }).held, true)
+  // A look-only window is not held either: a hold keeps others out of a window its holder could not act in.
+  await assert.rejects(callTool(rt, 'desktop_lease', { action: 'hold', window: 12 }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'look_only')
+  assert.equal((await callTool(rt, 'desktop_lease', { action: 'hold', window: 11 }) as { held: boolean }).held, true)
   const health = await callTool(rt, 'desktop_health') as { backends: Record<string, { available: boolean }>; leases: unknown[] }
   assert.deepEqual([health.backends.ax!.available, health.backends.vla!.available, health.leases.length], [true, false, 1])
 
@@ -1646,6 +1648,28 @@ test('a window another client holds is busy over MCP, in a batch and from the co
     assert.deepEqual([oneShot.code, oneShot.json], [1, { error: busy }])
     assert.deepEqual([sent.includes('lease_set'), sent.includes('act')], [true, false])
   } finally { await new Promise(resolve => listener.close(resolve)) }
+})
+
+test('desktop_lease hold is refused for a caller that policy lets do nothing in the window, over MCP, in a batch and from the command line', async () => {
+  const { helper, rt } = await runtime({ profile: 'readonly' })
+  const denied = { code: 'policy_denied', message: 'the default profile (readonly) denies act.background. A window is held only by a caller that can act in it', detail: { profile: 'readonly', matchedRule: 'profile:readonly:act.background' } }
+  const hold = { action: 'hold', window: 11 }
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_lease', arguments: hold } })
+  assert.deepEqual(reply!.result, { content: [{ type: 'text', text: JSON.stringify({ error: denied }) }], structuredContent: { error: denied }, isError: true })
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_lease', args: hold }, { tool: 'desktop_ax', args: { window: 11 } }] }) as { failedAt: number; results: { ok: boolean; error: unknown }[] }
+  assert.deepEqual([batch.failedAt, batch.results.map(r => [r.ok, r.error])], [0, [[false, denied]]])
+  const call = toolCall(['lease', 'hold'], { window: '11' })
+  await assert.rejects(callTool(rt, call.name, call.args), refusedAs('policy_denied'))
+  // The helper heard of no lease, so no other client is kept out, and there is nothing to list or release.
+  assert.deepEqual([helper.of('lease_set'), await callTool(rt, 'desktop_lease')], [[], { leases: [] }])
+  await assert.rejects(callTool(rt, 'desktop_lease', { action: 'release', window: 11 }), refusedAs('not_held'))
+  await rt.session.close()
+
+  // A caller that may act in the window holds it as before.
+  const acting = await runtime()
+  const held = await callTool(acting.rt, 'desktop_lease', hold) as { held: boolean; key: number }
+  assert.deepEqual([held.held, held.key, acting.helper.of('lease_set').map(l => l.window)], [true, 11, [11]])
+  await acting.rt.session.close()
 })
 
 test('window policy refusals do not claim a lease', async () => {

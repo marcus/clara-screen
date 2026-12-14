@@ -644,7 +644,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       const action = args.action ?? 'list'
       if (action === 'list') return { leases: session.leases.all().map(l => ({ key: l.key, caller: l.caller.id, since: l.since, lastInput: l.lastInput })) }
       const key = args.window === 'foreground' ? 'foreground' as const : windowOf(args)
-      if (action === 'hold') { const lease = await session.lease(caller, key); return { held: true, key: lease.key, lease: lease.id } }
+      if (action === 'hold') { const lease = await session.hold(caller, key); return { held: true, key: lease.key, lease: lease.id } }
       if (action === 'release') {
         const focusRestored = await session.release(caller, key)
         return { released: true, key, ...(focusRestored !== undefined ? { focusRestored } : {}) }

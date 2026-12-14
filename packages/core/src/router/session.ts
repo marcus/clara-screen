@@ -780,6 +780,26 @@ export class DesktopSession {
 
   // Leases
 
+  /**
+   * A lease a caller asks for outright, to keep a window between calls. A hold keeps other callers and other clients
+   * out of the window, so it is for a caller that could act there: one that policy lets do nothing in that window
+   * (a profile that only looks, a look-only or hidden app) is refused as its act would be. Nobody is asked: an act
+   * under the hold is authorized like any other. The foreground has no app to judge by and is held as before.
+   */
+  async hold(caller: Caller, window: LeaseKey): Promise<Lease> {
+    if (window !== 'foreground') {
+      const info = await this.windowInfo(window)
+      const classes: ActionClass[] = this.actClass(info, false) === 'act.sensitive' ? ['act.sensitive'] : ['act.background', 'act.foreground']
+      const asked = (actionClass: ActionClass) => ({ caller, actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false })
+      if (classes.every(actionClass => this.policy.evaluate(asked(actionClass)).effect === 'deny')) {
+        // Authorizing what is denied asks nobody: it records the decision and gives the reason an act would get.
+        const denied = refusalFor(await this.policy.authorize(asked(classes[0]!)))
+        throw new ScreenRefusal(denied.code, `${denied.message}. A window is held only by a caller that can act in it`, { ...(denied.retryable !== undefined ? { retryable: denied.retryable } : {}), ...(denied.detail ? { detail: denied.detail } : {}) })
+      }
+    }
+    return this.lease(caller, window)
+  }
+
   /** The caller's lease on a window, waiting behind whoever holds it. Input calls take it themselves. */
   async lease(caller: Caller, window: LeaseKey, timeoutMs = this.options.leaseTimeoutMs ?? 10_000, reason?: string): Promise<Lease> {
     const previous = this.leases.get(window)
