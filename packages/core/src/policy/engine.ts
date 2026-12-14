@@ -12,7 +12,7 @@
  */
 import { ScreenRefusal } from '../types.ts'
 import type { ApprovalHandler, ApprovalResponse, AuditSink, Caller, ScreenErrorCode } from '../types.ts'
-import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, HIDDEN_DEFAULTS, bundlePattern, insideHiddenDefaults, isActClass } from './profiles.ts'
+import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, HIDDEN_DEFAULTS, bundlePattern, insideHiddenDefaults, isActClass, stricter } from './profiles.ts'
 import type { BundleAccess, PolicyConfig, PolicyDecision, PolicyRequest, RiskProfile } from './types.ts'
 
 export interface PolicyPorts {
@@ -27,7 +27,7 @@ export interface PolicyPorts {
 export interface BundleRule { bundle: string; access: BundleAccess; source: 'default' | 'set'; label?: string }
 export interface ProfileBinding { profile: RiskProfile; source: 'caller' | 'trustTier' | 'default' }
 
-/** A rule ready to match. Two rules with the same `key` are the same rule, however each was capitalised. */
+/** A rule ready to match. Two rules with the same `key` name the same apps, however each was capitalised. */
 interface Rule extends BundleRule { key: string; text: string; family: boolean }
 
 /** Whether `a` names fewer apps than `b`: an exact id before any family, then the family with more of the id spelled out. */
@@ -77,7 +77,9 @@ export class PolicyEngine {
       const pattern = bundlePattern(bundle)
       if (!pattern) throw bad(`app rule ${bundle} cannot be read: a * goes once, at the end of a bundle id`)
       const key = pattern.family ? `${pattern.text}*` : pattern.text
-      set.set(key, { bundle, access, source: 'set', key, ...pattern })
+      // One app written twice, in two cases: the stricter rule holds, whichever was read first.
+      const twin = set.get(key)
+      if (!twin || stricter(access, twin.access) !== twin.access) set.set(key, { bundle, access, source: 'set', key, ...pattern })
     }
     this.rules = [...set.values()]
     this.callers = { ...config.callers }

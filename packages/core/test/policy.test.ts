@@ -462,6 +462,31 @@ test('a family rule is read from the file', () => {
   assert.deepEqual([engine.access('com.example.Paint'), engine.access('com.example.NotesHelper'), engine.access('com.example.notes')], ['look', 'hidden', 'hidden'])
 })
 
+test('one app written twice in two cases keeps the stricter rule, whichever is read first', () => {
+  const pairs: [string, string][] = [['hidden', 'drive'], ['look', 'prompt'], ['prompt', 'drive'], ['hidden', 'look'], ['look', 'drive']]
+  for (const [strict, loose] of pairs) for (const order of ['strict first', 'loose first']) {
+    const written: [string, string][] = [['com.example.App', strict], ['com.example.app', loose]]
+    const bundles = Object.fromEntries(order === 'strict first' ? written : written.toReversed()) as PolicyConfig['bundles']
+    const first = Object.keys(bundles!)[0]!, second = Object.keys(bundles!)[1]!
+    assert.equal(new PolicyEngine({ bundles }).access('com.example.APP'), strict, `the engine, ${strict} and ${loose}, ${order}`)
+    const { config, warnings } = parsePolicyConfig({ version: 1, bundles })
+    assert.deepEqual(config.bundles, { [first]: strict }, `the file, ${strict} and ${loose}, ${order}`)
+    assert.deepEqual(warnings, [`app ${second} is also written ${first}; keeping the stricter of the two rules, ${strict}`])
+    // A save writes the app once, so reading the saved file cannot give another answer.
+    const saved = parsePolicyConfig(serializePolicyConfig(config))
+    assert.deepEqual([saved.config.bundles, saved.warnings], [{ [first]: strict }, []])
+    assert.equal(new PolicyEngine(saved.config).access('com.example.app'), strict)
+  }
+  // A family is one rule too, and three spellings are still one app.
+  const family = parsePolicyConfig({ bundles: { 'COM.Example.*': 'drive', 'com.example.*': 'look', 'Com.Example.*': 'prompt', 'com.example.Editor': 'drive' } })
+  assert.deepEqual(family.config.bundles, { 'COM.Example.*': 'look', 'com.example.Editor': 'drive' })
+  assert.equal(family.warnings.length, 2)
+  assert.equal(new PolicyEngine({ bundles: { 'COM.Example.*': 'drive', 'com.example.*': 'look', 'Com.Example.*': 'prompt' } }).access('com.example.paint'), 'look')
+  // A current `bundles` entry still replaces a legacy `apps` entry for the same app, in whatever case each is.
+  const both = parsePolicyConfig({ version: 1, apps: { 'com.example.App': 'hidden' }, bundles: { 'com.example.app': 'look' } })
+  assert.deepEqual([both.config.bundles, both.warnings], [{ 'com.example.app': 'look' }, []])
+})
+
 test('an app rule whose key cannot be read stops the file, as it stops the engine', () => {
   // Dropped with a warning, a rule meant to hide an app would leave it open: there is no stricter reading to fall to.
   const refused = (bundles: Record<string, string>): string => {

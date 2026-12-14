@@ -7,6 +7,11 @@ export const BUNDLE_ACCESS: readonly BundleAccess[] = ['drive', 'look', 'hidden'
 
 export const isActClass = (c: ActionClass): boolean => c.startsWith('act.')
 
+/** From the access that allows most to the one that allows least. */
+const STRICTNESS: readonly BundleAccess[] = ['drive', 'prompt', 'look', 'hidden']
+/** The stricter of two rules for one app, so that which was read first does not matter. */
+export const stricter = (a: BundleAccess, b: BundleAccess): BundleAccess => STRICTNESS.indexOf(a) >= STRICTNESS.indexOf(b) ? a : b
+
 export type BuiltinProfileName = 'readonly' | 'supervised' | 'concurrent' | 'unattended'
 export const DEFAULT_PROFILE: BuiltinProfileName = 'concurrent'
 
