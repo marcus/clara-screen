@@ -192,6 +192,12 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   assert.deepEqual([silent.code, silent.retryable, silent.detail?.helperCode, silent.detail?.reason], ['unavailable', true, 'failed', 'focus_unknown'])
   const midway = refusalFromHelper({ error: 'failed', retryable: false, reason: 'focus_unknown', typed_chars: 16 })
   assert.deepEqual([midway.retryable, midway.detail?.reason, midway.detail?.typedChars], [false, 'focus_unknown', 16])
+  // A click went and the app then did not answer: input whose effect is not known, with the click named.
+  const afterClick = refusalFromHelper({ error: 'failed', retryable: false, reason: 'delivery_unknown', focus_click: true })
+  assert.deepEqual([afterClick.code, afterClick.retryable, afterClick.detail?.reason, afterClick.detail?.focusClick, 'typedChars' in afterClick.detail!], ['unavailable', false, 'delivery_unknown', true, false])
+  // A field that would not take the keyboard: nothing was sent, and the reason says the same call will not work.
+  const refusedFocus = refusalFromHelper({ error: 'failed', retryable: false, reason: 'focus_refused' })
+  assert.deepEqual([refusedFocus.code, refusedFocus.retryable, refusedFocus.detail?.reason, 'focusClick' in refusedFocus.detail!], ['unavailable', false, 'focus_refused', false])
   const wrongKind = refusalFromHelper({ error: 'failed', expected_length: 'Window seat', actual_length: null, focus_click: 'yes' })
   assert.deepEqual([wrongKind.detail?.expectedLength, wrongKind.detail?.actualLength, wrongKind.detail?.focusClick], [undefined, undefined, undefined], 'only a number is a length, so text cannot ride in its place')
   const badKey = refusalFromHelper({ error: 'bad_request', detail: 'unknown key', reason: 'unknown_key', index: 1, count: 2, sent: 0, grammar: 'cmd+a' })

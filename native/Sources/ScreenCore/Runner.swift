@@ -900,10 +900,13 @@ public final class Runner<P: Platform> {
         // where it was, so the middle of the field gets a window-targeted click, then the key window is read again.
         guard a.op == .type, let element, let info = elementInfo,
               try focusFieldByClick(a, w, element, info, start: start, d) else { throw refused }
-        // The click went. A window that is still not key gets no key, and the refusal says that a click did go.
+        // The click went. A window that is still not key gets no key, and the refusal says that a click did go. When
+        // the app names another window, the click was seen to change nothing, so another way may be tried. When it
+        // does not say which window has its keyboard, what the click did is not known.
         do { try checkKeyWindow(w) } catch let still as ScreenError where still.code == .needsForeground {
           var after = still.extra
           after["focus_click"] = true
+          if after["reason"] == nil { after["reason"] = keysGoToAnotherWindow(w) ? "focus_elsewhere" : "delivery_unknown" }
           throw ScreenError(.needsForeground, "\(still.detail); the field was clicked once, so read the window first", retryable: false, extra: after)
         }
         extra["focus_click"] = true
@@ -1710,7 +1713,7 @@ public final class Runner<P: Platform> {
         if focus == .unread, !took { focus = settledFieldFocus(e, pid: w.pid, &watch) }
       case .click:
         guard try focusFieldByClick(a, w, e, info, start: start, foreground: foreground, d) else {
-          if wrote == false { throw ScreenError(.failed, "the element refused focus") }
+          if wrote == false { throw Self.focusRefused(info) }
           throw focusElsewhere(w, info, other: watch.other, foreground: foreground, clicked: clicked)
         }
         clicked = true

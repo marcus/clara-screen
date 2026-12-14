@@ -357,15 +357,31 @@ extension Runner {
 
   /// The refusal for an app that did not answer when it was asked which element has its keyboard focus. A read that
   /// failed is not an app with nothing focused: where the keys would go could not be told, so none went. With no
-  /// click sent the same call is safe to send again (at most a focus write went, which the same call repeats).
-  /// `focus_click` says a click at the field had gone before the app stopped answering, and then it is not: the
-  /// window has to be read first.
+  /// click sent the same call is safe to send again (at most a focus write went, which the same call repeats), and
+  /// the reason is `focus_unknown`. `focus_click` says a click at the field had gone before the app stopped
+  /// answering. Then input was sent and what it did is not known: the reason is `delivery_unknown`, the refusal is
+  /// not retryable, and the window has to be read first.
   func focusUnread(_ w: WindowInfo, _ field: NodeInfo, clicked: Bool) -> ScreenError {
-    var extra: JSON = ["reason": "focus_unknown"]
+    var extra: JSON = ["reason": clicked ? "delivery_unknown" : "focus_unknown"]
     if clicked { extra["focus_click"] = true }
     let next = clicked ? "the field was clicked once, so read the window before typing again" : "it may be busy, so send the call again"
     return ScreenError(.failed, "\(w.app) did not answer which element has its keyboard focus, so nothing was typed into \(Self.called(field)); \(next)",
                        retryable: !clicked, extra: extra)
+  }
+
+  /// The refusal for a field that would not take the keyboard: it refused the focus write, and it could not be
+  /// clicked for it (it has no frame in the window, something that can be pressed is over it, or a password field is
+  /// under the point). Nothing was sent, and the same call would get the same answer, so the reply is not retryable
+  /// and names the two ways that need no keyboard focus.
+  static func focusRefused(_ field: NodeInfo) -> ScreenError {
+    ScreenError(.failed, "\(called(field)) refused keyboard focus and could not be clicked for it, so nothing was typed; method ax (inserts through accessibility) and set_value (replaces the value) need no keyboard focus",
+                retryable: false, extra: ["reason": "focus_refused"])
+  }
+
+  /// Whether the app names a window other than `w` as the one its keys reach. False when it does not say.
+  func keysGoToAnotherWindow(_ w: WindowInfo) -> Bool {
+    guard let key = platform.focusedWindow(pid: w.pid) ?? keyWindowByLadder(w) else { return false }
+    return key != w.id && !platform.ownsFocusedWindow(w)
   }
 
   /// A look during input that was not answered: the app did not say where its keyboard is. That is not a keyboard
