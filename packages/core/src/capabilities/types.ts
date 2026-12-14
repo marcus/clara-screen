@@ -47,18 +47,22 @@ export interface BlockerInfo {
   title?: string
 }
 
+/**
+ * The macOS agents that draw the lock screen and the password, consent and Gatekeeper prompts, each under the bundle
+ * id its Info.plist reports, lower-cased. Read on macOS 26.7 from loginwindow.app, ScreenSaverEngine.app,
+ * SecurityAgent.bundle, coreautha.bundle (LocalAuthentication.UIAgent), authorizationhost.bundle,
+ * UserNotificationCenter.app, universalAccessAuthWarn.app and CoreServicesUIAgent.app. An id no agent reports
+ * matches no window, so add one only with the bundle it was read from.
+ */
 const BLOCKER_BUNDLES: Readonly<Record<string, BlockerKind>> = {
   'com.apple.loginwindow': 'locked',
   'com.apple.screensaver.engine': 'locked',
   'com.apple.securityagent': 'auth_sheet',
   'com.apple.localauthentication.uiagent': 'auth_sheet',
   'com.apple.authorizationhost': 'auth_sheet',
-  'com.apple.coreautha': 'auth_sheet',
   'com.apple.usernotificationcenter': 'tcc_modal',
-  'com.apple.tccd': 'tcc_modal',
   'com.apple.accessibility.universalaccessauthwarn': 'tcc_modal',
-  'com.apple.coreservicesuiagent': 'verification_gate',
-  'com.apple.gatekeeper': 'verification_gate',
+  'com.apple.coreservices.uiagent': 'verification_gate',
 }
 /** The bundle ids above, lower-cased: every window of one is a blocker, so every act on one is for a person to allow. */
 export const BLOCKER_BUNDLE_IDS: readonly string[] = Object.freeze(Object.keys(BLOCKER_BUNDLES))

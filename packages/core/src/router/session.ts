@@ -426,7 +426,9 @@ export class DesktopSession {
   private record(event: string, caller: Caller, fields: { actionClass?: ActionClass; bundle?: string; effect?: string; reason?: string; detail?: Record<string, unknown> }): void {
     if (!this.audit) return
     try {
-      const done = this.audit.record({ at: this.now(), event, caller, ...fields })
+      // The trail names the class an act was decided under: sensitive for an app on the list, whichever class its caller names.
+      const actionClass = fields.actionClass && this.actionClassFor(fields.actionClass, fields.bundle)
+      const done = this.audit.record({ at: this.now(), event, caller, ...fields, ...(actionClass ? { actionClass } : {}) })
       if (done instanceof Promise) done.catch(() => {})
     } catch { /* the audit trail never breaks a call */ }
   }
@@ -452,7 +454,8 @@ export class DesktopSession {
     if (decision.effect === 'allow') return
     const refusal = refusalFor(decision)
     // An act refused on one of the system's own prompts names it: the prompt is why the act was sensitive, and it is a person's to answer.
-    const blocker = actionClass === 'act.sensitive' && info ? blockerFromWindow(info, this.registry.surface) : undefined
+    // Opening or quitting such an app names no window (window 0), so there is no prompt to point at.
+    const blocker = actionClass === 'act.sensitive' && info?.window ? blockerFromWindow(info, this.registry.surface) : undefined
     throw blocker ? new ScreenRefusal(refusal.code, refusal.message, { ...(refusal.retryable !== undefined ? { retryable: refusal.retryable } : {}), detail: { ...refusal.detail, blocker } }) : refusal
   }
 
@@ -681,7 +684,7 @@ export class DesktopSession {
     const bundle = await launcher.bundleOf(app)
     if (!bundle) throw new ScreenRefusal('unavailable', `there is no app named ${app} on this Mac`, { detail: { reason: 'no_such_app' } })
     const actionClass: ActionClass = activate ? 'act.foreground' : 'act.background'
-    await this.authorize(caller, actionClass, { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `open ${app}`)
+    await this.authorize(caller, this.actionClassFor(actionClass, bundle), { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `open ${app}`)
     const started = this.now()
     const matching = (): Promise<WindowInfo[]> => this.appWindows(bundle, app)
     // Only an app with no window yet can be showing a splash screen next.
@@ -746,7 +749,7 @@ export class DesktopSession {
     const bundle = await launcher.bundleOf(app)
     if (!bundle) throw new ScreenRefusal('unavailable', `there is no app named ${app} on this Mac`, { detail: { reason: 'no_such_app' } })
     const actionClass: ActionClass = 'act.background'
-    await this.authorize(caller, actionClass, { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `quit ${app}`)
+    await this.authorize(caller, this.actionClassFor(actionClass, bundle), { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `quit ${app}`)
     const started = this.now()
     // Without a launcher that can say whether the process runs, the app is there for as long as it shows a window.
     const read = async (): Promise<{ running?: boolean; windows: WindowInfo[] }> => {

@@ -272,7 +272,7 @@ test('policy show, profiles and check print the engine\'s answers as JSON', asyn
     assert.deepEqual([prompt.json.effect, prompt.json.matchedRule, prompt.json.requireApproval], ['prompt', 'profile:concurrent:act.sensitive', true], actionClass)
   }
   assert.equal((await run(...OFF, 'policy', 'check', '--class', 'observe.ax', '--bundle', 'com.apple.UserNotificationCenter')).json.matchedRule, 'profile:concurrent:observe.ax')
-  assert.equal((await run(...OFF, '--profile', 'unattended', 'policy', 'check', '--class', 'act.background', '--bundle', 'com.apple.CoreServicesUIAgent')).json.matchedRule, 'profile:unattended:act.sensitive')
+  assert.equal((await run(...OFF, '--profile', 'unattended', 'policy', 'check', '--class', 'act.background', '--bundle', 'com.apple.coreservices.uiagent')).json.matchedRule, 'profile:unattended:act.sensitive')
 
   const bad = await run(...OFF, 'policy', 'check', '--class', 'act.everything')
   assert.deepEqual([bad.code, bad.json.error.code], [1, 'bad_request'])
@@ -1136,6 +1136,23 @@ test('a person refusing the foreground and a blocker on the desktop reach the to
   // An intent that went through says so too.
   const ok = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' }) as { ok: boolean; blocker: { kind: string } }
   assert.deepEqual([ok.ok, ok.blocker.kind, toolFailed('desktop_intent', ok)], [true, 'tcc_modal', false])
+  rt.session.close()
+})
+
+test('a batch step on a consent prompt window is refused like the single call, and the steps beside it run', async () => {
+  const { helper, rt } = await runtime()
+  helper.extraWindows = [{ window: 77, bundle: 'com.apple.UserNotificationCenter', app: 'UserNotificationCenter', title: '', frame: { x: 0, y: 0, width: 300, height: 200 }, onscreen: true }]
+  const press = (window: number) => ({ tool: 'desktop_act', args: { act: 'press', window, target: { ref: 'e3' } } })
+  const steps = [{ tool: 'desktop_ax', args: { window: 77 } }, press(77), { tool: 'desktop_intent', args: { verb: 'click', window: 77, target: 'Allow' } },
+    { tool: 'desktop_window', args: { window: 77, x: 10 } }, press(11)]
+  type Refused = { code: string; detail?: { blocker?: { kind: string } } }
+  const batch = await callTool(rt, 'desktop_batch', { steps, continueOnError: true }) as { ok: boolean; results: { ok: boolean; error?: Refused; result?: { error?: Refused } }[] }
+  // A refused act carries its error on the step, a refused intent inside its own result.
+  assert.deepEqual(batch.results.map(r => { const e = r.error ?? r.result?.error; return r.ok ? 'ok' : `${e?.code}:${e?.detail?.blocker?.kind}` }),
+    ['ok', 'approval_unavailable:tcc_modal', 'approval_unavailable:tcc_modal', 'approval_unavailable:tcc_modal', 'ok'])
+  // Holding the foreground for a batch starts with a focus act on its first window: refused too, before any step runs.
+  await assert.rejects(callTool(rt, 'desktop_batch', { steps: [press(77)], holdForeground: true }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'approval_unavailable')
+  assert.deepEqual([helper.of('act').map(a => a.window), helper.of('window_frame').length], [[11], 0])
   rt.session.close()
 })
 
