@@ -4383,6 +4383,28 @@ test('what an act typed stays out of its own line, and a later act on text that 
   assert.deepEqual(await typed({ role: 'textField', label: 'Subject' }, 'type', ' \n'), { role: 'textField', label: 'Subject' }, 'and neither does white space')
   assert.doesNotMatch(JSON.stringify(audit), /sesame/)
 
+  // A character or two is in most labels by chance, and leaving those labels out would hide what was typed into.
+  // So a text under four characters counts as shown only when it is the whole label.
+  assert.deepEqual(await typed({ role: 'textField', label: 'Digit 1' }, 'type', '1'), { role: 'textField', label: 'Digit 1' })
+  assert.deepEqual(await typed({ role: 'textField', label: '1' }, 'type', '1'), { role: 'textField' })
+  assert.deepEqual(await typed({ role: 'textField', label: 'Look' }, 'type', 'ok'), { role: 'textField', label: 'Look' })
+  assert.deepEqual(await typed({ role: 'comboBox', label: 'xabcx' }, 'set_value', 'abc'), { role: 'comboBox', label: 'xabcx' }, 'three characters are short')
+  assert.deepEqual(await typed({ role: 'comboBox', label: ' abc\n' }, 'set_value', 'abc'), { role: 'comboBox' }, 'the whole label, whatever the spacing')
+  // From four characters on it counts anywhere in the label.
+  assert.deepEqual(await typed({ role: 'comboBox', label: 'xabcdx' }, 'set_value', 'abcd'), { role: 'comboBox' }, 'four are not')
+  assert.deepEqual(await typed({ role: 'textField', label: 'Tax Return 2025' }, 'type', '2025'), { role: 'textField' })
+  // Characters are counted as they are written, not as a string stores them.
+  assert.deepEqual(await typed({ role: 'textField', label: 'Mood 😀😀' }, 'type', '😀😀'), { role: 'textField', label: 'Mood 😀😀' })
+  // Case is ignored, for a short text and a long one.
+  assert.deepEqual(await typed({ role: 'textField', label: 'OK' }, 'type', 'ok'), { role: 'textField' })
+  assert.deepEqual(await typed({ role: 'textField', label: 'Find: OPEN SESAME42' }, 'type', 'Open Sesame42'), { role: 'textField' })
+  assert.deepEqual(await typed({ role: 'textField', label: 'open sesame42' }, 'set_value', 'OPEN SESAME42'), { role: 'textField' })
+  // Beyond ASCII too: a letter with no single capital, and a sigma, which lower case writes two ways by what follows it.
+  assert.deepEqual(await typed({ role: 'textField', label: 'HAFENSTRASSE 12' }, 'type', 'Hafenstraße'), { role: 'textField' })
+  assert.deepEqual(await typed({ role: 'textField', label: 'ΚΩΔΙΚΟΣΑ' }, 'type', 'ΚΩΔΙΚΟΣ'), { role: 'textField' }, 'the label holds the text just as it was typed')
+  assert.deepEqual(await typed({ role: 'textField', label: 'κωδικοσα' }, 'type', 'ΚΩΔΙΚΟΣ'), { role: 'textField' })
+  assert.doesNotMatch(JSON.stringify(audit), /sesame|straße|strasse|κωδικ/i)
+
   // That is all "never what was typed" covers. A label is whatever the screen shows, so a later act on text that
   // shows what was typed records it, cut like any label.
   desktop.onAct = () => ({ method_used: 'ax', acted: { role: 'staticText', label: 'You typed: sesame42' } })

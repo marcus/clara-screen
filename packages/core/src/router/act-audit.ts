@@ -5,9 +5,9 @@
  *
  * - What an act typed is never on its line. Text is a length. A key that types a character is written `char`,
  *   because a list of keys can spell text as well as `type` can. For the same reason a refusal that quotes keys it
- *   could not read is kept as its code (actRefusal), and a label that holds the act's own text is left out. That is
- *   the whole of the claim: a label is whatever the screen shows, so a later act on text that shows what was typed
- *   records it as a label.
+ *   could not read is kept as its code (actRefusal), and a label that shows the act's own text is left out
+ *   (showsOwnText). That is the whole of the claim: a label is whatever the screen shows, so a later act on text
+ *   that shows what was typed records it as a label.
  * - A label is on-screen text. It is read as far as AUDIT_LABEL_READ characters and cut to AUDIT_LABEL_LIMIT. It
  *   is left out when it reads like an address or a path (ADDRESS_OR_PATH), when the element is a password field,
  *   and when the act typed into something that its own content may name.
@@ -29,6 +29,8 @@ const AUDIT_LABEL_LIMIT = 64
 const AUDIT_LABEL_READ = 256
 /** A run with no white space in it, as far as it can count towards what is read. */
 const WORD = new RegExp(`\\S{1,${AUDIT_LABEL_READ}}`, 'g')
+/** A typed text shorter than this many characters counts as shown by a label only when it is the whole label. */
+const OWN_TEXT_WITHIN = 4
 /** The helper takes at most this many key combinations in one act. */
 const MOST_KEYS = 32
 
@@ -45,6 +47,12 @@ function lead(text: string): string {
   }
   return line.slice(0, AUDIT_LABEL_READ)
 }
+/**
+ * Text with its case taken out, for comparing. Each character is folded by itself, so a text that is within another
+ * stays within it. Lower-casing alone does not do that: it writes a capital sigma one way at the end of a word and
+ * another way inside one. Upper-casing first also brings together what has no single capital (`ß` and `SS`).
+ */
+const caseless = (text: string): string => text.toUpperCase().toLowerCase().replace(/ς/g, 'σ')
 const clip = (text: string): string => {
   const chars = [...text]
   return chars.length > AUDIT_LABEL_LIMIT ? `${chars.slice(0, AUDIT_LABEL_LIMIT).join('')}…` : text
@@ -183,26 +191,38 @@ const NAMED_APART_FROM_VALUE = new Set([
 ])
 
 /**
+ * Whether a label shows the text its own act typed, in any case. A text of OWN_TEXT_WITHIN characters or more is
+ * looked for anywhere in the label. A shorter one has to be the whole label: one or two characters are in a label
+ * by chance more often than not (`1` in `Digit 1`), and leaving those labels out would hide what was typed into.
+ *
+ * The text is looked for in the part of the label that is read. A long text is looked for by its start. A line
+ * keeps the label's first AUDIT_LABEL_LIMIT characters, which take up to twice as many places in the string, and
+ * from any of those places this much of the text is still within the part read. So a text that begins anywhere in
+ * what a line keeps is found, however long it is. Taking the case out never makes a text shorter.
+ */
+function showsOwnText(label: unknown, text: string | undefined): boolean {
+  if (typeof label !== 'string' || !text) return false
+  const typed = lead(text), shown = caseless(lead(label))
+  if (!typed) return false
+  if ([...typed].length < OWN_TEXT_WITHIN) return shown === caseless(typed)
+  return shown.includes(caseless(typed).slice(0, AUDIT_LABEL_READ - 2 * AUDIT_LABEL_LIMIT))
+}
+
+/**
  * The element the helper says it acted on. A password field is one the helper marks `secure`: macOS reports it as a
  * text field by role and secure by subrole, so the role alone does not say. The helper never reads such a field's
  * value and sends no name for it; a name that arrives with the mark, or with a role that says secure, is dropped
  * here too. A helper from before the mark sends the field's name and no mark, and then nothing tells it from any
  * other text field.
  *
- * `text` is what the act itself typed. A name that holds it is left out: an app can name a field by what the field
- * holds, and a field that already held this text would put it on the line of the act that typed it.
+ * `text` is what the act itself typed. A name that shows it is left out (showsOwnText): an app can name a field by
+ * what the field holds, and a field that already held this text would put it on the line of the act that typed it.
  */
 function elementOf(acted: unknown, typing: boolean, text?: string): { role?: string; label?: string; secure?: true } | undefined {
   if (!isObject(acted)) return undefined
   const role = shortLabel(acted.role)
   const secure = acted.secure === true || /secure/i.test(role ?? '')
-  // The text is looked for in the part of the label that is read. A long text is looked for by its start. A line
-  // keeps the label's first AUDIT_LABEL_LIMIT characters, which take up to twice as many places in the string, and
-  // from any of those places this much of the text is still within the part read. So a text that begins anywhere
-  // in what a line keeps is found, however long it is.
-  const typed = lead(text ?? '').slice(0, AUDIT_LABEL_READ - 2 * AUDIT_LABEL_LIMIT)
-  const showsText = typed !== '' && typeof acted.label === 'string' && lead(acted.label).includes(typed)
-  const named = !secure && !showsText && (!typing || (role !== undefined && NAMED_APART_FROM_VALUE.has(role)))
+  const named = !secure && !showsOwnText(acted.label, text) && (!typing || (role !== undefined && NAMED_APART_FROM_VALUE.has(role)))
   const label = named ? shortLabel(acted.label) : undefined
   return role || label || secure ? { ...(role ? { role } : {}), ...(label ? { label } : {}), ...(secure ? { secure: true } : {}) } : undefined
 }
