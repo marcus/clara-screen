@@ -17,6 +17,7 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 
 - Read `desktop_ax` with `fresh: true`. Target a unique role and exact name or a current ref such as `ref:e12`. If an empty sheet or dialog reports `sheetInParentWindow` (helper field `sheet_in_parent_window`), read that parent window's AX tree.
 - Prefer `ax`, then `window_event`. Use `desktop_intent` with `strategy` or `desktop_act` with `method`. The background values are `"ax"` and `"event"`.
+- To put a control in a state, use `desktop_act` with `act: "action"`, its ref and `name`: `check`, `uncheck`, `expand`, `collapse`, `select`, `clear` or `scroll_to`. The result carries the state read back (`checked`, `expanded`, `selected`, `visible`), and `already: true` when it was so and nothing needed doing (never from `scroll_to`, which always asks the app to scroll). Do not press and read again to find out.
 - Move or resize with `desktop_window` in global points. A display to the left can have negative X. Set `display` (CLI `--display main|secondary|id`) to center omitted axes and clamp placement to the visible work area.
 - For unlabeled controls, use `desktop_look` with a `crop` in window points. Target pixels in that returned image with `shot:<id>:x,y`. Never guess window coordinates. If `occluded: true`, macOS may have frozen the pixels. Use a fresh `desktop_ax` read instead.
 

@@ -446,6 +446,12 @@ export class HelperClient {
     return {
       ...(typeof reply.restoration === 'string' ? { restoration: reply.restoration } : {}),
       ...(reply.clipboard_changed === true ? { clipboardChanged: true } : {}),
+      // A state verb's own words: there was nothing to do, and the state it read back.
+      ...(reply.already === true ? { already: true } : {}),
+      ...(typeof reply.checked === 'boolean' ? { checked: reply.checked } : {}),
+      ...(typeof reply.expanded === 'boolean' ? { expanded: reply.expanded } : {}),
+      ...(typeof reply.selected === 'boolean' ? { selected: reply.selected } : {}),
+      ...(typeof reply.visible === 'boolean' ? { visible: reply.visible } : {}),
       methodUsed: String(reply.method_used ?? request.method ?? 'auto'),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       ...(typeof reply.took_focus === 'boolean' ? { tookFocus: reply.took_focus } : {}),

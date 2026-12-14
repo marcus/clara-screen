@@ -1381,6 +1381,52 @@ test('incidental title or chrome changes cannot carry a click or double click th
   await rt.session.close()
 })
 
+test('a state verb that found nothing to do says already with the state it read, and a batch does not take that for a miss', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  let said: HelperReply = { already: true, checked: true }
+  helper.act = f => f.act === 'action' ? { method_used: 'ax', effect: 'no_effect', ...said } : { method_used: 'event', effect: 'changed' }
+  const check = { tool: 'desktop_act', args: { act: 'action', window: 11, target: 'ref:e3', name: 'check' } }
+  const type = { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }
+  const typed = (): number => helper.of('act').filter(a => a.act === 'type').length
+
+  // The box was checked: nothing needed doing, and the result says so beside the verdict.
+  const alone = await callTool(rt, 'desktop_act', check.args) as Record<string, unknown>
+  assert.deepEqual([alone.effect, alone.already, alone.checked, helper.of('act').at(-1)!.name], ['no_effect', true, true, 'check'])
+  // A step that requires an effect passes on it, under true and under "changed", and it is not listed as unverified:
+  // the helper read the state. The receipt keeps what was read when the raw reply is dropped.
+  for (const requireEffect of [true, 'changed', undefined]) {
+    const batch = await callTool(rt, 'desktop_batch', { compact: true, steps: [{ ...check, requireEffect }, type] }) as any
+    assert.deepEqual([batch.ok, batch.completed, batch.unverified], [true, 2, undefined], String(requireEffect))
+    assert.deepEqual(batch.results[0].result, { methodUsed: 'ax', effect: 'no_effect', already: true, checked: true })
+  }
+  assert.equal(typed(), 3)
+
+  // Sent and not taken is still a miss: a press that changed nothing, a scroll_to that moved nothing, an older
+  // helper's plain no_effect, and anything but a plain true.
+  for (said of [{ checked: false }, { visible: true }, {}, { already: 'yes', checked: true }]) {
+    const guarded = await callTool(rt, 'desktop_batch', { steps: [{ ...check, requireEffect: true }, type] }) as any
+    assert.deepEqual([guarded.ok, guarded.failedAt, guarded.results[0].error.code, guarded.results.length], [false, 0, 'no_effect', 1], JSON.stringify(said))
+    const unguarded = await callTool(rt, 'desktop_batch', { steps: [check, type] }) as any
+    assert.deepEqual([unguarded.ok, unguarded.unverified], [true, [0]], JSON.stringify(said))
+  }
+  assert.equal(typed(), 7)
+  await rt.session.close()
+
+  // The verbs are named where an agent looks: the name argument of desktop_act and the act help.
+  const named = (TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.name as { description?: string }).description ?? ''
+  const help = (await run('help')).out
+  for (const verb of ['check', 'uncheck', 'expand', 'collapse', 'select', 'clear', 'scroll_to']) {
+    assert.match(named, new RegExp(`\\b${verb}\\b`), `name names ${verb}`)
+    assert.match(help, new RegExp(`--name [^\\n]*\\b${verb}\\b`), `help names ${verb}`)
+  }
+  assert.match(named, /already: true/)
+  assert.match(help, /already: true means it was so: nothing needed doing/)
+  assert.match(help, /scroll_to always asks the app to scroll, so it never says already/)
+  assert.match(help, /a state verb that says already: true passes both/)
+  assert.deepEqual(toolCall(['act', 'action'], { window: '11', target: 'e3', name: 'check' }).args, { act: 'action', window: 11, target: { ref: 'e3' }, name: 'check' })
+})
+
 test('batch AX snake case filters, waits and byte limits reach the helper and timeouts stop the batch', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })

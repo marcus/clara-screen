@@ -210,7 +210,7 @@ export const TOOLS: readonly ToolDef[] = [
       properties: {
         expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match.' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
         method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
-        mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { type: 'array', items: { type: 'string' } }, name: { type: 'string' },
+        mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { type: 'array', items: { type: 'string' } }, name: { type: 'string', description: 'For act "action": a state verb that reaches a state and reads it back, already: true when it was so (check, uncheck, expand, collapse, select, clear), scroll_to, or an action the element lists.' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
       },
     },
@@ -431,7 +431,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
             : call.requireEffect ? effectMissed(i, result, call.requireEffect) : undefined
           if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
-          else if (!verified && effectOf(result) !== 'changed') unverified.push(i)
+          else if (!verified && effectOf(result) !== 'changed' && !saidAlready(result)) unverified.push(i)
           if (entry.ok && args.compact === true && call.tool === 'desktop_act' && isObject(result)) {
             const { raw, ...receipt } = result
             entry.result = receipt
@@ -466,11 +466,15 @@ export function effectOf(result: unknown): string | undefined {
   const effect = r?.effect ?? r?.detail?.effect
   return typeof effect === 'string' ? effect : undefined
 }
+/** A state verb (check, expand, select and the rest) found its target already so: `no_effect`, because nothing needed doing. */
+const saidAlready = (result: unknown): boolean => isObject(result) && result.already === true
 function effectMissed(step: number, result: unknown, required: true | 'changed'): ScreenRefusal | undefined {
   const effect = effectOf(result) ?? 'unknown'
   const incidental = isObject(result) && (result.incidentalChange || (isObject(result.detail) && result.detail.incidentalChange))
   if (incidental) return new ScreenRefusal('no_effect', `steps[${step}] changed the title or chrome. Verify the target before continuing.`,
     { retryable: false, detail: { step, effect, incidentalChange: true } })
+  // Nothing needed doing, and the helper read the state to know it: that is not a miss.
+  if (saidAlready(result)) return undefined
   if (effect === 'changed' || (effect !== 'no_effect' && required !== 'changed')) return undefined
   const r = result as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown }
   const how = typeof r.methodUsed === 'string' ? r.methodUsed : typeof r.backendUsed === 'string' ? r.backendUsed : undefined

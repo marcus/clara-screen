@@ -220,6 +220,29 @@ test('the client names the ops, maps the replies and carries hidden bundles on e
   assert.equal(port.of('lease_clear')[0]!.lease, 'L1')
 })
 
+test('a state verb\'s reply keeps what it read back: already, and checked, expanded, selected or visible', async () => {
+  let reply: HelperReply = {}
+  const client = new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {}))
+  const verb = async (name: string, said: HelperReply) => {
+    reply = { method_used: 'ax', effect: 'no_effect', ...said }
+    const { raw, ...result } = await client.act({ act: 'action', window: 11, lease: 'L1', target: { ref: 'e1' }, name })
+    assert.equal(raw, reply)
+    return result
+  }
+  assert.deepEqual(await verb('check', { already: true, checked: true }), { methodUsed: 'ax', effect: 'no_effect', already: true, checked: true })
+  assert.deepEqual(await verb('collapse', { already: true, expanded: false }), { methodUsed: 'ax', effect: 'no_effect', already: true, expanded: false })
+  assert.deepEqual(await verb('select', { effect: 'changed', selected: true }), { methodUsed: 'ax', effect: 'changed', selected: true })
+  // scroll_to always asks the app, so it says where the element is and never already.
+  assert.deepEqual(await verb('scroll_to', { visible: true }), { methodUsed: 'ax', effect: 'no_effect', visible: true })
+  // Sent and not taken is no_effect with the state as it still is, and without already.
+  assert.deepEqual(await verb('check', { checked: false }), { methodUsed: 'ax', effect: 'no_effect', checked: false })
+  // Only a plain true is already, and only a plain true or false is a state.
+  assert.deepEqual(await verb('check', { already: 'yes', checked: 1, expanded: null, selected: 'true', visible: 0 }), { methodUsed: 'ax', effect: 'no_effect' })
+  assert.deepEqual(await verb('check', { already: false }), { methodUsed: 'ax', effect: 'no_effect' })
+  // An older helper says none of it.
+  assert.deepEqual(await verb('check', {}), { methodUsed: 'ax', effect: 'no_effect' })
+})
+
 test('stream_start, stream_frame and stream_stop carry frames for a pointer model', async () => {
   let seq = 0
   const port = new MemoryHelper((op, fields) => {

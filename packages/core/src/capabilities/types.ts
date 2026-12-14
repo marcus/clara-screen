@@ -134,7 +134,10 @@ export interface ActRequest {
   mods?: string[]
   text?: string
   keys?: string[]
-  /** For `action`: a named accessibility action such as `menu`, `scroll_to`, `expand`. */
+  /**
+   * For `action`: one of the element's own accessibility actions (`menu` is AXShowMenu), or a state verb, which
+   * reaches a state and reads it back: `check`, `uncheck`, `expand`, `collapse`, `select`, `clear`, `scroll_to`.
+   */
   name?: string
   dx?: number
   dy?: number
@@ -163,6 +166,17 @@ export interface ActResult {
    * moved), or `unknown` (nothing to watch, as on a custom canvas). Delivery is `methodUsed`; this is the verdict.
    */
   effect?: ActEffect
+  /**
+   * A state verb found its target already so: nothing needed doing. The effect is `no_effect`, and this tells it
+   * apart from a write or a press that was sent and changed nothing. `scroll_to` always asks the app to scroll, so
+   * it never says it.
+   */
+  already?: boolean
+  /** The state a state verb read back: `check` and `uncheck`, `expand` and `collapse`, `select`, `scroll_to`. */
+  checked?: boolean
+  expanded?: boolean
+  selected?: boolean
+  visible?: boolean
   /** Whether the window that was in front before the act is in front again. Present when the act took the focus. */
   focusRestored?: boolean
   /** System-chrome windows opened by this act (e.g. Control Center popping open from a Menubar click). */
