@@ -2068,11 +2068,13 @@ test('choose sends an option once: the foreground route follows only a refusal t
   const menu = 'its list opens as a menu that takes the whole desktop\'s keyboard, so it is left closed in the background. Send choose again with method foreground. Nothing was sent.'
 
   // The helper says by its reason that no option was sent and what the window in front would change: a menu can
-  // open there, keys reach the control, a list that could not be read may be read. `retryable` is false on each:
-  // the same call would be refused again.
+  // open there, keys reach the control, its field can be given the keyboard focus, a list that could not be read
+  // may be read. The reason is what counts: `retryable` is false on these, as it is where a press or a focus went
+  // out before the refusal.
   const goesOn: [code: string, message: string, reason: string, extra?: Record<string, unknown>][] = [
     ['needs_foreground', menu, 'opens_menu'],
     ['needs_foreground', 'keys sent in the background would not be sure to reach window 7. So nothing was typed into the control. Send choose again with method foreground. Nothing was chosen.', 'key_window'],
+    ['needs_foreground', 'the options of this comboBox could not be read in the background: no list came up for it, and what is left is to give its field the keyboard focus. Written to a field of this page from the background, that brings Mail to the front, so it was not written. Send choose again with method foreground. Nothing was chosen.', 'takes_front'],
     ['unavailable', 'no option matches "Upper deck": the control listed no options, so what it offers could not be read. Nothing was chosen.', 'options_unread', { options: [], read: 0 }],
     ['unavailable', 'no option matches "Upper deck" among the 1000 entries that could be read, and the list was not read in full, so the option may be in the rest.', 'options_unread', { options: ['Main deck'], read: 1000 }],
   ]
@@ -2090,7 +2092,7 @@ test('choose sends an option once: the foreground route follows only a refusal t
   assert.deepEqual([changed.result.ok, changed.result.triedBackends, changed.acts], [true, ['ax', 'foreground'], 2])
 
   // A list that was read in part by both routes: what comes back is that, with what was read, and not "no such option".
-  const partly = await run(() => { throw helperSaid(...goesOn[3]!) })
+  const partly = await run(() => { throw helperSaid(...goesOn[4]!) })
   assert.deepEqual([partly.result.ok, partly.result.error?.code, partly.result.error?.detail?.reason, partly.result.error?.detail?.read, partly.result.error?.detail?.options, partly.result.triedBackends, partly.acts],
     [false, 'unavailable', 'options_unread', 1000, ['Main deck'], ['ax', 'foreground'], 2])
 
@@ -2136,6 +2138,34 @@ test('choose sends an option once: the foreground route follows only a refusal t
   // A helper that was never written to is not a lost answer: the next route may still reach it.
   const down = await run(f => { if (!inFront(f)) throw new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true }); return chose({ method_used: 'foreground' }) })
   assert.deepEqual([down.result.ok, down.result.triedBackends, down.acts], [true, ['ax', 'foreground'], 2])
+})
+
+test('choose says what an earlier route left in the control when a later route ends the intent', async () => {
+  const unread = 'no option matches "Upper deck": the control listed no options, so what it offers could not be read.'
+  const held = 'the field already holds this text and lists no options for it, so nothing was typed into it. Empty the field first (set_field with no text), then choose again. Nothing was chosen.'
+  const run = async (quiet: () => never, front: () => HelperReply) => {
+    const { desktop, router } = setup()
+    desktop.tree = DECK
+    desktop.onAct = f => f.method === 'foreground' ? front() : quiet()
+    return router.run({ verb: 'choose', window: MAIL, target: 'Deck', text: 'Upper deck' })
+  }
+  // The route behind typed the text as a filter, read no list and could not take the text out again. The route in
+  // front finds it there and says "Nothing was chosen" of itself. The refusal that ends the intent says both.
+  const typed = () => { throw helperSaid('unavailable', `${unread} The control now shows "Upper deck".`, 'options_unread', { options: [], read: 0, valueAfter: 'Upper deck' }) }
+  const left = await run(typed, () => { throw helperSaid('unavailable', held, 'unsupported_action') })
+  assert.deepEqual([left.ok, left.triedBackends, left.error?.detail?.reason, left.error?.detail?.valueAfter], [false, ['ax', 'foreground'], 'unsupported_action', 'Upper deck'])
+  assert.equal(left.error?.message, `${held} The ax route of this call left the control showing "Upper deck".`)
+  assert.equal(left.attempts[0]!.message, `${unread} The control now shows "Upper deck".`)
+
+  // A later route that says what the control shows has the last word on it.
+  const moved = await run(typed, () => { throw helperSaid('unavailable', `${unread} The control now shows "Upper".`, 'options_unread', { options: [], read: 0, valueAfter: 'Upper' }) })
+  assert.deepEqual([moved.error?.detail?.valueAfter, moved.error?.message], ['Upper', `${unread} The control now shows "Upper".`])
+
+  // A route that left the control as it found it adds nothing, and neither does a choice that was made in the end.
+  const clean = await run(() => { throw helperSaid('unavailable', `${unread} Nothing was chosen.`, 'options_unread', { options: [], read: 0 }) }, () => { throw helperSaid('unavailable', held, 'unsupported_action') })
+  assert.deepEqual([clean.error?.message, clean.error?.detail?.valueAfter], [held, undefined])
+  const done = await run(typed, () => chose({ method_used: 'foreground' }))
+  assert.deepEqual([done.ok, done.backendUsed, done.detail?.valueAfter], [true, 'foreground', 'Upper deck'])
 })
 
 test('a session carries choose to the helper once, under the window lease, and asks for the foreground only on the route that needs it', async () => {
