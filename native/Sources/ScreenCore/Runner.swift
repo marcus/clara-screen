@@ -1146,8 +1146,13 @@ public final class Runner<P: Platform> {
       if axEffect == .noEffect || (a.op == .setValue && !info.secure && !Self.sameValue(platform.value(element) ?? "", a.text ?? "", role: info.role)) {
         throw ScreenError(.failed, "the field did not accept the text; nothing was submitted")
       }
+      // The window's title as the confirm goes out (`title_at_confirm`). A caller that looks for a new title after a
+      // submit compares with this one and not with a title from before the act: the write can change a title too, as
+      // a document does when it marks itself edited.
+      let hasConfirm = info.actions.contains("AXConfirm")
+      var titleAtConfirm = hasConfirm ? platform.window(w.id)?.title : nil
       // AXConfirm targets this exact field, even in a non-key window. Only a definite refusal can fall back to Return.
-      let result = info.actions.contains("AXConfirm") ? platform.perform(element, action: "AXConfirm", timeout: 2) : .unsupported("no AXConfirm")
+      let result = hasConfirm ? platform.perform(element, action: "AXConfirm", timeout: 2) : .unsupported("no AXConfirm")
       if case .unsupported = result {
         try checkCancelled(start, a, foreground)
         if foreground {
@@ -1167,12 +1172,15 @@ public final class Runner<P: Platform> {
           throw ScreenError(.failed, "the field refused focus for Return; nothing was submitted")
         }
         var submit = a; submit.op = .keys; submit.keys = [try Keys.parseCombo("return")]
+        // Return goes out later than the confirm action would have: the window may have been brought forward since.
+        titleAtConfirm = platform.window(w.id)?.title
         try sendEvents(submit, w, element: element, globalPoint: globalPoint, start: start, foreground: foreground, d)
         extra["confirmed"] = "return"
       } else {
         try check(result, "AXConfirm")
         extra["confirmed"] = "ax_confirm"
       }
+      if let titleAtConfirm { extra["title_at_confirm"] = titleAtConfirm }
       axEffect = .unknown    // navigation may replace the field or leave its value unchanged
     }
 
