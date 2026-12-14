@@ -1074,6 +1074,9 @@ public final class Runner<P: Platform> {
         axEffect = focusReport.took || (!wasFront && isFront(w, keyboard: false)) ? .changed : .noEffect
         break
       }
+      // The real pointer never clicks what is over a ref inside web content (refuseCovered). Looked at before the
+      // window is brought forward, so that a click that is refused moves nothing.
+      let looked = try refuseCovered(a, w, element, elementInfo, at: globalPoint)
       focusReport.took = try bringForward(w, keyboard: a.op == .keys || a.op == .type, d, agent: lease.agent.id, since: start)
       // System chrome is over every app window already, whichever app window is under the point.
       if !w.systemChrome, let p = globalPoint, let top = platform.topWindow(at: p), top.pid != w.pid {
@@ -1083,6 +1086,9 @@ public final class Runner<P: Platform> {
         }
         throw ScreenError(.failed, "\(top.app) is still in front of the target after raising it", retryable: true)
       }
+      // And once more where that look had nothing of this window to go by: another window of the app was over the
+      // ref, and what is under the pointer shows only now that this one is forward.
+      if !looked { _ = try refuseCovered(a, w, element, elementInfo, at: globalPoint) }
       // A type into a text field gets its focus from the ladder below, which writes nothing to a field the app
       // already names. Everything else keeps the write.
       if let element, a.op == .type || a.op == .keys, !Self.confirmsFocus(a, elementInfo) { _ = platform.setFocused(element) }
@@ -2105,17 +2111,7 @@ public final class Runner<P: Platform> {
   private func webClick(_ a: ActRequest, _ element: P.Element?, _ info: NodeInfo?) throws -> WebClick? {
     guard let element, let info, a.op == .click || a.op == .press, a.button == .left, a.count == 1, a.mods.isEmpty,
           a.method != .foreground, platform.isInsideWebArea(element) else { return nil }
-    var control = element, controlInfo = info, above = false
-    if !info.actions.contains("AXPress"), a.expectedFacts == nil {
-      var chain: [(element: P.Element, info: NodeInfo)] = [], current = element
-      while chain.count < ClickLadder.ancestorLevels, let parent = platform.parent(current), let node = platform.info(parent) {
-        chain.append((parent, node)); current = parent
-        if ClickLadder.pageRoles.contains(node.role) { break }
-      }
-      if let i = ClickLadder.pressableAncestor(of: info.frame, above: chain.map(\.info)) {
-        (control, controlInfo, above) = (chain[i].element, chain[i].info, true)
-      }
-    }
+    let (control, controlInfo, above) = clickControl(a, element, info)
     let caret = takesCaret(control, controlInfo)
     let key = ClickLadder.activationKey(role: controlInfo.role, subrole: controlInfo.subrole, takesCaret: caret).flatMap { Keys.named[$0] }
     let rungs = ClickLadder.plan(.init(method: a.method, pressable: controlInfo.actions.contains("AXPress"), keyed: key != nil))
@@ -2124,6 +2120,83 @@ public final class Runner<P: Platform> {
                         retryable: false, extra: ["reason": "unsupported_action"])
     }
     return WebClick(control: control, info: controlInfo, above: above, caret: caret, key: key, rungs: rungs)
+  }
+
+  /// What a click on a ref inside web content is a click on: the ref, or the pressable element just above it (the
+  /// link around a text). Under a guarded act it is the ref itself, which is what policy saw.
+  private func clickControl(_ a: ActRequest, _ element: P.Element, _ info: NodeInfo) -> (control: P.Element, info: NodeInfo, above: Bool) {
+    guard !info.actions.contains("AXPress"), a.expectedFacts == nil else { return (element, info, false) }
+    var chain: [(element: P.Element, info: NodeInfo)] = [], current = element
+    while chain.count < ClickLadder.ancestorLevels, let parent = platform.parent(current), let node = platform.info(parent) {
+      chain.append((parent, node)); current = parent
+      if ClickLadder.pageRoles.contains(node.role) { break }
+    }
+    guard let i = ClickLadder.pressableAncestor(of: info.frame, above: chain.map(\.info)) else { return (element, info, false) }
+    return (chain[i].element, chain[i].info, true)
+  }
+
+  /// One of what accessibility has under a point.
+  private typealias Candidate = (element: P.Element, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)
+
+  /// What accessibility has under a point in this window, or in no window that could be read.
+  private func under(_ point: CGPoint, _ w: WindowInfo) -> [Candidate] {
+    platform.pickCandidates(pid: w.pid, at: point).filter { $0.window == nil || $0.window == w.id }
+  }
+
+  /// What a pointer click at the middle of a ref inside web content would land on in the ref's place: the first of
+  /// what is under that point, when neither the ref nor its control is among it and it is no part of the control.
+  /// Nil when the click would reach the ref: what is inside the ref, however deep, is the ref.
+  private func whatCovers(_ element: P.Element, control: P.Element, among under: [Candidate]) -> Candidate? {
+    guard let hit = under.first, !under.contains(where: { $0.element == element || $0.element == control }),
+          !isInside(hit.element, control, levels: ClickLadder.depth) else { return nil }
+    return hit
+  }
+
+  /// The refusal of a click on a ref that has something else over its middle: a pointer click there would go to
+  /// that, as a window event or with the real pointer. It names what is there, with a ref to click it on purpose
+  /// where it is known to be in this window. A password field is not named: the reason is the one any click that
+  /// would land on one gets. `after` is what was delivered before and changed nothing, when anything was.
+  private func covered(_ cover: Candidate?, _ name: String, _ w: WindowInfo, _ extra: JSON = [:], after delivered: String? = nil)
+    -> (text: String, extra: JSON) {
+    var extra = extra
+    extra["reason"] = "covered"
+    var over = "another element"
+    var instead = "Click that instead if it is what you mean, or scroll \(name) clear of it"
+    if let cover, cover.info.secure {
+      extra["reason"] = "secure_field"
+      over = "a password field"
+      instead = "Name the field by its ref to act on it, or scroll \(name) clear of it"
+    } else if let cover {
+      over = Self.named(cover.info)
+      var named: JSON = ["role": AXTree.shortRole(cover.info.role), "label": AXTree.displayLabel(cover.info)]
+      // A ref for what is there, so that it can be clicked on purpose. Only for an element known to be in
+      // this window.
+      if cover.window == w.id {
+        let ref = refs.ref(for: cover.element, window: w.id, info: cover.info)
+        named["ref"] = ref
+        over += " (\(ref))"
+      }
+      extra["cover"] = named
+    }
+    guard let delivered else {
+      return ("\(over) is over the middle of \(name), so a click there would go to it; nothing was clicked. \(instead)", extra)
+    }
+    return ("\(delivered) \(over) is over the middle of \(name), so a pointer click there would go to it, in the background or in front: none was sent. Read the window first. \(instead)", extra)
+  }
+
+  /// Refuses a click with the real pointer on a ref inside web content that has something else over its middle. The
+  /// click goes to the middle of the ref, so what is there is looked at first, as before a window-targeted pointer
+  /// event (climb). False when accessibility had nothing of this window under that point, as where another window
+  /// of the app is over it: that look says nothing yet. True for a click that may go, and for any act this look is
+  /// not for.
+  private func refuseCovered(_ a: ActRequest, _ w: WindowInfo, _ element: P.Element?, _ info: NodeInfo?, at point: CGPoint?) throws -> Bool {
+    guard a.op == .click || a.op == .press, let element, let info, let point, inWindow(point, w),
+          platform.isInsideWebArea(element) else { return true }
+    let control = clickControl(a, element, info)
+    let there = under(point, w)
+    guard let over = whatCovers(element, control: control.control, among: there) else { return !there.isEmpty }
+    let said = covered(over, Self.named(control.info), w)
+    throw ScreenError(.failed, said.text, retryable: false, extra: said.extra)
   }
 
   /// Whether `e` is `container` or sits inside it, at most `levels` up.
@@ -2206,7 +2279,7 @@ public final class Runner<P: Platform> {
       return ScreenError(code, text, retryable: retryable, extra: extra)
     }
     var pressed = AXOutcome.ok
-    var cover: (element: P.Element, info: NodeInfo, window: UInt32?)?
+    var cover: Candidate?
     let outcome: ClickLadder.Outcome
     do {
       outcome = try ClickLadder.walk(c.rungs) { rung in
@@ -2262,11 +2335,10 @@ public final class Runner<P: Platform> {
           guard inWindow(point, w) else { return .skipped(.outsideWindow) }
           // The event lands on whatever is under the ref's middle in this window: never a password field, and never
           // something else that covers the ref. What is inside the ref, however deep, is the ref.
-          let under = platform.pickCandidates(pid: w.pid, at: point).filter { $0.window == nil || $0.window == w.id }
-          if under.contains(where: \.info.secure) { return .skipped(.secureField) }
-          if let hit = under.first, !under.contains(where: { $0.element == element || $0.element == c.control }),
-             !isInside(hit.element, c.control, levels: ClickLadder.depth) {
-            cover = (hit.element, hit.info, hit.window)
+          let there = under(point, w)
+          if there.contains(where: \.info.secure) { return .skipped(.secureField) }
+          if let hit = whatCovers(element, control: c.control, among: there) {
+            cover = hit
             return .skipped(.covered)
           }
           // From here the click is a pointer event, judged by what shows afterwards: by the watch below where the
@@ -2295,9 +2367,18 @@ public final class Runner<P: Platform> {
       // Each rung that was delivered changed nothing that could be seen. The caller reads the window and decides.
       let sent = outcome.tried.filter { $0.result.delivered == true }.map(\.rung.words)
       let ways = sent.count == 1 ? "\(sent[0]) was delivered" : "\(sent.joined(separator: " and ")) were delivered"
-      extra["reason"] = "still_closed"
       extra["tried"] = outcome.tried.map(\.json)
-      let what = "\(ways) to \(name) and nothing in the window changed: it still reads closed. Read the window before sending more"
+      let closed = "\(ways) to \(name) and nothing in the window changed: it still reads closed."
+      // The way not tried is a click with the real pointer, which goes to the middle of the ref as a pointer event
+      // does. Where something else is over that point, no pointer click reaches the ref with the window in front
+      // either, so the click ends here and names what is there instead of the foreground. Looked at now: the
+      // pointer event may never have been reached, after two ways that were delivered.
+      if a.method != .ax, let point, inWindow(point, w), let over = whatCovers(element, control: c.control, among: under(point, w)) {
+        let said = covered(over, name, w, extra, after: closed)
+        throw refusal(.failed, said.text, retryable: false, said.extra)
+      }
+      extra["reason"] = "still_closed"
+      let what = "\(closed) Read the window before sending more"
       if a.method == .ax {
         throw refusal(.failed, "\(what); accessibility has no other way to click it", retryable: false, extra)
       }
@@ -2327,22 +2408,8 @@ public final class Runner<P: Platform> {
         extra["reason"] = "secure_field"
         throw refusal(.failed, "keyboard focus is in a password field, so no key was sent; nothing was pressed", retryable: false, extra)
       case .skipped(.covered)?:
-        extra["reason"] = "covered"
-        var over = "another element"
-        if let cover {
-          over = Self.named(cover.info)
-          var named: JSON = ["role": AXTree.shortRole(cover.info.role), "label": AXTree.displayLabel(cover.info)]
-          // A ref for what is there, so that it can be clicked on purpose. Only for an element known to be in
-          // this window.
-          if cover.window == w.id {
-            let ref = refs.ref(for: cover.element, window: w.id, info: cover.info)
-            named["ref"] = ref
-            over += " (\(ref))"
-          }
-          extra["cover"] = named
-        }
-        throw refusal(.failed, "\(over) is over the middle of \(name), so a click there would go to it; nothing was clicked. Click that instead if it is what you mean, or scroll \(name) clear of it",
-                      retryable: false, extra)
+        let said = covered(cover, name, w, extra)
+        throw refusal(.failed, said.text, retryable: false, said.extra)
       default:
         extra["reason"] = "unsupported_action"
         let ways = outcome.tried.map { "\($0.rung.rawValue) \($0.result.word)" }.joined(separator: ", ")

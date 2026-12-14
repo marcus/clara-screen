@@ -1067,11 +1067,12 @@ const REFUSED_AGAIN: ReadonlySet<unknown> = new Set(['disabled', 'not_settable',
 /**
  * Whether a refusal of the helper says that nothing of the call was sent to the window, as docs/architecture.md
  * reads one ("Read a refusal"): a reason of kind 3, or `retryable: true` with no reason or one of kind 1, and in
- * both cases no count or mark of input that went out. `retryable: true` alone does not say it: a helper up to 0.2.2
- * says it after a value write the control ignored and after a Select All, and `needs_foreground` comes to a
- * `set_value` whose value is written by then. Only the helper's flag is read this way: a page says `retryable: true`
- * for a call it may ask again after input of the same act went out. Whatever this does not know to have sent
- * nothing is read as input that may have gone out.
+ * both cases no count or mark of input that went out. A way of clicking that `tried` lists as delivered is such a
+ * mark: a click that is `covered` for the pointer may have pressed its control first. `retryable: true` alone does
+ * not say it: a helper up to 0.2.2 says it after a value write the control ignored and after a Select All, and
+ * `needs_foreground` comes to a `set_value` whose value is written by then. Only the helper's flag is read this
+ * way: a page says `retryable: true` for a call it may ask again after input of the same act went out. Whatever
+ * this does not know to have sent nothing is read as input that may have gone out.
  */
 function leftNothing(error: unknown): boolean {
   if (!(error instanceof ScreenRefusal)) return false
@@ -1079,8 +1080,9 @@ function leftNothing(error: unknown): boolean {
   // would have pasted its text and the caller's policy keeps the clipboard out (HelperClient.act).
   if (error.detail?.helper !== true) return error.detail?.reason === 'needs_clipboard'
   if (error.code === 'needs_foreground') return false
-  const { reason, typedChars, combosSent, partialDelivery, focusClick, focusPress } = error.detail
+  const { reason, typedChars, combosSent, partialDelivery, focusClick, focusPress, tried } = error.detail
   if (typedChars || combosSent || partialDelivery === true || focusClick === true || focusPress === true) return false
+  if (Array.isArray(tried) && tried.some(way => way?.delivered === true)) return false
   return REFUSED_AGAIN.has(reason) || (error.retryable === true && MAY_BE_SENT_AGAIN.has(reason))
 }
 
