@@ -20,6 +20,8 @@ The class covers the pastes the helper makes on its own inside an act too. A `ty
 
 A helper from before `paste: false` pastes whatever the request says. For a caller the class does not allow, it is sent the act by a method under which it does not paste, and in front, where it pastes whatever is sent, the act is refused with `reason: "needs_clipboard"` before anything is sent. [Automatic routes](architecture.md#automatic-routes) has the details.
 
+The class does not cover the keys `cmd+c`, `cmd+x` and `cmd+v` of an `act keys`, which read or replace the person's clipboard under any method and are decided and logged as keys, so use the clipboard calls above to have a clipboard use decided by the class and recorded as one.
+
 The pasteboard is shared across apps. App visibility rules cannot filter the origin of existing data. Successful read and copy results can reach model providers and client logs. Avoid sensitive CLI arguments because they can appear in shell history and process listings. Route requests through the session for policy enforcement and reserve direct socket access for trusted clients.
 
 ## Restoration and failure

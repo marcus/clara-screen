@@ -38,6 +38,7 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 - For unlabeled controls, use `desktop_look` with a `crop` in window points. Target pixels in that returned image with `shot:<id>:x,y`. To zoom into part of an image, give `crop` in its pixels as `shot:<id>:x,y,w,h` or `{shot, x, y, width, height}`. A zoom shows at most the display's own pixels, so a crop of a crop is a smaller image, not a sharper one. Never guess or convert coordinates. If `occluded: true`, macOS may have frozen the pixels. Use a fresh `desktop_ax` read instead.
 - An act's effect is read 200 ms after it, so a slow page can read `no_effect` for an act that landed. Check with a fresh read before resending it, and give acts on that page longer with `settleMs` (CLI `--settle-ms`), up to 2000.
 - In `desktop_act`, give `keys` one combination per item, such as `["cmd+a", "delete"]`. Splitting at commas and spaces is what the CLI's `--keys` does: do not count on it inside an item.
+- The keys `cmd+c`, `cmd+x` and `cmd+v` read or replace the person's clipboard and the `clipboard` policy class does not cover them, so use `desktop_clipboard`, whose calls that class decides and the audit log records as clipboard use.
 
 ## Wait instead of reading again
 
