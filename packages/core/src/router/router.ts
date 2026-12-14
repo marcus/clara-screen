@@ -363,14 +363,15 @@ export class IntentRouter {
     }
   }
 
-  /** The window in front right now, when it belongs to another app than `window` does: what to put back afterwards. */
+  /**
+   * The window in front right now, when it is not `window` itself: what to put back afterwards. Another app's window
+   * gets its app's place back. Another window of the target's own app, in front, is the document the person is in:
+   * a menu command needs the target as the key window, and left there it would have swapped the two for good.
+   */
   private async frontWindow(window: number): Promise<number | undefined> {
     try {
-      const all = await this.registry.helper!.windows()
-      const target = all.find(w => w.window === window), front = all.find(w => w.front)
-      if (!front || front.window === window) return undefined
-      const sameApp = target !== undefined && (target.pid !== undefined ? target.pid === front.pid : Boolean(target.bundle) && target.bundle === front.bundle)
-      return sameApp ? undefined : front.window
+      const front = (await this.registry.helper!.windows()).find(w => w.front)
+      return front && front.window !== window ? front.window : undefined
     } catch { return undefined }
   }
 

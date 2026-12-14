@@ -1937,13 +1937,57 @@ final class AuditActionTests: XCTestCase {
       XCTAssertEqual(e?.code, .needsForeground, op.rawValue)
       XCTAssertEqual(e?.retryable, true, "nothing left the helper")
       XCTAssertTrue(e?.detail.contains("a menu command would act there") == true, e?.detail ?? "no refusal")
+      // A caller can tell this refusal from a disabled item by its reason, and is told the call that leads on.
+      XCTAssertEqual(e?.extra["reason"] as? String, "key_window", op.rawValue)
+      XCTAssertTrue(e?.detail.contains("act focus, method foreground") == true, e?.detail ?? "no refusal")
     }
     // The command at the end of a submenu is a command like any other.
     XCTAssertEqual(error { try self.act(.press, self.ref("png")) }?.code, .needsForeground)
     mac.keyWindow = nil   // the app does not say which window is key
     let unknown = error { try self.act(.press, self.ref("close")) }
     XCTAssertEqual(unknown?.code, .needsForeground)
+    XCTAssertEqual(unknown?.extra["reason"] as? String, "key_window")
     XCTAssertTrue(unknown?.detail.contains("a menu command could act on another window") == true, unknown?.detail ?? "no refusal")
+    // Such an app is taken at what is in front, as it is for foreground input: bringing the window forward is a way
+    // on for it too. Its frontmost window, and only while it is the front app.
+    mac.windows[8] = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Harbour notes", frame: CGRect(x: 140, y: 140, width: 600, height: 400))
+    mac.front = 200
+    mac.frontToBack = [8, 7]
+    XCTAssertEqual(error { try self.act(.press, self.ref("close")) }?.extra["reason"] as? String, "key_window", "another window of the app is in front of it")
+    mac.front = 100
+    mac.frontToBack = [7, 8]
+    XCTAssertEqual(error { try self.act(.press, self.ref("close")) }?.extra["reason"] as? String, "key_window", "the app is in the background")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
+    mac.front = 200
+    _ = try act(.press, ref("close"))
+    XCTAssertTrue(mac.log.contains("perform close AXPress"), "in front, with its window frontmost")
+  }
+
+  func testASecondDocumentWithTheKeyboardIsNoBlockerForAMenuCommandButAModalWindowIs() throws {
+    menuBar()
+    // As the helper lists them: the app's other document, in front of the target and holding the keyboard.
+    let other = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Harbour notes", frame: CGRect(x: 140, y: 140, width: 600, height: 400))
+    mac.windows[8] = other
+    mac.keyWindow = 8
+    mac.blockerList = [Blocker(window: other, modal: false)]
+    // For keys that window is where to act instead. For a command meant for this document that is no way on: the
+    // other one only has to give the keyboard up, so the refusal names no blocker and says how.
+    let keys = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("return") } }
+    XCTAssertEqual((keys?.extra["blocked_by"] as? JSON)?["window"] as? Int, 8)
+    let command = error { try self.act(.press, self.ref("close")) }
+    XCTAssertEqual(command?.code, .needsForeground)
+    XCTAssertEqual(command?.extra["reason"] as? String, "key_window")
+    XCTAssertNil(command?.extra["blocked_by"], command?.detail ?? "no refusal")
+    // A modal window takes the whole app's input: the way on is in it, for a command as for keys.
+    let dialog = WindowInfo(id: 9, pid: 200, bundle: "com.example.target", app: "Target", title: "Save changes?", frame: CGRect(x: 200, y: 200, width: 300, height: 160))
+    mac.windows[9] = dialog
+    mac.keyWindow = 9
+    mac.blockerList = [Blocker(window: dialog, modal: true), Blocker(window: other, modal: false)]
+    let blocked = error { try self.act(.press, self.ref("close")) }
+    XCTAssertEqual(blocked?.code, .needsForeground)
+    XCTAssertEqual((blocked?.extra["blocked_by"] as? JSON)?["window"] as? Int, 9)
+    XCTAssertNil(blocked?.extra["reason"])
+    XCTAssertTrue(blocked?.detail.contains("act in window 9 instead") == true, blocked?.detail ?? "no refusal")
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
   }
 

@@ -328,14 +328,19 @@ test('clara-screen adapter: strategy vla without a VLA backend is vla_unavailabl
   assert.equal(withVla.available, true);
 });
 
-/** Finder behind Calculator: Duplicate is enabled only while Finder is the active app, as it is on a real Mac. */
-function fakeFinder(options: { treeHidesIt?: boolean; neverEnabled?: boolean } = {}) {
-  const FINDER = 52, CALCULATOR = 60;
-  const bundles: Record<number, string> = { [FINDER]: 'com.apple.finder', [CALCULATOR]: 'com.apple.calculator' };
+/**
+ * Finder behind Calculator: Duplicate is enabled only while Finder is the active app, as it is on a real Mac.
+ * `keyElsewhere`: the item is enabled, but a second Finder window is the key one until this one is brought forward,
+ * and until then the helper refuses a press by ref on the menu bar, as it would act in that other window.
+ * `inFront`: Finder is the front app, so that second window is the window in front.
+ */
+function fakeFinder(options: { treeHidesIt?: boolean; neverEnabled?: boolean; keyElsewhere?: boolean; inFront?: boolean } = {}) {
+  const FINDER = 52, OTHER = 53, CALCULATOR = 60;
+  const bundles: Record<number, string> = { [FINDER]: 'com.apple.finder', [OTHER]: 'com.apple.finder', [CALCULATOR]: 'com.apple.calculator' };
   const calls: Record<string, unknown>[] = [];
-  const state = { front: 'com.apple.calculator', duplicated: false };
+  const state = { front: options.inFront ? 'com.apple.finder' : 'com.apple.calculator', duplicated: false, key: options.keyElsewhere ? OTHER : FINDER };
   const reply = (r: Record<string, unknown>): ExecResult => ({ code: r.ok ? 0 : 1, stdout: `${JSON.stringify(r)}\n`, stderr: '' });
-  const enabled = () => state.front === 'com.apple.finder' && !options.neverEnabled;
+  const enabled = () => options.keyElsewhere || (state.front === 'com.apple.finder' && !options.neverEnabled);
   const sh: Sh = async script => {
     if (script.startsWith('lsappinfo')) return { code: 0, stdout: `"CFBundleIdentifier"="${state.front}"\n`, stderr: '' };
     if (script.startsWith('ls ')) return { code: 0, stdout: `alpha.txt\n${state.duplicated ? 'beta copy.txt\n' : ''}beta.txt\ngamma.txt\n`, stderr: '' };
@@ -350,7 +355,8 @@ function fakeFinder(options: { treeHidesIt?: boolean; neverEnabled?: boolean } =
         return reply({
           ok: true,
           windows: [
-            { window: FINDER, bundle: bundles[FINDER], title: 'clara-eval-finder', onscreen: true, minimized: false, front: state.front === bundles[FINDER] },
+            { window: FINDER, bundle: bundles[FINDER], title: 'clara-eval-finder', onscreen: true, minimized: false, front: state.front === bundles[FINDER] && state.key === FINDER },
+            ...(options.keyElsewhere ? [{ window: OTHER, bundle: bundles[OTHER], title: 'clara-eval-other', onscreen: true, minimized: false, front: state.front === bundles[OTHER] && state.key === OTHER }] : []),
             { window: CALCULATOR, bundle: bundles[CALCULATOR], title: 'Calculator', onscreen: true, minimized: false, front: state.front === bundles[CALCULATOR] },
           ],
         });
@@ -361,9 +367,14 @@ function fakeFinder(options: { treeHidesIt?: boolean; neverEnabled?: boolean } =
       case 'act':
         if (req.act === 'focus' && req.method === 'foreground') {
           state.front = bundles[req.window as number];
+          if (req.window !== CALCULATOR) state.key = req.window as number;
           return reply({ ok: true, method_used: 'foreground', took_focus: true, effect: 'changed' });
         }
         if (req.act === 'keys' || (req.act === 'press' && (req.target as { ref: string }).ref === 'm7')) {
+          if (req.act === 'press' && state.key !== FINDER) {
+            const detail = "Finder's key window is another window, so a menu command would act there; within one foreground hold, bring this window forward (act focus, method foreground) and press again";
+            return reply({ ok: false, error: 'needs_foreground', reason: 'key_window', detail });
+          }
           if (!enabled()) return reply({ ok: false, error: 'failed', reason: 'disabled', detail: 'm7 (MenuItem "Duplicate") is disabled; nothing was done' });
           state.duplicated = true;
           return reply({ ok: true, method_used: req.act === 'keys' ? 'ax_menu' : 'ax' });
@@ -374,7 +385,7 @@ function fakeFinder(options: { treeHidesIt?: boolean; neverEnabled?: boolean } =
     }
   };
   const acts = () => calls.filter(c => c.op === 'act').map(c => `${c.act}:${c.method ?? 'auto'}:${(c.target as { ref?: string } | undefined)?.ref ?? c.window}:${c.lease}`);
-  return { sh, calls, state, acts, FINDER, CALCULATOR };
+  return { sh, calls, state, acts, FINDER, OTHER, CALCULATOR };
 }
 
 test('clara-screen adapter: a menu item disabled in the background is recovered by focus then the menu again, when the strategy allows the foreground', async () => {
@@ -425,6 +436,53 @@ test('clara-screen adapter: a menu item disabled in the background is recovered 
   assert.match(still.error!, /disabled with the app in front as well/);
   assert.equal(stuck.acts().at(-1), `focus:foreground:${stuck.CALCULATOR}:eval-fg`);
   assert.equal(stuck.calls.filter(c => c.op === 'lease_clear').length, 2);
+});
+
+test('clara-screen adapter: a menu item pressed by ref while another window of its app is the key window is recovered the same way', async () => {
+  const finder = task('native-finder-select');
+  // The suite's menu steps carry a key equivalent. This one has none, so the item is pressed by ref, and that is the
+  // press the helper refuses with the reason key_window.
+  const byRef: EvalTask = { ...finder, id: 'fixture-menu-by-ref', steps: finder.steps.map(s => (s.kind === 'menu' ? { kind: 'menu' as const, path: s.path } : s)) };
+  const mac = fakeFinder({ keyElsewhere: true });
+  const [r] = (await runSuite(new ClaraScreenCliDriver({ sh: mac.sh, focusSettleMs: 0 }), [byRef])).results;
+  assert.equal(r.error, undefined);
+  assert.equal(r.passed, true, 'beta copy.txt is on disk');
+  assert.deepEqual(mac.acts(), [
+    'click:auto:e5:eval',
+    'press:auto:m7:eval',
+    `focus:foreground:${mac.FINDER}:eval`,
+    'press:auto:m7:eval',
+    `focus:foreground:${mac.CALCULATOR}:eval-fg`,
+  ]);
+  // The second press is inside the foreground lease: that hold is what the helper's refusal asks for.
+  const order = mac.calls.filter(c => c.op === 'act' || c.op === 'lease_set' || c.op === 'lease_clear').map(c => (c.op === 'act' ? c.act : `${c.op}:${c.lease}`));
+  assert.deepEqual(order, ['lease_set:eval', 'click', 'press', 'lease_set:eval-fg', 'focus', 'press', 'focus', 'lease_clear:eval-fg', 'lease_clear:eval']);
+  assert.equal(mac.state.front, 'com.apple.calculator', 'Calculator is in front again');
+  assert.equal(r.focusSteals, 1, 'and the step is counted as the focus steal it was');
+  assert.equal(r.backendUsed, 'ax+foreground+ax');
+
+  // With Finder in front, the window in front is its other document. That one gets its place back as another app's
+  // window does, so the step does not leave the two documents swapped.
+  const same = fakeFinder({ keyElsewhere: true, inFront: true });
+  const [s] = (await runSuite(new ClaraScreenCliDriver({ sh: same.sh, focusSettleMs: 0 }), [byRef])).results;
+  assert.equal(s.error, undefined);
+  assert.equal(s.passed, true);
+  assert.deepEqual(same.acts().slice(1), ['press:auto:m7:eval', `focus:foreground:${same.FINDER}:eval`, 'press:auto:m7:eval', `focus:foreground:${same.OTHER}:eval-fg`]);
+  assert.deepEqual([same.state.key, same.state.front], [same.OTHER, 'com.apple.finder'], 'the other document has the keyboard again');
+  assert.equal(s.focusSteals, 1, 'the front app never changed, and the keyboard taken from a document still counts');
+
+  // A background strategy stays in the background and passes the helper's words on, and so does `auto` inside a
+  // task that allows no focus steal.
+  const strict: EvalTask = { ...byRef, id: 'fixture-strict-menu-by-ref', verifier: { kind: 'all', of: [{ kind: 'focus-steals', max: 0 }, byRef.verifier] } };
+  for (const [strategy, which] of [['ax', byRef], ['auto', strict]] as const) {
+    const quiet = fakeFinder({ keyElsewhere: true });
+    const [refused] = (await runSuite(new ClaraScreenCliDriver({ sh: quiet.sh, strategy, focusSettleMs: 0 }), [which])).results;
+    assert.equal(refused.passed, false, strategy);
+    assert.match(refused.error!, /^needs_foreground: Finder's key window is another window, so a menu command would act there; within one foreground hold, bring this window forward \(act focus, method foreground\) and press again$/);
+    assert.ok(quiet.calls.every(c => c.act !== 'focus' && c.method !== 'foreground' && c.foreground !== true), strategy);
+    assert.equal(quiet.state.key, quiet.OTHER, 'the other window keeps the keyboard');
+    assert.equal(refused.focusSteals, 0);
+  }
 });
 
 /** TextEdit with a rich text document: the line spacing pop-up opens a menu of its own, and a choice closes it. */

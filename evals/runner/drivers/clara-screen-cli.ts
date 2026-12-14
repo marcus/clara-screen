@@ -371,23 +371,27 @@ export class ClaraScreenBackend implements MacBackend {
     // nothing, so the eval names it: this step needs the app in front.
     const disabled: ActOutcome = { ok: false, backend: this.strategy, errorCode: 'needs_foreground', detail: `${path.join(' > ')} is disabled while the app is in the background`, reason: 'disabled' };
     const outcome = leaf?.disabled ? disabled : await this.pick(path, leaf, shortcut);
-    // Whether the tree said so or only the helper's refusal did, a disabled item is the one failure that coming
-    // forward cures. A background strategy stops here; `auto` may go on, outside a task that allows no focus steal.
-    if (outcome.ok || outcome.reason !== 'disabled') return outcome;
+    // Coming forward cures two failures: a disabled item, whether the tree said so or only the helper's refusal
+    // did, and a press by ref the helper refused because another window of the app is the key window, where the
+    // command would have acted. A background strategy stops here; `auto` may go on, outside a task that allows no
+    // focus steal.
+    if (outcome.ok || (outcome.reason !== 'disabled' && outcome.reason !== 'key_window')) return outcome;
     if (!this.foregroundOk) return { ...outcome, errorCode: 'needs_foreground' };
     return this.menuInFront(path, shortcut);
   }
 
   /**
-   * What the engine's own menu route does when the background walk meets a disabled item: bring the window forward
-   * (a `focus` act by the foreground method, which sends no input), read the menu bar again now that the app is
-   * active, press the item by accessibility, and put the app that was in front back. The menu bar is never clicked
-   * at a point. The step is reported as a focus steal, because it is one.
+   * What the engine's own menu route does when the background walk meets a disabled item or a key window that is
+   * not this one: bring the window forward (a `focus` act by the foreground method, which sends no input), read the
+   * menu bar again now that the window is the key one, press the item by accessibility, and put the window that was
+   * in front back. The focus and the press are inside one foreground lease, which is the hold the helper's refusal
+   * asks for. The menu bar is never clicked at a point. The step is reported as a focus steal, because it is one.
    */
   private async menuInFront(path: string[], shortcut?: string): Promise<ActOutcome> {
     const listed = ((await this.call({ op: 'windows' })).windows as { window: number; bundle: string; front?: boolean }[] | undefined) ?? [];
-    const own = listed.find(w => w.window === this.window);
-    const before = listed.find(w => w.front && w.window !== this.window && w.bundle !== own?.bundle);
+    // The window in front, to be put back: another app's, or another document of this app that the command would
+    // otherwise leave behind this one.
+    const before = listed.find(w => w.front && w.window !== this.window);
     // Nobody sits at an eval guest to answer a handoff prompt, so the helper is told not to ask; the reason is what it shows.
     const granted = await this.call({
       op: 'lease_set', lease: FOREGROUND_LEASE, foreground: true, agent: AGENT, expires: Date.now() + 60000,
@@ -405,7 +409,7 @@ export class ClaraScreenBackend implements MacBackend {
       const picked = await this.pick(path, leaf, shortcut);
       return { ...picked, backend: picked.ok ? `foreground+${picked.backend}` : picked.backend, tookFocus: true };
     } finally {
-      // The foreground lease covers any window, so it is what puts the other app back.
+      // The foreground lease covers any window, so it is what puts the window that was in front back.
       if (before) await this.call({ op: 'act', act: 'focus', window: before.window, lease: FOREGROUND_LEASE, method: 'foreground' });
       await this.call({ op: 'lease_clear', lease: FOREGROUND_LEASE });
     }

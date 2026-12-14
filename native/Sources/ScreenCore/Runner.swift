@@ -371,7 +371,10 @@ public final class Runner<P: Platform> {
     case renewed, noPrompt = "no_prompt", idle, timedGrant = "timed_grant", allowOnce = "allow_once", allowTimed = "allow_timed"
   }
   /// One held foreground lease: whether the user approved it at the prompt, and what it brought forward over which app.
-  private struct ForegroundHold { let agent: Agent; var reason: String?; var approved: Bool; var took = false; var back: Int32?; var brought: Int32?; var tookAt: Date? }
+  private struct ForegroundHold { let agent: Agent; var reason: String?; var approved: Bool; var took = false; var back: Int32?; var brought: Int32?; var tookAt: Date?; var keyBack: KeyBack? }
+  /// A window raised over the key window of its own app, in the app where the user was: `over` is that key window,
+  /// `raised` the window the agent raised last, `at` when the first one came up.
+  private struct KeyBack { let pid: Int32; var raised: UInt32; let over: UInt32; let at: Date }
   private let foregroundLock = NSLock()
   private let promptLock = NSLock()              // one prompt on screen at a time
   private var foregroundGrants: [String: Date] = [:]      // agent id -> when its "Allow 60s" runs out
@@ -1154,6 +1157,7 @@ public final class Runner<P: Platform> {
     if isFront(w, keyboard: keyboard) { return false }
     let panel = w.bundle == Stacking.openSavePanelBundle
     let before = platform.focusedPid()
+    let keyBefore = otherKeyWindow(w)   // the window of this app that has the keyboard now, when it is another one
     func arrived() -> Bool {
       if panel { return isFront(w, keyboard: keyboard) }
       return platform.focusedPid() == w.pid && (!keyboard || otherKeyWindow(w) == nil)
@@ -1180,6 +1184,7 @@ public final class Runner<P: Platform> {
     }
     // Even a failed keyboard raise may already have activated the process. Record it before the key-window check.
     if before != w.pid { noteForegroundTook(agent: agent, brought: w.pid, over: before, since: start) }
+    if let keyBefore { noteKeyWindowTaken(agent: agent, pid: w.pid, raised: w.id, over: keyBefore, front: before, since: start) }
     if keyboard, let k = otherKeyWindow(w) {
       if let b = Blocker.holdingKeys(platform.blockers(w), keyWindow: k) {
         throw ScreenError(.failed, "\(b.phrase) is in front of window \(w.id) and has its keyboard; nothing was sent. Act in window \(b.window.id) instead",
@@ -1274,24 +1279,57 @@ public final class Runner<P: Platform> {
     }
   }
 
-  /// Restore the previous app unless the user switched away or clicked into the agent's app.
+  /// A foreground act by `agent` raised `raised` over `over`, the key window of its app `pid`. That is the user's
+  /// window when the app is where the user was: in front at the time (`front`), or the app this hold first came
+  /// over. Then it is kept, to be made the key window again when the hold ends. The first such window is kept, and
+  /// the window raised last. An app the hold itself brought forward over another keeps the order the agent left:
+  /// putting a window back inside an app in the background would raise it over the app the user is in.
+  private func noteKeyWindowTaken(agent: String, pid: Int32, raised: UInt32, over: UInt32, front: Int32?, since start: Date) {
+    foregroundLock.withLock {
+      for (id, var h) in foregroundHolds where h.agent.id == agent && (h.took ? h.back : front) == pid {
+        if h.keyBack?.pid == pid { h.keyBack?.raised = raised }
+        else if h.keyBack == nil { h.keyBack = KeyBack(pid: pid, raised: raised, over: over, at: start) }
+        foregroundHolds[id] = h
+      }
+    }
+  }
+
+  /// Makes `k.over` its app's key window again, as a hold ends. Only while the app is still in front with the window
+  /// the agent raised (or a sheet of it) as its key window, and the user did nothing since that could have chosen
+  /// another window. True when it is the key window afterwards.
+  private func keyWindowBack(_ k: KeyBack) -> Bool {
+    guard platform.focusedPid() == k.pid, let key = platform.focusedWindow(pid: k.pid) else { return false }
+    if key == k.over { return true }
+    guard key == k.raised || (platform.window(k.raised).map { platform.ownsFocusedWindow($0) } ?? false),
+          leases.foregroundLease == nil, leases.switchInput(since: k.at, front: k.pid, target: k.pid) == .none,
+          let over = platform.window(k.over), !over.minimized else { return false }
+    _ = platform.raise(window: over)
+    platform.pause(0.15)
+    return platform.focusedWindow(pid: k.pid) == k.over
+  }
+
+  /// Restore the previous app unless the user switched away or clicked into the agent's app, and then the window
+  /// that was the key window there, when the agent raised another window of that app over it (keyWindowBack).
   /// Notify the user when a lease took the foreground or received explicit approval.
   @discardableResult
   public func foregroundEnded(_ l: Lease) -> Bool? {
     // Before anything else: a dropped or expired lease never leaves a button held down.
     if l.foreground { releasePointer(forLease: l.id) }
     guard l.foreground, let h = foregroundLock.withLock({ foregroundHolds.removeValue(forKey: l.id) }) else { return nil }
-    guard h.took || h.approved else { return nil }
+    guard h.took || h.keyBack != nil || h.approved else { return nil }
     defer { platform.notifyForegroundDone(agent: h.agent, reason: h.reason) }
-    guard h.took else { return nil }
-    guard let back = h.back, let brought = h.brought, !platform.isLocked() else { return false }
+    guard h.took || h.keyBack != nil else { return nil }
+    guard !platform.isLocked() else { return false }
+    func keyBack() -> Bool { h.keyBack.map(keyWindowBack) ?? true }
+    guard h.took else { return keyBack() }
+    guard let back = h.back, let brought = h.brought else { return false }
     let front = platform.focusedPid()
-    if front == back { return true }
+    if front == back { return keyBack() }
     if front == brought, leases.foregroundLease == nil,
        leases.switchInput(since: h.tookAt ?? .distantPast, front: back, target: brought) == .none {
       _ = platform.activate(pid: back)
       platform.pause(0.15)
-      return platform.focusedPid() == back
+      return platform.focusedPid() == back && keyBack()
     }
     return false
   }
@@ -2066,20 +2104,45 @@ public final class Runner<P: Platform> {
   }
 
   /// Key events posted to a process go to its key window. Refuse when that is not the leased window, so an agent's
-  /// typing never lands in another window of the same app, perhaps the one the user is typing in. A command of the
-  /// app's menu bar acts on the key window too (`menu`), and is refused the same way. A press on its item cannot
-  /// bring the window forward by itself, so that refusal says to do it first.
-  private func checkKeyWindow(_ w: WindowInfo, menu: Bool = false) throws {
+  /// typing never lands in another window of the same app, perhaps the one the user is typing in.
+  private func checkKeyWindow(_ w: WindowInfo) throws {
     guard let k = platform.focusedWindow(pid: w.pid) else {
-      throw ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so \(menu ? "a menu command could act on another window; bring this one forward first" : "keys could go elsewhere; retry with foreground: true")")
+      throw ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so keys could go elsewhere; retry with foreground: true")
     }
     if k != w.id, !platform.ownsFocusedWindow(w) {
       if let b = Blocker.holdingKeys(platform.blockers(w), keyWindow: k) {
         throw ScreenError(.needsForeground, "\(b.phrase) is in front of window \(w.id) and has its keyboard; act in window \(b.window.id) instead",
                           extra: ["blocked_by": b.json])
       }
-      throw ScreenError(.needsForeground, "\(w.app)'s key window is another window, so \(menu ? "a menu command would act there; bring this one forward first" : "keys would go there; retry with foreground: true")")
+      throw ScreenError(.needsForeground, "\(w.app)'s key window is another window, so keys would go there; retry with foreground: true")
     }
+  }
+
+  /// A command of the app's menu bar acts on the key window, as keys do (checkKeyWindow), and is refused while that
+  /// is another window, with the reason `key_window` for a caller to act on. A press on the item cannot bring the
+  /// window forward, and a window that was brought forward gives the keyboard back when its foreground hold ends
+  /// (keyWindowBack), so the way on is the focus and the press in one hold.
+  ///
+  /// Unlike keys, the other window is told apart. A press by accessibility reaches its item through any window in
+  /// front, so only a modal one stands in the way, and the way on is in it. A second document that merely has the
+  /// keyboard is no blocker: "act in that window instead" is no way on for a command meant for this one.
+  ///
+  /// An app that does not say which window is key is taken at what is in front, as it is for foreground input
+  /// (isFront): the frontmost window of the front app. Otherwise bringing the window forward would be no way on.
+  private func checkKeyWindowForMenu(_ w: WindowInfo) throws {
+    let way = "within one foreground hold, bring this window forward (act focus, method foreground) and press again"
+    guard let k = platform.focusedWindow(pid: w.pid) else {
+      if platform.focusedPid() == w.pid, w.onscreen, !w.minimized, platform.frontmostWindow(pid: w.pid) == w.id { return }
+      throw ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so a menu command could act on another window; \(way)",
+                        extra: ["reason": "key_window"])
+    }
+    guard k != w.id, !platform.ownsFocusedWindow(w) else { return }
+    if let b = platform.blockers(w).first(where: { $0.modal && !$0.window.systemChrome }) {
+      throw ScreenError(.needsForeground, "\(b.phrase) is in front of window \(w.id) and has its keyboard; act in window \(b.window.id) instead",
+                        extra: ["blocked_by": b.json])
+    }
+    throw ScreenError(.needsForeground, "\(w.app)'s key window is another window, so a menu command would act there; \(way)",
+                      extra: ["reason": "key_window"])
   }
 
   /// The menu items a menu item hangs from, outermost first: the menu bar item, then the item of each submenu on the
@@ -2101,7 +2164,7 @@ public final class Runner<P: Platform> {
 
   /// An item of an app's menu bar is not a control of the window this act names. Two checks follow from where it
   /// sits. Only a menu that hangs from a menu bar item counts: a context menu or a pop-up button's menu is the
-  /// window's own.
+  /// window's own. Only an act on a ref comes here: a click by point or a key is not looked up in the menu bar.
   ///  - The Apple menu is the Mac's, not the app's. Restart, Shut Down and Sleep carry no shortcut for the session
   ///    shortcut check to catch, so the menu and everything in it is refused by where it sits, whatever the method.
   ///  - A command acts on the app's key window, which can be another document than this one, so Close, Save or
@@ -2112,14 +2175,14 @@ public final class Runner<P: Platform> {
     guard info.role == "AXMenuItem" || info.role == "AXMenuBarItem" else { return }
     guard let top = try menuItemsAbove(e).first ?? (info.role == "AXMenuBarItem" ? info : nil), top.role == "AXMenuBarItem" else { return }
     if AXTree.isAppleMenu(top) {
-      throw ScreenError(.badRequest, "the Apple menu is the Mac's, not \(w.app)'s (Restart, Shut Down, Log Out); nothing in it is pressed",
+      throw ScreenError(.badRequest, "the Apple menu is the Mac's, not \(w.app)'s (Restart, Shut Down, Log Out); nothing in it is pressed by ref",
                         retryable: false, extra: ["reason": "apple_menu"])
     }
     // A status item's menu is reached through the menu bar's own window, which is nobody's key window.
     guard !w.systemChrome, info.role == "AXMenuItem", !foreground, [.press, .click, .action].contains(a.op) else { return }
     if a.op == .action, a.action.flatMap({ AXTree.resolveAction($0, in: info.actions) }) == "AXCancel" { return }
     if platform.children(e).contains(where: { platform.info($0)?.role == "AXMenu" }) { return }
-    try checkKeyWindow(w, menu: true)
+    try checkKeyWindowForMenu(w)
   }
 
   private func inWindow(_ p: CGPoint, _ w: WindowInfo) -> Bool {
