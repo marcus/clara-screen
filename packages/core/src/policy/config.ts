@@ -6,16 +6,20 @@
  *
  * What has no stricter reading is the exception, and stops the file as `bad_config`: an app rule whose key cannot
  * be read. It names no app to be strict about, so read loosely it is the default instead of the rule that was
- * meant: `com.*.vault` hides nothing, and neither does `com.example.bank.`, which is no app's id.
+ * meant: `com.*.vault` hides nothing, and neither does `com.example.bank.`, the key of a family that lost its `*`.
  *
  * A key the file does not take stops it as `bad_config`: a misspelt rule has no stricter reading, only the
  * default. Read loosely, `defaultProfle` is the default profile and `bundels` hides nothing. A key that begins
- * with `$` or `_` is the writer's own, a note or an editor's schema, and is passed over.
+ * with `$` or `_` is the writer's own, a note or an editor's schema, and is passed over. A file or a section that
+ * is no object stops it the same way.
+ *
+ * Every one of those stops goes through one function (`unreadable` in parsePolicyConfig), so whether such a file
+ * stops or loads without the part and with a warning is decided in one place.
  *
  * Also reads the legacy screen-control.json format, `{ apps: Record<bundle, 'drive' | 'look' | 'hidden'> }`.
  */
 import { ScreenRefusal, refuseUnknownKeys } from '../types.ts'
-import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, bundlePattern, hiddenDefaultsUnder, insideHiddenDefaults, stricter } from './profiles.ts'
+import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, bundleKeyProblem, bundlePattern, hiddenDefaultsUnder, insideHiddenDefaults, stricter, unlikelyBundleId } from './profiles.ts'
 import type { ActionClass, BundleAccess, Effect, PolicyConfig, RiskProfile } from './types.ts'
 
 export const POLICY_CONFIG_VERSION = 1
@@ -28,14 +32,6 @@ export interface ParsedPolicyConfig {
   migrated: boolean
 }
 
-/**
- * The key of an app rule: a bundle id, or the start of one followed by `*` for every app whose id starts with it.
- * ASCII letters, digits, `.`, `-` and `_` only, the first a letter or digit. That is the documented alphabet of a
- * bundle id and `_` besides, which macOS does not refuse and real ids carry. A letter outside ASCII is refused on
- * purpose: JS and Swift lower-case a few of them differently (a capital sigma at the end of a word), and a rule
- * has to read the same in core and in the helper.
- */
-const BUNDLE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}\*?$/
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 const entries = (v: unknown): [string, unknown][] => isObject(v) ? Object.entries(v) : []
@@ -43,13 +39,17 @@ const FILE_KEYS = ['version', 'defaultProfile', 'systemChrome', 'bundles', 'call
 const PROFILE_KEYS = ['name', 'description', 'effects', 'idleOnlyForeground']
 /** A key of the writer's own, never a rule: a note such as `_comment` or `$comment`, or the `$schema` an editor reads. */
 const ownKey = (key: string): boolean => key.startsWith('$') || key.startsWith('_')
-/** Stops the file at a key it does not take, with the one plainly meant. A key of the writer's own is passed over. */
-function fileKeys(what: string, value: Record<string, unknown>, accepted: readonly string[]): void {
+/** What is told of a part of the file that cannot be read: the sentence, and what a refusal would carry beside it. */
+type Unreadable = (message: string, detail?: Record<string, unknown>) => void
+/** Names a key the file does not take, with the one plainly meant. A key of the writer's own is passed over. */
+function fileKeys(what: string, value: Record<string, unknown>, accepted: readonly string[], unreadable: Unreadable): void {
   try { refuseUnknownKeys(what, Object.fromEntries(Object.entries(value).filter(([key]) => !ownKey(key))), accepted) } catch (error) {
     if (!(error instanceof ScreenRefusal)) throw error
-    throw new ScreenRefusal('bad_config', error.message, error.detail ? { detail: error.detail } : {})
+    unreadable(error.message, error.detail)
   }
 }
+/** A few names in a sentence: all of up to three, else the first three and how many more there are. */
+const some = (names: readonly string[]): string => names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ')
 
 /** Accepts a parsed object or the file's text. Unreadable text throws `bad_config`: guessing would drop every rule. */
 export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
@@ -61,21 +61,26 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   }
   const warnings: string[] = []
   const shown = (value: unknown): string => { const text = JSON.stringify(value); return text.length > 40 ? `${text.slice(0, 40)}...` : text }
+  // A part of the file that cannot be read and has no stricter reading: a key the file does not take, a file or a
+  // section that is no object, an app rule whose key names no app. The file stops. Every such stop is made here,
+  // and each caller goes on as it would have to if this returned, by leaving the part out. So whether a file like
+  // that stops or loads without the part is this one line: the other answer is `warnings.push(message)`.
+  const unreadable: Unreadable = (message, detail) => { throw new ScreenRefusal('bad_config', message, detail ? { detail } : {}) }
   const file = isObject(raw) ? raw : {}
   // A file or a section that is something else has no rules to read, and no stricter reading: taken as empty, a
   // list of apps to hide hid none of them.
-  if (raw !== undefined && raw !== null && !isObject(raw)) throw new ScreenRefusal('bad_config', `the policy file is an object, not ${shown(raw)}`)
+  if (raw !== undefined && raw !== null && !isObject(raw)) unreadable(`the policy file is an object, not ${shown(raw)}`)
   for (const name of ['bundles', 'callers', 'trustTiers', 'profiles', 'apps']) {
-    if (file[name] !== undefined && file[name] !== null && !isObject(file[name])) throw new ScreenRefusal('bad_config', `${name} in the policy file is an object, not ${shown(file[name])}`)
+    if (file[name] !== undefined && file[name] !== null && !isObject(file[name])) unreadable(`${name} in the policy file is an object, not ${shown(file[name])}`)
   }
   const migrated = isObject(file.apps) && file.version === undefined
-  fileKeys('the policy file', file, FILE_KEYS)
+  fileKeys('the policy file', file, FILE_KEYS, unreadable)
 
   const profiles: Record<string, RiskProfile> = {}
   for (const [name, value] of entries(file.profiles)) {
     const builtin = Object.hasOwn(BUILTIN_PROFILES, name)
     if (builtin || !NAME.test(name) || !isObject(value)) { warnings.push(`profile ${name} dropped: ${builtin ? 'built-in profiles cannot be redefined' : 'not a usable profile'}`); continue }
-    fileKeys(`profile ${name}`, value, PROFILE_KEYS)
+    fileKeys(`profile ${name}`, value, PROFILE_KEYS, unreadable)
     const effects = {} as Record<ActionClass, Effect>
     for (const c of ACTION_CLASSES) {
       const effect = isObject(value.effects) ? value.effects[c] : undefined
@@ -105,23 +110,21 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   const spelled = { apps: new Map<string, string>(), bundles: new Map<string, string>() }
   // Legacy `apps` first, so a current `bundles` entry for the same app wins.
   for (const section of ['apps', 'bundles'] as const) for (const [bundle, value] of entries(file[section])) {
-    const pattern = bundlePattern(bundle)
+    const pattern = bundlePattern(bundle), problem = bundleKeyProblem(bundle)
     // The engine refuses the same key. Dropped with a warning, a rule meant to hide an app would leave it open.
-    if (!pattern) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a * goes once, at the end of a bundle id`)
-    if (!BUNDLE.test(bundle)) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a bundle id is up to 255 ASCII letters, digits, ".", "-" and "_", and starts with a letter or digit`)
-    // Made of those characters and still no bundle id: two periods together, or the period left behind when a final
-    // `*` is deleted. Such a key names no app, so read as it stands it is a rule that never applies, and nothing says so.
-    if (bundle.includes('..')) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a bundle id has no ".." in it`)
-    if (!pattern.family && bundle.endsWith('.')) throw new ScreenRefusal('bad_config', `app rule ${shown(bundle)} cannot be read: a bundle id does not end in "."; for every app whose id starts with it, end the key in "*"`)
+    if (!pattern || problem) { unreadable(`app rule ${shown(bundle)} cannot be read: ${problem}`); continue }
     let access: BundleAccess = 'hidden'
     if (BUNDLE_ACCESS.includes(value as BundleAccess)) access = value as BundleAccess
     else warnings.push(`app ${bundle} has unknown access ${String(value)}; hiding it`)
+    // Read, and unlikely to be the id that was meant: the rule then never applies, and nothing else would say so.
+    const unlikely = unlikelyBundleId(bundle)
+    if (unlikely) warnings.push(`app ${bundle} ${unlikely}. The rule applies only to ${pattern.family ? 'apps whose id begins' : 'an app whose id is'} exactly so`)
     // Kept as written, and said: the engine and the helper both ask the built-in list first.
     if (access !== 'hidden' && insideHiddenDefaults(pattern)) warnings.push(`app ${bundle} stays hidden: it is on the built-in hidden list, which no rule opens`)
     // A family that reaches past the list decides for the other apps it names. The ones on the list are named, so
     // that `com.apple.Passwords*: drive` is not taken to have opened Passwords.
     const under = access !== 'hidden' ? hiddenDefaultsUnder(pattern) : []
-    if (under.length) warnings.push(`app ${bundle} does not open ${under.join(', ')}: ${under.length > 1 ? 'they are' : 'it is'} on the built-in hidden list, which no rule opens`)
+    if (under.length) warnings.push(`app ${bundle} does not open ${some(under)}: ${under.length > 1 ? 'they are' : 'it is'} on the built-in hidden list, which no rule opens`)
     const key = bundle.toLowerCase(), twin = spelled[section].get(key)
     if (twin !== undefined) {
       // Twice in one section. The last one read used to win, and a save sorts the keys, so the answer could change.
