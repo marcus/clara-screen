@@ -382,7 +382,11 @@ final class ClipboardTests: XCTestCase {
       for round in 1...2 {
         board.clearContents()   // the other's first step
         (copied, put) = (round, false)
-        let paste = try clipboard.paste("staged \(round)") { finish(); return nil }.get()
+        let paste = try clipboard.paste("staged \(round)") {
+          XCTAssertTrue(put, "the copy must finish before the paste stages text, round \(round)")
+          finish()
+          return nil
+        }.get()
         XCTAssertEqual(paste.restoration, .restored, "round \(round)")
         XCTAssertEqual(board.string(forType: .string), "copied \(round)", "round \(round)")
       }
@@ -406,6 +410,30 @@ final class ClipboardTests: XCTestCase {
       XCTAssertEqual(try clipboard.paste("again") { nil }.get().restoration, .restored)
       XCTAssertEqual(waits, first, "nobody has cleared the board since this process restored it")
       XCTAssertTrue(board.pasteboardItems?.isEmpty == true)
+    }
+  }
+
+  // A fresh clear can look identical to our empty restore. The next paste must give the writer a turn.
+  func testClearAfterEmptyRestoreWaitsForTheNextCopy() throws {
+    try withBoard { board in
+      var copying = false
+      let clipboard = Clipboard(on: board, whileEmpty: {
+        if copying {
+          copying = false
+          XCTAssertTrue(board.setString("new copy", forType: .string))
+        } else {
+          Thread.sleep(forTimeInterval: 0.001)
+        }
+      })
+      XCTAssertEqual(try clipboard.paste("first") { nil }.get().restoration, .restored)
+      board.clearContents()
+      copying = true
+      let result = try clipboard.paste("second") {
+        XCTAssertFalse(copying)
+        return nil
+      }.get()
+      XCTAssertEqual(result.restoration, .restored)
+      XCTAssertEqual(board.string(forType: .string), "new copy")
     }
   }
 

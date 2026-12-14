@@ -50,10 +50,9 @@ struct Clipboard {
   private static let clock = NSLock()
   private static var heldSince: TimeInterval?
   private static var depth = 0
-  /// The handle of this process's last restore and the board it cleared. While that handle still owns the board,
-  /// nobody has cleared it since, so a board with nothing on it is as that restore left it (`save`). Read and
-  /// written inside a section only.
-  private static var lastRestore: (board: NSPasteboard.Name, handle: Pasteboard)?
+  /// Only a successful empty restore can explain an empty board. AppKit may see a new clear
+  /// before Pasteboard Manager notices the loss of ownership, so check the generation too.
+  private static var emptyRestore: (board: NSPasteboard.Name, count: Int, handle: Pasteboard)?
   private let board: NSPasteboard
   private let maxBytes: Int
   private let pause: () -> Void
@@ -277,23 +276,23 @@ struct Clipboard {
         case .failure(let code): return (.failure(Failure(code)), false)
         case .success(let items):
           guard board.changeCount == count else { return (.failure(Failure(.changed, .skippedChanged)), false) }
-          return (.success((count, items)), items.isEmpty && !leftByThisProcess)
+          return (.success((count, items)), items.isEmpty && !leftEmpty(at: count))
         }
       }
       guard cleared else { return look }
       // The moment begins with the first look that finds nothing, so such a board always gets a second look,
       // however long the first one took.
-      let end = deadline ?? (ContinuousClock.now + .milliseconds(Int(Self.moment * 1000)))
-      deadline = end
-      guard ContinuousClock.now < end else { return look }
+      if let deadline {
+        guard ContinuousClock.now < deadline else { return look }
+      } else {
+        deadline = ContinuousClock.now + .milliseconds(Int(Self.moment * 1000))
+      }
       whileEmpty()
     }
   }
 
-  /// Whether the board is as this process's last restore left it. That restore's handle owns the board until
-  /// someone clears it: this process through AppKit, or any other. Asked inside a section.
-  private var leftByThisProcess: Bool {
-    guard let last = Self.lastRestore, last.board == board.name else { return false }
+  private func leftEmpty(at count: Int) -> Bool {
+    guard let last = Self.emptyRestore, last.board == board.name, last.count == count else { return false }
     return PasteboardSynchronize(last.handle).contains(.clientIsOwner)
   }
 
@@ -335,8 +334,11 @@ struct Clipboard {
       guard board.changeCount == count else { return (.skippedChanged, nil) }
       guard PasteboardClear(handle) == noErr else { return (.failed, nil) }
       Self.ownWrites += 1
-      Self.lastRestore = (board.name, handle)
-      return (put(saved, on: handle), handle)
+      let status = put(saved, on: handle)
+      // This clear advances the count once. Never learn the count from a later AppKit read,
+      // which could already be looking at somebody else's clear.
+      Self.emptyRestore = saved.isEmpty && status == .restored ? (board.name, count &+ 1, handle) : nil
+      return (status, handle)
     }
     // Once cleared, the board is no longer the one that was staged, however the rest went: wait for AppKit.
     if let handle {
