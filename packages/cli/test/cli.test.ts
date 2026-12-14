@@ -1746,6 +1746,71 @@ test('an AX gone wait takes a closed window for gone, not one it cannot read, an
   rt.session.close()
 })
 
+test('an AX gone wait asks the helper for the one window when a read is refused, and takes its answer', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  // The shipped helper answers for one window by its number. The fakes above answer nothing, so a wait there reads the list.
+  class OneWindowHelper extends ScriptedHelper {
+    info: (window: number) => HelperReply = () => ({})
+    override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+      if (op !== 'window_info') return super.request(op, fields)
+      this.calls.push({ op, fields })
+      return this.info(Number(fields.window))
+    }
+  }
+  const helper = new OneWindowHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const dialog = { window: 21, bundle: 'com.apple.Mail', app: 'Mail', title: 'Export orders', frame: { x: 0, y: 0, width: 460, height: 300 }, onscreen: true }
+  const writing = { text: 'e4 AXStaticText "Writing 14 orders"', refs: 1, cached: false }
+  const wait = (waitMs = 5000) => onClock(t, callTool(rt, 'desktop_ax', { window: 21, query: 'Writing', gone: true, waitMs })) as Promise<any>
+  const listed = (): HelperReply => ({ window: dialog })
+  const closed = (window: number): HelperReply => { throw new ScreenRefusal('no_window', `there is no window ${window}`) }
+  const asked = () => [helper.of('window_info').map(f => f.window), helper.of('windows').length]
+
+  // The dialog closes after the first look: the read is refused, and the helper says there is no such window.
+  helper.info = listed
+  helper.tree = () => {
+    if (helper.of('ax_tree').length < 2) return writing
+    helper.info = closed
+    throw new ScreenRefusal('no_window', 'window 21 is gone')
+  }
+  const shut = await wait()
+  assert.deepEqual([shut.gone, shut.windowClosed, shut.window, shut.refs, shut.reads, shut.neverSeen, shut.waitedMs], [true, true, 21, 0, 2, undefined, 150])
+  assert.deepEqual(asked(), [[21, 21], 0], 'one look at the window when the wait began, one to tell whether it closed, and no list')
+
+  // Still there but not to be read, as while it closes or its app is not answering: the helper answers for the
+  // window, so it has not gone. The wait looks again, and says so when the time is up.
+  helper.calls = []
+  helper.info = listed
+  helper.tree = () => { throw new ScreenRefusal('no_window', 'Mail exposes no accessibility window for 21') }
+  await assert.rejects(wait(400), (e: any) => {
+    assert.deepEqual([e.code, e.retryable, e.detail], ['timeout', true, { window: 21, reads: 4, waitedMs: 400, reason: 'no_window' }])
+    assert.equal(e.message, 'Window 21 is still listed but could not be read when the AX wait budget ended, so the wait cannot tell: Mail exposes no accessibility window for 21')
+    return true
+  })
+  assert.deepEqual(asked(), [[21, 21, 21, 21, 21], 0], 'asked after each refused read, and no list')
+
+  // The helper's refusal of that look is an answer of its own: a screen that locked as the window went is not "gone".
+  helper.calls = []
+  helper.info = () => { if (helper.of('ax_tree').length) throw new ScreenRefusal('locked', 'the screen is locked or asleep'); return listed() }
+  helper.tree = () => { throw new ScreenRefusal('no_window', 'window 21 is gone') }
+  await assert.rejects(wait(), refusedAs('locked'))
+  assert.equal(helper.of('ax_tree').length, 1)
+
+  // A helper that does not know the op says so, and its list answers instead.
+  helper.calls = []
+  helper.info = () => { throw new ScreenRefusal('bad_request', 'unknown op "window_info"') }
+  helper.extraWindows = [dialog]
+  helper.tree = () => {
+    if (helper.of('ax_tree').length < 2) return writing
+    helper.extraWindows = []
+    throw new ScreenRefusal('no_window', 'window 21 is gone')
+  }
+  const older = await wait()
+  assert.deepEqual([older.gone, older.windowClosed, older.reads], [true, true, 2])
+  assert.ok(helper.of('windows').length >= 2, 'the list told where the window was, and that it went')
+  rt.session.close()
+})
+
 test('an exact-name act uses a fresh unique ref and generation, never asks for foreground on ambiguity', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })
