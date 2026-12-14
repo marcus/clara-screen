@@ -1100,8 +1100,12 @@ function heldByAnotherClient(error: unknown): ScreenRefusal | undefined {
   return new ScreenRefusal('busy', error.message, { retryable: true, detail: { reason: 'other_client', holder: holder ?? holderId, holderId, ...(typeof expiresInMs === 'number' ? { expiresInMs } : {}) } })
 }
 
-/** The helper's reasons for an act it refused with nothing sent and may take the next time (docs/architecture.md, "Read a refusal", kind 1). */
-const MAY_BE_SENT_AGAIN: ReadonlySet<unknown> = new Set([undefined, 'settable_unknown', 'state_unknown', 'focus_unknown'])
+/**
+ * The helper's reasons for an act it refused with nothing sent and may take the next time (docs/architecture.md,
+ * "Read a refusal", kind 1). `key_window` is one where it comes from the foreground: a panel whose sibling kept the
+ * keyboard. Behind, it comes with `needs_foreground`, which is not read here at all.
+ */
+const MAY_BE_SENT_AGAIN: ReadonlySet<unknown> = new Set([undefined, 'settable_unknown', 'state_unknown', 'focus_unknown', 'key_window'])
 /** Its reasons for one it refused with nothing sent and would refuse again (kind 3). `selection_unconfirmed` is of that kind and is not here: a Select All may have gone before it. Nor is `blocked`, which comes with `needs_foreground`. */
 const REFUSED_AGAIN: ReadonlySet<unknown> = new Set(['disabled', 'not_settable', 'unsupported_action', 'secure_field', 'covered', 'focus_refused'])
 /**

@@ -1350,6 +1350,24 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
+  /// The refusal names its reason: the keys would go to another window, as `key_window` says wherever it comes.
+  func testAPanelWhoseSiblingKeepsTheKeyboardSaysKeyWindow() throws {
+    var a = try openPanelLease()
+    mac.keyboardPid = 30442
+    mac.keyWindow = 57774
+    mac.raiseTakesKey = false
+    mac.activateWorks = false
+    a.op = .type
+    a.keys = []
+    a.text = "sample"
+    let e = error { try self.runner.act(a) }
+    XCTAssertEqual(e?.detail, "window 57774 still has the keyboard instead of panel 57773. Nothing was sent")
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertEqual(e?.extra["reason"] as? String, "key_window")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
   func testPanelConfirmAcknowledgementAloneLeavesSubmissionUnknown() throws {
     var a = try openPanelLease()
     a.op = .setValue

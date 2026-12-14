@@ -5278,6 +5278,11 @@ test('a call that is refused before any of its input went out leaves no lease be
       desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: "the element's state could not be read, so check sent nothing", retryable: true, reason: 'state_unknown' }) }
       await session.act(alice, press)
     }, 'unavailable'],
+    // The same refusal named no reason before, and left the window free then too.
+    ['a panel whose sibling kept the keyboard', async ({ desktop, session }) => {
+      desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'window 57774 still has the keyboard instead of panel 57773. Nothing was sent', retryable: true, reason: 'key_window' }) }
+      await session.act(alice, { act: 'type', window: MAIL, text: 'sample', method: 'foreground' })
+    }, 'unavailable'],
     ['a name that nothing in the window has', ({ session }) => session.act(alice, { act: 'press', window: MAIL, target: { exactName: 'No such button' } }), 'stale_ref'],
     ['a scroll that names its point under the wrong key', ({ session }) => session.act(alice, { act: 'scroll', window: MAIL, dy: 3, to: { point: { x: 1, y: 1 } } }), 'bad_request'],
     ['the person says no to the foreground', async ({ desktop, session }) => {

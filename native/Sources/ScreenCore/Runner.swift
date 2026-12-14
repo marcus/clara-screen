@@ -1582,7 +1582,9 @@ public final class Runner<P: Platform> {
         throw ScreenError(.failed, "the \(w.app) window \(w.id) is still covered; nothing was sent", retryable: true)
       }
       if keyboard, platform.keyboardFocusPid() == w.pid, let sibling = otherKeyWindow(w) {
-        throw ScreenError(.failed, "window \(sibling) still has the keyboard instead of panel \(w.id). Nothing was sent", retryable: true)
+        // The keys would go to another window of the panel's process: the reason a caller reads for that.
+        throw ScreenError(.failed, "window \(sibling) still has the keyboard instead of panel \(w.id). Nothing was sent", retryable: true,
+                          extra: ["reason": "key_window"])
       }
       guard isFront(w, keyboard: keyboard) else {
         throw ScreenError(.failed, "the \(w.app) window \(w.id) does not have the keyboard (another app does); nothing was sent. Click in it with method foreground first", retryable: true)
