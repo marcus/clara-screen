@@ -1249,7 +1249,7 @@ export class DesktopSession {
         const info = await this.readablePage(window, page)
         if (!info) { looked(); break }
         const actionClass = this.actClass(info, false)
-        let reason = this.exitRefusal(caller, info, actionClass)
+        let reason = await this.exitRefusal(caller, info, actionClass)
           // An answer went out for it already and was not seen to arrive: it is not answered a second time.
           ?? (page.dialogAnswerUnseen ? 'delivery_unknown'
             : window >= 0 && !page.dialogRaisedHere && !this.raisedByAct.has(dialog) ? 'not_raised_here' : sent >= MOST_EXIT_DIALOGS ? 'more_dialogs' : undefined)
@@ -1285,9 +1285,16 @@ export class DesktopSession {
     } catch { return undefined }
   }
 
-  /** The code of the refusal that an act on this page by `caller` would meet before anything was sent or anyone asked, if it would meet one. */
-  private exitRefusal(caller: Caller, info: WindowInfo, actionClass: ActionClass): string | undefined {
-    try { this.refuseStopped(caller) } catch { return 'stopped' }
+  /**
+   * The code of the refusal that an act on this page by `caller` would meet before anything was sent or anyone
+   * asked, if it would meet one. A stop is asked for as an act asks before it takes its lease (lease): a command
+   * that has not spoken to the helper yet asks it first whether everything is stopped.
+   */
+  private async exitRefusal(caller: Caller, info: WindowInfo, actionClass: ActionClass): Promise<string | undefined> {
+    try {
+      if (this.registry.helper?.port.state().connected === false) await this.refuseStoppedOnceAsked(caller)
+      else this.refuseStopped(caller)
+    } catch { return 'stopped' }
     // A session with a target classifier takes native acts only (unsupportedTarget).
     if (this.policy.requiresFacts) return 'policy_denied'
     const decision = this.policy.evaluate({ caller, actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false })
@@ -3608,7 +3615,7 @@ export class DesktopSession {
     // An answer to a dialog that is sent by its method name leaves the words a dialog act leaves: which answer, to what kind.
     const answer = request.method === 'Page.handleJavaScriptDialog' ? { answer: request.params?.accept === true ? 'accept' : 'dismiss', ...(page.dialog ? { dialog: page.dialog.type } : {}) } : {}
     // The result is the page's own, so what the watch on the front found is told beside it (`took`).
-    const result = await this.keepingFront(caller, info, () => untilStopped(() => this.whyEnded(caller, [lease]), () => page.send(request.method, request.params ?? {})).catch(error => {
+    const result = await this.keepingFront(caller, info, () => untilStopped(() => this.whyEnded(caller, [lease]), () => page.send(request.method, request.params ?? {}), true).catch(error => {
       if (!replyTaken(error) || !page.dialog) throw error
       this.raisedByAct.add(page.dialog)
       return undefined

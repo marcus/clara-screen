@@ -157,8 +157,11 @@ const ASK_AGAIN_MS = 3_000
 const LOOKUP_WAIT_MS = 3_000
 /** Refusals of a call that was never written to the page: the connection could not be made, or a stop came first. */
 const unwritten = new WeakSet<ScreenRefusal>()
-/** What the running call asks before it writes input to a page: the refusal of a stop that has come since it began. */
-const stops = new AsyncLocalStorage<() => ScreenRefusal | undefined>()
+/**
+ * What the running call asks before it writes input to a page: the refusal of a stop that has come since it began.
+ * With `every` it asks before whatever it writes, input by its name or not.
+ */
+const stops = new AsyncLocalStorage<{ stop: () => ScreenRefusal | undefined; every: boolean }>()
 /** Refusals of input that was not written to a page because of a stop. */
 const stopped = new WeakSet<ScreenRefusal>()
 
@@ -172,12 +175,16 @@ const stopped = new WeakSet<ScreenRefusal>()
  *
  * Input to a page goes past the helper, which is what ends input in flight in a window when its lease ends. This is
  * how a person's stop, or a client's cancel, ends it on a page.
+ *
+ * `every` is for a method that a caller sends by its name (DesktopSession.cdp): a navigation or a script is not
+ * input by its name and does as much as a click, so the stop is asked before any method is written. What only lets
+ * go is still not asked.
  */
-export function untilStopped<T>(stop: () => ScreenRefusal | undefined, run: () => Promise<T>): Promise<T> { return stops.run(stop, run) }
+export function untilStopped<T>(stop: () => ScreenRefusal | undefined, run: () => Promise<T>, every = false): Promise<T> { return stops.run({ stop, every }, run) }
 
 /** Ends input that is about to be written with the stop of the call it is part of, when there is one. */
 function refuseAfterStop(): void {
-  const stop = stops.getStore()?.()
+  const stop = stops.getStore()?.stop()
   if (!stop) return
   unwritten.add(stop); stopped.add(stop)
   throw stop
@@ -709,7 +716,7 @@ export class CdpBackend implements CapabilityBackend {
     }
     if (!this.socket) throw new ScreenRefusal('unavailable', 'the DevTools connection closed', { retryable: true })
     // Asked last, with nothing to wait for between the answer and the write.
-    if (startsInput(method, params)) refuseAfterStop()
+    if (startsInput(method, params) || (stops.getStore()?.every === true && !method.startsWith('Input.'))) refuseAfterStop()
     // Once written, an answer may land whether or not its reply is seen (dialogAnswerUnseen).
     if (method === 'Page.handleJavaScriptDialog') this.answerOut = this.openDialog
     const socket = this.socket

@@ -1246,6 +1246,13 @@ class OneWindow implements HelperPort {
   }
 }
 
+/** The same desktop as a command finds it that has not spoken to the helper yet: what the helper says is known once it is asked. */
+class Unasked extends OneWindow {
+  private asked = false
+  state(): HelperState { return this.asked ? super.state() : { connected: false, socket: 'memory' } }
+  async connect(): Promise<boolean> { this.asked = true; return true }
+}
+
 /** What a page with one button answers: where the button is, the size of the page, its title and address, its outline. */
 const onePage = (call: PageCall): unknown => {
   if (call.method === 'Page.captureScreenshot') return { data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64') }
@@ -1648,6 +1655,18 @@ test('a caller that leaves answers no dialog it may not answer: it is left open,
   desk.emit({ event: 'agent_stop', agent: agent.id, leases: [] })
   made.socket.calls()
   assert.deepEqual([await session.leaveDialogs(agent), made.socket.calls()], [{ dismissed: [], left: [{ window, ...dialog, reason: 'stopped' }] }, []])
+  // Everything is stopped, and this command has not spoken to the helper: it only read a page with no window, which
+  // opened a dialog by itself. It asks the helper first, as an act does before it takes its lease, and sends nothing.
+  const quiet = new Unasked()
+  quiet.hello = { ...quiet.hello, armed: false }
+  const lone = dialogPage()
+  const apart = new CapabilityRegistry({ helper: quiet })
+  const far = apart.attachCdp(lone.page)
+  const oneShot = new DesktopSession({ registry: apart, userActive: () => false })
+  await lone.page.viewport()
+  lone.socket.event('Page.javascriptDialogOpening', SIGN_OUT)
+  lone.socket.calls()
+  assert.deepEqual([quiet.state().connected, await oneShot.leaveDialogs(agent), lone.socket.calls(), quiet.state().connected], [false, { dismissed: [], left: [{ window: far, ...SIGN_OUT, reason: 'stopped' }] }, [], true])
 
   // A page that shows in a real window: a dialog the page or a person raised there can be answered there, and is
   // left for whoever it was meant for. One that this session's own click raised is dismissed.
@@ -1834,6 +1853,34 @@ test('a dialog says its words up to a limit, a prompt accepted with no text stil
 
   socket.event('Page.javascriptDialogOpening', { type: 'beforeunload', message: '' })
   await assert.rejects(page.evaluate('1'), (error: unknown) => error instanceof ScreenRefusal && /until it is answered: act dialog with name accept to leave the page or dismiss to stay on it$/.test(error.message))
+})
+
+test('a method sent to a page by its name is not written after a stop, whatever the method, and one that only lets go is', async () => {
+  for (const [method, params] of [['Page.navigate', { url: 'https://ferry.example/' }], ['Page.reload', {}], ['DOM.getDocument', {}]] as const) {
+    const cancel = new AbortController()
+    const { page, heard } = scriptedPage(onePage)
+    const registry = new CapabilityRegistry({ helper: new OneWindow() })
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry, userActive: () => false })
+    const send = page.send.bind(page)
+    // The cancel comes once the call has its window and its lease, as the method is about to be written.
+    page.send = async (name, sent, reply) => { if (name === method) cancel.abort(); return send(name, sent, reply) }
+    try {
+      await assert.rejects(session.during(() => session.cdp(agent, { window, method, params }), cancel.signal), (error: unknown) => error instanceof ScreenRefusal && error.code === 'stopped' && error.detail?.reason === 'cancelled', method)
+      assert.ok(!heard().flat().includes(method), method)
+    } finally { await session.close() }
+  }
+
+  const stop = (): ScreenRefusal => new ScreenRefusal('stopped', 'The user stopped Agent A', { retryable: false, detail: { reason: 'agent_stopped' } })
+  const { page, heard } = scriptedPage(() => ({}))
+  // Asked before every method: nothing is written but what lets go of a key or a button.
+  await assert.rejects(untilStopped(stop, () => page.send('Page.navigate', { url: 'https://ferry.example/' }), true), refusal('stopped'))
+  await untilStopped(stop, () => page.send(KEY, { type: 'keyUp', key: 'a' }), true)
+  await untilStopped(stop, () => page.mouse('mouseReleased', 1, 1), true)
+  // Within an act it is asked before input only, as before: a read goes on.
+  await untilStopped(stop, () => page.send('Runtime.evaluate', { expression: '1' }))
+  await assert.rejects(untilStopped(stop, () => page.send(KEY, { type: 'keyDown', key: 'a' })), refusal('stopped'))
+  assert.deepEqual(heard(), [['up a', 'mouseReleased', 'Runtime.evaluate']])
 })
 
 test('an act that went to a window says the dialog it raised on the page that shows there, where the page\'s connection heard it open', async () => {
