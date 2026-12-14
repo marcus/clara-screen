@@ -7208,6 +7208,18 @@ const pressIn = (window: number, extra: object = {}) => ({ tool: 'desktop_act', 
 type Pictured = { afterShot: { shot: string } }
 type PicturedBatch = { ok: boolean; failedAt?: number; stopped?: boolean; afterShot?: { shot: string }; results: { ok: boolean; result?: any; error?: any }[] }
 
+test('batch pictures skip steps refused before delivery', async () => {
+  const { helper, rt } = await runtime()
+  for (const denied of [pressIn(12), { tool: 'desktop_intent', args: { verb: 'click', target: 'Save', window: 12 } }]) {
+    helper.calls = []
+    const only = await callTool(rt, 'desktop_batch', { afterShot: true, steps: [denied] }) as PicturedBatch
+    assert.deepEqual([only.ok, only.afterShot, actsAndPictures(helper)], [false, undefined, []])
+    const later = await callTool(rt, 'desktop_batch', { afterShot: true, steps: [pressIn(11), denied] }) as PicturedBatch
+    assert.deepEqual([later.ok, later.failedAt, actsAndPictures(helper)], [false, 1, ['act 11', 'capture 11']])
+  }
+  await rt.session.close()
+})
+
 test('afterShot on an act, an intent and a batch: a picture once it is done, as a shot and a path and never as an image', async () => {
   const { helper, rt } = await runtime()
   helper.extraWindows = [ROUTES]

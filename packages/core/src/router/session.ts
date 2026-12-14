@@ -3236,7 +3236,7 @@ export class DesktopSession {
    * the blocker on the desktop, when there is one, in its detail, and so does the error of a result that answers
    * `ok: false`. A refusal before that (`no_window`, `policy_denied`) names none.
    */
-  async act(caller: Caller, request: SessionActRequest): Promise<SessionActResult> {
+  async act(caller: Caller, request: SessionActRequest, batchShot?: { window?: number }): Promise<SessionActResult> {
     this.refuseStopped(caller)
     if (request.settleMs !== undefined && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
       throw new ScreenRefusal('bad_request', PAGE_SETTLE_ERROR)
@@ -3426,6 +3426,7 @@ export class DesktopSession {
       const hint = this.pointHint(caller, current, [target, to, ...(path ?? [])])
       if (hint) result.hint = hint
       // Taken while a foreground this act took is still held: what the act left may close when the front goes back.
+      if (batchShot) batchShot.window = request.window
       if (wanted) result.afterShot = await this.lookAfter(caller, request.window)
       this.leases.touch(request.window)
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...awayAudit(away()), ...focusAudit(result), ...pasteboardOf(result), ...shotAudit(result.afterShot) } })
@@ -3434,7 +3435,9 @@ export class DesktopSession {
       const error = this.explain(caller, thrown, lease, this.foregroundOf(leave))
       // An act that was let through and refused, or whose reply was lost, may have changed the window, and one the
       // helper refused shows what it was refused in: its picture is in the refusal's detail.
-      const after = wanted && (guarded ? approvedAct : handed) ? await this.lookAfter(caller, request.window) : undefined
+      const eligible = guarded ? approvedAct : handed
+      if (eligible && batchShot) batchShot.window = request.window
+      const after = wanted && eligible ? await this.lookAfter(caller, request.window) : undefined
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: { ...actAudit(request, guarded, undefined, error), ...awayAudit(away()), ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined), ...pasteboardOf(error instanceof ScreenRefusal ? error.detail : undefined), ...shotAudit(after) } })
       // Refused before anything went out, and nothing was scrolled into view for it: the window is as it was.
       if (found?.scrolledIntoView !== true && (!handed || leftNothing(thrown))) await this.giveBack(caller, lease)
@@ -3600,7 +3603,7 @@ export class DesktopSession {
    * `ok: false` with `error`, so a caller handles one shape. `afterShot: true` takes a picture of the window once
    * the intent has ended, whatever came of it, provided a route was let through (`lookAfter`).
    */
-  async intent(caller: Caller, intent: Intent & { expect?: Expectation; afterShot?: boolean }): Promise<IntentResult & { verification?: Verification }> {
+  async intent(caller: Caller, intent: Intent & { expect?: Expectation; afterShot?: boolean }, batchShot?: { window?: number }): Promise<IntentResult & { verification?: Verification }> {
     const started = this.now()
     const refused = (error: unknown): IntentResult => {
       const refusal = error instanceof ScreenRefusal ? error : new ScreenRefusal('bad_request', error instanceof Error ? error.message : String(error))
@@ -3782,7 +3785,10 @@ export class DesktopSession {
     // No route was started, so nothing was sent: the lease this intent took for itself is given back.
     if (!routeRan) await this.giveBack(caller, lease)
     // An intent writes no `screen.act` line, so its picture is on this one. A look a person approved for one of its routes covers it.
-    if (wanted && (guarded ? approvedAct : routeRan)) result.afterShot = await this.lookAfter(caller, intent.window, approved)
+    if (guarded ? approvedAct : routeRan) {
+      if (batchShot) batchShot.window = intent.window
+      if (wanted) result.afterShot = await this.lookAfter(caller, intent.window, approved)
+    }
     this.leases.touch(intent.window)
     this.record('intent.result', caller, {
       ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.ok ? 'ok' : 'failed',

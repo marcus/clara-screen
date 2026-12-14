@@ -527,7 +527,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   // step that ran took for itself, when that step was an act or intent that has one. A batch that asks for none
   // keeps neither.
   const pictured = args.afterShot === true
-  let acted: number | undefined
+  const batchShot: { window?: number } | undefined = pictured ? {} : undefined
   let own: AfterShot | undefined
   let afterShot: AfterShot | undefined
   let resolveOpened: Awaited<ReturnType<DesktopSession['watchOpened']>> | undefined
@@ -567,8 +567,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           // given back.
           if (input.waitMs !== undefined) input.waitMs = Math.max(0, waitBudget(call.args.waitMs) - Math.max(0, Date.now() - t0 - (took.bindingMs ?? 0)))
         }
-        if (pictured && isMutation(call.tool)) acted = windowOf(input)
-        const result = await callTool(runtime, call.tool, input, cancelled)
+        // Only the session knows whether a step got far enough for a picture.
+        const result = await callTool(runtime, call.tool, input, cancelled, batchShot)
         if (focusWindow !== undefined && isObject(result) && (result.methodUsed === 'foreground' ||
             result.backendUsed === 'foreground' || result.backendUsed === 'vla+foreground' ||
             (call.tool === 'desktop_vla' && input.foreground === true))) {
@@ -613,7 +613,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     // The one picture asked of the batch, of the window its last act or intent went to, taken before a foreground
     // the batch holds is given back. Where the last step that ran took one for itself, that is this picture already
     // and none is added: so a session that takes one after every act adds none for a batch that ends with an act.
-    if (pictured && acted !== undefined && !cancelled?.aborted) afterShot = own ?? await runtime.session.lookAfter(runtime.caller, acted)
+    if (batchShot?.window !== undefined && !cancelled?.aborted) afterShot = own ?? await runtime.session.lookAfter(runtime.caller, batchShot.window)
   }, restored => { ({ focusRestored, focusNote } = runtime.session.handback(runtime.caller, restored)) }, focusWindow).catch(error => {
     if (!(error instanceof InitialFocusRefusal)) throw error
     tookFocus = error.tookFocus
@@ -1297,9 +1297,9 @@ function windowLines(windows: readonly Listed[]): string[] {
 }
 
 /** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
-export async function callTool(runtime: Runtime, name: string, args: Args = {}, cancelled?: AbortSignal): Promise<unknown> {
+export async function callTool(runtime: Runtime, name: string, args: Args = {}, cancelled?: AbortSignal, batchShot?: { window?: number }): Promise<unknown> {
   try {
-    const result = await runTool(runtime, name, args, cancelled)
+    const result = await runTool(runtime, name, args, cancelled, batchShot)
     if (name === 'desktop_intent' && isObject(result) && isObject(result.error) && result.error.code === 'minimized' && typeof result.error.message === 'string') {
       result.error = { ...result.error, message: await restoreFirst(runtime, result.error.message, args.window) }
     }
@@ -1310,7 +1310,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}, 
   }
 }
 
-async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: AbortSignal): Promise<unknown> {
+async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: AbortSignal, batchShot?: { window?: number }): Promise<unknown> {
   const { session, registry } = runtime
   const caller = runtime.caller
   strictArgs(name, args)
@@ -1326,7 +1326,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = menuPathOf(picked.path)
       intentNeeds(picked)
       const intent = { ...picked, window: windowOf(args), ...vlaControls(args) } as unknown as Intent
-      return blockerOnce(runtime, await session.intent(caller, intent))
+      return blockerOnce(runtime, await session.intent(caller, intent, batchShot))
     }
     case 'desktop_clipboard': return session.clipboard(caller, args as ClipboardRequest)
     case 'desktop_window': {
@@ -1387,7 +1387,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       // The session refuses it for a page. Said here in the same words, so that a batch knows before its first step.
       if (picked.generation !== undefined && (toPage(args) || args.act === 'dialog')) throw bad(PAGE_GENERATION_ERROR)
       const request = { ...picked, window: windowOf(args) } as unknown as SessionActRequest
-      return actReceipt(await session.act(caller, request))
+      return actReceipt(await session.act(caller, request, batchShot))
     }
     case 'desktop_vla': {
       const results = await session.vla(caller, { window: windowOf(args), ...vlaControls(args), ...pick(args, ['instruction', 'instructions', 'endRule', 'timeoutMs', 'foreground', 'warmup']) })
