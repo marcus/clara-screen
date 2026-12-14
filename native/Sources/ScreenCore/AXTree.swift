@@ -1032,26 +1032,29 @@ public enum AXTree {
     // The lines of rows and cells listed only for their state that end the text so far: nothing that names what
     // they hold is listed under them yet. A line that does not fit takes them back with it (`takeBack`), so a read
     // that is cut there does not end on a row that shows nothing.
-    var pending: [(start: String.Index, refs: Int, marks: Int, cuts: Int, removable: Int, last: String?)] = []
+    var pending: [(limit: Int, start: String.Index, refs: Int, marks: Int, cuts: Int, removable: Int, last: String?)] = []
     // The table or outline whose rows are being walked, for what is said once of all of them.
     var rows: (of: S.Element, indent: Int, asked: Bool, allSelected: Bool)?
     /// `stateOnly`: the line is a row's or a cell's that is listed only for its state.
-    func appendLine(_ line: String, root: Bool = false, stateOnly: Bool = false) {
-      if stateOnly { pending.append((out.endIndex, refs, marks.count, cuts.count, removable.count, lastRef)) }
+    func appendLine(_ line: String, root: Bool = false, stateLimit: Int? = nil) {
+      let stateOnly = stateLimit != nil
+      if let stateLimit { pending.append((stateLimit, out.endIndex, refs, marks.count, cuts.count, removable.count, lastRef)) }
       else { pending.removeAll() }
       if options.includeRoot && !root { removable.append((out.endIndex, refs, marks.count, cuts.count, stateOnly)) }
       out += line
     }
     /// Takes back the lines in `pending`: the line that did not fit would have been the first to name something
     /// under them. Returns how many lines it took.
-    func takeBack() -> Int {
-      guard let first = pending.first else { return 0 }
+    func takeBack(limit: Int) -> Int {
+      // A collection with its own smaller limit can stop while the outer row still has children to list.
+      guard let index = pending.firstIndex(where: { $0.limit == limit }) else { return 0 }
+      let first = pending[index]
       let taken = refs - first.refs
       out.removeSubrange(first.start...)
       refs = first.refs; lastRef = first.last
       marks.removeLast(marks.count - first.marks); cuts.removeLast(cuts.count - first.cuts)
       removable.removeLast(removable.count - first.removable)
-      pending.removeAll()
+      pending.removeSubrange(index...)
       return taken
     }
     // The elements the walk is under, the root's first: with `above`, the parents of the one it is looking at.
@@ -1171,7 +1174,7 @@ public enum AXTree {
         if l.label?.byRoom == true || l.value?.byRoom == true { valueClipped = true }
         if out.utf8.count + l.text.utf8.count > limit {
           // A row or cell above it that is listed only for its state would be left with nothing under it.
-          let taken = takeBack()
+          let taken = takeBack(limit: limit)
           if limit < budget { capHit = true; return }
           // The byte limit: list nothing more, but keep walking to count what is left.
           truncated = true; counting = true; omitted += 1 + taken
@@ -1179,7 +1182,7 @@ public enum AXTree {
           let start = out.utf8.count
           let stateOnly = raw > 0 && !filtering && isEmptyRowOrCell(info)
           if stateOnly { pendingAt = pending.count }
-          appendLine(l.text, root: raw == 0, stateOnly: stateOnly); refs += 1; nextIndent += filtering ? 0 : 1; listed = r
+          appendLine(l.text, root: raw == 0, stateLimit: stateOnly ? limit : nil); refs += 1; nextIndent += filtering ? 0 : 1; listed = r
           lastRef = r
           if l.cuts > 0 {
             // What a read without `full` shows whole when the bytes are left over (see `widen`).

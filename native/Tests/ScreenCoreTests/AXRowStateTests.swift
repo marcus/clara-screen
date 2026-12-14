@@ -44,6 +44,25 @@ final class AXRowStateTests: XCTestCase {
   }
   func text(_ info: NodeInfo) -> String { AXTree.line("e1", info, indent: 0).text }
 
+  func testInnerCollectionCapKeepsOuterSelectedRowForItsLaterChild() {
+    for paged in [false, true] {
+      let src = AskedAX([
+        "w": (NodeInfo(role: "AXWindow", frame: win), ["outer"]),
+        "outer": (NodeInfo(role: "AXRow", frame: at(0), selected: true), ["list", "name"]),
+        "list": (NodeInfo(role: "AXList", frame: at(0)), ["item"]),
+        "item": (NodeInfo(role: "AXRow", label: String(repeating: "a", count: 80), frame: at(0)), []),
+        "name": (NodeInfo(role: "AXStaticText", label: "Order name", frame: at(1)), []),
+      ])
+      if paged { src.paged = ["list"] }
+      var options = AXTree.Options()
+      options.collectionShare = 0.15
+      let result = read(src, max: 256, options)
+      XCTAssertTrue(result.text.contains("1 more rows omitted"), result.text)
+      XCTAssertTrue(result.text.contains("Order name"), result.text)
+      XCTAssertTrue(result.text.contains("outer AXRow \"\" selected"), result.text)
+    }
+  }
+
   // MARK: whether a row can open
 
   /// A tree in a web page. Its rows carry their names, and every one that is not open answers "not expanded",
