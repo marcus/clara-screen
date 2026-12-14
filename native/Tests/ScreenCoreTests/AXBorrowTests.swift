@@ -500,6 +500,58 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("attr") || $0.hasPrefix("select-child") }, "nothing was sent")
   }
 
+  func testAVerbThatCannotReadTheStateSendsOneThing() throws {
+    // What reaches the box: a write the app takes, and a press. A press flips the box, as a real one does, so a
+    // press after a write that landed would put it back where it was.
+    var presses = 0, pauses = 0
+    mac.onPress = { [unowned self] e in presses += 1; mac.values[e] = mac.values[e] == "1" ? "0" : "1" }
+    mac.onPause = { pauses += 1 }
+    mac.unreadableStates = ["box", "field"]
+    func asked() -> [String] { mac.log.filter { $0.hasPrefix("attr") || $0.hasPrefix("perform") || $0.hasPrefix("select-child") } }
+    var r = try verb("box", "check")
+    XCTAssertEqual(asked(), ["attr box AXValue=int(1)"], "the write, and nothing after it")
+    XCTAssertEqual(presses, 0)
+    XCTAssertEqual(mac.values["box"], "1", "the box is where the write put it")
+    XCTAssertEqual(r["effect"] as? String, "unknown")
+    XCTAssertEqual(r["reason"] as? String, "state_unknown", "the answer says why nothing was read back")
+    XCTAssertNil(r["checked"])
+    XCTAssertNil(r["already"])
+    XCTAssertLessThan(pauses, 10, "nothing reads back, so there is nothing to wait for")
+    mac.log = []
+    r = try verb("box", "uncheck")
+    XCTAssertEqual(asked(), ["attr box AXValue=int(0)"])
+    XCTAssertEqual([presses, mac.values["box"] == "0" ? 1 : 0], [0, 1])
+    XCTAssertEqual([r["effect"] as? String, r["reason"] as? String], ["unknown", "state_unknown"])
+    // A write refused as not settable sent nothing, so the press is the one thing that reaches the box.
+    mac.log = []
+    mac.attrResults["AXValue"] = .unsupported("AXValue is not settable")
+    r = try verb("box", "check")
+    XCTAssertEqual(asked(), ["attr box AXValue=int(1)", "perform box AXPress"])
+    XCTAssertEqual([presses, mac.values["box"] == "1" ? 1 : 0], [1, 1], "one press, and the box is where it put it")
+    XCTAssertEqual([r["effect"] as? String, r["reason"] as? String], ["unknown", "state_unknown"])
+    XCTAssertLessThan(pauses, 10)
+    // No press to send either: nothing was done, and the same call would be refused again.
+    mac.nodes["box"]!.actions = []
+    mac.log = []
+    let refused = error { try self.verb("box", "check") }
+    XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertEqual(refused?.retryable, false)
+    XCTAssertEqual([presses, mac.values["box"] == "1" ? 1 : 0], [1, 1], "nothing reached the box")
+    // clear writes once and has no press: it answers the same way, without waiting for a value that does not read.
+    mac.attrResults = [:]; mac.log = []; pauses = 0
+    r = try verb("field", "clear")
+    XCTAssertEqual(asked(), ["attr field AXValue=string(\"\")"])
+    XCTAssertEqual([r["effect"] as? String, r["reason"] as? String], ["unknown", "state_unknown"])
+    XCTAssertNil(r["already"])
+    XCTAssertLessThan(pauses, 10)
+    // A state that reads says what the write did, and the answer names no reason.
+    mac.unreadableStates = []; mac.nodes["box"]!.actions = ["AXPress"]; mac.values["box"] = "0"; mac.log = []; presses = 0
+    r = try verb("box", "check")
+    XCTAssertEqual([r["effect"] as? String, r["checked"] as? Bool == true ? "checked" : "not"], ["changed", "checked"])
+    XCTAssertNil(r["reason"])
+    XCTAssertEqual(presses, 0)
+  }
+
   func testExpandAndCollapse() throws {
     mac.states["row"] = AXState(expanded: false)
     XCTAssertEqual(try verb("row", "expand")["effect"] as? String, "changed")

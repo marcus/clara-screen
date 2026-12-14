@@ -185,6 +185,11 @@ export interface ActResult {
   expanded?: boolean
   selected?: boolean
   visible?: boolean
+  /**
+   * Why a state verb read nothing back, with `effect: "unknown"`: `state_unknown`, the element's state did not read
+   * once the verb was sent. One thing was sent and nothing after it: read the element before sending anything again.
+   */
+  reason?: string
   /** Whether the window that was in front before the act is in front again. Present when the act took the focus. */
   focusRestored?: boolean
   /** System-chrome windows opened by this act (e.g. Control Center popping open from a Menubar click). */

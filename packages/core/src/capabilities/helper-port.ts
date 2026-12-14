@@ -452,6 +452,7 @@ export class HelperClient {
       ...(typeof reply.expanded === 'boolean' ? { expanded: reply.expanded } : {}),
       ...(typeof reply.selected === 'boolean' ? { selected: reply.selected } : {}),
       ...(typeof reply.visible === 'boolean' ? { visible: reply.visible } : {}),
+      ...(typeof reply.reason === 'string' ? { reason: reply.reason } : {}),
       methodUsed: String(reply.method_used ?? request.method ?? 'auto'),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       ...(typeof reply.took_focus === 'boolean' ? { tookFocus: reply.took_focus } : {}),

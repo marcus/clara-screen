@@ -1796,7 +1796,9 @@ public final class Runner<P: Platform> {
 
   /// Each verb is idempotent: a target already in the wanted state is left alone and reported as no effect. Writes
   /// come first; a press follows only when the write was certainly refused or certainly ignored and the state still
-  /// differs, and an uncertain write stops after reading the state back, so nothing is done twice.
+  /// differs, and an uncertain write stops after reading the state back, so nothing is done twice. Where the state
+  /// does not read once something was sent, nothing more is sent and the reply is `unknown` with
+  /// `reason: state_unknown`.
   /// The reply says `already: true` when there was nothing to do, which tells that apart from a write or a press that
   /// was sent and changed nothing, and carries the state read back: `checked`, `expanded`, `selected` or `visible`.
   /// `scroll_to` always asks the app to scroll, so it has no nothing-to-do case and never says `already`; it reads
@@ -1818,12 +1820,14 @@ public final class Runner<P: Platform> {
     func noState(_ detail: String) -> ScreenError {
       before == nil ? ScreenError(.failed, "the element's state could not be read, so \(name) sent nothing; read the element before retrying") : unsupported(detail)
     }
-    /// The verdict and the state under `key`, from one read of the element after the verb ran.
+    /// The verdict and the state under `key`, from one read of the element after the verb ran. Where the state did
+    /// not read and so nothing says what the verb did, the answer names why: `reason: state_unknown`.
     func readBack(_ key: String, _ state: KeyPath<AXState, Bool?>) -> (effect: Effect, extra: JSON) {
       let after = platform.state(e)
+      let effect = Effect.ax(before: before, after: after, targeted: true)
       var extra: JSON = [:]
-      if let value = after?[keyPath: state] { extra[key] = value }
-      return (Effect.ax(before: before, after: after, targeted: true), extra)
+      if let value = after?[keyPath: state] { extra[key] = value } else if effect == .unknown { extra["reason"] = "state_unknown" }
+      return (effect, extra)
     }
     /// Settles an uncertain write by reading back: done if the state is what was wanted, else it fails as uncertain.
     func settle(_ r: AXOutcome, _ reached: () -> Bool) throws -> Bool {
@@ -1874,13 +1878,17 @@ public final class Runner<P: Platform> {
       // Chromium reports AXValue settable on a web tab (AXRadioButton, subrole AXTabButton) and crashes when it is
       // written, so a tab is only ever pressed. Follows vercel-labs/agent-desktop (Apache-2.0), toggle_state_radio.rs.
       let wrote = info.subrole == "AXTabButton" ? false : try settle(platform.setAttribute(e, "AXValue", .int(want ? 1 : 0)), reached)
+      // One request, one activation: a press follows a write only where the value read back says the write did
+      // nothing. Where no value reads, nothing says so, and what was sent is all that is sent: a press after a write
+      // that landed would flip the box back. The answer is then unknown, with the reason.
+      let blind = { self.platform.state(e)?.value == nil }
       // A written value some controls ignore (AppKit buttons) is pressed instead, while it still differs.
-      if !(wrote && waitFor(reached)) {
+      if !(wrote && (blind() || waitFor(reached))) {
         guard try pressIfStill(reached, e, info) else {
           if wrote { throw ScreenError(.failed, "the \(AXTree.shortRole(info.role)) ignored the value and has no press") }
           throw unsupported("the \(AXTree.shortRole(info.role)) refused the value and has no press")
         }
-        _ = waitFor(reached)   // the press is judged like the write: once it shows, or after half a second
+        if !blind() { _ = waitFor(reached) }   // the press is judged like the write: once it shows, or after half a second
       }
       return readBack("checked", \.checked)
     case .expand, .collapse:
@@ -1968,10 +1976,12 @@ public final class Runner<P: Platform> {
       var extra: JSON = [:]
       if reached() { extra["selected"] = true }
       else if let still = own(platform.state(e)) ?? row.flatMap({ platform.state($0)?.selected }) { extra["selected"] = still }
+      var moved = effect()
       if let row, selectedViaRow || (before?.selected == nil && platform.state(e)?.selected == nil) {
-        return (Effect.ax(before: rowBefore, after: platform.state(row), targeted: true), extra)
+        moved = Effect.ax(before: rowBefore, after: platform.state(row), targeted: true)
       }
-      return (effect(), extra)
+      if extra["selected"] == nil, moved == .unknown { extra["reason"] = "state_unknown" }   // nothing read back
+      return (moved, extra)
     case .clear:
       if !info.secure, before?.value == "" { return (.noEffect, ["already": true]) }
       d.left = true
@@ -1979,6 +1989,8 @@ public final class Runner<P: Platform> {
       if info.secure { try write(r, "the value"); return (.unknown, [:]) }   // never read back
       let emptied = { self.platform.state(e)?.value == "" }
       guard try settle(r, emptied) else { throw unsupported("the element refused the value") }
+      // No value reads back: nothing to wait for, and the answer says why it is unknown.
+      if platform.state(e)?.value == nil { return (.unknown, ["reason": "state_unknown"]) }
       _ = waitFor(emptied)
       return (effect(), [:])
     case .scrollTo:

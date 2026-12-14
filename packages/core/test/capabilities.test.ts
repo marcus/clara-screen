@@ -239,6 +239,9 @@ test('a state verb\'s reply keeps what it read back: already, and checked, expan
   // Only a plain true is already, and only a plain true or false is a state.
   assert.deepEqual(await verb('check', { already: 'yes', checked: 1, expanded: null, selected: 'true', visible: 0 }), { methodUsed: 'ax', effect: 'no_effect' })
   assert.deepEqual(await verb('check', { already: false }), { methodUsed: 'ax', effect: 'no_effect' })
+  // Where the state did not read, a verb sends one thing and says why nothing was read back.
+  assert.deepEqual(await verb('check', { effect: 'unknown', reason: 'state_unknown' }), { methodUsed: 'ax', effect: 'unknown', reason: 'state_unknown' })
+  assert.deepEqual(await verb('check', { effect: 'unknown', reason: 7 }), { methodUsed: 'ax', effect: 'unknown' })
   // An older helper says none of it.
   assert.deepEqual(await verb('check', {}), { methodUsed: 'ax', effect: 'no_effect' })
 })
