@@ -820,14 +820,24 @@ test('a page whose browser cannot be named is held to the strictest rule a Chrom
     assert.deepEqual(await pageTools(generic.session, generic.window, dir), acts('look_only'))
 
     // An app that listens on the port without being known as the browser counts against the page, never for it.
-    const tunnel: BrowserIdentity = { listener: 'com.example.tunnel', reason: 'the process that listens on the port is not the browser' }
+    const tunnel: BrowserIdentity = { listeners: ['com.example.tunnel'], reason: 'the process that listens on the port is not the browser' }
     const forwarded = unboundPage({ bundles: { 'com.example.tunnel': 'look' } }, tunnel)
     assert.deepEqual(await listed(forwarded), ['com.example.tunnel'])
     assert.deepEqual(await pageTools(forwarded.session, forwarded.window, dir), acts('look_only'))
     const stillStrict = unboundPage({ bundles: { 'com.example.tunnel': 'drive', 'com.google.Chrome': 'look' } }, tunnel)
     assert.deepEqual(await pageTools(stillStrict.session, stillStrict.window, dir), acts('look_only'))
-    const vault = unboundPage({}, { listener: 'com.1password.1password', reason: 'the browser did not say which process it is' })
+    const vault = unboundPage({}, { listeners: ['com.1password.1password'], reason: 'the browser did not say which process it is' })
     assert.deepEqual(await pageTools(vault.session, vault.window, dir), all('hidden_app'))
+    // Two apps listen on the port: the page is held to the strictest of both, not to the first one listed.
+    const shared = unboundPage({}, { listeners: ['com.example.tunnel', 'com.1password.1password'], reason: 'the process that listens on the port is not the browser' })
+    assert.deepEqual([await listed(shared), await pageTools(shared.session, shared.window, dir)], [[], all('hidden_app')])
+    assert.deepEqual([shared.reads, shared.log], [[], []])
+    const ruled = unboundPage({ bundles: { 'com.example.tunnel': 'look', 'com.example.notes': 'hidden' } }, { listeners: ['com.example.tunnel', 'com.example.notes'], reason: 'the browser did not say which process it is' })
+    assert.deepEqual([await listed(ruled), await pageTools(ruled.session, ruled.window, dir)], [[], all('hidden_app')])
+    // A rule in the file does not open an app that is hidden by default for a page that is only held to it.
+    const opened = unboundPage({ bundles: { 'com.1password.1password': 'drive' } }, { listeners: ['com.1password.1password'], reason: 'the browser did not say which process it is' })
+    assert.deepEqual([await listed(opened), await pageTools(opened.session, opened.window, dir)], [[], all('hidden_app')])
+    assert.deepEqual([opened.reads, opened.log], [[], []])
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
@@ -884,17 +894,30 @@ test('a page whose browser lookup has not told is listed unread and refused ever
       { profile: 'concurrent', matchedRule: 'bundle:com.google.Chrome:look', reason: 'browser_undecided', ...held('com.google.Chrome') }])
     assert.deepEqual([strict.reads, strict.log], [[], []])
 
-    // A browser that could not be asked, where what listens on its port was read: the app that listens is held against
-    // the page already, so no rule can be missed. That is an answer, and the page is held as any unidentified page is.
+    // A browser that could not be asked, where what listens on its port was read: an unidentified page for now, held
+    // to the strictest of the rules for the browsers of the family and for the app that listens. With no rule on a
+    // browser of the family that is the listener's rule, so a forward whose browser never says is still used.
     const unasked = 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)'
-    const read = unboundPage({ bundles: { 'com.example.notes': 'hidden' } }, { listener: 'com.example.tunnel', reason: unasked, unasked: true })
-    assert.deepEqual(await listed(read), [[-1, 'org.chromium.Chromium', 'Board', 1280, { heldAs: 'org.chromium.Chromium', unidentified: unasked }]])
+    const forward: BrowserIdentity = { listeners: ['com.example.tunnel'], reason: unasked, unasked: true }
+    const until = (app: string, verdict: string) => `the browser that serves this page has not said which app it is (${unasked}), so until it does the page is held to the rule for ${app}, which ${verdict}. The call was not made: send it again`
+    const forNow = (heldAs: string) => ({ heldAs, unidentified: unasked, unasked: true })
+    const read = unboundPage({ bundles: { 'com.example.notes': 'hidden' } }, forward)
+    assert.deepEqual(await listed(read), [[-1, 'org.chromium.Chromium', 'Board', 1280, forNow('org.chromium.Chromium')]])
     assert.deepEqual(await pageTools(read.session, read.window, dir), all('ok'))
     assert.deepEqual(read.log, sent)
-    const forwarded = unboundPage({ bundles: { 'com.example.tunnel': 'look', 'com.example.notes': 'prompt' } }, { listener: 'com.example.tunnel', reason: unasked, unasked: true })
-    assert.deepEqual(await listed(forwarded), [[-1, 'com.example.tunnel', 'Board', 1280, { heldAs: 'com.example.tunnel', unidentified: unasked }]])
+    const forwarded = unboundPage({ bundles: { 'com.example.tunnel': 'look', 'com.example.notes': 'prompt' } }, forward)
+    assert.deepEqual(await listed(forwarded), [[-1, 'com.example.tunnel', 'Board', 1280, forNow('com.example.tunnel')]])
     assert.deepEqual(await pageTools(forwarded.session, forwarded.window, dir), { intent: 'look_only', act: 'look_only', ax: 'ok', look: 'ok', cdp: 'look_only' })
-    const vault = unboundPage({}, { listener: 'com.1password.1password', reason: unasked, unasked: true })
+    assert.deepEqual(await refusedAs(forwarded.session.cdp(alice, { window: forwarded.window, method: 'Page.reload' })), ['look_only', true, until('com.example.tunnel', 'is look-only'),
+      { profile: 'concurrent', matchedRule: 'bundle:com.example.tunnel:look', reason: 'browser_unasked', ...forNow('com.example.tunnel') }])
+    // The same forward under a rule that hides a browser of the family: the browser behind it may be that one. The
+    // page is not listed, and every call is refused until the browser says which it is. Nothing is asked of the page.
+    const behind = unboundPage({ bundles: { 'com.google.Chrome': 'hidden' } }, forward)
+    assert.deepEqual([await listed(behind), await pageTools(behind.session, behind.window, dir)], [[], all('hidden_app')])
+    assert.deepEqual(await refusedAs(behind.session.ax(alice, { window: behind.window })), ['hidden_app', true, until('com.google.Chrome', 'is hidden from agents'),
+      { profile: 'concurrent', matchedRule: 'bundle:com.google.Chrome:hidden', reason: 'browser_unasked', ...forNow('com.google.Chrome') }])
+    assert.deepEqual([behind.reads, behind.log], [[], []])
+    const vault = unboundPage({}, { listeners: ['com.1password.1password'], reason: unasked, unasked: true })
     assert.deepEqual([await listed(vault), await pageTools(vault.session, vault.window, dir)], [[], all('hidden_app')])
 
     // A lookup that answers inside the time a call waits for it is waited for, and the rule it finds applies.

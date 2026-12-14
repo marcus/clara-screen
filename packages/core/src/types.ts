@@ -80,8 +80,10 @@ export interface WindowInfo {
    * guess which of the two a bundle id is), and `unidentified` says why the browser is not known. `undecided` is
    * there while the lookup has not told (it failed, or is still running): the answer may yet be an app that is
    * hidden, so the page is listed unread, with no title and no size, and a call on it is refused until it has told.
+   * `unasked` is there while the browser could not be asked which app it is: the page is held as said, the browser
+   * is asked again, and its own rule takes over once it has told.
    */
-  detail?: { heldAs: string; unidentified: string; undecided?: true }
+  detail?: { heldAs: string; unidentified: string; undecided?: true; unasked?: true }
 }
 
 export interface DisplayInfo { display: number; frame: Frame; scale: number; main?: boolean }

@@ -86,7 +86,7 @@ export class CapabilityRegistry {
           if (info.title) cdp.title = info.title
         } catch { /* an unreachable page is still listed, with no size */ }
       }
-      const held = bundle && !browser.bundle ? { detail: { heldAs: bundle, unidentified: browser.reason ?? 'unknown', ...(browser.undecided ? { undecided: true as const } : {}) } } : {}
+      const held = bundle && !browser.bundle ? { detail: { heldAs: bundle, unidentified: browser.reason ?? 'unknown', ...(browser.undecided ? { undecided: true as const } : {}), ...(browser.unasked ? { unasked: true as const } : {}) } } : {}
       out.push({ window, frame: { x: 0, y: 0, width, height }, ...(bundle ? { bundle } : {}), app: 'CDP page', ...(unread ? {} : { title: cdp.title }), onScreen: true, ...held })
     }
     return out

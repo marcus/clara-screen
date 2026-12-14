@@ -271,7 +271,8 @@ export class CdpBackend implements CapabilityBackend {
    * until it has had LOOKUP_WAIT_MS from the first call that waited on it. Past that the call goes on with what the
    * last lookup found, or with no more than `undecided` when this is the first, and the lookup runs on: its answer
    * is there for the next call. So no call hangs on a slow lookup, and none takes a missing answer for one. When
-   * the last lookup left an answer for now (`unasked`), the page is held to it already and nothing is waited for.
+   * the last lookup left an answer for now (`unasked`), the page is held as an unidentified one already and
+   * nothing is waited for.
    */
   async browserNow(): Promise<BrowserIdentity> {
     const lookup = this.browser()
@@ -322,7 +323,7 @@ export class CdpBackend implements CapabilityBackend {
     try {
       await this.connect()
       const browser = await this.browser()
-      const identity = browser.bundle ? { bundle: browser.bundle } : { unidentified: browser.reason ?? 'unknown', ...(browser.undecided ? { undecided: true } : {}) }
+      const identity = browser.bundle ? { bundle: browser.bundle } : { unidentified: browser.reason ?? 'unknown', ...(browser.undecided ? { undecided: true } : {}), ...(browser.unasked ? { unasked: true } : {}) }
       return { ...base, available: true, detail: { wsUrl: this.wsUrl, ...identity } }
     } catch (error) {
       return { ...base, available: false, reason: this.lastError ?? (error instanceof Error ? error.message : String(error)), detail: { wsUrl: this.wsUrl } }

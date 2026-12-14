@@ -289,9 +289,9 @@ const WINDOW_CACHE_MS = 1_500
 const DOM_OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const label = (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 80); return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
 
 const isShotPoint = (p: PointInput): p is ShotPoint => 'shot' in p
-/** What a policy request says of a page whose browser is not known: why not, and whether the lookup may yet tell. */
-const unidentified = (info?: WindowInfo): { unidentified?: string; undecided?: true } =>
-  info?.detail ? { unidentified: info.detail.unidentified, ...(info.detail.undecided ? { undecided: true } : {}) } : {}
+/** What a policy request says of a page whose browser is not known: why not, and whether the lookup or the browser may yet tell. */
+const unidentified = (info?: WindowInfo): { unidentified?: string; undecided?: true; unasked?: true } =>
+  info?.detail ? { unidentified: info.detail.unidentified, ...(info.detail.undecided ? { undecided: true } : {}), ...(info.detail.unasked ? { unasked: true } : {}) } : {}
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 
 const run = (file: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> => new Promise(resolve => {
@@ -494,7 +494,7 @@ export class DesktopSession {
    * that is hidden may be the one that serves it.
    */
   private unread(browser: BrowserIdentity): boolean {
-    return browser.undecided === true || this.policy.access(this.policy.pageBundle(browser)) === 'hidden'
+    return browser.undecided === true || this.policy.access(this.policy.pageBundle(browser), !browser.bundle) === 'hidden'
   }
 
   /** The window to ask about a blocker: none when it is a page nothing may read. */
@@ -582,7 +582,7 @@ export class DesktopSession {
     // Filtered here as well as by the helper, so an older helper that ignores `app` answers the same.
     const named = (w: WindowInfo): boolean => !app || [w.app, w.bundle, w.panelFor].some(v => v !== undefined && fold(v).includes(app))
     const windows = await this.listWindows({ ...(app ? { app: options.app!.trim() } : {}), ...(options.onScreenOnly ? { onScreenOnly: true } : {}), agent: caller })
-    return windows.filter(w => this.policy.access(w.bundle) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w)
+    return windows.filter(w => this.policy.access(w.bundle, w.detail !== undefined) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w)
       && (!options.onScreenOnly || (w.onScreen !== false && !w.minimized)))
   }
 

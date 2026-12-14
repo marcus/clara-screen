@@ -12,8 +12,8 @@ import { networkInterfaces } from 'node:os'
 export interface BrowserIdentity {
   /** The bundle id of the app that serves the endpoint, when that is known. */
   bundle?: string
-  /** An app that listens on the port and is not known to be the browser. Policy may hold its rule against a page, never for it. */
-  listener?: string
+  /** Every app that listens on the port and is not known to be the browser. Policy may hold their rules against a page, never for it. */
+  listeners?: string[]
   /** Why the browser is not known. */
   reason?: string
   /**
@@ -24,8 +24,8 @@ export interface BrowserIdentity {
   undecided?: true
   /**
    * The browser could not be asked which process it is, and what listens on the port was read: one app at most,
-   * which `listener` holds against the page. Whichever listener the browser is, no rule stricter than that can
-   * follow, so this is an answer for now. The next lookup may name the browser, and with it the page's own rule.
+   * which `listeners` holds against the page. The page is an unidentified one for now, held as any such page is,
+   * and the browser is asked again: the next lookup may name it, and with it the page's own rule.
    */
   unasked?: true
 }
@@ -147,14 +147,14 @@ export async function identifyBrowser(endpoint: string, browserPid: () => Promis
     }
     const pids = await probe.listeners(port)
     if (!pids.length) return { reason: 'no process of this user listens on the port' }
-    // Something listens that is not known to be the browser: a port forward, or a browser that will not say. One
-    // that could not be asked may yet turn out to be a listener. Its app is held against the page meanwhile, which
-    // settles what policy needs unless two apps listen: then the browser may be either, and that question is open.
+    // Something listens that is not known to be the browser: a port forward, or a browser that will not say. Every
+    // app among them is held against the page. A browser that could not be asked may yet turn out to be a
+    // listener: with one app there the page is an unidentified one meanwhile, and with two that question is open.
     const apps = [...new Set((await Promise.all(pids.map(appOf))).filter((app): app is string => Boolean(app)))]
-    const listener = apps[0]
-    if (place === 'both') return { ...(listener ? { listener } : {}), reason: 'the endpoint\'s name leads to this machine and to another one' }
-    if (unasked !== undefined) return { ...(listener ? { listener } : {}), reason: `the browser could not be asked which process it is: ${unasked}`, ...(apps.length > 1 ? { undecided: true as const } : { unasked: true as const }) }
-    return { ...(listener ? { listener } : {}), reason: pid === undefined ? 'the browser did not say which process it is' : 'the process that listens on the port is not the browser' }
+    const listeners = apps.length ? { listeners: apps } : {}
+    if (place === 'both') return { ...listeners, reason: 'the endpoint\'s name leads to this machine and to another one' }
+    if (unasked !== undefined) return { ...listeners, reason: `the browser could not be asked which process it is: ${unasked}`, ...(apps.length > 1 ? { undecided: true as const } : { unasked: true as const }) }
+    return { ...listeners, reason: pid === undefined ? 'the browser did not say which process it is' : 'the process that listens on the port is not the browser' }
   } catch (error) {
     return { reason: `the listening process could not be read: ${said(error)}`, undecided: true }
   }

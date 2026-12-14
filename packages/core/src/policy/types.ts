@@ -93,6 +93,11 @@ export interface PolicyRequest {
    * rule the page is held to would let through is refused until the lookup has told (see PolicyEngine.evaluate).
    */
   undecided?: true
+  /**
+   * Set with `unidentified` while the page's browser could not be asked which app it is. The page is held as any
+   * unidentified page is, and the browser is asked again: a refusal by the rule it is held to can be sent again.
+   */
+  unasked?: true
   /** True for macOS's own chrome (Window Server Menubar, Dock, Control Center): allowed without a bundle id when systemChrome is on. */
   systemChrome?: boolean
   /** True when the helper will run the live foreground handoff prompt if the person is active. */
@@ -128,4 +133,6 @@ export interface PolicyDecision {
    * decide otherwise, so a refusal that carries this can be sent again.
    */
   undecided?: true
+  /** Set when the decision rests on the rule a page is held to while its browser could not be asked: see PolicyRequest.unasked. */
+  unasked?: true
 }

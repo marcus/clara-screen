@@ -75,21 +75,26 @@ export class PolicyEngine {
     return { profile: this.defaultProfile, source: 'default' }
   }
 
-  /** An app without a bundle id can be seen but never driven: there is no identity to allow or check it by. */
-  access(bundle: string | undefined): BundleAccess { return this.rule(bundle).access }
+  /**
+   * An app without a bundle id can be seen but never driven: there is no identity to allow or check it by.
+   * `unplaced` is for a page whose browser is not identified, which is held to this app's rule without being known
+   * to be the app: an app that is hidden by default then stays hidden, whatever the policy file says of it.
+   */
+  access(bundle: string | undefined, unplaced = false): BundleAccess { return this.rule(bundle, unplaced).access }
 
   /**
    * The bundle id whose rule governs a page served over DevTools that has no native window: the browser's own when
    * it is known. Otherwise the strictest rule wins among the Chromium-family browsers, the builds of them the policy
-   * names, and the app that listens on the endpoint if there is one, so a browser nobody can name is never driven
-   * more freely than one the user restricted. With no such rule it is the generic Chromium id, as it was for every
-   * page before. Each candidate is asked through access(), so whatever makes a rule apply to an app counts here too.
+   * names, and every app that listens on the endpoint, so a browser nobody can name is never driven more freely
+   * than one the user restricted. With no such rule it is the generic Chromium id, as it was for every page before.
+   * Each candidate is asked through access(), so whatever makes a rule apply to an app counts here too, and as for
+   * a page nobody can place: a file rule does not open an app that is hidden by default.
    */
-  pageBundle(browser: { bundle?: string; listener?: string }): string {
+  pageBundle(browser: { bundle?: string; listeners?: readonly string[] }): string {
     if (browser.bundle) return browser.bundle
     const named = [...this.bundles.values()].map(rule => rule.bundle).filter(isChromiumBundle)
-    return [UNIDENTIFIED_BROWSER, ...(browser.listener ? [browser.listener] : []), ...CHROMIUM_BUNDLES, ...named]
-      .reduce((a, b) => STRICTEST_LAST.indexOf(this.access(b)) > STRICTEST_LAST.indexOf(this.access(a)) ? b : a)
+    return [UNIDENTIFIED_BROWSER, ...(browser.listeners ?? []), ...CHROMIUM_BUNDLES, ...named]
+      .reduce((a, b) => STRICTEST_LAST.indexOf(this.access(b, true)) > STRICTEST_LAST.indexOf(this.access(a, true)) ? b : a)
   }
 
   /**
@@ -103,7 +108,7 @@ export class PolicyEngine {
    */
   private missableRule(heldAs: string, act: boolean): { bundle?: string; access: BundleAccess } | undefined {
     const strictness = (access: BundleAccess): number => STRICTEST_LAST.indexOf(access)
-    const held = strictness(this.access(heldAs))
+    const held = strictness(this.access(heldAs, true))
     const written = [...this.bundles.values()]
       .filter(rule => !isChromiumBundle(rule.bundle) && strictness(rule.access) > held && (act || rule.access === 'hidden'))
       .reduce<{ bundle: string; access: BundleAccess } | undefined>((a, b) => a && strictness(a.access) >= strictness(b.access) ? a : b, undefined)
@@ -135,17 +140,23 @@ export class PolicyEngine {
     if (!ACTION_CLASSES.includes(actionClass)) return decide('deny', 'unknown-action-class', `unknown action class ${String(actionClass)}`, 'bad_request')
 
     const act = isActClass(actionClass) || (actionClass === 'clipboard' && !!bundle)
-    const rule = this.rule(bundle)
+    const rule = this.rule(bundle, request.unidentified !== undefined)
     const allowedChrome = !bundle && request.systemChrome === true && this.systemChrome
     const app = rule.label ?? bundle ?? (allowedChrome ? 'system chrome' : 'an app without a bundle id')
     const ruleName = bundle ? `${rule.source === 'default' ? 'default' : 'bundle'}:${rule.bundle}:${rule.access}` : 'bundle:unidentified:look'
     // A page whose browser nobody could identify is held to an app's rule without being known to be that app. What
     // the rule decides is said of the page, with whose rule it is and why, and never of the app. While the lookup
-    // has not told, the next one may find another app: a refusal says so, and can be sent again.
+    // has not told, or the browser could not be asked, the next lookup may find another app: a refusal says so,
+    // and can be sent again.
     const undecided = bundle && request.unidentified && request.undecided ? { undecided: true as const } : undefined
-    const held = bundle && request.unidentified ? { heldAs: bundle, unidentified: request.unidentified, ...undecided } : undefined
+    const unasked = bundle && request.unidentified && request.unasked && !undecided ? { unasked: true as const } : undefined
+    const held = bundle && request.unidentified ? { heldAs: bundle, unidentified: request.unidentified, ...undecided, ...unasked } : undefined
+    const again = (undecided || unasked) !== undefined
+    const heldBy = (verdict: string, deny: boolean): string => unasked
+      ? `the browser that serves this page has not said which app it is (${held!.unidentified}), so until it does the page is held to the rule for ${app}, which ${verdict}${deny ? '. The call was not made: send it again' : ''}`
+      : `the browser that serves this page could not be identified (${held!.unidentified}), so the page is held to the rule for ${app}, which ${verdict}`
     const byRule = (effect: PolicyDecision['effect'], verdict: string, code?: ScreenErrorCode): PolicyDecision => ({
-      ...decide(effect, ruleName, held ? `the browser that serves this page could not be identified (${held.unidentified}), so the page is held to the rule for ${app}, which ${verdict}` : `${app} ${verdict}`, code, undecided && effect === 'deny' ? true : undefined),
+      ...decide(effect, ruleName, held ? heldBy(verdict, effect === 'deny') : `${app} ${verdict}`, code, again && effect === 'deny' ? true : undefined),
       ...held,
     })
     if (bundle && rule.access === 'hidden') return byRule('deny', 'is hidden from agents', 'hidden_app')
@@ -195,7 +206,10 @@ export class PolicyEngine {
     let response: ApprovalResponse | undefined
     if (first.effect === 'prompt') {
       const deny = (code: ScreenErrorCode, reason: string): PolicyDecision => ({ ...first, effect: 'deny', reason, code })
-      if (!this.ports.approvals) decision = deny('approval_unavailable', `${first.reason}, and nothing is set up to ask`)
+      // Nobody was asked. A page whose browser could not be asked which app it is may need no approval under its
+      // own rule, so that call can be sent again. What a person refused is not sent again.
+      const unasked = (reason: string): PolicyDecision => ({ ...deny('approval_unavailable', reason), ...(first.unasked ? { retryable: true } : {}) })
+      if (!this.ports.approvals) decision = unasked(`${first.reason}, and nothing is set up to ask`)
       else {
         try {
           response = await this.ports.approvals.requestApproval({
@@ -209,7 +223,7 @@ export class PolicyEngine {
             ? { ...first, effect: 'allow', reason: `approved${by}${response.reason ? `: ${response.reason}` : ''}` }
             : deny('approval_denied', `approval was refused${by}${response?.reason ? `: ${response.reason}` : ''}`)
         } catch (error) {
-          decision = deny('approval_unavailable', `asking for approval failed: ${error instanceof Error ? error.message : String(error)}`)
+          decision = unasked(`asking for approval failed: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
     }
@@ -220,10 +234,10 @@ export class PolicyEngine {
     return decision
   }
 
-  private rule(bundle: string | undefined): BundleRule {
+  private rule(bundle: string | undefined, unplaced = false): BundleRule {
     if (!bundle) return { bundle: '', access: 'look', source: 'default' }
     const key = bundle.toLowerCase(), set = this.bundles.get(key), hidden = HIDDEN.get(key)
-    if (set) return { bundle: set.bundle, access: set.access, source: 'set', ...(hidden ? { label: hidden.label } : {}) }
+    if (set && !(hidden && unplaced)) return { bundle: set.bundle, access: set.access, source: 'set', ...(hidden ? { label: hidden.label } : {}) }
     if (hidden) return { bundle: hidden.bundle, access: 'hidden', source: 'default', label: hidden.label }
     return { bundle, access: 'drive', source: 'default' }
   }
@@ -257,20 +271,23 @@ export class PolicyEngine {
 
 /**
  * A decision that is not `allow`, as the error a capability call throws. One made while the page's browser lookup
- * has not told may be made differently when the call is sent again: its `reason` says so in a word.
+ * has not told, or while the browser could not be asked, may be made differently when the call is sent again: its
+ * `reason` says which in a word.
  */
 export function refusalFor(decision: PolicyDecision): ScreenRefusal {
+  const reason = decision.retryable !== true ? undefined : decision.undecided ? 'browser_undecided' : decision.unasked ? 'browser_unasked' : undefined
   return new ScreenRefusal(decision.code ?? (decision.effect === 'prompt' ? 'approval_unavailable' : 'policy_denied'), decision.reason, {
-    detail: { profile: decision.profile, matchedRule: decision.matchedRule, ...(decision.undecided ? { reason: 'browser_undecided' } : {}), ...pageFacts(decision) },
+    detail: { profile: decision.profile, matchedRule: decision.matchedRule, ...(reason ? { reason } : {}), ...pageFacts(decision) },
     ...(decision.retryable !== undefined ? { retryable: decision.retryable } : {}),
   })
 }
 
 /** What a decision about a page whose browser is not known says of that, for a refusal and for the audit trail. */
-const pageFacts = (decision: PolicyDecision): { heldAs?: string; unidentified?: string; undecided?: true } => ({
+const pageFacts = (decision: PolicyDecision): { heldAs?: string; unidentified?: string; undecided?: true; unasked?: true } => ({
   ...(decision.heldAs ? { heldAs: decision.heldAs } : {}),
   ...(decision.unidentified ? { unidentified: decision.unidentified } : {}),
   ...(decision.undecided ? { undecided: true } : {}),
+  ...(decision.unasked ? { unasked: true } : {}),
 })
 
 const bad = (message: string): ScreenRefusal => new ScreenRefusal('bad_config', message)

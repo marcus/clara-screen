@@ -1104,13 +1104,13 @@ test('the browser behind a local DevTools endpoint is the app whose process list
   // A port forward listens, and the browser is some other process: its app is no more than a suspect. Everything
   // that listens on the port is looked at only now, when the process the browser named is not one of them.
   asked.length = 0
-  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9333), says(12), machine(asked)), { listener: 'com.example.tunnel', reason: 'the process that listens on the port is not the browser' })
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9333), says(12), machine(asked)), { listeners: ['com.example.tunnel'], reason: 'the process that listens on the port is not the browser' })
   assert.deepEqual(asked, ['listeners 9333 of 12', 'listeners 9333', 'bundleId /Applications/Tunnel.app'])
   asked.length = 0
-  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(undefined), machine(asked)), { listener: 'com.example.harbor', reason: 'the browser did not say which process it is' })
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(undefined), machine(asked)), { listeners: ['com.example.harbor'], reason: 'the browser did not say which process it is' })
   assert.deepEqual(asked, ['listeners 9222', `bundleId ${HARBOR}`])
   // A browser that will not say is not taken on trust either.
-  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(undefined), machine()), { listener: 'com.example.harbor', reason: 'the browser did not say which process it is' })
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(undefined), machine()), { listeners: ['com.example.harbor'], reason: 'the browser did not say which process it is' })
   // A browser that is a bare binary has no bundle id to go by, and a forward that is one leaves no suspect.
   assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9444), says(50), machine()), { reason: 'the browser is not an app with a bundle id' })
   assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9444), says(12), machine()), { reason: 'the process that listens on the port is not the browser' })
@@ -1134,23 +1134,27 @@ test('the browser behind a local DevTools endpoint is the app whose process list
     assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9333), says(12), slow), { reason: 'the listening process could not be read: ps did not answer in time', undecided: true })
   }
   // A browser that could not be asked may still be the one that listens. What listens was read, and its app is held
-  // against the page, so whichever of them the browser is, no stricter rule can follow: that is an answer for now
-  // (`unasked`, which says to ask the browser again), not an open question.
+  // against the page: an unidentified page for now (`unasked`, which says to ask the browser again), not an open
+  // question.
   const unasked = async () => { throw new Error('the DevTools endpoint did not answer (ECONNRESET)') }
   const notAsked = 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)'
-  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), unasked, machine()), { listener: 'com.example.harbor', reason: notAsked, unasked: true })
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), unasked, machine()), { listeners: ['com.example.harbor'], reason: notAsked, unasked: true })
   assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9444), unasked, machine()), { reason: notAsked, unasked: true })
   // Several processes of one app are one app.
-  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9555), unasked, machine()), { listener: 'com.example.harbor', reason: notAsked, unasked: true })
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9555), unasked, machine()), { listeners: ['com.example.harbor'], reason: notAsked, unasked: true })
   // Two apps on the port: the browser may be either, and their rules may differ. That question is open.
   const shared = { ...machine(), listeners: async () => [4242, 77] }
-  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), unasked, shared), { listener: 'com.example.harbor', reason: notAsked, undecided: true })
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), unasked, shared), { listeners: ['com.example.harbor', 'com.example.tunnel'], reason: notAsked, undecided: true })
+  // Every app that listens is held against the page once the lookup has settled, not only the first one listed.
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(undefined), shared), { listeners: ['com.example.harbor', 'com.example.tunnel'], reason: 'the browser did not say which process it is' })
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(12), shared), { listeners: ['com.example.harbor', 'com.example.tunnel'], reason: 'the process that listens on the port is not the browser' })
+  assert.deepEqual(await identifyBrowser('ws://two-homes.example:9222/devtools/page/A', says(4242), shared), { listeners: ['com.example.harbor', 'com.example.tunnel'], reason: 'the endpoint\'s name leads to this machine and to another one' })
   assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9666), unasked, machine()), { reason: 'no process of this user listens on the port' })
 })
 
 test('an endpoint on this machine is on this machine however its address is written, and a name is judged by every address it leads to', async () => {
   const at = (host: string, port: number) => `ws://${host}:${port}/devtools/page/A`
-  const tunnel = { listener: 'com.example.tunnel', reason: 'the process that listens on the port is not the browser' }
+  const tunnel = { listeners: ['com.example.tunnel'], reason: 'the process that listens on the port is not the browser' }
   const here = [
     // Loopback, all of it, in every notation a URL takes.
     '127.0.0.1', '127.9.8.7', '127.1', '0x7f.0.0.1', '2130706433', '[::1]', '[0:0:0:0:0:0:0:1]',
@@ -1179,7 +1183,7 @@ test('an endpoint on this machine is on this machine however its address is writ
 
   // A name that leads here and elsewhere may have been followed to the other machine. What listens here counts
   // against the page, and nobody here is taken for its browser.
-  assert.deepEqual(await identifyBrowser(at('two-homes.example', 9222), browser, machine()), { listener: 'com.example.harbor', reason: 'the endpoint\'s name leads to this machine and to another one' })
+  assert.deepEqual(await identifyBrowser(at('two-homes.example', 9222), browser, machine()), { listeners: ['com.example.harbor'], reason: 'the endpoint\'s name leads to this machine and to another one' })
   assert.deepEqual(await identifyBrowser(at('two-homes.example', 9666), browser, machine()), { reason: 'no process of this user listens on the port' })
   assert.equal(browserAsked, 0)
   // A name that leads nowhere says nothing about where the endpoint is.
@@ -1227,7 +1231,7 @@ test('this machine says who listens on a port, where that process runs from, and
       assert.deepEqual(await identifyBrowser(`ws://${host}:${served}/devtools/page/A`, async () => running.pid), { bundle: 'com.example.ferry' }, host)
     }
     for (const host of ['0.0.0.0', 'LOCALHOST.']) {
-      assert.deepEqual(await identifyBrowser(`ws://${host}:${served}/devtools/page/A`, async () => process.pid), { listener: 'com.example.ferry', reason: 'the process that listens on the port is not the browser' }, host)
+      assert.deepEqual(await identifyBrowser(`ws://${host}:${served}/devtools/page/A`, async () => process.pid), { listeners: ['com.example.ferry'], reason: 'the process that listens on the port is not the browser' }, host)
     }
   } finally {
     listener?.kill()
@@ -1275,7 +1279,7 @@ test('a lookup that could not tell is made again a few seconds on, and one that 
   t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
   const answers = [
     { reason: 'the listening process could not be read: /usr/sbin/lsof did not answer in time', undecided: true as const },
-    { listener: 'com.example.tunnel', reason: 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)', unasked: true as const },
+    { listeners: ['com.example.tunnel'], reason: 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)', unasked: true as const },
     { bundle: 'com.example.harbor' },
   ]
   let asked = 0
@@ -1286,10 +1290,10 @@ test('a lookup that could not tell is made again a few seconds on, and one that 
   assert.deepEqual([await cdp.browser(), asked], [answers[0], 1])
   assert.deepEqual((await cdp.health()).detail, { wsUrl: 'ws://page/1', unidentified: answers[0]!.reason, undecided: true })
   // Then the next call asks again, and again while the browser is one that could not be asked: that answer stands
-  // for the page meanwhile, and is not shown as an open question.
+  // for the page meanwhile, and is shown as what it is, not as an open question.
   t.mock.timers.tick(1)
   assert.deepEqual([await cdp.browser(), asked], [answers[1], 2])
-  assert.deepEqual((await cdp.health()).detail, { wsUrl: 'ws://page/1', unidentified: answers[1]!.reason })
+  assert.deepEqual((await cdp.health()).detail, { wsUrl: 'ws://page/1', unidentified: answers[1]!.reason, unasked: true })
   t.mock.timers.tick(2_999)
   assert.deepEqual([await cdp.browser(), asked], [answers[1], 2])
   t.mock.timers.tick(1)
@@ -1339,7 +1343,7 @@ test('a call waits for a browser lookup only so long: past that it goes on with 
 
   // A lookup that is made again and is slow: what the last one found stands until it answers, the app that listens
   // included. A call waits for it as long again when the last one left the question open.
-  const open = { listener: 'com.example.tunnel', reason: 'the listening process could not be read: /bin/ps did not answer in time', undecided: true as const }
+  const open = { listeners: ['com.example.tunnel'], reason: 'the listening process could not be read: /bin/ps did not answer in time', undecided: true as const }
   const answers: ((found: BrowserIdentity) => void)[] = []
   const again = page(new FakeSocket(), { identify: () => new Promise<BrowserIdentity>(r => { answers.push(r) }) })
   const one = again.browserNow()
@@ -1360,7 +1364,7 @@ test('a call waits for a browser lookup only so long: past that it goes on with 
 
   // When the last one was an answer for now, a browser that could not be asked, no call waits while it is asked
   // again: the page is held to that answer already, and the new one is there for the next call.
-  const last = { listener: 'com.example.tunnel', reason: 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)', unasked: true as const }
+  const last = { listeners: ['com.example.tunnel'], reason: 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)', unasked: true as const }
   const replies: ((found: BrowserIdentity) => void)[] = []
   const standing = page(new FakeSocket(), { identify: () => new Promise<BrowserIdentity>(r => { replies.push(r) }) })
   const before = standing.browserNow()
@@ -1383,7 +1387,7 @@ test('a page whose lookup failed is not passed in the meantime: a rule that may 
   let failing = true
   let asked = 0
   const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
-  const window = registry.attachCdp(page(socket, { identify: async () => { asked += 1; return failing ? failed : { listener: 'com.example.tunnel', reason: 'the process that listens on the port is not the browser' } } }))
+  const window = registry.attachCdp(page(socket, { identify: async () => { asked += 1; return failing ? failed : { listeners: ['com.example.tunnel'], reason: 'the process that listens on the port is not the browser' } } }))
   const session = new DesktopSession({ registry, policy: { bundles: { 'com.example.tunnel': 'hidden' } } })
   const caller = { id: 'agent-1', name: 'Agent One' }
   const raw = () => session.cdp(caller, { window, method: 'Runtime.evaluate', params: { expression: 'document.title' } })
@@ -1426,7 +1430,7 @@ test('a call on a page whose lookup is still running waits for it three seconds 
   assert.deepEqual((await session.windows(caller)).map(w => [w.bundle, w.title, w.detail]), [['org.chromium.Chromium', undefined, { heldAs: 'org.chromium.Chromium', unidentified: running, undecided: true }]])
   assert.deepEqual([socket.sent, asked], [[], 1])
   // The answer comes. The same call, sent again at once, is decided by the rule it would have missed.
-  answer({ listener: 'com.example.tunnel', reason: 'the process that listens on the port is not the browser' })
+  answer({ listeners: ['com.example.tunnel'], reason: 'the process that listens on the port is not the browser' })
   await flush()
   await assert.rejects(raw(), refusal('hidden_app'))
   assert.deepEqual([await session.windows(caller), socket.sent, asked], [[], [], 1])
@@ -1498,10 +1502,10 @@ test('a page backend asks once who serves it, of the browser target on its own h
     assert.deepEqual((await cdp.health()).detail, { wsUrl, bundle: 'com.example.harbor' })
 
     // The browser is another process, it names none, or it has no browser target: nobody is taken on trust.
-    assert.deepEqual(await backend([{ type: 'browser', id: 12 }]).browser(), { listener: 'com.example.harbor', reason: 'the process that listens on the port is not the browser' })
-    assert.deepEqual(await backend([{ type: 'renderer', id: 4242 }]).browser(), { listener: 'com.example.harbor', reason: 'the browser did not say which process it is' })
+    assert.deepEqual(await backend([{ type: 'browser', id: 12 }]).browser(), { listeners: ['com.example.harbor'], reason: 'the process that listens on the port is not the browser' })
+    assert.deepEqual(await backend([{ type: 'renderer', id: 4242 }]).browser(), { listeners: ['com.example.harbor'], reason: 'the browser did not say which process it is' })
     version.body = { Browser: 'Harbor/1.0' }
-    assert.deepEqual(await backend([{ type: 'browser', id: 4242 }]).browser(), { listener: 'com.example.harbor', reason: 'the browser did not say which process it is' })
+    assert.deepEqual(await backend([{ type: 'browser', id: 4242 }]).browser(), { listeners: ['com.example.harbor'], reason: 'the browser did not say which process it is' })
     version.status = 404
     version.body = { webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/B' }
     const silent = backend([{ type: 'browser', id: 4242 }])
@@ -1509,17 +1513,17 @@ test('a page backend asks once who serves it, of the browser target on its own h
     // A browser that answers and has nothing to say has answered: no such method, or a reply that is not what was asked for.
     version.status = 200
     version.body = { webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/B' }
-    assert.deepEqual(await backend(undefined, { error: { code: -32601, message: "'SystemInfo.getProcessInfo' wasn't found" } }).browser(), { listener: 'com.example.harbor', reason: 'the browser did not say which process it is' })
+    assert.deepEqual(await backend(undefined, { error: { code: -32601, message: "'SystemInfo.getProcessInfo' wasn't found" } }).browser(), { listeners: ['com.example.harbor'], reason: 'the browser did not say which process it is' })
     version.body = 'not what was asked for'
-    assert.deepEqual(await backend([{ type: 'browser', id: 4242 }]).browser(), { listener: 'com.example.harbor', reason: 'the browser did not say which process it is' })
+    assert.deepEqual(await backend([{ type: 'browser', id: 4242 }]).browser(), { listeners: ['com.example.harbor'], reason: 'the browser did not say which process it is' })
     // One that could not be reached has not: its socket fails, or nothing answers at its address.
     version.body = { webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/B' }
     const unreachable = new CdpBackend({ wsUrl, identify: (endpoint, browserPid) => identifyBrowser(endpoint, browserPid, local), webSocket: () => { const dead = new FakeSocket(false); queueMicrotask(() => dead.emit('error', { message: 'ECONNRESET' })); return dead } })
-    assert.deepEqual(await unreachable.browser(), { listener: 'com.example.harbor', reason: `the browser could not be asked which process it is: the DevTools target at ${wsUrl.replace('/page/A', '/browser/B')} is not reachable: ECONNRESET`, unasked: true })
+    assert.deepEqual(await unreachable.browser(), { listeners: ['com.example.harbor'], reason: `the browser could not be asked which process it is: the DevTools target at ${wsUrl.replace('/page/A', '/browser/B')} is not reachable: ECONNRESET`, unasked: true })
     assert.deepEqual((await unreachable.health()).available, false)
   } finally { await new Promise(r => server.close(r)) }
   const gone = await new CdpBackend({ wsUrl, identify: (endpoint, browserPid) => identifyBrowser(endpoint, browserPid, local), webSocket: () => new FakeSocket() }).browser()
-  assert.deepEqual([gone.listener, gone.unasked, gone.undecided], ['com.example.harbor', true, undefined])
+  assert.deepEqual([gone.listeners, gone.unasked, gone.undecided], [['com.example.harbor'], true, undefined])
   assert.match(gone.reason!, /^the browser could not be asked which process it is: the DevTools endpoint did not answer \(\w+\)$/)
 
   const never = async () => { throw new Error('never asked') }
@@ -1534,14 +1538,14 @@ test('a page is listed under the bundle id of the browser that serves it, with n
   socket.respond = m => m.method === 'Runtime.evaluate' ? { result: { value: m.params.expression.includes('document.title, location.href') ? ['Timetable', 'https://ferry.example/'] : [1280, 800, 1] } } : {}
   const registry = new CapabilityRegistry()
   registry.attachCdp(page(socket, { identify: async () => ({ bundle: 'com.example.harbor' }) }))
-  registry.attachCdp(page(new FakeSocket(), { title: 'Elsewhere', identify: async () => ({ listener: 'com.example.tunnel', reason: 'the process that listens on the port is not the browser' }) }))
+  registry.attachCdp(page(new FakeSocket(), { title: 'Elsewhere', identify: async () => ({ listeners: ['com.example.tunnel'], reason: 'the process that listens on the port is not the browser' }) }))
   const windows = await registry.virtualWindows()
   assert.deepEqual(windows[0], { window: -1, frame: { x: 0, y: 0, width: 1280, height: 800 }, bundle: 'com.example.harbor', app: 'CDP page', title: 'Timetable', onScreen: true })
   assert.deepEqual([windows[1]!.window, 'bundle' in windows[1]!, windows[1]!.title], [-2, false, 'Elsewhere'], 'a suspect is not an identity')
 
   // Policy names the bundle each page goes by, and a page it hides is listed without being asked for anything.
   socket.sent = []
-  const governed = await registry.virtualWindows(browser => browser.bundle ? { bundle: browser.bundle, unread: true } : { bundle: browser.listener ?? 'org.chromium.Chromium' })
+  const governed = await registry.virtualWindows(browser => browser.bundle ? { bundle: browser.bundle, unread: true } : { bundle: browser.listeners?.[0] ?? 'org.chromium.Chromium' })
   assert.deepEqual(governed[0], { window: -1, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle: 'com.example.harbor', app: 'CDP page', onScreen: true })
   assert.deepEqual(socket.sent, [])
   // A page held to a rule without being that app says so: whose rule, and why its own browser is not known.
@@ -1551,6 +1555,11 @@ test('a page is listed under the bundle id of the browser that serves it, with n
     ['org.chromium.Chromium', undefined, undefined],
     ['org.chromium.Chromium', undefined, { heldAs: 'org.chromium.Chromium', unidentified: held.unidentified }],
   ])
+  // One whose browser could not be asked says that too: it is held so for now, until the browser has told.
+  const notAsked = 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)'
+  const forNow = new CapabilityRegistry()
+  forNow.attachCdp(page(new FakeSocket(), { title: 'Behind a forward', identify: async () => ({ listeners: ['com.example.tunnel'], reason: notAsked, unasked: true as const }) }))
+  assert.deepEqual((await forNow.virtualWindows(() => ({ bundle: 'com.example.tunnel', unread: true }))).map(w => w.detail), [{ heldAs: 'com.example.tunnel', unidentified: notAsked, unasked: true }])
 })
 
 /** A headless Chrome of our own on a free port, with a profile that is removed with it. */
