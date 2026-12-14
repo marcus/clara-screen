@@ -12,8 +12,12 @@ function unavailable(): never {
 /**
  * Text that reads like a URL or a path. Target facts refuse it. An audit line leaves it out as well, along with
  * more that this test lets through (act-audit.ts): widening it here would refuse acts a guarded session takes today.
+ *
+ * A host with a path is a word with a dot inside it and a slash after. The word is read as its first character,
+ * what follows up to the next dot, that dot, and the rest, which is one way to split it. "Anything, a dot,
+ * anything" says the same and has a way for every dot, so a long dotted word took the square of its length.
  */
-export const URL_LIKE = /:\/\/|(?:^|\s)(?:[^\s/]+\.[^\s/]+)?\/\S/
+export const URL_LIKE = /:\/\/|(?:^|\s)(?:[^\s/][^\s/.]*\.[^\s/]+)?\/\S/
 
 function field(value: unknown): string {
   if (typeof value !== 'string' || value.length > 512 || URL_LIKE.test(value)) unavailable()
