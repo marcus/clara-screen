@@ -876,10 +876,10 @@ test('open starts an app in the background, waits for its window, and only comes
 
 /** A helper that opens pages: what it says of a browser, the windows callers opened in it, and what it was asked. */
 class PageHelper extends MemoryHelper {
+  override hello = { ...new MemoryHelper().hello, capabilities: { act_no_paste: true, open_url: true } }
   next = 70
   override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
     const f = fields as Record<string, any>
-    if (op === 'hello') { this.calls.push({ op, fields }); return { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { open_url: true } } }
     if (op === 'browser_info') {
       this.calls.push({ op, fields })
       if (f.bundle !== 'com.apple.Safari') throw refusalFromHelper({ error: 'failed', detail: `a page can be opened in Safari and Safari Technology Preview, and of the Chromium family Google Chrome, Chromium, Microsoft Edge and Brave. ${f.bundle} is none of them, so nothing was sent to it`, reason: 'browser_unsupported', retryable: false })
@@ -966,6 +966,10 @@ test('open with a url opens a page in a browser window of the caller\'s own, fro
   const plain = await runtime()
   assert.equal('protectedHosts' in (await callTool(plain.rt, 'desktop_policy', {}) as object), false)
   // A helper from before the op cannot open a page, and says so before anything is looked up.
+  const cached = await refusal(callTool(plain.rt, 'desktop_open', { url: 'https://example.com/' }))
+  assert.deepEqual([cached.code, cached.detail?.reason, cached.detail?.helperVersion, plain.helper.calls], ['unavailable', 'open_url_unsupported', '1.0.0', []])
+  // Without the cached greeting, only the handshake may reach an older helper.
+  plain.helper.state = () => ({ connected: true, socket: 'memory' })
   const old = await refusal(callTool(plain.rt, 'desktop_open', { url: 'https://example.com/' }))
   assert.deepEqual([old.code, old.detail?.reason, old.detail?.helperVersion, plain.helper.calls.map(c => c.op)], ['unavailable', 'open_url_unsupported', '1.0.0', ['hello']])
   await plain.rt.session.close()
