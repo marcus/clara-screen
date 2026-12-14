@@ -57,8 +57,9 @@ interface Route {
 /**
  * Refusals that no other route gets around. `bad_request` is the request itself being wrong, and `user_denied` is a
  * person saying no to the foreground: neither is a reason to try harder, least of all with the real pointer.
+ * `stale_shot` is a picture no route can aim by any more, and another route would only ask a person about it again.
  */
-const TERMINAL: ReadonlySet<string> = new Set(['hidden_app', 'look_only', 'locked', 'stopped', 'no_window', 'minimized', 'bad_request', 'user_denied'])
+const TERMINAL: ReadonlySet<string> = new Set(['hidden_app', 'look_only', 'locked', 'stopped', 'no_window', 'minimized', 'bad_request', 'user_denied', 'stale_shot'])
 const STRATEGY_STEPS: Readonly<Record<Exclude<Strategy, 'auto'>, readonly RouteStep[]>> = {
   ax: ['ax'], cdp: ['cdp'], vla: ['vla', 'vla+cdp', 'vla+foreground'], event: ['window_event'], foreground: ['foreground'],
 }

@@ -188,6 +188,11 @@ test('a click in picture pixels is described, approved and sent at one window po
   f.change = () => f.emit({ event: 'user_input', kind: 'scroll', window: 1, pid: 2 })
   await assert.rejects(f.session.act(caller, { ...click, target: { shot: 'shot_b', x: 50, y: 40 } }), { code: 'stale_shot' })
   assert.deepEqual([f.approvals.length, f.acts.length], [3, 2])
+  // An intent is held to the same, and tries no other route with that picture.
+  await new Promise(r => setTimeout(r, 5))
+  f.session.shots.add({ id: 'shot_c', caller: caller.id, kind: 'window', window: 1, frame: { x: 0, y: 0, width: 100, height: 80 }, scale: 2, size: { width: 200, height: 160 }, at: Date.now() - 2 })
+  const intent = await f.session.intent(caller, { verb: 'click', window: 1, target: { shotPoint: { shot: 'shot_c', x: 50, y: 40 } } })
+  assert.deepEqual([intent.ok, intent.error?.code, intent.attempts.length, f.approvals.length, f.acts.length], [false, 'stale_shot', 1, 4, 2])
   await f.session.close()
 })
 

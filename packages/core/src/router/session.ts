@@ -1496,6 +1496,9 @@ export class DesktopSession {
     let routeForeground = false
     let guardedLeave: LeaveForeground | undefined
     const describe = guarded ? intent.verb : describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
+    // The pictures this intent aims by are checked again each time a route waited for a person: what the owner did
+    // to the window meanwhile makes them stale. The points were made from them once, above, and stay as they are.
+    const stillGood = (): void => { this.withPoints(intent, info, caller) }
     const ctx: CheckedRoute = {
       guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame,
       scrolled: () => { this.shots.noteScroll(intent.window, caller.id) },
@@ -1505,11 +1508,17 @@ export class DesktopSession {
         if (guarded) this.preflight(caller, info, foreground)
         if (step.startsWith('vla')) await this.authorize(caller, 'observe.pixels', info)
         else if (step !== 'cdp') await this.authorize(caller, 'observe.ax', info)
-        if (!guarded) await this.authorize(caller, this.actClass(info, foreground), info, describe)
+        if (!guarded) {
+          // Before a person is asked, as for an act, and again after the answer.
+          await this.authorize(caller, this.actClass(info, foreground), info, describe, undefined, stillGood)
+          stillGood()
+        }
         await this.announce(lease)
         if (!foreground) return undefined
         // A foreground route may also put the app that was in front back, which only the foreground lease covers.
         const leave = guarded ? undefined : await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
+        // The helper may have asked the owner for the foreground. A picture that went stale meanwhile gives it back.
+        try { stillGood() } catch (error) { ctx.foregroundLease = undefined; await leave?.(); throw error }
         return async receipt => {
           ctx.foregroundLease = undefined
           const restored = await (leave ?? guardedLeave)?.()
@@ -1536,6 +1545,7 @@ export class DesktopSession {
         if (routeForeground && !guardedLeave) {
           guardedLeave = await this.enterForeground(caller, describe, held => { ctx.foregroundLease = held.id })
         }
+        stillGood()
       }),
     }), { now: this.options.now }) : this.router
     const result = await router.run(routed, ctx)

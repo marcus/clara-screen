@@ -1094,6 +1094,35 @@ test('a stale picture is refused before anyone is asked to approve its click, an
   whileAsked = used
   await assert.rejects(click(alice, fresh.shot), refusal('stale_shot'))
   assert.deepEqual([asked.length, desktop.of('act').length], [2, 1])
+  // An intent is held to the same. No other route is tried with that picture, so nobody is asked a second time.
+  const pixel = (shot: string) => ({ shotPoint: { shot, x: 400, y: 300 } })
+  const again = await session.look(alice, { window: MAIL })
+  const stopped = await session.intent(alice, { verb: 'click', window: MAIL, target: pixel(again.shot) })
+  assert.deepEqual([stopped.ok, stopped.error?.code, stopped.error?.retryable, stopped.triedBackends, asked.length, desktop.of('act').length], [false, 'stale_shot', true, ['window_event'], 3, 1])
+  const dragged = await session.intent(alice, { verb: 'drag', window: MAIL, from: 'Save', to: pixel((await session.look(alice, { window: MAIL })).shot), strategy: 'foreground' })
+  assert.deepEqual([dragged.ok, dragged.error?.code, asked.length, desktop.of('act').length], [false, 'stale_shot', 4, 1])
+  // With nobody touching the window, the yes delivers the intent at the picture's point.
+  whileAsked = () => {}
+  const quiet = await session.look(alice, { window: MAIL })
+  const done = await session.intent(alice, { verb: 'click', window: MAIL, target: pixel(quiet.shot) })
+  assert.deepEqual([done.ok, done.backendUsed, asked.length, desktop.of('act').at(-1)!.target], [true, 'window_event', 5, { point: { x: 200, y: 150 } }])
+  await session.close()
+})
+
+test('an intent checks its picture again after the helper gave the foreground, and gives the foreground back when the picture went stale', async () => {
+  let clock = 10_000
+  const { desktop, session } = sessionFor({ now: () => clock, config: { defaultProfile: 'unattended' } })
+  const used = (): void => { clock += 100; desktop.emit({ event: 'user_input', kind: 'scroll', window: MAIL, pid: 1 }); clock += 100 }
+  const click = (shot: string) => session.intent(alice, { verb: 'click', window: MAIL, target: { shotPoint: { shot, x: 400, y: 300 } }, strategy: 'foreground' })
+  const look = await session.look(alice, { window: MAIL })
+  const sent = await click(look.shot)
+  assert.deepEqual([sent.ok, sent.backendUsed, desktop.of('act').at(-1)!.target], [true, 'foreground', { point: { x: 200, y: 150 } }])
+  const before = desktop.of('act').length
+  // The helper asks the owner for the foreground. He scrolls the window, then allows.
+  desktop.onLease = fields => { if (fields.foreground) used(); return {} }
+  const fresh = await session.look(alice, { window: MAIL })
+  const stale = await click(fresh.shot)
+  assert.deepEqual([stale.ok, stale.error?.code, desktop.of('act').length, session.leases.get('foreground')], [false, 'stale_shot', before, undefined])
   await session.close()
 })
 
