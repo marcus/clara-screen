@@ -128,6 +128,9 @@ public protocol Platform: AnyObject {
   func setSelected(_ e: Element) -> Bool
   /// The element's value; nil for a secure field.
   func value(_ e: Element) -> String?
+  /// The text selected in a field, empty when only a caret is there; nil when it cannot be read. Never asked of a
+  /// secure field. Read before keys go, to tell text typed over an identical selection from keys that were dropped.
+  func selectedText(_ e: Element) -> String?
   /// Value (never a secure field's), selected, expanded and focused, for the before-and-after check; nil when gone.
   func state(_ e: Element) -> AXState?
   func columnHeader(_ e: Element) -> ColumnHeaderState<Element>?
@@ -303,6 +306,7 @@ public extension Platform {
   func focusedElement(pid: Int32) -> Element? { nil }
   func focusReading(pid: Int32) -> FocusReading<Element> { focusedElement(pid: pid).map(FocusReading.named) ?? .nothing }
   func ownedElements(_ e: Element) -> [Element] { [] }
+  func selectedText(_ e: Element) -> String? { nil }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
   func chromeWindows() -> Set<UInt32> { [] }
   func keyboardFocusPid() -> Int32? { focusedPid() }
@@ -600,7 +604,7 @@ public final class Runner<P: Platform> {
 
     var methodUsed = "ax"
     var extra: JSON = [:]
-    var typeTarget: (element: P.Element, before: String?)?
+    var typeTarget: TypeTarget?
     var pastedType = false
     var menuItems: [String?] = []   // per key combination: the menu item it pressed, or nil when sent as events
     let pointerBefore = foreground ? platform.pointer() : nil
@@ -986,7 +990,8 @@ public final class Runner<P: Platform> {
       if stillSameTarget {
         var after = platform.value(target.element)
         func unchanged() -> Bool { after.map { Self.sameText($0, before) } ?? false }
-        if d.typed > 0, unchanged(), !TypedReadback.holds(before, text), mirrorsTyping(target.element, elementInfo) {
+        if d.typed > 0, unchanged(), !TypedReadback.typedOver(before: before, typed: text, selected: target.selected),
+           mirrorsTyping(target.element, elementInfo) {
           // A slow app gets half a second to show the keys before they count as lost.
           after = waitForChange(target.element, from: before) ?? after
           if unchanged() { throw Self.typedNowhere(pasted: false) }
@@ -1789,12 +1794,15 @@ public final class Runner<P: Platform> {
     return nil
   }
 
+  /// The text control a `type` goes into, with what it held and what was selected in it before anything was sent.
+  typealias TypeTarget = (element: P.Element, before: String?, selected: String?)
+
   /// Only text controls support paste and readback. Browsers can enable Paste even when a page or canvas
   /// has keyboard focus and expects individual keystrokes.
-  private func resolveTypeTarget(element: P.Element?, info: NodeInfo?, window w: WindowInfo, _ d: Delivery) throws -> (element: P.Element, before: String?)? {
-    func textControl(_ e: P.Element, _ info: NodeInfo) -> (element: P.Element, before: String?)? {
+  private func resolveTypeTarget(element: P.Element?, info: NodeInfo?, window w: WindowInfo, _ d: Delivery) throws -> TypeTarget? {
+    func textControl(_ e: P.Element, _ info: NodeInfo) -> TypeTarget? {
       guard info.enabled, !info.secure, AXTree.textRoles.contains(info.role) else { return nil }
-      return (e, platform.value(e))
+      return (e, platform.value(e), platform.selectedText(e))
     }
     if let element, let info { return textControl(element, info) }
     if platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
@@ -1809,7 +1817,7 @@ public final class Runner<P: Platform> {
   /// or not shown by a text area: events must not double-send), or `pasted: false` when events should run instead:
   /// no paste was pressed. One that was pressed and does not show in a one-line field throws, and keys never follow
   /// a pressed paste.
-  private func tryAtomicPasteType(_ a: ActRequest, _ w: WindowInfo, target: (element: P.Element, before: String?)?,
+  private func tryAtomicPasteType(_ a: ActRequest, _ w: WindowInfo, target: TypeTarget?,
                                   focusedNow: Bool, start: Date, foreground: Bool, _ d: Delivery) throws -> (attempted: Bool, pasted: Bool, path: String?, changed: Bool?) {
     guard a.op == .type, a.method != .event, !w.systemChrome, let target,
           let text = a.text, text.count > 1, !text.contains(where: Self.movesFocus),
@@ -1827,8 +1835,9 @@ public final class Runner<P: Platform> {
       }
       // If value is unreadable now, avoid double-sending via events.
       if platform.value(target.element) == nil { return (true, true, path, nil) }
-      // Replacing a selected substring identical to `text` leaves the field value unchanged; never double-type it.
-      if Self.normalizeLineEnds(before).contains(Self.normalizeLineEnds(text)) {
+      // Replacing a selection identical to `text` leaves the field value unchanged; never double-type it. That the
+      // text occurs somewhere in the field does not show that: the selection read before the paste does.
+      if TypedReadback.typedOver(before: before, typed: text, selected: target.selected) {
         return (true, true, path, false)
       }
       // The paste was pressed and the field does not show it. A one-line field would have: the paste went to

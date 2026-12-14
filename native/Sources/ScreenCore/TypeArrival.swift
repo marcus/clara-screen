@@ -179,7 +179,8 @@ public enum FocusStep: Equatable {
 /// What a text field's value says about text that went into it as key events.
 public enum TypedReadback: Equatable {
   /// The field does not hold what was typed. `differs`: it was empty and now holds something else. `grew`: it holds
-  /// more than what it had plus what was typed. `lost`: it changed, within that bound, without the typed text in it.
+  /// more than what it had plus what was typed. `lost`: it changed, within that bound, and what was typed does not
+  /// account for the change. The number in `grew` and `lost` is that bound, not the length of the text.
   public enum Mismatch: Equatable { case differs, grew(atMost: Int), lost(atMost: Int) }
 
   /// Roles whose value is one line of what was put into them. A text area can be a terminal, a code editor that
@@ -200,19 +201,44 @@ public enum TypedReadback: Equatable {
     lines(s).replacingOccurrences(of: "\u{00A0}", with: " ").lowercased()
   }
 
-  /// Whether `value` has `typed` in it.
-  public static func holds(_ value: String, _ typed: String) -> Bool { loose(value).contains(loose(typed)) }
+  /// Whether `after` is `before` with one run of it replaced by `typed`: what typing does to a field, at the caret
+  /// (the run is empty) or over a selection. The text has to account for the change. That it occurs somewhere in
+  /// the value is not enough: a field that already held the text would pass with every key dropped. Which run was
+  /// selected is not asked, since a page can select on focus after the last look, so one case still passes: keys
+  /// lost from the start of the text when the field ended with those very characters.
+  public static func accounts(before: String, typed: String, after: String) -> Bool {
+    let was = Array(loose(before).utf16), text = Array(loose(typed).utf16), now = Array(loose(after).utf16)
+    // after = head + text + tail, where head starts `before` and tail ends it, without the two overlapping.
+    let kept = now.count - text.count
+    guard kept >= 0, kept <= was.count else { return false }
+    var head = 0
+    while head < min(was.count, now.count), was[head] == now[head] { head += 1 }
+    var tail = 0
+    while tail < min(was.count, now.count), was[was.count - 1 - tail] == now[now.count - 1 - tail] { tail += 1 }
+    // The text starts at `at`, after that much of the head; what follows it is `kept - at` of the tail.
+    let first = max(0, kept - tail), last = min(head, kept)
+    guard first <= last else { return false }
+    return (first...last).contains { at in now[at..<(at + text.count)].elementsEqual(text) }
+  }
+
+  /// Whether keys that left a field reading as it did before can still have arrived. Only by going over a
+  /// selection that already was the text. `selected` is the field's selected text as read before the keys; nil
+  /// when it could not be read, and then only a field that holds exactly the text (all of it selected and typed
+  /// again) counts.
+  public static func typedOver(before: String, typed: String, selected: String?) -> Bool {
+    loose(selected ?? before) == loose(typed)
+  }
 
   /// What is wrong with a field that changed after `typed` went into it; nil when nothing is known to be. An empty
-  /// field must hold exactly the text. One that had text (where the caret was is not known) must not have grown by
-  /// more than the text, since that is a replacement expanding as it was typed, and, when its role is a one-line
-  /// field, must have the text in it somewhere: without it, keys were dropped or the field rewrote them.
+  /// field must hold exactly the text. One that had text must not have grown by more than the text, since that is
+  /// a replacement expanding as it was typed, and, when its role is a one-line field, the text must account for
+  /// the change (`accounts`): if it does not, keys were dropped or the field rewrote them.
   public static func mismatch(before: String, typed: String, after: String, role: String) -> Mismatch? {
     let was = lines(before), text = lines(typed), now = lines(after)
     if was.isEmpty { return now == text ? nil : .differs }
     let most = was.count + text.count
     if now.count > most { return .grew(atMost: most) }
-    return lineRoles.contains(role) && !holds(now, text) ? .lost(atMost: most) : nil
+    return lineRoles.contains(role) && !accounts(before: was, typed: text, after: now) ? .lost(atMost: most) : nil
   }
 }
 

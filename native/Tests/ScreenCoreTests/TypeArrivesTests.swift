@@ -681,13 +681,48 @@ final class TypeArrivesTests: XCTestCase {
 
   // MARK: 5. what the field says afterwards (pure)
 
-  func testAFieldHoldsTypedTextHoweverItStoresSpacesLineEndsAndCase() {
-    XCTAssertTrue(TypedReadback.holds("to pier two", "pier"))
-    XCTAssertTrue(TypedReadback.holds("pier two\u{00A0}", "two "), "a web editor keeps a trailing space as a no-break space")
-    XCTAssertTrue(TypedReadback.holds("one\r\ntwo", "one\ntwo"))
-    XCTAssertTrue(TypedReadback.holds("Fennick Harbour", "fen"), "a combo box completes to its own spelling")
-    XCTAssertFalse(TypedReadback.holds("ier two", "pier"))
-    XCTAssertFalse(TypedReadback.holds("", "pier"))
+  func testTheTypedTextHasToAccountForWhatChangedInTheField() {
+    func accounts(_ before: String, _ typed: String, _ after: String) -> Bool { TypedReadback.accounts(before: before, typed: typed, after: after) }
+    // Typed at the caret: at the end, at the start, in the middle.
+    XCTAssertTrue(accounts("To: ", "abc", "To: abc"))
+    XCTAssertTrue(accounts("pier", "to ", "to pier"))
+    XCTAssertTrue(accounts("pier two", "twenty-", "pier twenty-two"))
+    // Typed over a selection: part of the text, all of it, or a selection that already was the text.
+    XCTAssertTrue(accounts("harbour master", "pier", "pier master"))
+    XCTAssertTrue(accounts("draft", " more", " more"))
+    XCTAssertTrue(accounts("pier two", "pier", "pier two"))
+    // However the field stores spaces, line ends and case.
+    XCTAssertTrue(accounts("pier", " two ", "pier two\u{00A0}"), "a web editor keeps a trailing space as a no-break space")
+    XCTAssertTrue(accounts("one", "\ntwo", "one\r\ntwo"))
+    XCTAssertTrue(accounts("AB-", "cd", "AB-CD"), "a field that upper-cases")
+    XCTAssertTrue(accounts("fen", "n", "Fenn"), "a combo box completes to its own spelling")
+    // Text that was in the field already does not stand in for keys that were dropped.
+    XCTAssertFalse(accounts("harbour", "ar", "harboura"), "the second key was lost; \"ar\" is in the field all the same")
+    XCTAssertFalse(accounts("2031-04-17", "17", "2031-04-171"))
+    XCTAssertFalse(accounts("To: ", "abc", "To: bc"))
+    XCTAssertFalse(accounts("To: ", "abc", "To: ab"))
+    XCTAssertFalse(accounts("To: ", "abc", "To: xabc"), "something else came with it")
+    XCTAssertFalse(accounts("To: ", "abc", "ab"))
+    // Repeats: any place the text can sit counts once.
+    XCTAssertTrue(accounts("aaaa", "aa", "aaaaaa"))
+    XCTAssertTrue(accounts("abab", "ab", "ababab"))
+    XCTAssertTrue(accounts("abab", "ba", "ababab"), "typed before the last character")
+    XCTAssertFalse(accounts("abab", "bb", "ababab"))
+    // What it cannot see: a key lost from the start of the text when the field happened to end with that very
+    // character reads the same as typing over it.
+    XCTAssertTrue(accounts("harbour", "ra", "harboura"))
+  }
+
+  func testKeysThatLeftAFieldAsItWasArrivedOnlyOverAnIdenticalSelection() {
+    func over(_ before: String, _ typed: String, _ selected: String?) -> Bool { TypedReadback.typedOver(before: before, typed: typed, selected: selected) }
+    XCTAssertTrue(over("pier two", "pier", "pier"), "the selection was the text")
+    XCTAssertTrue(over("pier two", "PIER", "pier"))
+    XCTAssertFalse(over("pier two", "pier", ""), "a caret alone: the text is in the field, and the keys were dropped")
+    XCTAssertFalse(over("pier two", "pier", "two"))
+    XCTAssertFalse(over("harbour", "a", ""))
+    // A selection that cannot be read: only a field that holds exactly the text counts.
+    XCTAssertTrue(over("pier", "pier", nil))
+    XCTAssertFalse(over("pier two", "pier", nil))
   }
 
   func testWhatIsWrongWithAFieldThatChanged() {
@@ -703,9 +738,10 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(wrong("To: ", "abc@", "To: abc@example.test"), .grew(atMost: 8))
     XCTAssertEqual(wrong("To: ", "abc@", "To: abc@example.test", "AXTextArea"), .grew(atMost: 8))
     XCTAssertNil(wrong("To: ", "abc@", "To: abc@"))
-    XCTAssertNil(wrong("draft", " more", " more"), "typed over a selection: shorter, and the text is there")
-    // A one-line field must have the text in it somewhere: here the first key was dropped.
+    XCTAssertNil(wrong("draft", " more", " more"), "typed over a selection: shorter, and the text accounts for it")
+    // In a one-line field the text must account for the change: here the first key was dropped.
     XCTAssertEqual(wrong("To: ", "abc", "To: bc"), .lost(atMost: 7))
+    XCTAssertEqual(wrong("harbour", "ar", "harboura"), .lost(atMost: 9), "the text was in the field already, and a key was dropped")
     XCTAssertEqual(wrong("To: ", "abc", "To: bc", "AXSearchField"), .lost(atMost: 7))
     XCTAssertEqual(wrong("To: ", "abc", "To: bc", "AXComboBox"), .lost(atMost: 7))
     // A text area can be a terminal, where the value never repeats the keys: only the growth bound holds there.
@@ -733,8 +769,43 @@ final class TypeArrivesTests: XCTestCase {
 
   func testTypingOverAnIdenticalSelectionIsNoEffectNotAMiss() throws {
     mac.values["field"] = "pier two"
+    mac.selections["field"] = "pier"   // read before the keys go
+    mac.focused = "field"
     let r = try act(.type, ref("field")) { $0.text = "pier" }
-    XCTAssertEqual(r["effect"] as? String, "no_effect", "the field already held the text: nothing tells a typed-over selection from dropped keys")
+    XCTAssertEqual(r["effect"] as? String, "no_effect", "the selection was the text, so typing over it changes nothing")
+  }
+
+  /// The case that answered ok with every key dropped: the text occurs in what the field held.
+  func testDroppedKeysAreAMissEvenWhenTheFieldAlreadyHeldTheText() throws {
+    mac.focused = "field"
+    for (held, typed) in [("harbour", "a"), ("pier two", " "), ("harbour", "HAR"), ("2031-04-17", "1")] {
+      mac.posted = []
+      mac.values["field"] = held
+      mac.selections["field"] = ""   // a caret, nothing selected
+      let e = error { try self.act(.type, self.ref("field")) { $0.text = typed } }
+      XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown", "\(held) / \(typed)")
+      XCTAssertEqual(e?.extra["typed_chars"] as? Int, typed.count)
+      XCTAssertEqual(mac.values["field"], held)
+    }
+    // A selection that cannot be read: a field that holds exactly the text may have had all of it typed over.
+    mac.selections["field"] = nil
+    mac.values["field"] = "harbour"
+    XCTAssertEqual(try act(.type, ref("field")) { $0.text = "harbour" }["effect"] as? String, "no_effect")
+    XCTAssertEqual(error { try self.act(.type, self.ref("field")) { $0.text = "arb" } }?.extra["reason"] as? String, "delivery_unknown")
+    // A key that was lost on the way into a field that had the text in it is a mismatch, not ok.
+    mac.values["field"] = "harbour"
+    var downs = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      downs += 1
+      if downs != 2 { self.mac.values["field", default: ""] += s }   // the second key never arrived
+    }
+    let lost = error { try self.act(.type, self.ref("field")) { $0.text = "ar" } }
+    XCTAssertEqual(lost?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertEqual(lost?.extra["expected_length"] as? Int, 9, "what the field held plus what was typed: an upper bound")
+    XCTAssertEqual(lost?.extra["actual_length"] as? Int, 8)
+    XCTAssertEqual(lost?.extra["typed_length"] as? Int, 2)
+    XCTAssertEqual(mac.values["field"], "harboura")
   }
 
   func testUntargetedAndForegroundTypingThatChangesNothingIsAMissToo() throws {
@@ -881,6 +952,20 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(e?.detail, "Edit > Paste was pressed and the field reads as it did before: the text went somewhere else or was not taken; read the window, and send it again with method event only if the text is nowhere in it")
     XCTAssertFalse(e?.detail.contains("example") ?? true)
     XCTAssertTrue(mac.posted.isEmpty, "the keys would go where the paste went")
+    // Text that occurs in the field does not make a paste that changed nothing a success.
+    mac.values["field"] = "to abc@example.test, cc"
+    mac.selections["field"] = ""
+    let held = error { try self.act(.type, self.ref("field")) { $0.text = "abc@example.test" } }
+    XCTAssertEqual(held?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(held?.extra["fallback"] as? String, "paste")
+    // Pasted over a selection that was the text already: the field reads as before, and that is no effect.
+    mac.selections["field"] = "abc@example.test"
+    let over = try act(.type, ref("field")) { $0.text = "abc@example.test" }
+    XCTAssertEqual(over["effect"] as? String, "no_effect")
+    XCTAssertEqual(over["fallback"] as? String, "paste")
+    XCTAssertTrue(mac.posted.isEmpty)
+    mac.values["field"] = "old"
+    mac.selections["field"] = nil
     // A paste that could not be pressed sent nothing, so the keys carry the text.
     mac.onPaste = nil
     keysLand { "field" }

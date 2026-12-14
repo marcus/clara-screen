@@ -114,6 +114,9 @@ final class FakeMac: Platform {
   }
   func setSelected(_ e: String) -> Bool { log.append("select \(e)"); return true }
   func value(_ e: String) -> String? { nodes[e]?.secure == true ? nil : values[e] }
+  /// The text selected in a field. A field the test says nothing about cannot be read, as before this was asked.
+  var selections: [String: String] = [:]
+  func selectedText(_ e: String) -> String? { nodes[e]?.secure == true ? nil : selections[e] }
   func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { candidates }
   func post(_ e: InputEvent, pid: Int32, window: WindowInfo, foreground: Bool) {
     posted.append(e); log.append(foreground ? "fg-event" : "event"); onPost?(e)

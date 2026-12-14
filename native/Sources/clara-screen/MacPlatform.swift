@@ -188,6 +188,12 @@ final class MacPlatform: Platform {
     return FocusReading.read(code: code, element: AX.element(value).map(El.init))
   }
 
+  /// The text selected in a field: empty for a caret alone, nil when the app does not say. The runner asks this
+  /// only of a text control that is not a password field (resolveTypeTarget).
+  func selectedText(_ e: El) -> String? {
+    AX.isSecure(e.e) ? nil : AX.attr(e.e, kAXSelectedTextAttribute) as? String
+  }
+
   /// The option an element names as its active one (AXActiveElement, as WebKit has it for a field with an active
   /// descendant) and what it owns (AXOwns: in Chromium the list that holds a text field's active option).
   func ownedElements(_ e: El) -> [El] {
