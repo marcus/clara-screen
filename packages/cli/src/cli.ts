@@ -230,6 +230,8 @@ Commands
                                         already and selected still stops: a tab that was selected says nothing of where they go
                                         a click that says stillClosed stops there too, whatever its effect: the control still reads
                                         closed, so nothing shows where those keys would go
+                                        a click by point or pointer event that only moved keyboard focus stops too: the keys would go
+                                        wherever the keyboard is. Each of these stops names detail.reason click_unseen
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too
                                         a state verb goes by the state it read back instead: the one it names passes both (already: true,

@@ -136,6 +136,8 @@ On a canvas, such as a spreadsheet grid or a drawing, click by point. That click
 
 In an Electron app, untargeted typing after a background click follows the last real keyboard focus, which can be another editor. Type into a ref, or put the click and the typing in one `desktop_batch` with `holdForeground: true`.
 
+In a `desktop_batch`, keys or text with no target wait for the click before them to be seen at its target. A step that fails with `error.detail.reason: "click_unseen"` was not seen to change anything there: nothing changed (with `detail.already`, its tab or option was the selected one before), or only keyboard focus did, which an app can move while it drops the click, or its control still reads closed (`detail.stillClosed`). Without `continueOnError` the batch stops before the keys. Look at the window, then click again or give the keys a target. `requireEffect: false` on the click lets them follow as they are.
+
 ## Follow an act into the window it opens
 
 In a `desktop_batch`, put `window: "$new"` on the steps after the act or intent that opens a window, sheet or panel. It is the one new window of that app that stays: a menu that is closing or a splash screen is passed over, and a window still growing is waited for. `waitMs` on the step (default 1000) is how long to wait for it to show. Later `"$new"` steps keep that window, also when a menu or popover opens from it, until another act or intent names a window number.
