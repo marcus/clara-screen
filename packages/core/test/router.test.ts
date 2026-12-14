@@ -3610,6 +3610,101 @@ test('the wait to learn whether the person is idle ends with a cancel at once, a
   await cancelled.session.close()
 })
 
+test('a stop that ends a lease while the helper is being told of it, between two steps of a held foreground, or while its caller waits in line is said as that stop', async () => {
+  const { desktop, session } = sessionFor({ config: { defaultProfile: 'unattended' } })
+  const press = (window: number) => ({ act: 'press' as const, window, target: { ref: 'e3' } })
+  const stopKey = (): void => { desktop.hello = { ...desktop.hello, armed: false }; desktop.emit({ event: 'stop_key', reason: 'key' }) }
+  const rearm = (): void => { desktop.hello = { ...desktop.hello, armed: true }; desktop.emit({ event: 'armed', armed: true }) }
+
+  // While the helper is being told of the lease. It answers yes, and by then the lease has ended here: the act
+  // would say that it does not hold its window, and says why instead.
+  desktop.onLease = () => { desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] }); return {} }
+  await assert.rejects(session.act(alice, press(MAIL)), stoppedAs('agent_stopped'))
+  rearm()
+  desktop.onLease = () => { stopKey(); return {} }
+  await assert.rejects(session.act(alice, press(MAIL)), stoppedAs('all_stopped'))
+  rearm()
+  desktop.onLease = () => ({})
+  assert.equal(desktop.of('act').length, 0, 'neither act was sent')
+
+  // The stop key between two steps of a batch that holds the foreground: the next step is told so, not that the
+  // batch lost a lease.
+  desktop.onAct = f => ({ method_used: f.method ?? 'auto', ...(f.method === 'foreground' ? { took_focus: true } : {}) })
+  await session.withForegroundHold(alice, async beforeStep => {
+    await beforeStep()
+    stopKey()
+    await assert.rejects(beforeStep(), stoppedAs('all_stopped'))
+  }, undefined, MAIL)
+  rearm()
+
+  // Stop on an agent that waits in line for a window somebody else holds.
+  await session.lease(bob, MAIL)
+  const queued = session.act(alice, press(MAIL))
+  while (!session.leases.waiting(MAIL).length) await sleep(1)
+  desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+  await assert.rejects(queued, (e: unknown) => stoppedAs('agent_stopped')(e) && (e as ScreenRefusal).message.includes('Agent A'))
+  assert.equal(session.leases.holds(MAIL, bob.id), true, 'the holder keeps its window')
+  await session.close()
+})
+
+test('starting or quitting an app asks a helper it has not connected to yet whether everything is stopped, as every one-shot call must', async () => {
+  const launched: string[] = []
+  // Never the real launcher: this one writes down what it is asked and does nothing.
+  const launcher = { bundleOf: async () => 'com.example.Ledger', launch: async (app: string) => { launched.push(`launch ${app}`) }, quit: async (bundle: string) => { launched.push(`quit ${bundle}`) }, isRunning: async () => true }
+  /** A session whose helper has not been spoken to. `reach` is what connecting to it gives: its hello, or nothing when it cannot be reached. */
+  const unconnected = (reach: () => Record<string, unknown> | undefined) => {
+    const made = sessionFor({ launcher, openSettleMs: 0, config: { defaultProfile: 'unattended' } })
+    let hello: Record<string, unknown> | undefined
+    let connects = 0
+    Object.assign(made.desktop, {
+      state: () => ({ connected: hello !== undefined, socket: 'memory', ...(hello ? { hello } : {}) }),
+      connect: async () => { connects += 1; hello = reach(); return hello !== undefined },
+    })
+    return { ...made, connects: () => connects }
+  }
+  const open = (session: DesktopSession) => session.open(alice, { app: 'Ledger', timeoutMs: 0 })
+  const quit = (session: DesktopSession) => session.quit(alice, { app: 'Ledger', timeoutMs: 0 })
+
+  // Everything is stopped, and this process has not heard: it asks first, and starts and quits nothing.
+  for (const change of [open, quit]) {
+    const stopped = unconnected(() => ({ helper_version: '1.0.0', armed: false }))
+    await assert.rejects(change(stopped.session), stoppedAs('all_stopped'))
+    assert.deepEqual([stopped.connects(), launched], [1, []])
+    await stopped.session.close()
+  }
+  // Armed, a helper that says nothing of it, and one that cannot be reached have no stop to keep.
+  for (const reach of [() => ({ helper_version: '1.0.0', armed: true }), () => ({ helper_version: '1.0.0' }), () => undefined]) {
+    const free = unconnected(reach)
+    await open(free.session)
+    await quit(free.session)
+    assert.deepEqual(launched.splice(0), ['launch Ledger', 'quit com.example.Ledger'])
+    await free.session.close()
+  }
+})
+
+test('a window lease that ran out its ten minutes is not the foreground limit: input under it is told that its lease went, as before', async () => {
+  const clock = { now: 1_000_000 }
+  const { desktop, session } = sessionFor({ now: () => clock.now, config: { defaultProfile: 'unattended' } })
+  let next: Promise<unknown> | undefined
+  desktop.onAct = f => {
+    // Somebody else has waited in line for the window through the ten minutes this input took, so its term did
+    // not start again: the sweep ends the lease, and the helper ends the input under it.
+    next = session.lease(bob, MAIL, 20 * 60_000)
+    clock.now += 10 * 60_000
+    session.sweep()
+    throw new ScreenRefusal('not_leased', `window ${f.window} is not leased to this caller`, { detail: { typedChars: 4 } })
+  }
+  await assert.rejects(session.during(() => session.act(alice, { act: 'type', window: MAIL, text: 'north pier' })), (e: unknown) => {
+    assert.ok(e instanceof ScreenRefusal)
+    assert.deepEqual([e.code, e.detail?.reason, e.detail?.typedChars], ['not_leased', undefined, 4])
+    assert.doesNotMatch(e.message, /foreground/)
+    return true
+  })
+  await next
+  assert.equal(session.leases.holds(MAIL, bob.id), true, 'the one who waited has the window')
+  await session.close()
+})
+
 test('a pointer model run on a page ends at a stop: the button that is down comes up, and no step of this or a later instruction is taken', async () => {
   const three = { window: MAIL, instructions: ['Click card 1', 'Click card 2', 'Click card 3'] }
   /** A run of three clicks, one for each instruction, with the stop coming as the page takes the first event of a kind. */
