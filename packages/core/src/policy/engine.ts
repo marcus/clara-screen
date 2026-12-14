@@ -93,19 +93,21 @@ export class PolicyEngine {
   }
 
   /**
-   * For a page whose browser lookup has not told, held meanwhile to the rule of `heldAs`: the strictest rule the
-   * user wrote for an app outside the Chromium family that is stricter than that one and would decide this kind of
-   * call differently, if there is one. The lookup may yet find that app behind the page, so the call cannot be
-   * decided without it. A rule that hides an app turns every call away. One that makes it look-only, or asks
-   * first, matters to an act alone: a page may be read under either. The apps hidden by default are not counted,
-   * or no page could be used on a host whose lookup never answers. One that the policy names is counted.
+   * For a page whose browser lookup has not told, held meanwhile to the rule of `heldAs`: a rule that is stricter
+   * than that one and would decide this kind of call differently. The lookup may yet find the rule's app behind the
+   * page, so the call cannot be decided without it. A rule that hides an app turns every call away. One that makes
+   * it look-only, or asks first, matters to an act alone: a page may be read under either. The strictest such rule
+   * the user wrote for an app outside the Chromium family is the one given, with its `bundle`. With none of those
+   * it is the apps hidden by default, with no bundle: they are a floor that no policy file opens for a page nobody
+   * can place, so every call on such a page has a rule to wait for, unless the page is hidden as it is.
    */
-  missableRule(heldAs: string, act: boolean): { bundle: string; access: BundleAccess } | undefined {
+  private missableRule(heldAs: string, act: boolean): { bundle?: string; access: BundleAccess } | undefined {
     const strictness = (access: BundleAccess): number => STRICTEST_LAST.indexOf(access)
     const held = strictness(this.access(heldAs))
-    return [...this.bundles.values()]
+    const written = [...this.bundles.values()]
       .filter(rule => !isChromiumBundle(rule.bundle) && strictness(rule.access) > held && (act || rule.access === 'hidden'))
       .reduce<{ bundle: string; access: BundleAccess } | undefined>((a, b) => a && strictness(a.access) >= strictness(b.access) ? a : b, undefined)
+    return written ?? (held < strictness('hidden') ? { access: 'hidden' } : undefined)
   }
 
   /** Bundles the capability layer must exclude from capture, including shots of a whole display. */
@@ -154,11 +156,13 @@ export class PolicyEngine {
     const bound = source === 'default' ? 'the default profile' : `the profile bound to this ${source === 'caller' ? 'caller' : 'trust tier'}`
     if (effect === 'deny') return decide('deny', profileRule, `${bound} (${profile.name}) denies ${actionClass}`, 'policy_denied')
     // The rule the page is held to would let this call through, or ask a person. A rule the user wrote for an app
-    // outside the family may be the page's own and would not: nothing is decided for the page until the lookup tells.
+    // outside the family may be the page's own and would not, and an app that is hidden by default may be the one
+    // that serves it: nothing is decided for the page until the lookup tells.
     const missable = undecided ? this.missableRule(bundle!, act) : undefined
     if (missable) {
+      const whose = missable.bundle ? `the rule for ${this.rule(missable.bundle).label ?? missable.bundle} may be the page's own` : 'an app that is hidden by default may be the one that serves it'
       return {
-        ...decide('deny', `undecided:${missable.bundle}:${missable.access}`, `the browser that serves this page is not identified yet (${request.unidentified}), and the rule for ${this.rule(missable.bundle).label ?? missable.bundle} may be the page's own. The call was not made: send it again`, 'unavailable', true),
+        ...decide('deny', `undecided:${missable.bundle ?? 'default'}:${missable.access}`, `the browser that serves this page is not identified yet (${request.unidentified}), and ${whose}. The call was not made: send it again`, 'unavailable', true),
         unidentified: request.unidentified!, undecided: true,
       }
     }
@@ -251,10 +255,13 @@ export class PolicyEngine {
   }
 }
 
-/** A decision that is not `allow`, as the error a capability call throws. */
+/**
+ * A decision that is not `allow`, as the error a capability call throws. One made while the page's browser lookup
+ * has not told may be made differently when the call is sent again: its `reason` says so in a word.
+ */
 export function refusalFor(decision: PolicyDecision): ScreenRefusal {
   return new ScreenRefusal(decision.code ?? (decision.effect === 'prompt' ? 'approval_unavailable' : 'policy_denied'), decision.reason, {
-    detail: { profile: decision.profile, matchedRule: decision.matchedRule, ...pageFacts(decision) },
+    detail: { profile: decision.profile, matchedRule: decision.matchedRule, ...(decision.undecided ? { reason: 'browser_undecided' } : {}), ...pageFacts(decision) },
     ...(decision.retryable !== undefined ? { retryable: decision.retryable } : {}),
   })
 }

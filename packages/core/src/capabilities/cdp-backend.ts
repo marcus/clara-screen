@@ -40,13 +40,17 @@ export interface CdpLocated { x: number; y: number; frame: Frame; tag?: string; 
 
 interface Pending { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
 
-/** How long a browser lookup that could not tell stands before a call makes it again. */
+/** How long a browser lookup that could not tell, or could not ask the browser, stands before a call makes it again. */
 const ASK_AGAIN_MS = 3_000
 /**
- * How long a call that policy has to decide waits for a browser lookup that is still running. A lookup whose tools
- * answer takes some tens of milliseconds. Past this the call goes on without its answer.
+ * How long a call that policy has to decide waits for a browser lookup that is still running. A call that goes on
+ * without the answer is refused, which costs its caller a turn, so it waits for as long as a lookup can well take.
+ * That is some tens of milliseconds when everything answers, and under a second through a port forward on a machine
+ * with every core busy. A browser that does not answer the question it is asked has two seconds for it, and what
+ * listens on the port is read after that: this allows for the two together. A lookup that outlasts it has a tool
+ * that hangs, or a browser that is slow twice.
  */
-const LOOKUP_WAIT_MS = 500
+const LOOKUP_WAIT_MS = 3_000
 
 const defaultFactory: WebSocketFactory = url => new WebSocket(url) as unknown as WebSocketLike
 
@@ -241,9 +245,9 @@ export class CdpBackend implements CapabilityBackend {
   /**
    * Which app serves this page, for policy: the bundle id the host gave, else what identifyBrowser() finds on this
    * machine. Never asked of the page itself. An answer is kept for the life of this backend. A lookup that could
-   * not tell (`undecided`) is not an answer: it stands for a few seconds, so that a burst of calls does not repeat
-   * a lookup that is failing slowly, and the first call after that makes it again. This waits for the lookup
-   * however long it takes: a call that policy decides asks browserNow().
+   * not tell (`undecided`), or could not ask the browser (`unasked`), stands for a few seconds, so that a burst of
+   * calls does not repeat a lookup that is failing slowly, and the first call after that makes it again. This waits
+   * for the lookup however long it takes: a call that policy decides asks browserNow().
    */
   browser(): Promise<BrowserIdentity> {
     if (this.identity && (this.askAgainAt === undefined || Date.now() < this.askAgainAt)) return this.identity
@@ -257,7 +261,7 @@ export class CdpBackend implements CapabilityBackend {
       if (this.lookupStop === stop) this.lookupStop = undefined
       if (this.identity !== asked) return
       this.found = found
-      if (found.undecided) this.askAgainAt = Date.now() + ASK_AGAIN_MS
+      if (found.undecided || found.unasked) this.askAgainAt = Date.now() + ASK_AGAIN_MS
     })
     return asked
   }
@@ -266,12 +270,13 @@ export class CdpBackend implements CapabilityBackend {
    * browser(), for a call that policy has to decide now. A lookup that is still running is waited for, but only
    * until it has had LOOKUP_WAIT_MS from the first call that waited on it. Past that the call goes on with what the
    * last lookup found, or with no more than `undecided` when this is the first, and the lookup runs on: its answer
-   * is there for the next call. So no call hangs on a slow lookup, and none takes a missing answer for one.
+   * is there for the next call. So no call hangs on a slow lookup, and none takes a missing answer for one. When
+   * the last lookup left an answer for now (`unasked`), the page is held to it already and nothing is waited for.
    */
   async browserNow(): Promise<BrowserIdentity> {
     const lookup = this.browser()
     if (this.awaited?.lookup !== lookup) this.awaited = { lookup, since: Date.now() }
-    const left = this.awaited.since + LOOKUP_WAIT_MS - Date.now()
+    const left = this.found && !this.found.undecided ? 0 : this.awaited.since + LOOKUP_WAIT_MS - Date.now()
     const soFar = (): BrowserIdentity => this.found ?? { reason: 'the browser lookup has not answered yet', undecided: true }
     // An answer that is already there comes first, since it was asked for first.
     if (left <= 0) return Promise.race([lookup, Promise.resolve().then(soFar)])

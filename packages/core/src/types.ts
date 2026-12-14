@@ -78,8 +78,8 @@ export interface WindowInfo {
    * Only on a page attached over DevTools whose browser could not be identified. The page is then held to the rule
    * of an app without being known to be that app: `bundle` is that app's id (`heldAs` repeats it, so nobody has to
    * guess which of the two a bundle id is), and `unidentified` says why the browser is not known. `undecided` is
-   * there while the lookup has not told (it failed, or is still running): the answer may yet be another app, and
-   * where a rule of the policy could then apply the page is listed unread, with no title and no size.
+   * there while the lookup has not told (it failed, or is still running): the answer may yet be an app that is
+   * hidden, so the page is listed unread, with no title and no size, and a call on it is refused until it has told.
    */
   detail?: { heldAs: string; unidentified: string; undecided?: true }
 }

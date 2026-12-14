@@ -17,10 +17,17 @@ export interface BrowserIdentity {
   /** Why the browser is not known. */
   reason?: string
   /**
-   * The lookup could not find out this time: a tool that failed or was slow, a name that did not resolve, a browser
-   * that could not be asked. That is not an answer, and the next lookup may have one.
+   * The lookup could not find out what listens this time: a tool that failed or was slow, a name that did not
+   * resolve, a browser that could not be asked while two apps listen. That is not an answer, and the next lookup
+   * may have one: until then policy does not know which app's rule the page is under.
    */
   undecided?: true
+  /**
+   * The browser could not be asked which process it is, and what listens on the port was read: one app at most,
+   * which `listener` holds against the page. Whichever listener the browser is, no rule stricter than that can
+   * follow, so this is an answer for now. The next lookup may name the browser, and with it the page's own rule.
+   */
+  unasked?: true
 }
 
 /** What identifyBrowser() asks of this machine, so a test can answer instead. */
@@ -141,10 +148,12 @@ export async function identifyBrowser(endpoint: string, browserPid: () => Promis
     const pids = await probe.listeners(port)
     if (!pids.length) return { reason: 'no process of this user listens on the port' }
     // Something listens that is not known to be the browser: a port forward, or a browser that will not say. One
-    // that could not be asked may yet turn out to be the listener, so that question stays open.
-    const listener = (await Promise.all(pids.map(appOf))).find(Boolean)
+    // that could not be asked may yet turn out to be a listener. Its app is held against the page meanwhile, which
+    // settles what policy needs unless two apps listen: then the browser may be either, and that question is open.
+    const apps = [...new Set((await Promise.all(pids.map(appOf))).filter((app): app is string => Boolean(app)))]
+    const listener = apps[0]
     if (place === 'both') return { ...(listener ? { listener } : {}), reason: 'the endpoint\'s name leads to this machine and to another one' }
-    if (unasked !== undefined) return { ...(listener ? { listener } : {}), reason: `the browser could not be asked which process it is: ${unasked}`, undecided: true }
+    if (unasked !== undefined) return { ...(listener ? { listener } : {}), reason: `the browser could not be asked which process it is: ${unasked}`, ...(apps.length > 1 ? { undecided: true as const } : { unasked: true as const }) }
     return { ...(listener ? { listener } : {}), reason: pid === undefined ? 'the browser did not say which process it is' : 'the process that listens on the port is not the browser' }
   } catch (error) {
     return { reason: `the listening process could not be read: ${said(error)}`, undecided: true }

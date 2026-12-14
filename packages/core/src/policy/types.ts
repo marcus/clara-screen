@@ -89,8 +89,8 @@ export interface PolicyRequest {
   unidentified?: string
   /**
    * Set with `unidentified` while the lookup of the page's browser has not told: it failed, or is still running.
-   * The answer may yet be an app outside the Chromium family, so a call that a rule the user wrote for such an app
-   * would decide more strictly is refused until the lookup has told (see PolicyEngine.missableRule).
+   * The answer may yet be an app that is hidden by default, or one the user wrote a rule for, so a call that the
+   * rule the page is held to would let through is refused until the lookup has told (see PolicyEngine.evaluate).
    */
   undecided?: true
   /** True for macOS's own chrome (Window Server Menubar, Dock, Control Center): allowed without a bundle id when systemChrome is on. */

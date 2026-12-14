@@ -1133,10 +1133,18 @@ test('the browser behind a local DevTools endpoint is the app whose process list
     assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(4242), slow), { reason: 'the listening process could not be read: ps did not answer in time', undecided: true })
     assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9333), says(12), slow), { reason: 'the listening process could not be read: ps did not answer in time', undecided: true })
   }
-  // A browser that could not be asked may still be the one that listens: its app stays held against the page, and the question stays open.
+  // A browser that could not be asked may still be the one that listens. What listens was read, and its app is held
+  // against the page, so whichever of them the browser is, no stricter rule can follow: that is an answer for now
+  // (`unasked`, which says to ask the browser again), not an open question.
   const unasked = async () => { throw new Error('the DevTools endpoint did not answer (ECONNRESET)') }
-  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), unasked, machine()), { listener: 'com.example.harbor', reason: 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)', undecided: true })
-  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9444), unasked, machine()), { reason: 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)', undecided: true })
+  const notAsked = 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)'
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), unasked, machine()), { listener: 'com.example.harbor', reason: notAsked, unasked: true })
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9444), unasked, machine()), { reason: notAsked, unasked: true })
+  // Several processes of one app are one app.
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9555), unasked, machine()), { listener: 'com.example.harbor', reason: notAsked, unasked: true })
+  // Two apps on the port: the browser may be either, and their rules may differ. That question is open.
+  const shared = { ...machine(), listeners: async () => [4242, 77] }
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), unasked, shared), { listener: 'com.example.harbor', reason: notAsked, undecided: true })
   assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9666), unasked, machine()), { reason: 'no process of this user listens on the port' })
 })
 
@@ -1267,7 +1275,7 @@ test('a lookup that could not tell is made again a few seconds on, and one that 
   t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
   const answers = [
     { reason: 'the listening process could not be read: /usr/sbin/lsof did not answer in time', undecided: true as const },
-    { listener: 'com.example.tunnel', reason: 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)', undecided: true as const },
+    { listener: 'com.example.tunnel', reason: 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)', unasked: true as const },
     { bundle: 'com.example.harbor' },
   ]
   let asked = 0
@@ -1277,9 +1285,11 @@ test('a lookup that could not tell is made again a few seconds on, and one that 
   t.mock.timers.tick(2_999)
   assert.deepEqual([await cdp.browser(), asked], [answers[0], 1])
   assert.deepEqual((await cdp.health()).detail, { wsUrl: 'ws://page/1', unidentified: answers[0]!.reason, undecided: true })
-  // Then the next call asks again, and again while the answer is still that nobody could tell.
+  // Then the next call asks again, and again while the browser is one that could not be asked: that answer stands
+  // for the page meanwhile, and is not shown as an open question.
   t.mock.timers.tick(1)
   assert.deepEqual([await cdp.browser(), asked], [answers[1], 2])
+  assert.deepEqual((await cdp.health()).detail, { wsUrl: 'ws://page/1', unidentified: answers[1]!.reason })
   t.mock.timers.tick(2_999)
   assert.deepEqual([await cdp.browser(), asked], [answers[1], 2])
   t.mock.timers.tick(1)
@@ -1303,12 +1313,12 @@ test('a call waits for a browser lookup only so long: past that it goes on with 
   let asked = 0
   let answer!: (found: BrowserIdentity) => void
   const cdp = page(new FakeSocket(), { identify: () => { asked += 1; return new Promise<BrowserIdentity>(r => { answer = r }) } })
-  // Half a second, counted from the first call that waits: every call in that time waits for the one lookup.
+  // Three seconds, counted from the first call that waits: every call in that time waits for the one lookup.
   const seen: BrowserIdentity[] = []
   const first = cdp.browserNow().then(found => { seen.push(found) })
-  t.mock.timers.tick(300)
+  t.mock.timers.tick(1_300)
   const second = cdp.browserNow().then(found => { seen.push(found) })
-  t.mock.timers.tick(199)
+  t.mock.timers.tick(1_699)
   await flush()
   assert.deepEqual([seen, asked], [[], 1])
   t.mock.timers.tick(1)
@@ -1327,20 +1337,40 @@ test('a call waits for a browser lookup only so long: past that it goes on with 
   t.mock.timers.tick(120)
   assert.deepEqual(await prompt, { bundle: 'com.example.ferry' })
 
-  // A lookup that is made again and is slow: what the last one found stands until it answers, the app that listens included.
-  const last = { listener: 'com.example.tunnel', reason: 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)', undecided: true as const }
+  // A lookup that is made again and is slow: what the last one found stands until it answers, the app that listens
+  // included. A call waits for it as long again when the last one left the question open.
+  const open = { listener: 'com.example.tunnel', reason: 'the listening process could not be read: /bin/ps did not answer in time', undecided: true as const }
   const answers: ((found: BrowserIdentity) => void)[] = []
   const again = page(new FakeSocket(), { identify: () => new Promise<BrowserIdentity>(r => { answers.push(r) }) })
   const one = again.browserNow()
-  answers[0]!(last)
-  assert.deepEqual(await one, last)
+  answers[0]!(open)
+  assert.deepEqual(await one, open)
   t.mock.timers.tick(3_000)
-  const two = again.browserNow()
-  t.mock.timers.tick(500)
-  assert.deepEqual([await two, answers.length], [last, 2])
+  let waited: BrowserIdentity | undefined
+  const two = again.browserNow().then(found => { waited = found })
+  t.mock.timers.tick(2_999)
+  await flush()
+  assert.equal(waited, undefined)
+  t.mock.timers.tick(1)
+  await two
+  assert.deepEqual([waited, answers.length], [open, 2])
   answers[1]!({ bundle: 'com.example.harbor' })
   await flush()
   assert.deepEqual([await again.browserNow(), answers.length], [{ bundle: 'com.example.harbor' }, 2])
+
+  // When the last one was an answer for now, a browser that could not be asked, no call waits while it is asked
+  // again: the page is held to that answer already, and the new one is there for the next call.
+  const last = { listener: 'com.example.tunnel', reason: 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)', unasked: true as const }
+  const replies: ((found: BrowserIdentity) => void)[] = []
+  const standing = page(new FakeSocket(), { identify: () => new Promise<BrowserIdentity>(r => { replies.push(r) }) })
+  const before = standing.browserNow()
+  replies[0]!(last)
+  assert.deepEqual(await before, last)
+  t.mock.timers.tick(3_000)
+  assert.deepEqual([await standing.browserNow(), replies.length], [last, 2])
+  replies[1]!({ bundle: 'com.example.harbor' })
+  await flush()
+  assert.deepEqual([await standing.browserNow(), replies.length], [{ bundle: 'com.example.harbor' }, 2])
 })
 
 const titled = (m: { method: string; params: Record<string, any> }) => m.method === 'Runtime.evaluate' ? { result: { value: m.params.expression.includes('document.title, location.href') ? ['Timetable', 'https://ferry.example/'] : [1280, 800, 1] } } : {}
@@ -1371,7 +1401,7 @@ test('a page whose lookup failed is not passed in the meantime: a rule that may 
   assert.deepEqual([socket.sent, asked], [[], 2])
 })
 
-test('a call on a page whose lookup is still running waits for it half a second at most: refused where a rule may be the page\'s own, and under that rule when sent again after the answer', async t => {
+test('a call on a page whose lookup is still running waits for it three seconds at most: then it is refused, to be sent again, and decided by the rule the answer brings', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_000_000_000 })
   const flush = () => new Promise<void>(r => setImmediate(r))
   const running = 'the browser lookup has not answered yet'
@@ -1387,7 +1417,7 @@ test('a call on a page whose lookup is still running waits for it half a second 
   let settled = false
   const early = raw().then(() => 'answered', (e: ScreenRefusal) => { settled = true; return [e.code, e.retryable, e.detail?.unidentified, e.detail?.undecided] })
   await flush()
-  t.mock.timers.tick(499)
+  t.mock.timers.tick(2_999)
   await flush()
   assert.equal(settled, false, 'the call waits for the lookup')
   t.mock.timers.tick(1)
@@ -1401,26 +1431,34 @@ test('a call on a page whose lookup is still running waits for it half a second 
   await assert.rejects(raw(), refusal('hidden_app'))
   assert.deepEqual([await session.windows(caller), socket.sent, asked], [[], [], 1])
 
-  // With no rule that the answer could bring into play, the same wait ends in the page being used as an unidentified one.
+  // With no rule in the policy file that the answer could bring into play, the wait ends the same way: an app that is
+  // hidden by default may be the one that serves the page, so nothing is asked of it until the lookup has told.
   const free = new FakeSocket()
   free.respond = titled
   const open = new CapabilityRegistry({ surface: 'headless-cdp' })
-  const other = open.attachCdp(page(free, { identify: () => new Promise<BrowserIdentity>(() => {}) }))
+  let told!: (found: BrowserIdentity) => void
+  const other = open.attachCdp(page(free, { identify: () => new Promise<BrowserIdentity>(r => { told = r }) }))
   const lenient = new DesktopSession({ registry: open, policy: { bundles: { 'com.google.Chrome': 'drive' } } })
-  const through = lenient.cdp(caller, { window: other, method: 'Runtime.evaluate', params: { expression: 'document.title' } })
+  const evaluate = () => lenient.cdp(caller, { window: other, method: 'Runtime.evaluate', params: { expression: 'document.title' } })
+  const held = evaluate().then(() => 'answered', (e: ScreenRefusal) => [e.code, e.retryable, e.detail?.matchedRule, e.detail?.undecided])
   await flush()
-  t.mock.timers.tick(500)
-  await through
-  assert.deepEqual(free.sent.map(m => m.method).includes('Runtime.evaluate'), true)
-  assert.deepEqual((await lenient.windows(caller)).map(w => [w.bundle, w.title, w.detail]), [['org.chromium.Chromium', 'Timetable', { heldAs: 'org.chromium.Chromium', unidentified: running, undecided: true }]])
+  t.mock.timers.tick(3_000)
+  assert.deepEqual(await held, ['unavailable', true, 'undecided:default:hidden', true])
+  assert.deepEqual((await lenient.windows(caller)).map(w => [w.bundle, w.title, w.detail]), [['org.chromium.Chromium', undefined, { heldAs: 'org.chromium.Chromium', unidentified: running, undecided: true }]])
+  assert.equal(free.sent.length, 0)
+  // The lookup tells that the page is a browser's own: the same call, sent again, is made.
+  told({ bundle: 'com.google.Chrome' })
+  await flush()
+  await evaluate()
+  assert.deepEqual([free.sent.map(m => m.method).includes('Runtime.evaluate'), (await lenient.windows(caller)).map(w => [w.bundle, w.title, w.detail])], [true, [['com.google.Chrome', 'Timetable', undefined]]])
 
-  // Several pages are waited for together: one half second, not one each.
+  // Several pages are waited for together: one wait, not one each.
   const many = new CapabilityRegistry({ surface: 'headless-cdp' })
   for (let i = 0; i < 3; i += 1) many.attachCdp(page(new FakeSocket(), { identify: () => new Promise<BrowserIdentity>(() => {}) }))
   let listed: WindowInfo[] | undefined
   const listing = many.virtualWindows(() => ({ bundle: 'org.chromium.Chromium', unread: true })).then(windows => { listed = windows })
   await flush()
-  t.mock.timers.tick(500)
+  t.mock.timers.tick(3_000)
   await flush()
   assert.deepEqual(listed?.map(w => w.detail), [1, 2, 3].map(() => ({ heldAs: 'org.chromium.Chromium', unidentified: running, undecided: true })))
   await listing
@@ -1477,11 +1515,11 @@ test('a page backend asks once who serves it, of the browser target on its own h
     // One that could not be reached has not: its socket fails, or nothing answers at its address.
     version.body = { webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/B' }
     const unreachable = new CdpBackend({ wsUrl, identify: (endpoint, browserPid) => identifyBrowser(endpoint, browserPid, local), webSocket: () => { const dead = new FakeSocket(false); queueMicrotask(() => dead.emit('error', { message: 'ECONNRESET' })); return dead } })
-    assert.deepEqual(await unreachable.browser(), { listener: 'com.example.harbor', reason: `the browser could not be asked which process it is: the DevTools target at ${wsUrl.replace('/page/A', '/browser/B')} is not reachable: ECONNRESET`, undecided: true })
+    assert.deepEqual(await unreachable.browser(), { listener: 'com.example.harbor', reason: `the browser could not be asked which process it is: the DevTools target at ${wsUrl.replace('/page/A', '/browser/B')} is not reachable: ECONNRESET`, unasked: true })
     assert.deepEqual((await unreachable.health()).available, false)
   } finally { await new Promise(r => server.close(r)) }
   const gone = await new CdpBackend({ wsUrl, identify: (endpoint, browserPid) => identifyBrowser(endpoint, browserPid, local), webSocket: () => new FakeSocket() }).browser()
-  assert.deepEqual([gone.listener, gone.undecided], ['com.example.harbor', true])
+  assert.deepEqual([gone.listener, gone.unasked, gone.undecided], ['com.example.harbor', true, undefined])
   assert.match(gone.reason!, /^the browser could not be asked which process it is: the DevTools endpoint did not answer \(\w+\)$/)
 
   const never = async () => { throw new Error('never asked') }

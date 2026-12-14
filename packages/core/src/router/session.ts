@@ -490,12 +490,11 @@ export class DesktopSession {
   }
 
   /**
-   * Whether nothing may be asked of a page: policy hides it, or its browser lookup has not told and a rule that
-   * hides an app may be the page's own.
+   * Whether nothing may be asked of a page: policy hides it, or its browser lookup has not told, so that an app
+   * that is hidden may be the one that serves it.
    */
   private unread(browser: BrowserIdentity): boolean {
-    const bundle = this.policy.pageBundle(browser)
-    return this.policy.access(bundle) === 'hidden' || (browser.undecided === true && this.policy.missableRule(bundle, false) !== undefined)
+    return browser.undecided === true || this.policy.access(this.policy.pageBundle(browser)) === 'hidden'
   }
 
   /** The window to ask about a blocker: none when it is a page nothing may read. */
