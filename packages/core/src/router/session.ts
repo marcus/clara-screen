@@ -37,7 +37,7 @@ import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
 import { actAudit, actRefusal, awayAudit, refusalAudit, shotAudit } from './act-audit.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, pasteboardOf, revealAndTrack, unchangedHeader } from './router.ts'
-import { refuseHost, webAddress, type AddressProbe } from './web-address.ts'
+import { refuseNamedHost, refuseWrittenHost, shownHost, webAddress, type AddressProbe } from './web-address.ts'
 import type { CheckedRoute } from './router.ts'
 import type { AfterShot, Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 
@@ -694,6 +694,13 @@ const OPEN_TIMEOUT_MS = 8_000
 const DEFAULT_BROWSER = 'Safari'
 /** How many browser windows of its own a caller may have open unless the session says another number. */
 const OWN_WINDOWS = 3
+/** The most of a page's host that a line of the audit trail keeps, in bytes. A name is 253 at most, so a name is whole. */
+const AUDIT_HOST_BYTES = 512
+/** A page's host as a `screen.open` line keeps it: whole when it fits, else its start and `hostLeft`, the bytes left out. */
+const auditHost = (host: string): { host: string; hostLeft?: number } => {
+  const { text, left } = bounded(host, AUDIT_HOST_BYTES)
+  return left ? { host: text, hostLeft: left } : { host: text }
+}
 /** The helper's refusals of an open that say the browser is not ready yet, with nothing sent to it. */
 const NOT_READY: readonly unknown[] = ['browser_settling', 'browser_not_running']
 /** Beside `occluded` on a page opened in a Chromium-family browser: why a read of it comes back without the page. */
@@ -2100,10 +2107,13 @@ export class DesktopSession {
    * is named, and it has to be one the helper can ask for a window (the Safari family and the Chromium family);
    * any other is refused, with the ones that work, before anybody is asked anything.
    *
-   * The address is read by the parser browsers share and judged before anything is looked up about the browser:
-   * another scheme, credentials in it, this Mac in any spelling, a link-local address and a host the policy file
-   * protects are refused (`web-address.ts`). Policy then decides as it does for any act on that browser, and a
-   * person who is asked is told the host, as is the audit trail: never the rest of the address.
+   * The address is read by the parser browsers share and judged as it is written before anything is looked up
+   * about the browser: another scheme, credentials in it, this Mac in any spelling, a link-local address and a host
+   * the policy file protects are refused (`web-address.ts`). Where a name leads is judged too, and that asks a
+   * resolver, so the name is looked up only once policy has not refused the call for that browser: a call that is
+   * refused has sent nothing anywhere, a name included. Policy then decides as it does for any act on that
+   * browser, and a person who is asked is told the host, as is the audit trail: never the rest of the address, and
+   * of a host longer than a sentence its two ends and how much lies between them.
    *
    * The helper opens the page: in a new window, or with `reuse` (the default) in the newest window this caller
    * opened in that browser before. A new window is the caller's only when the browser itself points at it. If it
@@ -2134,19 +2144,23 @@ export class DesktopSession {
     const launcher = this.options.launcher ?? macLauncher
     const activate = request.activate === true
     const actionClass: ActionClass = activate ? 'act.foreground' : 'act.background'
-    // What a person who is asked and the audit trail are told of the address: its host.
-    const what = `open ${address.host} in ${app}`
+    // What a person who is asked and the audit trail are told of the address: its host. A long one is shown by
+    // its two ends in the sentence, and is held to AUDIT_HOST_BYTES on a line of the trail.
+    const what = `open ${shownHost(address.host)} in ${app}`
+    const host = auditHost(address.host)
     await this.launchStop(caller)
     // A helper that cannot open a page says so before anything is looked up for one.
     await helper.requireOpenUrl()
     await this.authorize(caller, 'observe.metadata')
     this.refuseWhateverApp(caller, actionClass, what)
-    try {
-      await refuseHost(address, (host, addresses) => this.policy.protectedHost(host, addresses), this.options.addressProbe)
-    } catch (error) {
-      this.record('screen.open', caller, { actionClass, effect: 'refused', reason: refusalAudit(error), detail: { app, host: address.host, activate } })
-      throw error
+    const protectedBy = (name: string, addresses: readonly string[]): string | undefined => this.policy.protectedHost(name, addresses)
+    // A host that is not opened is on the audit trail, with the host alone.
+    const unopened = (error: unknown): unknown => {
+      this.record('screen.open', caller, { actionClass, effect: 'refused', reason: refusalAudit(error), detail: { app, ...host, activate } })
+      return error
     }
+    // The host as it is written: nothing is looked up for it, and nothing about the browser has been yet.
+    try { refuseWrittenHost(address, protectedBy, this.options.addressProbe) } catch (error) { throw unopened(error) }
     const bundle = await launcher.bundleOf(app)
     if (!bundle) throw await this.noSuchApp(launcher, app)
     const decided = this.actionClassFor(actionClass, bundle)
@@ -2154,6 +2168,10 @@ export class DesktopSession {
     // An app policy keeps this caller out of is refused as any act on it is, before the helper is asked what it is.
     // Authorizing what is denied asks nobody.
     if (this.policy.evaluate({ caller, actionClass: decided, bundle, userActive: false }).effect === 'deny') await this.authorize(caller, decided, target, what)
+    // Where the host's name leads. This is the one question that goes to a resolver, beyond this Mac, so it waits
+    // until policy has not refused the call: what is refused above has asked for no name. It comes before the
+    // helper is asked about the browser and before a person is asked.
+    try { await refuseNamedHost(address, protectedBy, this.options.addressProbe) } catch (error) { throw unopened(error) }
     // Whether it is a browser a page can be opened in comes before anybody is asked to approve it.
     const browser = await helper.browserInfo(bundle)
     await this.authorize(caller, decided, target, what)
@@ -2229,7 +2247,7 @@ export class DesktopSession {
       const pageSent = refusal instanceof ScreenRefusal ? refusal.detail?.pageSent : undefined
       this.record('screen.open', caller, {
         actionClass, bundle, effect: pageSent === true ? 'partial' : unknown ? 'unknown' : 'refused', reason: refusalAudit(refusal),
-        detail: { app, host: address.host, activate, ...named, ...(typeof pageSent === 'boolean' ? { pageSent } : {}), ...(seen !== undefined ? { tookFocus: true, focusRestored: seen } : {}) },
+        detail: { app, ...host, activate, ...named, ...(typeof pageSent === 'boolean' ? { pageSent } : {}), ...(seen !== undefined ? { tookFocus: true, focusRestored: seen } : {}) },
       })
       throw refusal
     } finally { await leave?.() }
@@ -2248,7 +2266,7 @@ export class DesktopSession {
     } : {}
     this.record('screen.open', caller, {
       actionClass, bundle, effect: 'ok',
-      detail: { app, host: address.host, activate, window: window.window, reused: opened.reused, ...(browser.running ? {} : { started: true }), ...(opened.occluded && !activate ? { occluded: true } : {}), ...activation },
+      detail: { app, ...host, activate, window: window.window, reused: opened.reused, ...(browser.running ? {} : { started: true }), ...(opened.occluded && !activate ? { occluded: true } : {}), ...activation },
     })
     return {
       app, bundle, activated: activate, ...activation, windows: [window], waitedMs: this.now() - started,
