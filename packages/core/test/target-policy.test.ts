@@ -77,6 +77,19 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
   return Object.assign(state, { session: new DesktopSession({ registry: new CapabilityRegistry({ helper }), policy, audit, userActive: () => active }) })
 }
 
+test('approval names the actual method when an older helper cannot withhold paste', async () => {
+  for (const [act, method] of [['type', 'event'], ['set_value', 'ax']] as const) {
+    const f = fixture('prompt')
+    const port = f.session.registry.helper!.port
+    port.state = () => ({ connected: true, socket: 'fixture', hello: { armed: true, grants: { ax: true, screen: false }, capabilities: {} } })
+    await f.session.act(caller, { ...press, act, text: 'test', method: 'auto' })
+    assert.deepEqual(f.acts.map(a => a.method), [method])
+    assert.deepEqual(f.approvals.map(a => a.facts?.method), [method])
+    assert.deepEqual(f.reads.map(a => a.method), [method, method])
+    await f.session.close()
+  }
+})
+
 test('an exact name is the same element to an act, an intent and the classifier, and several reach none of them', async () => {
   const f = fixture('prompt')
   const target = { exactName: 'Send' }

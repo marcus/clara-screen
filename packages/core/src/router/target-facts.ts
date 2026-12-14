@@ -1,6 +1,6 @@
 import { HelperClient } from '../capabilities/helper-port.ts'
 import type { HelperReply } from '../capabilities/helper-port.ts'
-import type { ActRequest, ActResult, ActTarget } from '../capabilities/types.ts'
+import type { ActRequest, ActTarget } from '../capabilities/types.ts'
 import type { ElementFacts, TargetFacts } from '../policy/types.ts'
 import { ScreenRefusal } from '../types.ts'
 import type { WindowInfo } from '../types.ts'
@@ -155,10 +155,11 @@ export async function pinAction(helper: HelperClient, info: WindowInfo, request:
 /** Per intent, so simultaneous callers cannot share an approval or replace each other's guard. */
 export function guardedHelper(helper: HelperClient, info: WindowInfo, authorize: (facts: TargetFacts) => Promise<void>): HelperClient {
   class GuardedHelper extends HelperClient {
-    override async act(input: ActRequest, timeoutMs?: number): Promise<ActResult> {
-      const request = structuredClone(input)
+    protected override async prepareAct(input: ActRequest): Promise<ActRequest> {
+      // Resolve the method an older helper can use before describing it to the approver.
+      const request = await super.prepareAct(structuredClone(input))
       const pin = await pinAction(helper, info, request, authorize)
-      return super.act({ ...request, ...pin }, timeoutMs)
+      return { ...request, ...pin }
     }
   }
   const scoped = new GuardedHelper(helper.port, { systemChrome: helper.systemChrome })

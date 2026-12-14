@@ -127,7 +127,7 @@ export function neverWritten(refusal: { code: string; message: string; retryable
 
 /**
  * A helper's refusal of an act that went by another method than `auto`, to keep the pasteboard out of it
- * (HelperClient.withoutPaste). Its sentence is about the method that went and can name `auto` as the way on, which
+ * (HelperClient.prepareAct). Its sentence is about the method that went and can name `auto` as the way on, which
  * would go the same way again. So it says what was sent and why, and it is marked as an act that was kept from
  * pasting. `typesOver`: the helper replaces a field's text by keys (`set_value_keys`), so for a value that went as
  * the plain write `event` is a way on, and the sentence names it; an older one answers that with the plain write
@@ -850,7 +850,7 @@ export class HelperClient {
    * `set_value` only since `set_value_keys`). For that text nothing is sent, and the refusal says why and names
    * the ways that work (`reason: needs_clipboard`, not retryable); any other text goes as asked.
    */
-  private async withoutPaste(request: Omit<ActRequest, 'settleMs'>): Promise<Omit<ActRequest, 'settleMs'>> {
+  protected async prepareAct(request: ActRequest): Promise<ActRequest> {
     if (request.paste !== false || (request.act !== 'type' && request.act !== 'set_value')) return request
     const hello = await this.hello()
     if (hello.capabilities?.act_no_paste === true) return request
@@ -867,9 +867,8 @@ export class HelperClient {
   }
 
   async act(request: ActRequest, timeoutMs?: number): Promise<ActResult> {
-    const { settleMs, ...asked } = request
-    const rest = await this.withoutPaste(asked)
-    const standsIn = rest.method !== asked.method
+    const { settleMs, ...rest } = await this.prepareAct(request)
+    const standsIn = rest.method !== request.method
     const typesOver = standsIn && (await this.hello()).capabilities?.set_value_keys === true
     const reply = await this.request('act', defined({ ...rest, settle_ms: settleMs }), timeoutMs)
       .catch(error => { throw standsIn ? sentInPlaceOfAuto(error, String(rest.method), typesOver) : error })
