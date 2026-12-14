@@ -240,6 +240,7 @@ final class MacPlatform: Platform {
     guard let p = AX.attr(e.e, kAXParentAttribute), CFGetTypeID(p) == AXUIElementGetTypeID() else { return nil }
     return El(e: p as! AXUIElement)
   }
+  func box(_ e: El) -> (role: String, frame: CGRect?)? { AX.box(e.e) }
   func children(_ e: El) -> [El] { AX.children(e.e).map(El.init) }
   /// Selects `child` through the nearest of up to 6 ancestors that takes it: a table or outline's AXSelectedRows (with
   /// the child's row), AXSelectedCells (for a cell), or AXSelectedChildren (with the ancestor's own child on the way

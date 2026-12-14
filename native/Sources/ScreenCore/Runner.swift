@@ -141,6 +141,8 @@ public protocol Platform: AnyObject {
   func state(_ e: Element) -> AXState?
   func columnHeader(_ e: Element) -> ColumnHeaderState<Element>?
   func parent(_ e: Element) -> Element?
+  /// An element's role and frame and nothing else, for a walk up its parents; nil when it is gone or does not answer.
+  func box(_ e: Element) -> (role: String, frame: CGRect?)?
   func children(_ e: Element) -> [Element]
   /// Selects `child` through its table, outline or list's selected rows or children.
   func selectChild(_ child: Element, in parent: Element) -> AXOutcome
@@ -301,6 +303,7 @@ public extension Platform {
   }
 
   func columnHeader(_ e: Element) -> ColumnHeaderState<Element>? { nil }
+  func box(_ e: Element) -> (role: String, frame: CGRect?)? { info(e).map { ($0.role, $0.frame) } }
   func liveInfo(_ e: Element) -> ElementRead { info(e).map(ElementRead.ok) ?? .gone }
   func elementPid(_ e: Element) -> Int32? { nil }
   func isMenuBar(_ w: WindowInfo) -> Bool { StatusBar.isMenuBar(w, displays: []) }
@@ -2484,11 +2487,43 @@ public final class Runner<P: Platform> {
 
   /// Each verb is idempotent: a target already in the wanted state is left alone and reported as no effect. Writes
   /// come first; a press follows only when the write was certainly refused or certainly ignored and the state still
-  /// differs, and an uncertain write stops after reading the state back, so nothing is done twice.
+  /// differs, and an uncertain write stops after reading the state back, so nothing is done twice. Where the state
+  /// does not read once something was sent, nothing more is sent and the reply is `unknown` with
+  /// `reason: state_unknown`.
+  /// The reply says `already: true` when there was nothing to do, which tells that apart from a write or a press that
+  /// was sent and changed nothing, and carries the state read back: `checked`, `expanded`, `selected` or `visible`.
+  /// `scroll_to` always asks the app to scroll, so it has no nothing-to-do case and never says `already`; it reads
+  /// `visible` once the element has come into view, or after half a second, and leaves it out where the frames of
+  /// the element and its parents cannot say.
+  /// An element that does not take the verb is refused with `reason: unsupported_action` and is never retryable:
+  /// nothing was done, the same call would be refused again, and the sentence names the way that works. A state that
+  /// could not be read is refused before anything is sent with `reason: state_unknown`, and may be sent again.
   /// Follows vercel-labs/agent-desktop (Apache-2.0): toggle_state.rs, chain_disclosure_steps.rs, select/, scroll_into_view.rs.
   private func runSemantic(_ verb: Semantic, _ e: P.Element, _ info: NodeInfo, before: AXState?, window w: WindowInfo, _ d: Delivery) throws -> (effect: Effect, extra: JSON) {
     let name = verb.rawValue
     func effect() -> Effect { Effect.ax(before: before, after: platform.state(e), targeted: true) }
+    /// The element does not take the verb. Only where nothing was done: a write or a press the app accepted and
+    /// then ignored was sent, and fails without this reason.
+    func unsupported(_ detail: String) -> ScreenError {
+      ScreenError(.failed, detail, retryable: false, extra: ["reason": "unsupported_action"])
+    }
+    /// The state could not be read, so nothing is known about the element and nothing was sent: not the certain
+    /// refusal. The same call may be sent again, and the reason says why.
+    func unread() -> ScreenError {
+      ScreenError(.failed, "the element's state could not be read, so \(name) sent nothing; read the element before retrying",
+                  retryable: true, extra: ["reason": "state_unknown"])
+    }
+    let role = AXTree.shortRole(info.role)
+    let hasPress = info.actions.contains("AXPress")
+    /// The verdict and the state under `key`, from one read of the element after the verb ran. Where the state did
+    /// not read and so nothing says what the verb did, the answer names why: `reason: state_unknown`.
+    func readBack(_ key: String, _ state: KeyPath<AXState, Bool?>) -> (effect: Effect, extra: JSON) {
+      let after = platform.state(e)
+      let effect = Effect.ax(before: before, after: after, targeted: true)
+      var extra: JSON = [:]
+      if let value = after?[keyPath: state] { extra[key] = value } else if effect == .unknown { extra["reason"] = "state_unknown" }
+      return (effect, extra)
+    }
     /// Settles an uncertain write by reading back: done if the state is what was wanted, else it fails as uncertain.
     func settle(_ r: AXOutcome, _ reached: () -> Bool) throws -> Bool {
       try refuseDenied(r)
@@ -2500,7 +2535,8 @@ public final class Runner<P: Platform> {
         throw ScreenError(.failed, "\(name) failed (\(why)); it may have happened, so read the element before retrying")
       }
     }
-    /// A write the app took may show a moment later: wait up to half a second before deciding it was ignored.
+    /// A write or a press the app took may show a moment later (a page in a browser takes both in another process):
+    /// wait up to half a second before deciding it was ignored.
     func waitFor(_ reached: () -> Bool) -> Bool {
       for _ in 0..<10 { if reached() { return true }; platform.pause(0.05) }
       return reached()
@@ -2528,48 +2564,58 @@ public final class Runner<P: Platform> {
     }
     switch verb {
     case .check, .uncheck:
-      guard Self.toggles(info) else { throw ScreenError(.failed, "\(name) needs a checkbox, switch or radio button, not \(AXTree.shortRole(info.role))") }
+      guard Self.toggles(info) else {
+        throw unsupported("\(name) needs a checkbox, switch or radio button, not \(role)" + (hasPress ? "; press it instead" : ""))
+      }
       let want = verb == .check
       let reached = { self.platform.state(e)?.checked == want }
-      if before?.checked == want { return (.noEffect, [:]) }
-      if !want, info.role == "AXRadioButton" { throw ScreenError(.failed, "a radio button is unchecked by checking another") }
+      if before?.checked == want { return (.noEffect, ["already": true, "checked": want]) }
+      if !want, info.role == "AXRadioButton" { throw unsupported("a radio button is unchecked by checking another") }
       d.left = true
       // Chromium reports AXValue settable on a web tab (AXRadioButton, subrole AXTabButton) and crashes when it is
       // written, so a tab is only ever pressed. Follows vercel-labs/agent-desktop (Apache-2.0), toggle_state_radio.rs.
       let wrote = info.subrole == "AXTabButton" ? false : try settle(platform.setAttribute(e, "AXValue", .int(want ? 1 : 0)), reached)
+      // One request, one activation: a press follows a write only where the value read back says the write did
+      // nothing. Where no value reads, nothing says so, and what was sent is all that is sent: a press after a write
+      // that landed would flip the box back. The answer is then unknown, with the reason.
+      let blind = { self.platform.state(e)?.value == nil }
       // A written value some controls ignore (AppKit buttons) is pressed instead, while it still differs.
-      if !(wrote && waitFor(reached)) {
+      if !(wrote && (blind() || waitFor(reached))) {
         guard try pressIfStill(reached, e, info) else {
-          throw ScreenError(.failed, wrote ? "the \(AXTree.shortRole(info.role)) ignored the value and has no press" : "the \(AXTree.shortRole(info.role)) refused the value and has no press")
+          if wrote { throw ScreenError(.failed, "the \(AXTree.shortRole(info.role)) ignored the value and has no press") }
+          throw unsupported("the \(role) refused the value and has no press; nothing was done. Click it instead")
         }
+        if !blind() { _ = waitFor(reached) }   // the press is judged like the write: once it shows, or after half a second
       }
-      return (effect(), [:])
+      return readBack("checked", \.checked)
     case .expand, .collapse:
       let want = verb == .expand
       let reached = { self.platform.state(e)?.expanded == want }
       guard let now = before?.expanded else {
-        throw ScreenError(.failed, "\(AXTree.shortRole(info.role)) has no expanded state; press it instead")
+        if before == nil { throw unread() }
+        throw unsupported("\(role) has no expanded state" + (hasPress ? "; press it instead" : " and no press; aim at the control that opens it instead"))
       }
-      if now == want { return (.noEffect, [:]) }
+      if now == want { return (.noEffect, ["already": true, "expanded": want]) }
       d.left = true
       // The element's own AXExpand or AXCollapse, then a write of AXDisclosing or AXExpanded (refused unless settable),
       // then a press of the element, then its disclosure triangle: a row's sits in a cell, one level further down.
       // Follows vercel-labs/agent-desktop (Apache-2.0), chain_disclosure_steps.rs.
       var done = false
+      var took = false   // the app accepted an action or a write, whatever came of it
       let verbAction = want ? "AXExpand" : "AXCollapse"
       if info.actions.contains(verbAction) {
         let r = platform.perform(e, action: verbAction, timeout: 2)
         try refuseDenied(r)
         switch r {
         case .unsupported: break
-        case .ok, .stillRunning: done = waitFor(reached)
+        case .ok, .stillRunning: took = true; done = waitFor(reached)
         case .failed(let why):
           done = waitFor(reached)
           if !done { throw ScreenError(.failed, "\(name) failed (\(why)); it may have happened, so read the element before retrying") }
         }
       }
       for attr in ["AXDisclosing", "AXExpanded"] where !done {
-        if try settle(platform.setAttribute(e, attr, .bool(want)), reached) { done = waitFor(reached) }
+        if try settle(platform.setAttribute(e, attr, .bool(want)), reached) { took = true; done = waitFor(reached) }
       }
       var pressed = false   // a press went through without changing the state: reported as no effect
       if !done, !reached(), info.actions.contains("AXPress") {
@@ -2583,54 +2629,124 @@ public final class Runner<P: Platform> {
           if let r = try pressAndJudge(triangle, reached) { done = r; pressed = true }
         }
       }
-      if !done, !reached(), !pressed { throw ScreenError(.failed, "\(AXTree.shortRole(info.role)) cannot be \(name)ed") }
-      return (effect(), [:])
+      if !done, !reached(), !pressed {
+        let detail = "\(role) cannot be \(want ? "expanded" : "collapsed")"
+        if took { throw ScreenError(.failed, detail) }
+        throw unsupported("\(detail) through accessibility; nothing was done. Click the control that \(want ? "opens" : "closes") it instead")
+      }
+      return readBack("expanded", \.expanded)
     case .select:
       let parentEl = platform.parent(e)
       let row = (info.role == "AXCell" && parentEl.flatMap { platform.info($0)?.role } == "AXRow") ? parentEl : nil
       let rowBefore = row.flatMap { platform.state($0) }
-      let reached = { self.platform.state(e)?.selected == true || (row.map { self.platform.state($0)?.selected == true } ?? false) }
-      if before?.selected == true || rowBefore?.selected == true { return (.noEffect, [:]) }
+      // A tab or a radio button with no AXSelected says which one is chosen by its value.
+      let byValue = info.role == "AXRadioButton" && before?.selected == nil
+      let own = { (s: AXState?) -> Bool? in s?.selected ?? (byValue ? s?.checked : nil) }
+      // Nothing says whether it is selected: a press would be a click, not a selection, and nothing could be read back.
+      guard own(before) != nil || rowBefore?.selected != nil else {
+        if before == nil || (row != nil && rowBefore == nil) { throw unread() }
+        // What takes the selection instead: the row the element sits in where that row has a selected state (a label
+        // has no press, and a press on a link would follow it), else its own press.
+        var up = parentEl, inRow = false
+        for _ in 0..<4 where !inRow {
+          guard let p = up else { break }
+          inRow = platform.box(p)?.role == "AXRow" && platform.state(p)?.selected != nil
+          up = platform.parent(p)
+        }
+        throw unsupported("\(role) has no selected state" + (inRow ? "; select the row it is in instead" : hasPress ? "; press it instead"
+          : " and no press; aim at the row or the control it belongs to instead"))
+      }
+      let reached = { own(self.platform.state(e)) == true || (row.map { self.platform.state($0)?.selected == true } ?? false) }
+      if own(before) == true || rowBefore?.selected == true { return (.noEffect, ["already": true, "selected": true]) }
       d.left = true
       var done = false
+      var took = false   // the app accepted a write, whatever came of it
       var selectedViaRow = false
+      func wrote(_ r: AXOutcome) throws -> Bool {
+        guard try settle(r, reached) else { return false }
+        took = true
+        return waitFor(reached)
+      }
       if let row {
         // AppKit NSOutlineView/NSTableView selection lives on the enclosing AXRow, not the AXCell.
-        done = try settle(platform.setAttribute(row, "AXSelected", .bool(true)), reached) && waitFor(reached)
+        done = try wrote(platform.setAttribute(row, "AXSelected", .bool(true)))
         if done { selectedViaRow = true }
       }
+      if !done { done = try wrote(platform.setAttribute(e, "AXSelected", .bool(true))) }
+      if !done, let parent = parentEl { done = try wrote(platform.selectChild(e, in: parent)) }
       if !done {
-        done = try settle(platform.setAttribute(e, "AXSelected", .bool(true)), reached) && waitFor(reached)
+        guard try pressIfStill(reached, e, info) else {
+          let detail = "\(role) cannot be selected"
+          if took { throw ScreenError(.failed, detail) }
+          throw unsupported("\(detail) through accessibility; nothing was done. Click it instead")
+        }
+        _ = waitFor(reached)
       }
-      if !done, let parent = parentEl {
-        done = try settle(platform.selectChild(e, in: parent), reached) && waitFor(reached)
-      }
-      if !done {
-        guard try pressIfStill(reached, e, info) else { throw ScreenError(.failed, "\(AXTree.shortRole(info.role)) cannot be selected") }
-      }
+      // Selected when the element or its row says so.
+      var extra: JSON = [:]
+      if reached() { extra["selected"] = true }
+      else if let still = own(platform.state(e)) ?? row.flatMap({ platform.state($0)?.selected }) { extra["selected"] = still }
+      var moved = effect()
       if let row, selectedViaRow || (before?.selected == nil && platform.state(e)?.selected == nil) {
-        return (Effect.ax(before: rowBefore, after: platform.state(row), targeted: true), [:])
+        moved = Effect.ax(before: rowBefore, after: platform.state(row), targeted: true)
       }
-      return (effect(), [:])
+      if extra["selected"] == nil, moved == .unknown { extra["reason"] = "state_unknown" }   // nothing read back
+      return (moved, extra)
     case .clear:
-      if !info.secure, before?.value == "" { return (.noEffect, [:]) }
+      if !info.secure, before?.value == "" { return (.noEffect, ["already": true]) }
       d.left = true
       let r = platform.setAttribute(e, "AXValue", .string(""))
       if info.secure { try write(r, "the value"); return (.unknown, [:]) }   // never read back
-      guard try settle(r, { self.platform.state(e)?.value == "" }) else { throw ScreenError(.failed, "the element refused the value") }
+      let emptied = { self.platform.state(e)?.value == "" }
+      guard try settle(r, emptied) else {
+        throw unsupported("the element refused the value; nothing was written. Where it takes typing, select its text and type over it instead")
+      }
+      // No value reads back: nothing to wait for, and the answer says why it is unknown.
+      if platform.state(e)?.value == nil { return (.unknown, ["reason": "state_unknown"]) }
+      _ = waitFor(emptied)
       return (effect(), [:])
     case .scrollTo:
       guard info.actions.contains("AXScrollToVisible") else {
-        throw ScreenError(.failed, "\(AXTree.shortRole(info.role)) cannot scroll itself into view (no AXScrollToVisible); scroll its container instead",
-                          retryable: false, extra: ["reason": "unsupported_action"])
+        throw unsupported("\(AXTree.shortRole(info.role)) cannot scroll itself into view (no AXScrollToVisible); scroll its container instead")
       }
       let frame = info.frame
+      /// The element's frame now, and whether it is in view: the frame meets the window's and that of every parent
+      /// up to the window, so a row its list hides is not in view. Out of view where it misses the window or a scroll
+      /// area above it. nil where the frames cannot say: one of them could not be read, the parents end before a
+      /// window, the frame misses a parent that is not a scroll area (a box on a page that clips its rows and one
+      /// that lets them show past its edge read the same), or it is a point thick or thinner, which is what a
+      /// browser that clips its own frames reports for an element its list hides, and what a rule across a page is.
+      func look() -> (frame: CGRect?, visible: Bool?) {
+        guard let f = platform.box(e)?.frame else { return (nil, nil) }
+        guard f.width > 0, f.height > 0 else { return (f, nil) }
+        guard f.intersects(platform.window(w.id)?.frame ?? w.frame) else { return (f, false) }
+        var sure = min(f.width, f.height) > 1
+        var top = false   // the walk reached the window, or what else the element is shown in
+        var x = e
+        for _ in 0..<64 {
+          guard let p = platform.parent(x) else { break }
+          x = p
+          guard let b = platform.box(p) else { sure = false; continue }
+          if b.role == "AXWindow" || b.role == "AXApplication" || AXTree.surfaceRoles.contains(b.role) { top = true; break }
+          guard let pf = b.frame else { sure = false; continue }
+          if b.role == "AXScrollArea" {
+            if pf.isEmpty || !f.intersects(pf) { return (f, false) }
+          } else if !pf.isEmpty, !f.intersects(pf) {
+            sure = false
+          }
+        }
+        return (f, sure && top ? true : nil)
+      }
+      // Always sent, also to an element that reads in view: a frame read before the action may be an old one (a page
+      // in a browser moves a moment after it answers), and asking again costs an element in view nothing.
       d.left = true
       try check(platform.perform(e, action: "AXScrollToVisible", timeout: 2), "AXScrollToVisible")
-      let after = platform.info(e)?.frame
-      let visible = after.map { $0.intersects(platform.window(w.id)?.frame ?? w.frame) } ?? false
-      let moved: Effect = (frame == nil || after == nil) ? .unknown : (frame == after ? .noEffect : .changed)
-      return (moved, ["visible": visible])
+      // The scroll may show a moment later: until the element is seen in view, wait up to half a second for it.
+      var now: (frame: CGRect?, visible: Bool?) = (nil, nil)
+      _ = waitFor { now = look(); return now.visible == true }
+      let moved: Effect = (frame == nil || now.frame == nil) ? .unknown : (frame == now.frame ? .noEffect : .changed)
+      // Never `already`: the app was asked. `visible` is left out where the frames could not say.
+      return (moved, now.visible.map { ["visible": $0] } ?? [:])
     }
   }
 

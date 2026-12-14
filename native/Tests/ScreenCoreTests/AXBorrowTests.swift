@@ -418,6 +418,45 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(r["effect"] as? String, "changed")
   }
 
+  func testCheckSaysAlreadyOnlyWhenThereWasNothingToDo() throws {
+    // The box starts unchecked, so unchecking it has nothing to do.
+    var r = try verb("box", "uncheck")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["already"] as? Bool, true)
+    XCTAssertEqual(r["checked"] as? Bool, false)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("attr") || $0.hasPrefix("perform") }, "nothing was sent")
+    r = try verb("box", "check")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertNil(r["already"], "it was checked now, not before")
+    XCTAssertEqual(r["checked"] as? Bool, true)
+    r = try verb("box", "check")
+    XCTAssertEqual(r["effect"] as? String, "no_effect", "the verdict stays what it was")
+    XCTAssertEqual(r["already"] as? Bool, true)
+    XCTAssertEqual(r["checked"] as? Bool, true)
+  }
+
+  func testACheckThatDidNotTakeIsNoEffectWithoutAlready() throws {
+    // The app takes the write and the press, and the box stays as it was.
+    mac.ignoredAttrs = ["AXValue"]
+    let r = try verb("box", "check")
+    XCTAssertTrue(mac.log.contains("perform box AXPress"))
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertNil(r["already"], "sent and not taken is not a box that was checked already")
+    XCTAssertEqual(r["checked"] as? Bool, false)
+  }
+
+  func testACheckThatShowsAMomentAfterThePressIsReadOnceItShows() throws {
+    // A page in a browser takes a press in another process: the box still reads unchecked when the press returns.
+    mac.attrResults["AXValue"] = .unsupported("AXError -25205")
+    var pauses = 0
+    mac.onPress = { [unowned self] e in mac.onPause = { pauses += 1; if pauses == 3 { self.mac.values[e] = "1" } } }
+    let r = try verb("box", "check")
+    XCTAssertEqual(mac.log.filter { $0 == "perform box AXPress" }.count, 1, "pressed once")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["checked"] as? Bool, true)
+    XCTAssertNil(r["already"])
+  }
+
   func testCheckPressesWhenTheValueWriteIsRefusedOrIgnored() throws {
     mac.onPress = { [unowned self] e in mac.values[e] = mac.values[e] == "1" ? "0" : "1" }
     mac.attrResults["AXValue"] = .unsupported("AXError -25205")
@@ -441,6 +480,121 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(error { try self.verb("ok", "check") }?.code, .failed)
   }
 
+  func testAVerbTheElementDoesNotTakeIsRefusedForGoodWithOneReason() {
+    // Nothing was done, and the same call would be refused again: never retryable, with one reason for every verb.
+    mac.states["row"] = AXState(expanded: false)
+    mac.attrResults = ["AXDisclosing": .unsupported("x"), "AXExpanded": .unsupported("x")]
+    mac.elementAttrResults["ok"] = .unsupported("AXError -25205")
+    // Each sentence names the way that works: the same call never will.
+    mac.nodes["text"] = NodeInfo(role: "AXStaticText", label: "Berth", frame: mac.nodes["ok"]!.frame)
+    let said: [(e: String, name: String, detail: String)] = [
+      ("ok", "check", "check needs a checkbox, switch or radio button, not button; press it instead"),
+      ("field", "check", "check needs a checkbox, switch or radio button, not textField"),
+      ("radio", "uncheck", "a radio button is unchecked by checking another"),
+      ("box", "expand", "checkBox has no expanded state; press it instead"),
+      ("text", "collapse", "staticText has no expanded state and no press; aim at the control that opens it instead"),
+      ("row", "expand", "row cannot be expanded through accessibility; nothing was done. Click the control that opens it instead"),
+      ("row", "collapse", "row cannot be collapsed through accessibility; nothing was done. Click the control that closes it instead"),
+      ("ok", "clear", "the element refused the value; nothing was written. Where it takes typing, select its text and type over it instead"),
+      ("ok", "scroll_to", "button cannot scroll itself into view (no AXScrollToVisible); scroll its container instead"),
+    ]
+    for (e, name, detail) in said {
+      mac.states["row"] = AXState(expanded: name == "collapse")
+      let refused = error { try self.verb(e, name) }
+      XCTAssertEqual(refused?.code, .failed, "\(name) \(e)")
+      XCTAssertEqual(refused?.retryable, false, "\(name) \(e)")
+      XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action", "\(name) \(e): \(refused?.detail ?? "not refused")")
+      XCTAssertEqual(refused?.detail, detail, "\(name) \(e)")
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
+
+    // A write the app took and then ignored was sent. With nothing left to press it fails as it did, with no such reason.
+    mac.attrResults = [:]; mac.ignoredAttrs = ["AXValue"]; mac.nodes["box"]!.actions = []
+    let ignored = error { try self.verb("box", "check") }
+    XCTAssertEqual(ignored?.detail, "the checkBox ignored the value and has no press")
+    XCTAssertNil(ignored?.extra["reason"])
+    // The same box refusing the write outright: nothing was done.
+    mac.ignoredAttrs = []; mac.attrResults["AXValue"] = .unsupported("AXError -25205")
+    let refused = error { try self.verb("box", "check") }
+    XCTAssertEqual(refused?.detail, "the checkBox refused the value and has no press; nothing was done. Click it instead")
+    XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action")
+    // A row whose write was taken and changed nothing is not one that cannot be expanded at all.
+    mac.attrResults = [:]; mac.ignoredAttrs = ["AXDisclosing", "AXExpanded"]; mac.states["row"] = AXState(expanded: false)
+    let taken = error { try self.verb("row", "expand") }
+    XCTAssertEqual(taken?.detail, "row cannot be expanded")
+    XCTAssertNil(taken?.extra["reason"])
+  }
+
+  func testAStateThatCouldNotBeReadIsNotAnElementWithoutIt() {
+    // The app did not answer the read, so nothing is known about the element: nothing is sent, and the refusal is
+    // not the certain one. It may be sent again, and it says why.
+    mac.states["row"] = AXState(expanded: false)
+    mac.unreadableStates = ["row", "ok"]
+    // A cell is selected through its row: a row whose state does not read is not a cell that cannot be selected.
+    mac.nodes["cell"] = NodeInfo(role: "AXCell", frame: mac.nodes["ok"]!.frame)
+    mac.parents["cell"] = "row"
+    for (e, name) in [("row", "expand"), ("row", "collapse"), ("ok", "select"), ("cell", "select")] {
+      let failed = error { try self.verb(e, name) }
+      XCTAssertEqual(failed?.code, .failed, "\(name) \(e)")
+      XCTAssertEqual(failed?.detail, "the element's state could not be read, so \(name) sent nothing; read the element before retrying", "\(name) \(e)")
+      XCTAssertEqual(failed?.retryable, true, "\(name) \(e)")
+      XCTAssertEqual(failed?.extra["reason"] as? String, "state_unknown", "\(name) \(e)")
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("attr") || $0.hasPrefix("select-child") }, "nothing was sent")
+  }
+
+  func testAVerbThatCannotReadTheStateSendsOneThing() throws {
+    // What reaches the box: a write the app takes, and a press. A press flips the box, as a real one does, so a
+    // press after a write that landed would put it back where it was.
+    var presses = 0, pauses = 0
+    mac.onPress = { [unowned self] e in presses += 1; mac.values[e] = mac.values[e] == "1" ? "0" : "1" }
+    mac.onPause = { pauses += 1 }
+    mac.unreadableStates = ["box", "field"]
+    func asked() -> [String] { mac.log.filter { $0.hasPrefix("attr") || $0.hasPrefix("perform") || $0.hasPrefix("select-child") } }
+    var r = try verb("box", "check")
+    XCTAssertEqual(asked(), ["attr box AXValue=int(1)"], "the write, and nothing after it")
+    XCTAssertEqual(presses, 0)
+    XCTAssertEqual(mac.values["box"], "1", "the box is where the write put it")
+    XCTAssertEqual(r["effect"] as? String, "unknown")
+    XCTAssertEqual(r["reason"] as? String, "state_unknown", "the answer says why nothing was read back")
+    XCTAssertNil(r["checked"])
+    XCTAssertNil(r["already"])
+    XCTAssertLessThan(pauses, 10, "nothing reads back, so there is nothing to wait for")
+    mac.log = []
+    r = try verb("box", "uncheck")
+    XCTAssertEqual(asked(), ["attr box AXValue=int(0)"])
+    XCTAssertEqual([presses, mac.values["box"] == "0" ? 1 : 0], [0, 1])
+    XCTAssertEqual([r["effect"] as? String, r["reason"] as? String], ["unknown", "state_unknown"])
+    // A write refused as not settable sent nothing, so the press is the one thing that reaches the box.
+    mac.log = []
+    mac.attrResults["AXValue"] = .unsupported("AXValue is not settable")
+    r = try verb("box", "check")
+    XCTAssertEqual(asked(), ["attr box AXValue=int(1)", "perform box AXPress"])
+    XCTAssertEqual([presses, mac.values["box"] == "1" ? 1 : 0], [1, 1], "one press, and the box is where it put it")
+    XCTAssertEqual([r["effect"] as? String, r["reason"] as? String], ["unknown", "state_unknown"])
+    XCTAssertLessThan(pauses, 10)
+    // No press to send either: nothing was done, and the same call would be refused again.
+    mac.nodes["box"]!.actions = []
+    mac.log = []
+    let refused = error { try self.verb("box", "check") }
+    XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertEqual(refused?.retryable, false)
+    XCTAssertEqual([presses, mac.values["box"] == "1" ? 1 : 0], [1, 1], "nothing reached the box")
+    // clear writes once and has no press: it answers the same way, without waiting for a value that does not read.
+    mac.attrResults = [:]; mac.log = []; pauses = 0
+    r = try verb("field", "clear")
+    XCTAssertEqual(asked(), ["attr field AXValue=string(\"\")"])
+    XCTAssertEqual([r["effect"] as? String, r["reason"] as? String], ["unknown", "state_unknown"])
+    XCTAssertNil(r["already"])
+    XCTAssertLessThan(pauses, 10)
+    // A state that reads says what the write did, and the answer names no reason.
+    mac.unreadableStates = []; mac.nodes["box"]!.actions = ["AXPress"]; mac.values["box"] = "0"; mac.log = []; presses = 0
+    r = try verb("box", "check")
+    XCTAssertEqual([r["effect"] as? String, r["checked"] as? Bool == true ? "checked" : "not"], ["changed", "checked"])
+    XCTAssertNil(r["reason"])
+    XCTAssertEqual(presses, 0)
+  }
+
   func testExpandAndCollapse() throws {
     mac.states["row"] = AXState(expanded: false)
     XCTAssertEqual(try verb("row", "expand")["effect"] as? String, "changed")
@@ -450,6 +604,22 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("attr") })
     XCTAssertEqual(try verb("row", "collapse")["effect"] as? String, "changed")
     XCTAssertEqual(mac.states["row"]?.expanded, false)
+  }
+
+  func testExpandAndCollapseSayAlreadyAndTheStateTheyRead() throws {
+    mac.states["row"] = AXState(expanded: true)
+    var r = try verb("row", "expand")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["already"] as? Bool, true)
+    XCTAssertEqual(r["expanded"] as? Bool, true)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("attr") || $0.hasPrefix("perform") }, "nothing was sent")
+    r = try verb("row", "collapse")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertNil(r["already"])
+    XCTAssertEqual(r["expanded"] as? Bool, false)
+    r = try verb("row", "collapse")
+    XCTAssertEqual(r["already"] as? Bool, true)
+    XCTAssertEqual(r["expanded"] as? Bool, false)
   }
 
   func testExpandPressesARowsTriangleWhenTheAttributesAreRefused() throws {
@@ -477,6 +647,110 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("select-child") })
   }
 
+  func testSelectSaysAlreadyAndWhatItRead() throws {
+    mac.states["row"] = AXState(selected: false)
+    var r = try verb("row", "select")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertNil(r["already"], "it was selected now, not before")
+    XCTAssertEqual(r["selected"] as? Bool, true)
+    mac.log = []
+    r = try verb("row", "select")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["already"] as? Bool, true)
+    XCTAssertEqual(r["selected"] as? Bool, true)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("attr") || $0.hasPrefix("select-child") || $0.hasPrefix("perform") }, "nothing was sent")
+    // A cell in an outline is selected through its row, and says so though its own state stays false.
+    mac.nodes["cell"] = NodeInfo(role: "AXCell", label: "Timetable", frame: mac.nodes["row"]!.frame)
+    mac.parents["cell"] = "row"
+    mac.states["row"] = AXState(selected: false)
+    mac.states["cell"] = AXState(selected: false)
+    r = try verb("cell", "select")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertNil(r["already"])
+    XCTAssertEqual(r["selected"] as? Bool, true)
+    r = try verb("cell", "select")
+    XCTAssertEqual(r["already"] as? Bool, true)
+    XCTAssertEqual(r["selected"] as? Bool, true)
+  }
+
+  func testASelectThatShowsAMomentAfterThePressIsReadOnceItShows() throws {
+    // Nothing but a press selects this one, and it reads unselected until the app has caught up.
+    mac.nodes["tab"] = NodeInfo(role: "AXRadioButton", subrole: "AXTabButton", label: "Timetable", actions: ["AXPress"], frame: mac.nodes["row"]!.frame)
+    mac.states["tab"] = AXState(selected: false)
+    mac.attrResults["AXSelected"] = .unsupported("x")
+    var pauses = 0
+    mac.onPress = { [unowned self] e in mac.onPause = { pauses += 1; if pauses == 2 { self.mac.states[e]?.selected = true } } }
+    let r = try verb("tab", "select")
+    XCTAssertEqual(mac.log.filter { $0 == "perform tab AXPress" }.count, 1, "pressed once")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["selected"] as? Bool, true)
+    XCTAssertNil(r["already"])
+  }
+
+  func testSelectRefusesWhatHasNoSelectedStateAndNeverPressesIt() {
+    // A plain button has nothing to read a selection from: a press would be a click, not a selection.
+    let refused = error { try self.verb("ok", "select") }
+    XCTAssertEqual(refused?.code, .failed)
+    XCTAssertEqual(refused?.detail, "button has no selected state; press it instead")
+    XCTAssertEqual(refused?.retryable, false)
+    XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("attr") || $0.hasPrefix("select-child") }, "nothing was sent")
+    // A row that refuses every way of selecting it and has no press: nothing was done either.
+    mac.states["row"] = AXState(selected: false)
+    mac.attrResults["AXSelected"] = .unsupported("x")
+    let none = error { try self.verb("row", "select") }
+    XCTAssertEqual(none?.detail, "row cannot be selected through accessibility; nothing was done. Click it instead")
+    XCTAssertEqual(none?.extra["reason"] as? String, "unsupported_action")
+    // One whose write was taken and changed nothing was sent: it fails as it did.
+    mac.attrResults = [:]; mac.ignoredAttrs = ["AXSelected"]
+    let taken = error { try self.verb("row", "select") }
+    XCTAssertEqual(taken?.detail, "row cannot be selected")
+    XCTAssertNil(taken?.extra["reason"])
+  }
+
+  func testSelectOnWhatSitsInARowNamesTheRow() {
+    // A label or a link in a cell has no selected state of its own. A label has no press, and a press on the link
+    // would follow it: the row is what takes the selection, and the refusal says so.
+    mac.nodes["cell"] = NodeInfo(role: "AXCell", frame: mac.nodes["ok"]!.frame)
+    mac.nodes["label"] = NodeInfo(role: "AXStaticText", label: "Vessel", value: "Harbour Island", frame: mac.nodes["ok"]!.frame)
+    mac.nodes["link"] = NodeInfo(role: "AXLink", label: "Timetable", actions: ["AXPress"], frame: mac.nodes["ok"]!.frame)
+    mac.parents = ["row": "table", "cell": "row", "label": "cell", "link": "cell"]
+    mac.states["row"] = AXState(selected: false)
+    for e in ["label", "link"] {
+      let refused = error { try self.verb(e, "select") }
+      XCTAssertEqual(refused?.detail, "\(e == "label" ? "staticText" : "link") has no selected state; select the row it is in instead", e)
+      XCTAssertEqual(refused?.retryable, false, e)
+      XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action", e)
+    }
+    // A row that has no selected state either is not named: the link has its press, the label has nothing.
+    mac.states["row"] = AXState()
+    XCTAssertEqual(error { try self.verb("link", "select") }?.detail, "link has no selected state; press it instead")
+    XCTAssertEqual(error { try self.verb("label", "select") }?.detail, "staticText has no selected state and no press; aim at the row or the control it belongs to instead")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("attr") || $0.hasPrefix("select-child") }, "nothing was sent")
+  }
+
+  func testSelectReadsATabThatCarriesItsSelectionAsItsValue() throws {
+    // A tab or a radio button with no AXSelected says which one is chosen by its value, as a checked box does.
+    mac.nodes["tab"] = NodeInfo(role: "AXRadioButton", subrole: "AXTabButton", label: "Fares", value: "0", actions: ["AXPress"], frame: mac.nodes["ok"]!.frame)
+    mac.values["tab"] = "0"
+    mac.attrResults["AXSelected"] = .unsupported("AXError -25205")
+    mac.onPress = { [unowned self] e in mac.values[e] = "1" }
+    var pauses = 0
+    mac.onPause = { pauses += 1 }
+    var r = try verb("tab", "select")
+    XCTAssertEqual(mac.log.filter { $0 == "perform tab AXPress" }.count, 1, "pressed once")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["selected"] as? Bool, true)
+    XCTAssertNil(r["already"])
+    XCTAssertLessThan(pauses, 10, "its value shows the press at once: no half second spent on a selected state it does not have")
+    mac.log = []
+    r = try verb("tab", "select")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["already"] as? Bool, true)
+    XCTAssertEqual(r["selected"] as? Bool, true)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("attr") }, "nothing was sent")
+  }
+
   func testClear() throws {
     XCTAssertEqual(try verb("field", "clear")["effect"] as? String, "changed")
     XCTAssertEqual(mac.values["field"], "")
@@ -484,13 +758,182 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(try verb("pw", "clear")["effect"] as? String, "unknown", "a secure field is cleared without reading it")
   }
 
+  func testClearSaysAlreadyForAnEmptyFieldAndNeverForASecureOne() throws {
+    var r = try verb("field", "clear")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertNil(r["already"], "it held text")
+    mac.log = []
+    r = try verb("field", "clear")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["already"] as? Bool, true)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("attr") }, "nothing was written")
+    XCTAssertNil(try verb("pw", "clear")["already"], "a secure field is never read, so it cannot say it was empty")
+  }
+
+  func testAClearThatShowsAMomentAfterTheWriteIsReadOnceItShows() throws {
+    // The app takes the write at once and the field empties a moment later, as a field in a page does.
+    mac.ignoredAttrs = ["AXValue"]
+    var pauses = 0
+    mac.onPause = { [unowned self] in
+      guard mac.log.contains(where: { $0.hasPrefix("attr field AXValue") }) else { return }
+      pauses += 1; if pauses == 2 { mac.values["field"] = "" }
+    }
+    var r = try verb("field", "clear")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertNil(r["already"])
+    // A write the app takes and never applies is still no effect, and not a field that was empty already.
+    mac.onPause = nil; mac.values["field"] = "abc"
+    r = try verb("field", "clear")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertNil(r["already"])
+  }
+
+  /// A window for the elements `scroll_to` is sent to: `visible` is said only where the walk up the parents reaches one.
+  func underWindow(_ elements: String...) {
+    mac.nodes["win"] = NodeInfo(role: "AXWindow", frame: mac.windows[7]!.frame)
+    mac.nodes["app"] = NodeInfo(role: "AXApplication")
+    mac.parents["win"] = "app"
+    for e in elements { mac.parents[e] = "win" }
+  }
+
   func testScrollTo() throws {
     mac.nodes["far"] = NodeInfo(role: "AXButton", label: "Far", actions: ["AXPress", "AXScrollToVisible"], frame: CGRect(x: 150, y: 2000, width: 60, height: 30))
+    underWindow("far")
     mac.onPerform = { [unowned self] e in if e == "far" { mac.nodes["far"]!.frame = CGRect(x: 150, y: 300, width: 60, height: 30) } }
     let r = try verb("far", "scroll_to")
     XCTAssertTrue(mac.log.contains("perform far AXScrollToVisible"))
     XCTAssertEqual(r["visible"] as? Bool, true)
     XCTAssertEqual(r["effect"] as? String, "changed")
+  }
+
+  func testAScrollToThatShowsAMomentAfterTheActionIsReadOnceItShows() throws {
+    // A page in a browser answers the action at once and moves a moment later.
+    mac.nodes["far"] = NodeInfo(role: "AXButton", label: "Far", actions: ["AXPress", "AXScrollToVisible"], frame: CGRect(x: 150, y: 2000, width: 60, height: 30))
+    underWindow("far")
+    var pauses = 0
+    mac.onPerform = { [unowned self] e in
+      guard e == "far" else { return }
+      mac.onPause = { pauses += 1; if pauses == 2 { self.mac.nodes["far"]!.frame = CGRect(x: 150, y: 300, width: 60, height: 30) } }
+    }
+    let r = try verb("far", "scroll_to")
+    XCTAssertEqual(mac.log.filter { $0 == "perform far AXScrollToVisible" }.count, 1, "asked once")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["visible"] as? Bool, true)
+    XCTAssertNil(r["already"])
+    XCTAssertLessThan(pauses, 10, "read once it showed, not after the whole wait")
+  }
+
+  func testScrollToWaitsOnlyWhileTheElementIsOutOfView() throws {
+    var pauses = 0
+    mac.onPerform = { [unowned self] _ in mac.onPause = { pauses += 1 } }
+    // One the action never brings into view is given the half second, then read where it is.
+    mac.nodes["far"] = NodeInfo(role: "AXButton", label: "Far", actions: ["AXPress", "AXScrollToVisible"], frame: CGRect(x: 150, y: 2000, width: 60, height: 30))
+    underWindow("far")
+    var r = try verb("far", "scroll_to")
+    XCTAssertGreaterThanOrEqual(pauses, 10, "waited for it to come into view")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["visible"] as? Bool, false)
+    XCTAssertNil(r["already"])
+    // One in view is still asked, since a frame read before the action may be an old one, and is not waited for.
+    // It is no effect and visible, never already: something was sent.
+    mac.nodes["near"] = NodeInfo(role: "AXButton", label: "Near", actions: ["AXPress", "AXScrollToVisible"], frame: CGRect(x: 150, y: 300, width: 60, height: 30))
+    underWindow("far", "near")
+    mac.onPause = nil; pauses = 0
+    r = try verb("near", "scroll_to")
+    XCTAssertTrue(mac.log.contains("perform near AXScrollToVisible"))
+    XCTAssertLessThan(pauses, 10, "in view: nothing to wait for")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["visible"] as? Bool, true)
+    XCTAssertNil(r["already"])
+  }
+
+  /// A row of a list that shows y 150 to 300, in a window that shows y 100 to 500.
+  func listed(_ row: CGRect, list: NodeInfo? = NodeInfo(role: "AXScrollArea", frame: CGRect(x: 150, y: 150, width: 300, height: 150))) {
+    mac.nodes["item"] = NodeInfo(role: "AXButton", label: "Rack 40", actions: ["AXPress", "AXScrollToVisible"], frame: row)
+    mac.nodes["list"] = list
+    underWindow("list")
+    mac.parents["item"] = "list"
+  }
+  let hidden = CGRect(x: 150, y: 420, width: 60, height: 30)   // inside the window, below what the list shows
+  let shown = CGRect(x: 150, y: 200, width: 60, height: 30)
+
+  func testScrollToDoesNotCallARowItsListHidesVisible() throws {
+    var pauses = 0
+    mac.onPerform = { [unowned self] _ in mac.onPause = { pauses += 1 } }
+    listed(hidden)
+    let r = try verb("item", "scroll_to")
+    XCTAssertEqual(mac.log.filter { $0 == "perform item AXScrollToVisible" }.count, 1)
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["visible"] as? Bool, false, "inside the window, and its list hides it")
+    XCTAssertGreaterThanOrEqual(pauses, 10, "waited for it to come into view")
+    // A list with no size shows nothing of it.
+    listed(hidden, list: NodeInfo(role: "AXScrollArea", frame: CGRect(x: 150, y: 420, width: 300, height: 0)))
+    XCTAssertEqual(try verb("item", "scroll_to")["visible"] as? Bool, false)
+    // A list further up hides it just as well, whatever sits between.
+    listed(hidden, list: NodeInfo(role: "AXGroup", frame: CGRect(x: 150, y: 400, width: 300, height: 80)))
+    mac.nodes["outer"] = NodeInfo(role: "AXScrollArea", frame: CGRect(x: 150, y: 150, width: 300, height: 150))
+    mac.parents["list"] = "outer"; mac.parents["outer"] = "win"
+    XCTAssertEqual(try verb("item", "scroll_to")["visible"] as? Bool, false)
+  }
+
+  func testScrollToReadsARowOnceItComesIntoItsListsView() throws {
+    var pauses = 0
+    listed(hidden)
+    mac.onPerform = { [unowned self] e in
+      guard e == "item" else { return }
+      mac.onPause = { pauses += 1; if pauses == 2 { self.mac.nodes["item"]!.frame = self.shown } }
+    }
+    let r = try verb("item", "scroll_to")
+    XCTAssertEqual(mac.log.filter { $0 == "perform item AXScrollToVisible" }.count, 1, "asked once")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["visible"] as? Bool, true)
+    XCTAssertGreaterThanOrEqual(pauses, 2, "waited while its list hid it")
+    XCTAssertLessThan(pauses, 10, "read once it showed, not after the whole wait")
+  }
+
+  func testScrollToLeavesVisibleOutWhereAParentDoesNotSayItsFrame() throws {
+    // The row reads in view, and nothing says what its list shows: not guessed, in either direction.
+    for list in [NodeInfo(role: "AXScrollArea"), NodeInfo(role: "AXGroup"), nil] {
+      listed(shown, list: list)
+      let r = try verb("item", "scroll_to")
+      XCTAssertTrue(mac.log.contains("perform item AXScrollToVisible"))
+      XCTAssertNil(r["visible"], "\(list?.role ?? "a parent that cannot be read")")
+      XCTAssertEqual(r["effect"] as? String, "no_effect")
+    }
+    // Nor where the parents end before a window: what is above was not looked at.
+    listed(shown)
+    mac.parents["list"] = nil
+    XCTAssertNil(try verb("item", "scroll_to")["visible"])
+    // A list that does say it, under a window: said. The application above the window has no frame and is not asked.
+    listed(shown)
+    XCTAssertEqual(try verb("item", "scroll_to")["visible"] as? Bool, true)
+  }
+
+  func testScrollToLeavesVisibleOutWhereFramesCannotSay() throws {
+    // Outside a parent that is not a scroll area: a box on a page that clips its rows and one that lets them show
+    // past its edge read the same.
+    listed(hidden, list: NodeInfo(role: "AXGroup", frame: CGRect(x: 150, y: 150, width: 300, height: 150)))
+    var r = try verb("item", "scroll_to")
+    XCTAssertNil(r["visible"])
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    // A parent with no size has no box to be outside of, and says nothing.
+    listed(shown, list: NodeInfo(role: "AXGroup", frame: CGRect(x: 150, y: 150, width: 300, height: 0)))
+    XCTAssertEqual(try verb("item", "scroll_to")["visible"] as? Bool, true)
+    // A frame one point thick, at the edge of its list: what a browser that clips its own frames reports for a row
+    // the list hides, and what a rule across a page reports too. Not said until the row reads whole.
+    var pauses = 0
+    listed(CGRect(x: 150, y: 299, width: 60, height: 1))
+    mac.onPerform = { [unowned self] _ in mac.onPause = { pauses += 1 } }
+    r = try verb("item", "scroll_to")
+    XCTAssertNil(r["visible"])
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertGreaterThanOrEqual(pauses, 10, "waited for it to read whole")
+    pauses = 0
+    mac.onPerform = { [unowned self] _ in mac.onPause = { pauses += 1; if pauses == 2 { self.mac.nodes["item"]!.frame = self.shown } } }
+    r = try verb("item", "scroll_to")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["visible"] as? Bool, true)
+    XCTAssertLessThan(pauses, 10)
   }
 
   func testAppActionsStillResolve() throws {

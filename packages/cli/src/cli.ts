@@ -66,6 +66,10 @@ Commands
          for cells, one untargeted type sends real Tab and Return keys on macOS, e.g. --text $'Drink\\tPrice\\n'
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again
+         act action --target ref:e12 --name check|uncheck|expand|collapse|select|clear|scroll_to reaches that state
+         and reads it back as checked, expanded, selected or visible. already: true means it was so: nothing needed doing
+         (scroll_to always asks the app to scroll, so it never says already)
+         select is the element's own selected state: a row, a tab, a cell through its row. It does not bring a dropdown to an option
   act and intent accept --expect '{"ax":{"exactName":"Subject","focused":true},"waitMs":1500}'
          AX checks use exactName, role or the named/ref target plus value, valueChanged, selected, focused or exists.
          Window checks take opened, closed, titleContains or titleChanged. All checks must verify.
@@ -87,6 +91,8 @@ Commands
                                         click or press before untargeted keys/type in that window stops on no_effect by default
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too
+                                        a state verb goes by the state it read back instead: the one it names passes both (already: true,
+                                        or visible: true after scroll_to, which always asks), the other (checked: false after check) fails both
                                         ok covers delivery and checks. unverified lists steps without observed changes
                                         tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}
                                         expect goes on a step or its args. Batch --expect checks the final act or intent

@@ -134,7 +134,14 @@ export interface ActRequest {
   mods?: string[]
   text?: string
   keys?: string[]
-  /** For `action`: a named accessibility action such as `menu`, `scroll_to`, `expand`. */
+  /**
+   * For `action`: one of the element's own accessibility actions (`menu` is AXShowMenu), or a state verb, which
+   * reaches a state and reads it back: `check`, `uncheck`, `expand`, `collapse`, `select`, `clear`, `scroll_to`.
+   * `select` is the element's own selected state (a row, a tab, a cell through its row), not a dropdown's option.
+   * A verb the element does not take is refused with `detail.reason: "unsupported_action"`, not retryable, in a
+   * sentence that names the way that works. Where the element's state could not be read, `expand`, `collapse` and
+   * `select` send nothing and are refused with `detail.reason: "state_unknown"`, retryable.
+   */
   name?: string
   dx?: number
   dy?: number
@@ -163,6 +170,28 @@ export interface ActResult {
    * moved), or `unknown` (nothing to watch, as on a custom canvas). Delivery is `methodUsed`; this is the verdict.
    */
   effect?: ActEffect
+  /**
+   * A state verb found its target already so: nothing needed doing. The effect is `no_effect`, and this tells it
+   * apart from a write or a press that was sent and changed nothing. `scroll_to` always asks the app to scroll, so
+   * it never says it.
+   */
+  already?: boolean
+  /**
+   * The state a state verb read back: `check` and `uncheck`, `expand` and `collapse`, `select`, `scroll_to`.
+   * `visible` is whether the element's frame meets the window's and that of every parent up to the window (a row its
+   * list hides is not visible), read once it has come into view or after half a second. It is left out where the
+   * frames cannot say: one could not be read, the frame misses a parent that is not a scroll area and may not clip,
+   * or it is a point thick or thinner, which is what a browser reports for an element its list hides.
+   */
+  checked?: boolean
+  expanded?: boolean
+  selected?: boolean
+  visible?: boolean
+  /**
+   * Why a state verb read nothing back, with `effect: "unknown"`: `state_unknown`, the element's state did not read
+   * once the verb was sent. One thing was sent and nothing after it: read the element before sending anything again.
+   */
+  reason?: string
   /** Whether the window that was in front before the act is in front again. Present when the act took the focus. */
   focusRestored?: boolean
   /** A `type` aimed at a field clicked the middle of that field once, to bring the keyboard to it. */
