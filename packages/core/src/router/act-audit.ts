@@ -178,7 +178,8 @@ export function actAudit(request: SessionActRequest, guarded: boolean, result?: 
     const at = targetOf(target, guarded)
     const end = targetOf(Array.isArray(path) && path.length ? path.at(-1) : to, guarded)
     const typed = act !== 'keys' && typeof text === 'string' ? text : undefined
-    const element = guarded ? undefined : elementOf(result?.acted, act === 'type' || act === 'set_value', typed)
+    // Keys aimed at an element go into it as typed text does.
+    const element = guarded ? undefined : elementOf(result?.acted, act === 'type' || act === 'set_value' || act === 'keys', typed)
     const keys = act === 'keys' ? keyNames(request) : undefined
     return {
       ...base,

@@ -1026,6 +1026,14 @@ test('an act line says what was acted on, and never what was typed', async () =>
   // Typing into something that is not a text control: its label may be its own content, so only the role is kept.
   assert.deepEqual(await acted({ role: 'group', label: 'hunter2 so far' }, 'type'), { role: 'group' })
   assert.deepEqual(await acted({ role: 'searchField', label: 'Search' }, 'set_value'), { role: 'searchField', label: 'Search' })
+  // Keys aimed at an element type into it as `type` does, so the same holds.
+  const keyed = async (reply: HelperReply) => {
+    desktop.onAct = () => ({ method_used: 'ax', acted: reply })
+    await session.act(alice, { act: 'keys', window: MAIL, target: { ref: 'e8' }, keys: ['h', 'i', 'return'] })
+    return last()
+  }
+  assert.deepEqual(await keyed({ role: 'group', label: 'hunter2 so far' }), { window: MAIL, act: 'keys', methodUsed: 'ax', target: { ref: 'e8' }, acted: { role: 'group' }, keys: ['char', 'char', 'return'] })
+  assert.deepEqual((await keyed({ role: 'textField', label: 'Subject' }))?.acted, { role: 'textField', label: 'Subject' })
 
   // A refused act is on the trail with its target too.
   desktop.onAct = () => { throw new ScreenRefusal('stale_ref', 'e9 is not in the last read') }
