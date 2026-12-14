@@ -35,6 +35,8 @@ export interface TargetSpec {
   ref?: string
   role?: string
   name?: string
+  /** The whole label of one element in the accessibility tree, in the same case, as on a named act. Only `role` goes with it. */
+  exactName?: string
   text?: string
   selector?: string
   point?: Point

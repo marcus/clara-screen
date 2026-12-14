@@ -28,6 +28,19 @@ final class WindowListingTests: XCTestCase {
     XCTAssertNil(w.listing(display: 1, front: false, heldBy: nil)["system_chrome"])
   }
 
+  /// Two windows with no title, a menu and a sheet, differ in a listing by more than their size.
+  func testTheLayerIsListedWhenItIsNotAnOrdinaryWindows() {
+    XCTAssertNil(w.listing(display: 1, front: false, heldBy: nil)["layer"], "an ordinary window and a sheet are at 0, which is not said")
+    for layer in [3, 8, 101] {
+      var raised = w; raised.title = ""; raised.layer = layer; raised.systemChrome = layer > Stacking.maxAppLayer
+      let j = raised.listing(display: 1, front: false, heldBy: nil)
+      let chrome: Bool? = layer > Stacking.maxAppLayer ? true : nil
+      XCTAssertEqual(j["layer"] as? Int, layer)
+      XCTAssertEqual(j["system_chrome"] as? Bool, chrome)
+    }
+    XCTAssertEqual(WindowInfo(id: 7, pid: 1, bundle: "com.example.target", app: "Target", frame: .zero, layer: 101).layer, 101)
+  }
+
   func testAnOpenPanelIsNamedForTheAppItIsShownFor() {
     // The service process's localized names as macOS gives them; the window server's owner name is the service's own.
     XCTAssertEqual(Stacking.panelHost(serviceName: "Open and Save Panel Service (TextEdit)"), "TextEdit")

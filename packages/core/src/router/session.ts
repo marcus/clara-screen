@@ -12,13 +12,14 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
+import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, pagePoint, raisedDialog, sentPartWay } from '../capabilities/cdp-backend.ts'
 import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
 import type { PageFrame } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
-import type { AxTreeOptions } from '../capabilities/helper-port.ts'
+import type { AxTreeOptions, HelperReadTextReply, TextRow } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
+import { exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
 import { BLOCKER_BUNDLE_IDS, blockerFromWindow } from '../capabilities/types.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
@@ -28,10 +29,10 @@ import type { Lease, LeaseKey } from '../leases.ts'
 import { PolicyEngine, isActClass, refusalFor } from '../policy/index.ts'
 import { guardedHelper, pinAction } from './target-facts.ts'
 import type { ActionClass, PolicyConfig, TargetFacts } from '../policy/index.ts'
-import { Shots, windowPoint } from '../shots.ts'
+import { Shots, shotRegion, windowPoint, windowRegion } from '../shots.ts'
 import type { Shot } from '../shots.ts'
-import { ScreenRefusal } from '../types.ts'
-import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, ShotPoint, WindowInfo } from '../types.ts'
+import { ScreenRefusal, auditCaller } from '../types.ts'
+import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
 import { actAudit, actRefusal } from './act-audit.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, describeIntent, unchangedHeader } from './router.ts'
 import type { CheckedRoute } from './router.ts'
@@ -69,10 +70,16 @@ export interface SessionOptions {
    */
   shotsPath?: string
   /**
-   * How long `open` watches a just-started app's first window before it answers, so a splash screen that is about
-   * to close is not handed back as the app's window. Default 350; 0 answers with the first window listed.
+   * How long a window that has just opened is watched before it is the answer: the first window of an app `open`
+   * started, and the window a batch binds to `"$new"`. A splash screen or a menu that is about to close is not
+   * handed back, and a window still growing is looked at again. Default 350; 0 answers with the first window listed.
    */
   openSettleMs?: number
+  /**
+   * How long `open` goes on looking at a window list that is different at every look, before it answers with the
+   * last look and `settling: true`. Default 1,500. The window a batch binds to `"$new"` has its `waitMs` instead.
+   */
+  openSettleLimitMs?: number
   /** Where page screenshots go. Helper shots go where the helper puts them. */
   shotDir?: string
   /** How `open` and `quit` find, start and stop apps. Default: `macLauncher`, Launch Services on this Mac (`osascript`, `/usr/bin/open`). */
@@ -179,6 +186,79 @@ async function poll<T>(ms: number, read: () => Promise<T>, done: (result: T) => 
   return { result, reads, waitedMs: Math.round(performance.now() - start) }
 }
 
+interface Staying {
+  windows: WindowInfo[]
+  /** False when the time ran out with the list still changing: `windows` is then the last look, not an answer. */
+  steady: boolean
+  /** What the first look that was given time showed. */
+  first?: number[]
+  /** Listed at some look, and not in `windows`. */
+  gone: number[]
+  waitedMs: number
+  /** When the first of `windows` was first listed, in ms from the start: the rest of `waitedMs` went on watching that it stays. */
+  shownMs?: number
+}
+
+/**
+ * The windows that stay. What is listed first after something opens may be on its way out (a splash screen, a menu
+ * that is closing, the frame a sheet animates in) or still growing, so the first look is not the answer. Once
+ * anything is listed, the list is read again every `settleMs` until each window in it was there, at the same size,
+ * the look before. Windows that went in between are left out. A list that empties goes back to waiting for one.
+ *
+ * `waitMs` limits the wait for a window and starting another look: the look that settles the list may end after
+ * it. A `settleMs` of 0 answers with the first list that has a window.
+ *
+ * `settleLimitMs` is for a list that never holds still (a window that keeps changing size, windows that keep
+ * coming). It limits the looks that settle the list, added up: when another one would pass it, what is listed is
+ * the answer and `steady` is false. The first of those looks is always made, and the time with nothing listed is
+ * not counted, being the wait for a window.
+ */
+async function windowsThatStay(read: () => Promise<WindowInfo[]>, waitMs: number, settleMs: number, restMs: number, settleLimitMs = Infinity): Promise<Staying> {
+  const start = performance.now()
+  const left = (): number => waitMs - (performance.now() - start)
+  const seen = new Map<number, number>()
+  const look = async (): Promise<WindowInfo[]> => {
+    const listed = await read()
+    const at = performance.now() - start
+    for (const w of listed) if (!seen.has(w.window)) seen.set(w.window, at)
+    return listed
+  }
+  let windows = await look()
+  let first: number[] | undefined
+  let steady = true
+  let settling = 0
+  for (;;) {
+    while (!windows.length && left() > 0) {
+      await sleep(Math.min(restMs, Math.max(1, left())))
+      windows = await look()
+    }
+    if (!windows.length || settleMs <= 0) break
+    first ??= windows.map(w => w.window)
+    if (settling > 0 && settling + settleMs > settleLimitMs) { steady = false; break }
+    const before = windows, from = performance.now()
+    await sleep(settleMs)
+    windows = await look()
+    settling += performance.now() - from
+    steady = windows.every(w => before.some(b => b.window === w.window && b.frame.width === w.frame.width && b.frame.height === w.frame.height))
+    if (windows.length && (steady || left() <= 0)) break
+  }
+  return {
+    windows, steady, ...(first ? { first } : {}), gone: [...seen.keys()].filter(id => !windows.some(w => w.window === id)),
+    waitedMs: Math.round(performance.now() - start),
+    ...(windows.length ? { shownMs: Math.min(...windows.map(w => seen.get(w.window) ?? 0)) } : {}),
+  }
+}
+
+/**
+ * Windows as a refusal lists them for a caller to choose from: the number, the title and the size, and the layer
+ * of one that is not an ordinary window (a pop-up menu is at 101, a sheet at 0), which is what tells two with no
+ * title apart.
+ */
+const candidatesOf = (windows: WindowInfo[]): { window: number; title: string; width: number; height: number; layer?: number }[] =>
+  windows.map(w => ({ window: w.window, title: w.title ?? '', width: w.frame.width, height: w.frame.height, ...(w.layer ? { layer: w.layer } : {}) }))
+const namedWindows = (windows: WindowInfo[]): string => candidatesOf(windows).map(w =>
+  `${w.window} ${w.title ? JSON.stringify(w.title.length > 40 ? w.title.slice(0, 40) + '…' : w.title) : '(no title)'} ${w.width}×${w.height}${w.layer ? ` layer ${w.layer}` : ''}`).join(', ')
+
 export type PointInput = ActTarget | ShotPoint
 export type ClipboardRequest =
   | { action: 'read'; includeTypes?: boolean }
@@ -212,6 +292,13 @@ export interface SessionActResult extends ActResult {
   /** For a `dialog` act: the dialog that was answered, and how. */
   answered?: PageDialog & { accepted: boolean }
   matchedMenu?: string
+  /** The named target was not in view: a second read found it past the visible part of the window. */
+  offscreen?: true
+  /**
+   * With `offscreen`: whether it was brought into view before the act. False when it cannot scroll itself there, or
+   * under a target policy, where no act is added to the one asked for: the act then went to it where it is.
+   */
+  scrolledIntoView?: boolean
   incidentalChange?: true
   verification?: Verification
   /**
@@ -224,13 +311,15 @@ export interface SessionActResult extends ActResult {
   focused?: boolean
   ok?: boolean
   error?: ReturnType<ScreenRefusal['toJSON']>
+  /** For a target given by exactName: the ref it stood for, and its line in the read where there is one. */
+  found?: { ref: string; line?: string }
 }
 export interface LookOptions {
   window: number; out?: string; quality?: number; annotate?: boolean
   /** The image's longest side in pixels. The helper has a ceiling of its own; the result says when it applied. */
   edge?: number
-  /** Only this part of the window, in window points from its top left. */
-  crop?: Frame
+  /** Only this part of the window: in window points from its top left, or, with a shot id, in the pixels of that earlier look. */
+  crop?: Frame | ShotRegion
 }
 export interface LookResult {
   shot: string; path: string; size: { width: number; height: number }; scale: number; window: number; generation?: number; ax?: string
@@ -239,8 +328,49 @@ export interface LookResult {
   occludedBy?: number[]
   /** Set when an edge was asked for: what came back, and whether it is smaller than asked (the helper's ceiling, or a window with fewer pixels). */
   edge?: { requested: number; longest: number; clamped: boolean; max?: number }
-  /** Set when a crop was asked for. `applied: false` means the image is the whole window; shot pixels map correctly either way. */
-  crop?: { requested: Frame; applied: boolean; rect?: Frame }
+  /**
+   * Set when a crop was asked for, with `requested` in window points whichever way it was given. `applied: false` means
+   * the image is the whole window; shot pixels map correctly either way. `cut` says a rectangle given in a picture's
+   * pixels ran past that picture: `requested` is then the part that was inside it.
+   */
+  crop?: { requested: Frame; applied: boolean; rect?: Frame; cut?: true }
+}
+export interface ReadTextOptions {
+  window: number
+  /** Only this part of the window: in window points from its top left, or, with a shot id, in the pixels of that earlier look. The boxes come back in the space the crop was given in. */
+  crop?: Frame | ShotRegion
+  /**
+   * Languages to expect, most likely first, as the recognizer names them (`ja-JP`, `zh-Hans`, `ko-KR`, `th-TH`, `ar-SA`).
+   * Without them a read takes the Latin and Cyrillic scripts. With any, the recognizer works out the script of each
+   * line and reads every script it knows; that takes longer and can turn a lone Latin letter into another script's.
+   */
+  languages?: string[]
+}
+/** What each entry of `lines` holds, in order. */
+export const TEXT_COLUMNS = ['text', 'x', 'y', 'width', 'height'] as const
+export interface ReadTextResult {
+  window: number
+  /** Set when the crop was in a shot's pixels: `region` and the boxes are in that image's pixels, usable as `{shot, x, y}` targets. */
+  shot?: string
+  /** What `region` and the boxes are counted in: points from the window's top left, or the pixels of `shot`. Never the pixels of the picture the text was read from. */
+  unit: 'window points' | 'shot pixels'
+  /** What was read: window points from the window's top left, usable as `{point: {x, y}}` targets, unless `shot` says otherwise. */
+  region: Frame
+  /** Set when a crop given in a shot's pixels ran past that image: `region` is the part of it inside the image. */
+  cut?: true
+  /** Pixels per point: of the picture the text was read from, or of the shot when `region` and the boxes are in its pixels. */
+  scale: number
+  columns: typeof TEXT_COLUMNS
+  /** In reading order: rows from the top, and from the left within a row. */
+  lines: TextRow[]
+  /** Set when the helper sent rows that were not a text and the four numbers of its box: how many were left out of `lines`. */
+  dropped?: number
+  generation?: number
+  /** Other windows fully cover the region, so the text may be what was last drawn. */
+  occluded?: boolean
+  occludedBy?: number[]
+  /** How long the helper took to take the picture and read it. */
+  ms?: number
 }
 export interface WindowFrameRequest extends Partial<Frame> {
   window: number
@@ -249,16 +379,110 @@ export interface WindowFrameRequest extends Partial<Frame> {
 export interface WindowFrameResult {
   window: number; ok: boolean; before: Frame; after: Frame; requested: Frame
   moved: boolean; resized: boolean; effect: 'changed' | 'no_effect'
+  /** On a result that is not `ok`: what a person must clear, when something is in the way. */
+  blocker?: BlockerInfo
+}
+export const WINDOW_ACTIONS = ['close', 'minimize', 'restore'] as const
+export type WindowAction = typeof WINDOW_ACTIONS[number]
+export interface WindowActionRequest { window: number; action: WindowAction }
+export interface WindowActionResult {
+  window: number
+  /** Whether the window is now as asked: gone for close, minimized for minimize, not minimized for restore. */
+  ok: boolean
+  action: WindowAction
+  closed: boolean; minimized: boolean
+  /** `no_effect` with `ok` is a window that was already so. `changed` without `ok` is a close that opened something else. */
+  effect: 'changed' | 'no_effect'
+  /** A close that left the window open: what its app opened instead, such as the sheet asking about unsaved changes. Empty when nothing did. */
+  windows?: WindowInfo[]
 }
 export interface AxOptions extends AxTreeOptions {
   /** Poll fresh reads for a match. The budget limits starting another read, never interrupts an in-flight one. */
   waitMs?: number
+  /**
+   * With `waitMs`: wait until nothing matches instead. Only a fresh, complete read with no match says so. A read is
+   * of what is in view: an element scrolled out of the window is not read, and one with no size is not listed.
+   */
+  gone?: boolean
+  /** Cancels a wait: once aborted the wait looks no more and is refused with `stopped`. A look in flight is not cut. */
+  signal?: AbortSignal
+}
+/**
+ * One element's own text for a read about that element. A line of `text` cannot carry it: a line is one line inside
+ * double quotes, so line breaks become spaces, double quotes single ones, and a long label or value is cut.
+ */
+export interface AxElement {
+  ref: string; role: string
+  /** Its name, whole and as the app has it. */
+  label: string
+  /** Its value, likewise. Left out when it has none or only repeats the name (a static text's does). A text field's is always given. */
+  value?: string
+  selectedText?: string
+  /** A password field of a native window: the helper reads neither its value nor its selection, so no read of the accessibility tree has them. A page attached over DevTools is read from the page, not through here. */
+  secure?: true
+  /** UTF-8 bytes of the name, the value or the selected text that maxBytes left out. Null: cut, by a helper that does not say how much is left. A helper from before `full` cuts the selected text without saying so. */
+  labelLeft?: number
+  valueLeft?: number | null
+  selectedTextLeft?: number
 }
 export interface AxResult {
   /** Read this same-process window for the actual sheet controls. */
   sheetInParentWindow?: number
   window: number; text: string; refs: number; truncated: boolean; generation?: number; uniqueRef?: string
+  /**
+   * How many labels and values `text` shows only in part, each ending in an ellipsis. Not `truncated`, which is about
+   * elements left out. A read by `ref` gives one of them whole (`element`), and `full` gives them the bytes the
+   * listing leaves under `maxBytes`.
+   */
+  clipped?: number
+  /**
+   * How many elements, and rows of a table or list, lie outside the visible part of the window and were not read:
+   * below the fold of a page, scrolled out of a list. At least that many: each counts once, whatever is inside it.
+   * `refs: 0` with this set means not in view, not that it is not there. Pass `offscreen: true` to read and search
+   * them too. Not `truncated`, which is about what a limit left out.
+   */
+  offscreen?: number
+  /** The element `ref` names, or the one match of a query, role or exactName whose line is cut (at most 512 bytes of each of its texts). */
+  element?: AxElement
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number
+  /** A `gone` wait held. `windowClosed`: the window itself went, and took the element with it. */
+  gone?: true; windowClosed?: true
+  /**
+   * How many elements the read left out, at least: rows of a long list, table or outline scrolled out of view, which
+   * it did not read, and matches that did not fit `maxBytes` (then `truncated` is set too). Beside `gone` it means
+   * that what went may only have scrolled away.
+   */
+  omitted?: number
+  /**
+   * No look of a `gone` wait found a match: it had gone before the wait began, it had not shown yet when the wait gave
+   * up looking for it (NEVER_SEEN_MS, or `waitMs` if that is less), or the filter never matched.
+   */
+  neverSeen?: true
+}
+export interface WindowsFilter {
+  systemChrome?: boolean
+  /** Part of an app's name or bundle id, or of the app an Open or Save panel belongs to. */
+  app?: string
+  /** Part of a window's title. Case and accents are not told apart, as for `app`. */
+  titleContains?: string
+  onScreenOnly?: boolean
+}
+export interface WindowsWait extends WindowsFilter {
+  /** How long to go on listing. The budget limits starting another listing, never interrupts one. */
+  waitMs: number
+  /** Wait until no window matches, instead of until one does. */
+  gone?: boolean
+  /** Cancels the wait, as for `ax`. */
+  signal?: AbortSignal
+}
+export interface WindowsWaitResult {
+  /** The windows that match when the wait ends: the ones that showed, or none after a `gone` wait. */
+  windows: WindowInfo[]
+  waitedMs: number
+  /** A `gone` wait held: a listing the helper gave in full has no matching window. */
+  gone?: true
+  /** No listing of a `gone` wait had a matching window: as for an element, see `AxResult.neverSeen`. */
+  neverSeen?: true
 }
 export interface VlaRequest extends VlaControls { window: number; instruction?: string; instructions?: string[]; endRule?: VlaEndRule; timeoutMs?: number; foreground?: boolean; warmup?: boolean }
 export interface OpenRequest {
@@ -281,8 +505,10 @@ export interface OpenResult {
   windows: WindowInfo[]; waitedMs: number; timedOut?: boolean
   /** Set with `timedOut` when the launcher can say: whether the app's process runs. True with no window means it started cold and shows none yet (Numbers wants `activate`). */
   running?: boolean
-  /** True when the first window listed (a splash screen) was gone or joined by another after the settle wait; `windows` is what was there after it. */
+  /** True when the first window listed (a splash screen) was gone or joined by another by the time the list settled; `windows` is what stayed. */
   settled?: boolean
+  /** Set when the window list was still changing at the last look (windows coming, going or changing size) and `open` stopped looking: `windows` is that look, and a later listing may differ. Never with `settled`. */
+  settling?: true
 }
 export interface QuitRequest {
   /** The app's name as Launch Services knows it (`TextEdit`), its bundle id (`com.apple.TextEdit`), or the full path of its bundle, starting with `/`. */
@@ -330,6 +556,8 @@ export interface SessionHealth { surface: SurfaceTarget; backends: HealthReport;
  */
 export const SENSITIVE_BUNDLES: readonly string[] = BLOCKER_BUNDLE_IDS
 const OPEN_SETTLE_MS = 350
+/** How long `open` goes on looking at a window list that is different at every look. */
+const OPEN_SETTLE_LIMIT_MS = 1_500
 const OPEN_TIMEOUT_MS = 8_000
 const QUIT_TIMEOUT_MS = 3_000
 const APP_POLL_MS = 150
@@ -340,6 +568,8 @@ const APP_NAME_BYTES = 255, APP_PATH_BYTES = 1024
 /** How many of the nearest names a refusal looks up to learn which of them policy lets it name. */
 const SUGGESTION_LOOKUPS = 6
 const HELPER_LEASE_MS = 60_000
+/** How much longer than the helper a close is watched for the window to go, or for its app to ask something first. */
+const CLOSE_SETTLE_MS = 1_000
 const WINDOW_CACHE_MS = 1_500
 const USED_WINDOWS_MAX = 256
 
@@ -348,6 +578,59 @@ const isShotPoint = (p: PointInput): p is ShotPoint => 'shot' in p
 const unidentified = (info?: WindowInfo): { unidentified?: string; undecided?: true; unasked?: true } =>
   info?.detail ? { unidentified: info.detail.unidentified, ...(info.detail.undecided ? { undecided: true } : {}), ...(info.detail.unasked ? { unasked: true } : {}) } : {}
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+
+/** Roles whose value is what was typed into them: it is given even when empty, or the same as the name. */
+const TEXT_ROLES: ReadonlySet<string> = new Set(['textfield', 'textarea', 'combobox', 'searchfield'])
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+/** A text in at most `limit` UTF-8 bytes, cut between characters, and how many of its bytes that left out. */
+function bounded(text: string, limit: number): { text: string; left: number } {
+  const whole = Buffer.byteLength(text)
+  if (whole <= limit) return { text, left: 0 }
+  let end = 0, used = 0
+  for (const { segment, index } of GRAPHEMES.segment(text)) {
+    const size = Buffer.byteLength(segment)
+    if (used + size > limit) break
+    used += size
+    end = index + segment.length
+  }
+  return { text: text.slice(0, end), left: whole - used }
+}
+/** The bytes a read's text may take, as the helper counts them: 8192 unasked, 512 to 65536, and any size down to 0 for a read by ref. */
+const axByteLimit = (options: Pick<AxTreeOptions, 'maxBytes' | 'ref'>): number =>
+  Math.min(65536, Math.max(options.ref ? 0 : 512, Number.isFinite(options.maxBytes) ? Math.floor(options.maxBytes!) : 8192))
+/**
+ * The most bytes of each text in the `element` of a search's only match, as in the helper. A search asked for a line,
+ * so what comes beside it stays small: enough for a dialog's message or a path, and a longer text says what is left.
+ */
+const AX_ONLY_MATCH_BYTES = 512
+
+/**
+ * The helper's element as a caller reads it: its text, and nothing its line in the tree already says. Each text is
+ * held to `limit` bytes here too, whatever the helper sent: a released helper sends a label whole, however long. What
+ * that leaves out is added to what the helper said it left out. A password field keeps its label only, whatever the
+ * helper sent: no value, no selection, and no count of what is left that would tell how long either is.
+ */
+function axElement(raw: unknown, limit: number): AxElement | undefined {
+  if (!isObject(raw) || typeof raw.ref !== 'string' || typeof raw.role !== 'string') return undefined
+  const secure = raw.secure === true
+  const label = bounded(typeof raw.label === 'string' ? raw.label : '', limit)
+  const value = !secure && typeof raw.value === 'string' ? bounded(raw.value, limit) : undefined
+  const shown = value !== undefined && (TEXT_ROLES.has(normaliseRole(raw.role)) || (value.text !== '' && value.text !== label.text))
+  const selected = !secure && typeof raw.selectedText === 'string' && raw.selectedText ? bounded(raw.selectedText, limit) : undefined
+  const labelLeft = (typeof raw.labelLeft === 'number' ? raw.labelLeft : 0) + label.left
+  const selectedLeft = selected ? (typeof raw.selectedTextLeft === 'number' ? raw.selectedTextLeft : 0) + selected.left : 0
+  // A helper that cut a value without saying how much left only that it did: null.
+  const valueLeft = !shown ? undefined : raw.valueTruncated === true ? (typeof raw.valueLeft === 'number' ? raw.valueLeft + value.left : null) : value.left || undefined
+  return {
+    ref: raw.ref, role: raw.role, label: label.text,
+    ...(shown ? { value: value.text } : {}),
+    ...(selected ? { selectedText: selected.text } : {}),
+    ...(secure ? { secure: true as const } : {}),
+    ...(labelLeft > 0 ? { labelLeft } : {}),
+    ...(valueLeft !== undefined ? { valueLeft } : {}),
+    ...(selectedLeft > 0 ? { selectedTextLeft: selectedLeft } : {}),
+  }
+}
 
 /** How a command went: whether it ended well, what it printed, and whether it was stopped for taking too long. */
 export interface Ran { ok: boolean; stdout: string; stderr: string; timedOut?: true }
@@ -535,6 +818,69 @@ function closestApps(name: string, installed: readonly string[]): string[] {
 /** An op the helper on the other end does not have: an older helper, which is asked the way it does understand. */
 const isUnknownOp = (error: unknown): boolean => error instanceof ScreenRefusal && error.code === 'bad_request' && /unknown op/i.test(error.message)
 const isForegroundStep = (step: RouteStep): boolean => step === 'foreground' || step === 'vla+foreground'
+/**
+ * A name as a person reads it: case and accents apart, like the helper's own app filter, and every kind of space, or
+ * a run of them, as one plain space. A title has the no-break space its app put there ("9:41\u202fAM"), which nobody
+ * types into a filter.
+ */
+const fold = (v: string): string => v.normalize('NFD').replace(/\p{M}/gu, '').replace(/\s+/gu, ' ').toLowerCase()
+/** The words a listing's titles are kept to, if any. Text only: anything else would be dropped, and every window listed. */
+function titleFilter(options: { titleContains?: unknown }): string | undefined {
+  const words = options.titleContains
+  if (words === undefined) return undefined
+  if (typeof words !== 'string') throw new ScreenRefusal('bad_request', 'titleContains is text: part of a window title')
+  return words.trim() || undefined
+}
+/** Whether a window's title holds the words. Undefined when the window has no title to read. */
+const titleHas = (title: string | undefined, words: string): boolean | undefined => title === undefined ? undefined : fold(title).includes(fold(words.trim()))
+/**
+ * How long a wait rests before it looks again: 150 ms, or as long as the last look took (a second at most), so a
+ * slow read or listing never keeps the helper busy more than half the time.
+ */
+const restAfter = (tookMs: number): number => Math.min(1_000, Math.max(150, tookMs))
+/**
+ * How long a gone wait that has found no match yet goes on looking before it answers that it never saw one. What it
+ * waits for may not have shown yet: a "Saving" line comes a moment after the press that starts the work. The wait's
+ * own budget ends it sooner.
+ */
+export const NEVER_SEEN_MS = 1_000
+/** What a gone wait asks for while the element is still there: room for a line or two of it, not a page of matches on every look. */
+const GONE_READ_BYTES = 1024
+/**
+ * The rest between two looks of a wait. It ends early when the wait's caller cancels it, and it rests on `sleep`, so
+ * whatever ends a sleep ends the wait as well.
+ */
+const pause = async (ms: number, signal?: AbortSignal): Promise<void> => {
+  if (!signal) return sleep(ms)
+  if (signal.aborted) return
+  let wake = (): void => {}
+  const cancelled = new Promise<void>(resolve => { wake = resolve })
+  signal.addEventListener('abort', wake, { once: true })
+  try { await Promise.race([sleep(ms), cancelled]) } finally { signal.removeEventListener('abort', wake) }
+}
+/** What a wait answers once its caller has cancelled it: nothing more is read, and nothing is known. */
+const cancelledWait = (detail: Record<string, unknown>): ScreenRefusal =>
+  new ScreenRefusal('stopped', 'The wait was cancelled before it had an answer.', { retryable: true, detail: { reason: 'cancelled', ...detail } })
+/** The element lines a filtered read ends with: its matches, after any open surfaces, which a read lists first. */
+function matchLines(text: string, refs: number): string[] {
+  const lines = text.split('\n').filter(line => line.trim())
+  const elements = lines.filter(line => /^\s*\S+ \S+ "/.test(line))
+  return (elements.length ? elements : lines).slice(-Math.max(1, refs)).map(line => line.trim())
+}
+/** The first whole lines, 400 characters at most: enough in a refusal's detail to see what stayed without reading again. */
+function firstLines(lines: readonly string[], max = 400): string {
+  let out = ''
+  for (const line of lines) {
+    if (out && out.length + line.length + 1 > max) break
+    out += (out ? '\n' : '') + line.slice(0, max)
+  }
+  return out
+}
+/** Whether a line carries bounds at most one point high or wide: a widget collapsed out of sight but left in the tree. */
+function collapsed(line: string): boolean {
+  const size = / @-?\d+,-?\d+ (\d+)×(\d+)(?: \(\d+ elements, \d+ actionable\))?(?: in .+)?$/.exec(line)
+  return size !== null && (Number(size[1]) <= 1 || Number(size[2]) <= 1)
+}
 
 /** What an act did to get the keyboard onto its field, for the audit: a click that went, and keys sent unconfirmed. */
 function focusAudit(from: { focusClick?: unknown; focusConfirmed?: unknown } | undefined): { focusClick?: true; focusConfirmed?: false } {
@@ -566,7 +912,7 @@ function heldByAnotherClient(error: unknown): ScreenRefusal | undefined {
 
 type LeaveForeground = () => Promise<boolean | undefined>
 /** One batch of a caller: the foreground lease it took, and the pictures taken while it runs. */
-interface ForegroundHold { depth: number; looks: Set<string>; owned?: Lease }
+interface ForegroundHold { depth: number; looks: Set<string>; owned?: Lease; /** Windows the caller closed itself while holding. */ closed?: Set<number> }
 
 /** The helper answered the initial focus act but could not focus the target. */
 export class InitialFocusRefusal extends ScreenRefusal {
@@ -637,6 +983,7 @@ export class DesktopSession {
     const helper = this.registry.helper
     if (helper) {
       helper.hiddenBundles = this.policy.hiddenBundles()
+      helper.visibleBundles = this.policy.visibleBundles()
       // A preference that is on by default: only an explicit `false`, here or in the policy file, switches it off.
       if (options.systemChrome !== undefined) helper.systemChrome = options.systemChrome
       else if (!this.policy.systemChrome) helper.systemChrome = false
@@ -686,7 +1033,7 @@ export class DesktopSession {
     try {
       // The trail names the class an act was decided under: sensitive for an app on the list, whichever class its caller names.
       const actionClass = fields.actionClass && this.actionClassFor(fields.actionClass, fields.bundle)
-      const done = this.audit.record({ at: this.now(), event, caller, ...fields, ...(actionClass ? { actionClass } : {}) })
+      const done = this.audit.record({ at: this.now(), event, caller: auditCaller(caller), ...fields, ...(actionClass ? { actionClass } : {}) })
       if (done instanceof Promise) done.catch(() => {})
     } catch { /* the audit trail never breaks a call */ }
   }
@@ -775,15 +1122,16 @@ export class DesktopSession {
     return page && this.unread(await page.browserNow()) ? undefined : window
   }
 
-  private async listWindows(options?: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: Caller }): Promise<WindowInfo[]> {
+  private async listWindows(options?: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: Caller }, whole = false): Promise<WindowInfo[]> {
     const helper = this.registry.helper
     // An app's own windows are never pages (see appWindows): that listing asks nothing of a page or about its
     // browser, and a helper that cannot answer it is not hidden behind a page that could be listed.
     const pages = options?.ownerBundle ? [] : await this.pageWindows()
     let real: WindowInfo[] = []
     if (helper) {
-      // A host with pages still lists them when the helper is away.
-      try { real = await helper.windows(options) } catch (error) { if (!pages.length) throw error }
+      // A host with pages still lists them when the helper is away. `whole` is for a caller that cannot take such a
+      // list for an answer: the helper's refusal is its answer.
+      try { real = await helper.windows(options) } catch (error) { if (!pages.length || whole) throw error }
     }
     // An app's own windows are native ones, and a page is no answer to whether it shows any. The helper is asked
     // again, so that a refusal the lines above let pass is the answer here. Not for an app this session has just
@@ -943,19 +1291,81 @@ export class DesktopSession {
   get systemChrome(): boolean { return this.registry.helper?.systemChrome ?? this.options.systemChrome ?? this.policy.systemChrome }
 
   /** Every window the caller may know about. Apps policy hides are left out, and macOS's own windows when `systemChrome` is off. */
-  async windows(caller: Caller, options: { app?: string; onScreenOnly?: boolean } = {}): Promise<WindowInfo[]> {
+  async windows(caller: Caller, options: WindowsFilter = {}): Promise<WindowInfo[]> {
+    titleFilter(options)
     await this.authorize(caller, 'observe.metadata')
-    const chrome = this.systemChrome
+    return this.matchingWindows(caller, options)
+  }
+
+  /** The listing behind `windows`, with nobody asked. `whole`: a list the helper could not give is refused, not left to the pages alone. */
+  private async matchingWindows(caller: Caller, options: WindowsFilter, whole = false): Promise<WindowInfo[]> {
+    const chrome = this.systemChrome && options.systemChrome !== false
     // Case- and accent-insensitive like the helper's filter, so this second pass never drops a window it kept.
-    const fold = (v: string): string => v.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
     const app = options.app?.trim() ? fold(options.app.trim()) : undefined
+    const title = titleFilter(options)
     // Filtered here as well as by the helper, so an older helper that ignores `app` answers the same.
-    const named = (w: WindowInfo): boolean => !app || [w.app, w.bundle, w.panelFor].some(v => v !== undefined && fold(v).includes(app))
-    const windows = await this.listWindows({ ...(app ? { app: options.app!.trim() } : {}), ...(options.onScreenOnly ? { onScreenOnly: true } : {}), agent: caller })
+    const named = (w: WindowInfo): boolean => (!app || [w.app, w.bundle, w.panelFor].some(v => v !== undefined && fold(v).includes(app)))
+      && (title === undefined || titleHas(w.title, title) === true)
+    // The helper compares the filter as it is given: it is asked with plain single spaces, as most names have them.
+    const windows = await this.listWindows({ ...(app ? { app: options.app!.trim().replace(/\s+/gu, ' ') } : {}), ...(options.onScreenOnly ? { onScreenOnly: true } : {}), agent: caller }, whole)
+    // The window server gives titles only with the Screen Recording grant. Without it every title is empty: the
+    // filter would keep nothing, and a wait for a window to go would take that for gone.
+    if (title !== undefined && this.registry.helper?.port.state().hello?.grants?.screen === false) {
+      throw new ScreenRefusal('no_grant', 'titleContains needs the Screen Recording grant: without it the helper reads no window title. Filter by app, or grant it.', { detail: { grant: 'screen_recording' } })
+    }
     return windows.filter(w => this.policy.access(w.bundle, w.detail !== undefined) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w)
       && (!options.onScreenOnly || (w.onScreen !== false && !w.minimized)))
       // A page attached to a real window says here, as a page of its own does, that it waits on a dialog.
       .map(w => { const dialog = w.window >= 0 ? this.registry.cdpFor(w.window)?.dialog : undefined; return dialog ? { ...w, dialog } : w })
+  }
+
+  /**
+   * The same list, waited for: until a window matches `app` or `titleContains`, or with `gone` until none does. For
+   * a window an act of the caller's did not open (`$new` is for those): a page that opens one by itself, a dialog
+   * that closes when its work is done.
+   *
+   * The time running out is a `timeout` refusal, as for `ax`: its detail has `windows`, the list as it stands (empty,
+   * or after a `gone` wait what is still there). A helper that cannot list ends the wait at once with its refusal: a
+   * locked screen is not waited out, and a list without the helper's windows cannot show that one has gone.
+   */
+  async waitWindows(caller: Caller, options: WindowsWait): Promise<WindowsWaitResult> {
+    const { waitMs, gone, signal, ...filter } = options
+    if (gone !== undefined && typeof gone !== 'boolean') throw new ScreenRefusal('bad_request', 'gone must be a boolean')
+    if (waitMs === undefined) throw new ScreenRefusal('bad_request', 'gone is a wait: give waitMs beside it, the time to wait for no matching window (0 looks once)')
+    waitBudget(waitMs)
+    if (titleFilter(filter) === undefined && !(typeof filter.app === 'string' && filter.app.trim())) {
+      throw new ScreenRefusal('bad_request', 'a window wait needs app or titleContains: say which window to wait for')
+    }
+    if (signal?.aborted) throw cancelledWait({ waitedMs: 0 })
+    await this.authorize(caller, 'observe.metadata')
+    const start = this.now()
+    const elapsed = () => Math.round(this.now() - start)
+    let seen = false
+    for (;;) {
+      if (signal?.aborted) throw cancelledWait({ waitedMs: elapsed() })
+      // The helper lists a window that is off screen (its app hidden, another Space) only when it has a title, and
+      // the window server gives titles only with the Screen Recording grant. Without it the windows of an app that
+      // was hidden drop out of the list, which is not gone. Asked before every look: a grant can go during a wait.
+      if (gone && this.registry.helper?.port.state().hello?.grants?.screen === false) {
+        throw new ScreenRefusal('no_grant', 'A wait for windows to go needs the Screen Recording grant: without it the helper reads no window title, and it lists the windows of a hidden app, or of another Space, only by their titles. They would read as gone. Grant it, or check another way.', { detail: { grant: 'screen_recording' } })
+      }
+      const began = this.now()
+      // A host of pages alone has no helper to ask. Anywhere else its windows are part of the answer.
+      const windows = await this.matchingWindows(caller, filter, this.registry.surface !== 'headless-cdp')
+      seen ||= windows.length > 0
+      const left = waitMs - elapsed()
+      if (!gone && windows.length) return { windows, waitedMs: elapsed() }
+      // A window that was listed and is no longer has gone. One that never was may not have opened yet, as right
+      // after the act that opens it: the wait goes on looking for NEVER_SEEN_MS, or to the end of its budget if that
+      // is sooner, before it says that it never saw one.
+      const unseenFor = seen ? 0 : Math.min(left, NEVER_SEEN_MS - elapsed())
+      if (gone && !windows.length && unseenFor <= 0) return { windows, waitedMs: elapsed(), gone: true, ...(seen ? {} : { neverSeen: true as const }) }
+      // Time up is a refusal, as for an element. After a gone wait its detail has the windows that are still there.
+      if (left <= 0) throw new ScreenRefusal('timeout', gone ? 'A matching window was still there when the wait budget ended.' : 'No matching window appeared within the wait budget.', {
+        retryable: true, detail: { waitedMs: elapsed(), windows },
+      })
+      await pause(Math.min(left, restAfter(this.now() - began), ...(gone && unseenFor > 0 ? [unseenFor] : [])), signal)
+    }
   }
 
   async clipboard(caller: Caller, request: ClipboardRequest): Promise<ClipboardResult> {
@@ -1059,7 +1469,9 @@ export class DesktopSession {
       }
       this.leases.touch(window)
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect, detail: { window, matched, moved, resized } })
-      return { window, ok: matched, before, after, requested, moved, resized, effect }
+      // A window that is not where it was asked to be answers `ok: false`, and like any failure names what is in the way.
+      const blocker = matched ? undefined : await this.blockerNow(window)
+      return { window, ok: matched, before, after, requested, moved, resized, effect, ...(blocker ? { blocker } : {}) }
     } catch (thrown) {
       const error = this.explain(caller, thrown, lease)
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: String(error), detail: { window } })
@@ -1070,6 +1482,98 @@ export class DesktopSession {
   }
 
   /**
+   * Close, minimize or restore a native window without bringing it forward: a background act on that window, under
+   * the same policy class, window lease and audit trail as any other. The helper presses the window's own close
+   * button or sets its minimized state, and what the window is afterwards decides the result, never delivery alone.
+   * A window that already was minimized, or already was not, is `ok` with `no_effect`.
+   *
+   * A close that leaves the window open is not `ok`. An app that stops to ask about unsaved changes opens a sheet or
+   * a Save panel, and `windows` holds it for the caller to answer. A window that did close takes the caller's lease
+   * on it along.
+   *
+   * Under a host's target classifier a close is refused: the helper presses the close button itself, and can neither
+   * describe it to the host nor pin the press to what was approved. Minimize and restore press nothing, and stay
+   * with window geometry under the bundle and profile policy.
+   */
+  async windowAction(caller: Caller, request: WindowActionRequest): Promise<WindowActionResult> {
+    const { window, action } = request
+    if (!Number.isInteger(window) || window <= 0 || window > 0xffffffff || !WINDOW_ACTIONS.includes(action)) {
+      throw new ScreenRefusal('bad_request', `Supply a native window and an action: ${WINDOW_ACTIONS.join(', ')}.`)
+    }
+    // Asked for now, past the cache: what the window was a moment ago decides whether the action changed it.
+    const info = await this.helperWindow(window) ?? await this.windowInfo(window)
+    if (action === 'close' && this.policy.requiresFacts) {
+      // A rule that denies outright answers first, as it does for an act.
+      this.preflight(caller, info, false)
+      this.unsupportedTarget()
+    }
+    const actionClass = this.actClass(info, false)
+    await this.authorize(caller, actionClass, info, `${action} window ${window}${info.app ? ` of ${info.app}` : ''}`)
+    // A close reads the app's other windows too, to tell what it opened instead of closing.
+    if (action === 'close') await this.authorize(caller, 'observe.metadata', info)
+    const lease = await this.lease(caller, window)
+    try {
+      // What its app shows before the press. The window itself may be one the list leaves out (untitled on another
+      // Space): the helper still closes it, so the list is not asked to hold it.
+      const before = action === 'close' ? { owner: info, windows: await this.ownerWindows(info) } : undefined
+      const reply = await this.requireHelper().request('window_manage', { window, action, lease: lease.id })
+      if (reply.window !== window || typeof reply.closed !== 'boolean' || typeof reply.minimized !== 'boolean') {
+        throw new ScreenRefusal('unavailable', 'Missing window state readback. Inspect the window before retrying.', { retryable: false })
+      }
+      let closed: boolean = reply.closed
+      const minimized: boolean = !closed && reply.minimized
+      let opened: WindowInfo[] | undefined
+      if (before && !closed) {
+        // Still there after the helper's own wait: closing late, asking first, or ignoring the press. Watch a little
+        // longer for it to go or for its app to open something, and report whichever happened.
+        const { result } = await poll(CLOSE_SETTLE_MS, async () => {
+          const opened = openedSince(before, await this.ownerWindows(info))
+          // Gone decides, read last: an app that shows another window as this one closes has still closed it.
+          return await this.helperWindowGone(window) ? { gone: true, opened: [] } : { gone: false, opened }
+        }, r => r.gone || r.opened.length > 0)
+        closed = result.gone
+        if (!closed) opened = result.opened
+      }
+      const ok = action === 'close' ? closed : !closed && minimized === (action === 'minimize')
+      const effect = closed || opened?.length || minimized !== (info.minimized === true) ? 'changed' : 'no_effect'
+      if (closed) {
+        // A lease on a window that is gone holds nothing, and would be listed until it idled out. A batch that
+        // keeps this window focused is told, so its next step is not refused for a lease the batch gave up itself.
+        const hold = this.foregroundHolds.get(caller.id)
+        if (hold) (hold.closed ??= new Set()).add(window)
+        if (this.leases.get(window) === lease) await this.release(caller, window)
+      } else this.leases.touch(window)
+      this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect, detail: { window, action, ok, closed, minimized } })
+      return { window, ok, action, closed, minimized, effect, ...(opened ? { windows: opened } : {}) }
+    } catch (error) {
+      this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: String(error), detail: { window, action } })
+      throw error
+    } finally {
+      this.windowCache.delete(window)
+    }
+  }
+
+  /** Whether the helper no longer has a window by this number. False when it has, or cannot say. */
+  private async helperWindowGone(window: number): Promise<boolean> {
+    try { await this.helperWindow(window); return false } catch (error) {
+      if (error instanceof ScreenRefusal && error.code === 'no_window') return true
+      throw error
+    }
+  }
+
+  /**
+   * Whether policy lets this caller act in the background on a window, at once or after someone approves. Nobody is
+   * asked and nothing is taken: it is for telling a caller what it can do next, never for deciding an act. False
+   * when the window cannot be read.
+   */
+  async mayAct(caller: Caller, window: number): Promise<boolean> {
+    try {
+      this.preflight(caller, await this.windowInfo(window), false)
+      return true
+    } catch { return false }
+  }
+
+  /**
    * Starts an app and waits for a window of it to be listed. In the background unless `activate` is set, which is
    * a foreground act. The app's bundle id is found first, without starting it, so policy decides as it does for any
    * act on that app: a hidden or look-only app is refused before it runs, and one the policy file marks `prompt` is
@@ -1077,8 +1581,10 @@ export class DesktopSession {
    * the act for every app is refused before lookup. Missing apps get suggestions that policy allows.
    *
    * An app that was not showing a window gets `openSettleMs` after its first one appears, and the list is read
-   * again: a splash screen that closed is replaced by the window that followed it. `activated` is what was asked;
-   * `front` is what the window list shows afterwards.
+   * again, until nothing in it is new or a different size: a splash screen that closed is replaced by the window
+   * that followed it (`windowsThatStay`). A list that is still changing after `openSettleLimitMs` of that is
+   * returned as it is, with `settling: true`, instead of being watched until `timeoutMs`. `activated` is what was
+   * asked; `front` is what the window list shows afterwards.
    */
   async open(caller: Caller, request: OpenRequest): Promise<OpenResult> {
     const app = this.appNamed(request.app, 'open', 'Numbers')
@@ -1110,26 +1616,19 @@ export class DesktopSession {
       this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { app, activate } })
       throw error
     } finally { await leave?.() }
-    const deadline = Date.now() + Math.max(0, request.timeoutMs ?? OPEN_TIMEOUT_MS)
+    // The first window of a starting app may be its splash screen: the answer is what stays, by the rule a batch
+    // binds "$new" with. If nothing does, the wait for a window goes on until the deadline.
     const settleMs = fresh ? Math.max(0, this.options.openSettleMs ?? OPEN_SETTLE_MS) : 0
-    let windows = await matching()
-    let first: number[] | undefined
-    for (;;) {
-      while (!windows.length && Date.now() < deadline) {
-        await sleep(Math.min(APP_POLL_MS, Math.max(1, deadline - Date.now())))
-        windows = await matching()
-      }
-      if (!windows.length || !settleMs || first) break
-      // The first window of a starting app may be its splash screen: give it a moment, then go by what is there.
-      // If nothing is, the wait for a window goes on until the deadline.
-      first = windows.map(w => w.window)
-      await sleep(settleMs)
-      windows = await matching()
-    }
+    const stay = await windowsThatStay(matching, Math.max(0, request.timeoutMs ?? OPEN_TIMEOUT_MS), settleMs, APP_POLL_MS,
+      Math.max(0, this.options.openSettleLimitMs ?? OPEN_SETTLE_LIMIT_MS))
+    let windows = stay.windows
+    const first = stay.first
     const running = windows.length || !launcher.isRunning ? undefined : await launcher.isRunning(bundle).catch(() => undefined)
     const restored = await watch?.check()
     if (restored && windows.some(w => w.front)) windows = await matching()
-    const changed = first !== undefined && (first.length !== windows.length || windows.some(w => !first.includes(w.window)))
+    // A list that was still changing when the looks stopped is not what stayed: it says so instead.
+    const settling = !stay.steady && windows.length > 0
+    const changed = !settling && first !== undefined && (first.length !== windows.length || windows.some(w => !first.includes(w.window)))
     const front = windows.some(w => typeof w.front === 'boolean') ? windows.some(w => w.front === true) : undefined
     const activation = {
       ...(front !== undefined ? { front } : {}),
@@ -1139,7 +1638,8 @@ export class DesktopSession {
     this.record('screen.open', caller, { actionClass, bundle, effect: 'ok', detail: { app, activate, windows: windows.map(w => w.window), ...activation } })
     return {
       app, bundle, activated: activate, ...activation, windows, waitedMs: this.now() - started,
-      ...(windows.length ? {} : { timedOut: true }), ...(running !== undefined ? { running } : {}), ...(changed ? { settled: true } : {}),
+      ...(windows.length ? {} : { timedOut: true }), ...(running !== undefined ? { running } : {}),
+      ...(changed ? { settled: true } : {}), ...(settling ? { settling: true as const } : {}),
     }
   }
 
@@ -1426,8 +1926,9 @@ export class DesktopSession {
       if (focus.ok === false || focus.raw.ok === false || focus.blockedBy) throw new InitialFocusRefusal(focusWindow, focus)
       const foreground = this.leases.get('foreground'), target = this.leases.get(focusWindow)
       return await fn(async () => {
-        // Never resume an inline edit under a replacement lease after handback.
-        for (const lease of [foreground, target]) {
+        // Never resume an inline edit under a replacement lease after handback. A window the caller closed itself
+        // took its lease along, and left nothing there to resume.
+        for (const lease of hold.closed?.has(focusWindow) ? [foreground] : [foreground, target]) {
           if (!lease || lease.caller.id !== caller.id || this.leases.get(lease.key) !== lease ||
               (this.announced.get(lease.id) ?? 0) <= this.now()) {
             throw this.whyEnded(caller, [foreground, target]) ?? new ScreenRefusal('not_held', 'The batch lost its foreground or target window lease. Inspect the edit before continuing.')
@@ -1466,10 +1967,42 @@ export class DesktopSession {
 
   // Plumbing: observation
 
+  /**
+   * The part of a window a crop names, in window points: itself when it was given that way, and for a rectangle in
+   * the pixels of an earlier look the part of the window that picture shows there, under the checks a shot point
+   * gets. This is the one place that turns a picture's rectangle into window points, for a look and for anything
+   * else that reads a region of a window. `cut` is set when the rectangle ran past the picture and its edge cut it.
+   * A crop with less than a point of the window inside it, across or down, is refused here with its size: the helper
+   * takes no such crop and would only say that it is outside the window.
+   *
+   * No time of last use is passed for the picture (the 0), on purpose. A crop only chooses what to read, and a read
+   * returns what is there now: when the owner has used the window since, or the caller has scrolled it, the caller
+   * sees the content that moved in what comes back, and nothing was sent to the window. A click by a picture's
+   * pixels is another matter: it lands unseen on whatever is under them now, so act targets go through target()
+   * and spec(). A window that was resized or rebuilt since the picture is refused either way, because the rectangle
+   * no longer names the same part of it.
+   */
+  private cropRegion(crop: Frame | ShotRegion, info: WindowInfo): { rect: Frame; cut?: true } {
+    const short = (n: number): number => Math.round(n * 100) / 100
+    let rect: Frame, cut = false, inPixels = ''
+    if ('shot' in crop) {
+      const shot = this.shots.get(crop.shot)
+      rect = windowRegion(shot, crop, info, 0, info.generation)
+      cut = crop.x < 0 || crop.y < 0 || crop.x + crop.width > shot.size.width || crop.y + crop.height > shot.size.height
+      inPixels = `, which is ${short(shot.scale)} px in shot ${shot.id}`
+    } else rect = crop
+    const wide = short(Math.min(rect.x + rect.width, info.frame.width) - Math.max(rect.x, 0)), high = short(Math.min(rect.y + rect.height, info.frame.height) - Math.max(rect.y, 0))
+    if (wide > 0 && high > 0 && (wide < 1 || high < 1)) throw new ScreenRefusal('bad_request', `crop is ${wide}x${high} points inside window ${info.window}: it needs at least 1 point each way${inPixels}`)
+    return { rect, ...(cut ? { cut: true } : {}) }
+  }
+
   /** A screenshot of a window, registered as a shot so its pixels can be used as targets. */
   async look(caller: Caller, options: LookOptions): Promise<LookResult> {
     const info = await this.windowInfo(options.window)
-    await this.authorize(caller, 'observe.pixels', info)
+    const region = () => options.crop ? this.cropRegion(options.crop, info) : undefined
+    // A crop that cannot be taken, such as one read off a picture that is gone, is refused before anyone is asked to allow the look.
+    await this.authorize(caller, 'observe.pixels', info, undefined, undefined, undefined, region)
+    const crop = region()
     const id = `shot_${randomUUID().slice(0, 12)}`
     const page = this.registry.cdpFor(options.window)
     let result: LookResult, shot: Shot
@@ -1488,7 +2021,7 @@ export class DesktopSession {
       result = { shot: id, path, size, scale: view.scale, window: options.window }
     } else {
       const helper = this.requireHelper()
-      const reply = await helper.capture({ window: options.window, agent: caller, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}), ...(options.crop ? { rect: options.crop } : {}) })
+      const reply = await helper.capture({ window: options.window, agent: caller, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}), ...(crop ? { rect: crop.rect } : {}) })
       if (reply.edge !== undefined) edgeMax = reply.edge
       if (reply.clamped !== undefined) clamped = reply.clamped
       if (reply.rect) cropped = reply.rect
@@ -1507,18 +2040,62 @@ export class DesktopSession {
       const longest = Math.max(result.size.width, result.size.height)
       result.edge = { requested: options.edge, longest, clamped: clamped ?? longest < options.edge, ...(edgeMax !== undefined ? { max: edgeMax } : {}) }
     }
-    if (options.crop) result.crop = { requested: options.crop, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}) }
+    if (crop) result.crop = { requested: crop.rect, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}), ...(crop.cut ? { cut: true } : {}) }
     this.shots.add(shot)
     this.foregroundHolds.get(caller.id)?.looks.add(id)
     this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id } })
     return result
   }
 
+  /**
+   * The text drawn in a window, for what accessibility cannot see: a canvas grid, a chart, a terminal, a remote
+   * view. It is a look that comes back as words, so policy treats it as one. The picture never leaves the helper,
+   * and the audit trail gets the window and a count, never the text.
+   */
+  async readText(caller: Caller, options: ReadTextOptions): Promise<ReadTextResult> {
+    const info = await this.windowInfo(options.window)
+    const region = () => options.crop ? this.cropRegion(options.crop, info) : undefined
+    // As for a look: a crop that cannot be taken is refused before anyone is asked to allow the read.
+    await this.authorize(caller, 'observe.pixels', info, undefined, undefined, undefined, region)
+    if (options.window < 0) throw new ScreenRefusal('unavailable', 'text is recognized in native windows only; read a page attached over CDP with desktop_ax or desktop_cdp')
+    const helper = this.requireHelper()
+    const crop = region()
+    // Read through a look's pixels, the answer goes back into them.
+    const shot = options.crop && 'shot' in options.crop ? this.shots.get(options.crop.shot) : undefined
+    let reply: HelperReadTextReply
+    try {
+      reply = await helper.readText({ window: options.window, agent: caller, ...(crop ? { rect: crop.rect } : {}), ...(options.languages?.length ? { languages: options.languages } : {}) })
+    } catch (error) {
+      if (!isUnknownOp(error)) throw error
+      throw new ScreenRefusal('unavailable', 'the Clara Screen helper that is running is older than this command and cannot read text; update the app, then try again', { detail: { reason: 'read_text_unsupported' } })
+    }
+    const box = (r: Frame): Frame => shot ? shotRegion(shot, r, info) : r
+    const lines = shot
+      ? reply.lines.map(([text, x, y, width, height]): TextRow => { const b = box({ x, y, width, height }); return [text, b.x, b.y, b.width, b.height] })
+      : reply.lines
+    const result: ReadTextResult = {
+      window: options.window, ...(shot ? { shot: shot.id } : {}), unit: shot ? 'shot pixels' : 'window points', region: box(reply.rect), ...(crop?.cut ? { cut: true } : {}),
+      scale: shot ? shot.scale : reply.scale, columns: TEXT_COLUMNS, lines,
+      ...(reply.dropped > 0 ? { dropped: reply.dropped } : {}),
+      ...(reply.generation !== undefined ? { generation: reply.generation } : {}),
+    }
+    if (reply.raw.occluded === true) {
+      result.occluded = true
+      const covers = reply.raw.occludedBy ?? reply.raw.occluded_by
+      if (Array.isArray(covers)) result.occludedBy = covers.filter(id => Number.isInteger(id) && id > 0 && id !== options.window)
+    }
+    if (typeof reply.raw.ms === 'number') result.ms = reply.raw.ms
+    this.record('screen.read_text', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, lines: lines.length, ...(shot ? { shot: shot.id } : {}) } })
+    return result
+  }
+
   /** A window's accessibility tree as text with refs; for a page, an outline of what can be acted on. */
   async ax(caller: Caller, options: AxOptions): Promise<AxResult> {
-    const { waitMs, ...query } = options
+    const { waitMs, gone, signal, ...query } = options
     const readQuery: AxTreeOptions = { ...query, agent: caller }
+    if (gone !== undefined && typeof gone !== 'boolean') throw new ScreenRefusal('bad_request', 'gone must be a boolean')
     if (waitMs === undefined) {
+      if (gone) throw new ScreenRefusal('bad_request', 'gone is a wait: give waitMs beside it, the time to wait for no match (0 looks once)')
       await this.authorize(caller, 'observe.ax', await this.windowInfo(query.window))
       return this.readAx(readQuery)
     }
@@ -1531,37 +2108,99 @@ export class DesktopSession {
     if (outline && (query.ref || query.menubar)) {
       throw new ScreenRefusal('bad_request', 'waiting for a CDP outline supports query, role and exactName')
     }
+    // A page's outline holds controls, headings and labels, 400 at most: text that is not in it was never there to go.
+    if (outline && gone) throw new ScreenRefusal('bad_request', 'a gone wait needs the accessibility tree: the outline of a CDP page cannot show that text has gone')
+    if (signal?.aborted) throw cancelledWait({ window: query.window, reads: 0, waitedMs: 0 })
     const authorized = await this.windowInfo(query.window)
     await this.authorize(caller, 'observe.ax', authorized)
-    const start = performance.now()
-    const elapsed = () => Math.round(performance.now() - start)
+    const start = this.now()
+    const elapsed = () => Math.round(this.now() - start)
+    // While the element is still there, a gone wait needs a line of it, not a page of matches on every look.
+    const read: AxTreeOptions = { ...readQuery, fresh: true, ...(gone && query.maxBytes === undefined ? { maxBytes: GONE_READ_BYTES } : {}) }
     let reads = 0
+    let seen = false   // a look of this wait found a match
     for (;;) {
-      if (reads) {
-        const current = await this.windowInfo(query.window)
-        if (current.bundle !== authorized.bundle || current.pid !== authorized.pid || current.systemChrome !== authorized.systemChrome) {
-          throw new ScreenRefusal('no_window', 'The target window changed during the AX wait.')
+      if (signal?.aborted) throw cancelledWait({ window: query.window, reads, waitedMs: elapsed() })
+      const began = this.now()
+      let result: AxResult | undefined
+      let unread: ScreenRefusal | undefined
+      let changed = false
+      try {
+        if (reads) {
+          const current = await this.windowInfo(query.window)
+          changed = current.bundle !== authorized.bundle || current.pid !== authorized.pid || current.systemChrome !== authorized.systemChrome
         }
+        if (!changed) result = await this.readAx(read)
+      } catch (error) {
+        // A gone wait outlives a window it cannot read. Closed, the window took the element with it. Still listed,
+        // it is closing or its app is not answering, which is not a read with no match: the next look may tell.
+        // Every other refusal ends either wait at once, a locked screen among them.
+        if (!gone || !(error instanceof ScreenRefusal) || error.code !== 'no_window') throw error
+        if (await this.windowIsGone(query.window, authorized.bundle)) {
+          return { window: query.window, text: '', refs: 0, truncated: false, gone: true, windowClosed: true, ...(seen ? {} : { neverSeen: true as const }), reads: reads + 1, waitedMs: elapsed() }
+        }
+        unread = error
       }
-      const result = await this.readAx({ ...readQuery, fresh: true })
+      if (changed) throw new ScreenRefusal('no_window', 'The target window changed during the AX wait.')
       reads++
-      if (result.sheetInParentWindow) throw new ScreenRefusal('no_window', 'Read the sheet in its parent window.', {
+      if (result?.sheetInParentWindow) throw new ScreenRefusal('no_window', 'Read the sheet in its parent window.', {
         detail: { window: query.window, sheetInParentWindow: result.sheetInParentWindow },
       })
       // Open surface headers, truncation notices and omitted rows can all produce text with no matches.
-      const matched = outline ? result.text.trim() !== '' : result.refs > 0
-      if (matched && !result.cached) return { ...result, reads, waitedMs: elapsed() }
+      const matched = result !== undefined && (outline ? result.text.trim() !== '' : result.refs > 0)
+      if (!gone && result && matched && !result.cached) return { ...result, reads, waitedMs: elapsed() }
+      seen ||= matched
+      // Gone is said only by a read that could have found the element: fresh, and not cut by bytes, nodes or time.
+      const whole = result !== undefined && !matched && !result.cached && !result.truncated && !result.timedOut
       const left = waitMs - elapsed()
-      if (left > 0) await sleep(Math.min(150, left))
-      if (elapsed() >= waitMs) throw new ScreenRefusal('timeout', 'No matching element appeared within the AX wait budget.', {
-        retryable: true, detail: { window: query.window, reads, waitedMs: elapsed(), truncated: result.truncated },
+      // An element that was seen and is no longer listed has gone. One that never was may not have shown yet, as
+      // right after the act that starts the work: the wait goes on looking for NEVER_SEEN_MS, or to the end of its
+      // budget if that is sooner, before it says that it never saw one.
+      const unseenFor = seen ? 0 : Math.min(left, NEVER_SEEN_MS - elapsed())
+      if (gone && result && whole && unseenFor <= 0) return { ...result, gone: true, ...(seen ? {} : { neverSeen: true as const }), reads, waitedMs: elapsed() }
+      // The last look is taken when the time is up, so a slow read's long rest costs none of the budget.
+      if (left > 0) { await pause(Math.min(left, restAfter(this.now() - began), ...(gone && unseenFor > 0 ? [unseenFor] : [])), signal); continue }
+      const detail = { window: query.window, reads, waitedMs: elapsed(), ...(result ? { truncated: result.truncated } : {}) }
+      if (!gone) throw new ScreenRefusal('timeout', 'No matching element appeared within the AX wait budget.', { retryable: true, detail })
+      if (!result) throw new ScreenRefusal('timeout', `Window ${query.window} is still listed but could not be read when the AX wait budget ended, so the wait cannot tell: ${unread?.message}`, {
+        retryable: true, detail: { ...detail, reason: unread?.code },
+      })
+      if (!matched) throw new ScreenRefusal('timeout', 'The last read found no match, but it was cached, cut short or timed out and cannot show that it is gone. Give ref to read a smaller part, or raise maxBytes.', {
+        retryable: true, detail: { ...detail, ...(result.cached ? { cached: true } : {}), ...(result.timedOut ? { timedOut: true } : {}) },
+      })
+      // What stayed, so the caller need not read again to see it. A widget collapsed to a line is listed all the
+      // same, so the wait does not call it gone: the refusal says that it may only look so. One with no size at all
+      // is not listed by a read, and does count as gone.
+      const lines = matchLines(result.text, result.refs)
+      const hidden = !result.truncated && lines.length >= result.refs && lines.every(collapsed)
+      throw new ScreenRefusal('timeout', 'A matching element was still there when the AX wait budget ended.' + (hidden ? ' What is left is at most one point high or wide, so it may be hidden rather than removed.' : ''), {
+        retryable: true, detail: { ...detail, matches: result.refs, still: firstLines(lines), ...(hidden ? { collapsed: true } : {}) },
       })
     }
   }
 
+  /**
+   * Whether a window has closed, by a fresh look past the cache. Only the helper saying there is no such window, or
+   * a list of its own without it, counts. Any other refusal is thrown: it is not an answer.
+   */
+  private async windowIsGone(window: number, bundle?: string): Promise<boolean> {
+    this.windowCache.delete(window)
+    try {
+      if (await this.helperWindow(window)) return false
+      // A helper without the one-window op: its list answers.
+      return !(await this.requireHelper().windows(bundle ? { ownerBundle: bundle } : {})).some(w => w.window === window)
+    } catch (error) {
+      if (error instanceof ScreenRefusal && error.code === 'no_window') return true
+      throw error
+    }
+  }
+
   private async readAx(options: AxTreeOptions): Promise<AxResult> {
+    if (options.in !== undefined && options.in !== 'web') throw new ScreenRefusal('bad_request', 'in takes "web": only what is inside the window\'s web page')
     const page = this.registry.cdpFor(options.window)
     if (page && (options.window < 0 || !this.registry.ax)) {
+      // The outline of an attached page is of the page alone and of all of it, in view or not: `in` and `offscreen` already hold.
+      if (options.full) throw new ScreenRefusal('bad_request', 'full reads a native window. A page attached over DevTools has an outline only, its labels cut at 80 characters: read the page text with desktop_cdp')
       // A page has no refs, no menu bar and no skeleton: saying so beats an answer to another question.
       const none = options.ref !== undefined ? 'ref: a page read lists elements with their place and gives no refs'
         : options.menubar ? 'menubar: a page has no menu bar' : options.skeleton ? 'skeleton: a page read has none' : undefined
@@ -1572,11 +2211,17 @@ export class DesktopSession {
     if (!this.registry.ax) throw new ScreenRefusal('unavailable', 'no ax backend is registered')
     const reply = await this.registry.ax.tree(options)
     const parent = reply.raw.sheet_in_parent_window
+    // A helper from before `clipped` cut the same texts without counting them.
+    const clipped = reply.clipped ?? countCutTexts(reply.text)
+    // The element a ref names has the read's bytes for each text. The only match of a search has a small fixed size.
+    const element = axElement(reply.raw.element, options.ref ? axByteLimit(options) : Math.min(axByteLimit(options), AX_ONLY_MATCH_BYTES))
     return {
       ...(Number.isInteger(parent) && parent > 0 && parent !== options.window ? { sheetInParentWindow: parent } : {}),
       window: options.window, text: reply.text, refs: reply.refs, truncated: reply.truncated,
+      ...(clipped > 0 ? { clipped } : {}), ...(reply.offscreen ? { offscreen: reply.offscreen } : {}), ...(element ? { element } : {}),
       ...(typeof reply.raw.cached === 'boolean' ? { cached: reply.raw.cached } : {}),
       ...(reply.raw.timed_out === true ? { timedOut: true } : {}),
+      ...(Number(reply.raw.omitted) > 0 ? { omitted: Number(reply.raw.omitted) } : {}),
       ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.uniqueRef ? { uniqueRef: reply.uniqueRef } : {}),
     }
   }
@@ -1599,8 +2244,18 @@ export class DesktopSession {
   }
 
   /** Take the baseline just before the opening act. Reuse the same binding for later reads and input.
-   * Listing never grants input permission. Recheck the live owner and geometry after taking the lease. */
-  async watchOpened(caller: Caller, window: number, options: { foreground?: boolean; sensitive?: boolean } = {}): Promise<(waitMs?: number) => Promise<WindowInfo>> {
+   * Listing never grants input permission. Recheck the live owner and geometry after taking the lease.
+   *
+   * The window bound is the one new window that stays (`windowsThatStay`, as `open` waits out a splash screen): a
+   * window that opened and went again is passed over, and one still changing size is looked at again. Two or more
+   * that stay are refused with their numbers, titles and sizes. Once bound, the same window is the answer for
+   * every later call, whatever else has opened since.
+   *
+   * `waitMs` is the wait for the window to show. Binding it takes longer than that: it is watched for
+   * `openSettleMs`, then taken. A caller that goes on to wait for something in the window with what is left of the
+   * same `waitMs` passes `took`, and gets back in `bindingMs` the part that was the binding's own and is not to be
+   * charged to that wait. */
+  async watchOpened(caller: Caller, window: number, options: { foreground?: boolean; sensitive?: boolean } = {}): Promise<(waitMs?: number, took?: { bindingMs?: number }) => Promise<WindowInfo>> {
     await this.authorize(caller, 'observe.metadata')
     const info = await this.windowInfo(window)
     if (window < 0 || !info.bundle || this.policy.access(info.bundle) === 'hidden') throw new ScreenRefusal('no_window', 'A new window needs a visible native owner.')
@@ -1618,24 +2273,46 @@ export class DesktopSession {
     const check = (expected: WindowInfo, actual: WindowInfo) => {
       if (actual.window !== expected.window || !sameOwner(expected, actual)) throw new ScreenRefusal('no_window', 'The newly opened window changed owner or was replaced.')
       if (changed(expected.generation, actual.generation) || expected.frame.width !== actual.frame.width || expected.frame.height !== actual.frame.height) {
-        throw new ScreenRefusal('stale_generation', 'The newly opened window changed generation or size.')
+        throw new ScreenRefusal('stale_generation', `The newly opened window changed generation or size: now ${namedWindows([actual])}.`, { detail: { candidates: candidatesOf([actual]) } })
       }
       if ('heldBy' in actual && actual.heldBy && actual.heldBy !== caller.id) throw new ScreenRefusal('busy', 'Another caller holds the newly opened window.')
     }
-    return async waitMs => {
-      const { result, waitedMs } = await poll(waitBudget(waitMs), candidates, list => list.length !== 0)
-      if (result.length !== 1) throw new ScreenRefusal(result.length ? 'stale_ref' : 'timeout',
-        result.length ? 'Several new windows match. Choose a window number.' : 'No new window appeared for the owner.',
-        { detail: { matches: result.length, windows: result.map(w => w.window), waitedMs } })
-      const child = result[0]!
+    const settleMs = Math.max(0, this.options.openSettleMs ?? OPEN_SETTLE_MS)
+    /** The window to bind: the one bound before while it is listed, else the one new window that stays. `shownMs` is how long it took to show. */
+    const find = async (budget: number): Promise<{ child: WindowInfo; shownMs: number }> => {
+      if (bound) {
+        // One look: a window that was bound and is not listed has closed, and waiting does not bring it back.
+        const window = bound.window, from = performance.now()
+        const listed = await candidates()
+        const still = listed.find(w => w.window === window)
+        if (!still) throw new ScreenRefusal('no_window', `The new window bound before (${window}) is gone.${listed.length ? ` New since: ${namedWindows(listed)}.` : ''}`,
+          { detail: { window, waitedMs: Math.round(performance.now() - from), ...(listed.length ? { candidates: candidatesOf(listed) } : {}) } })
+        return { child: still, shownMs: 0 }
+      }
+      const { windows, steady, gone, waitedMs, shownMs } = await windowsThatStay(candidates, budget, settleMs, 100)
+      const detail = { matches: windows.length, windows: windows.map(w => w.window), waitedMs }
+      if (!windows.length) throw new ScreenRefusal('timeout', gone.length ? `No new window stayed for the owner: ${gone.join(', ')} showed and went.` : 'No new window appeared for the owner.',
+        { detail: { ...detail, ...(gone.length ? { gone } : {}) } })
+      if (!steady) throw new ScreenRefusal('timeout', `New windows were still changing when the wait ended: ${namedWindows(windows)}. Use a window number once they settle.`,
+        { detail: { ...detail, candidates: candidatesOf(windows), settling: true } })
+      if (windows.length > 1) throw new ScreenRefusal('stale_ref', `${windows.length} new windows stayed where one was expected: ${namedWindows(windows)}. Use the number of the one you mean.`,
+        { detail: { ...detail, candidates: candidatesOf(windows) } })
+      return { child: windows[0]!, shownMs: shownMs ?? waitedMs }
+    }
+    return async (waitMs, took) => {
+      const start = performance.now()
+      const { child, shownMs } = await find(waitBudget(waitMs))
       check(bound ?? child, child)
       const held = this.leases.holds(child.window, caller.id)
       const lease = await this.lease(caller, child.window, 0)
       try {
         const again = await candidates()
-        if (again.length !== 1) throw new ScreenRefusal('stale_ref', 'The set of new windows changed during acquisition.', { detail: { matches: again.length } })
-        check(child, again[0]!)
-        const live = await this.helperWindow(child.window) ?? again[0]!
+        const same = again.find(w => w.window === child.window)
+        // Before it is bound the window has to be the only new one still; afterwards another may open beside it.
+        if (!same || (!bound && again.length !== 1)) throw new ScreenRefusal('stale_ref', `The set of new windows changed during acquisition${again.length ? `: now ${namedWindows(again)}` : ''}.`,
+          { detail: { matches: again.length, ...(again.length ? { candidates: candidatesOf(again) } : {}) } })
+        check(child, same)
+        const live = await this.helperWindow(child.window) ?? same
         check(child, live)
         // Current native listings give geometry, while a fresh AX read carries the generation.
         let generation = live.generation ?? child.generation
@@ -1651,6 +2328,8 @@ export class DesktopSession {
         if (bound) check(bound, resolved)
         bound = resolved
         this.windowCache.set(child.window, { info: resolved, at: this.now() })
+        // Everything after the window showed was the binding's own time, not the wait for it.
+        if (took) took.bindingMs = Math.max(0, Math.round(performance.now() - start - shownMs))
         return resolved
       } catch (error) {
         if (!held && this.leases.get(child.window) === lease) await this.release(caller, child.window)
@@ -1665,11 +2344,11 @@ export class DesktopSession {
    * found: that is `cut`, and only what the read cannot show (that an element is gone, or after a cut text that it is
    * the only one) is left open.
    */
-  private async observeAx(info: WindowInfo, query: NonNullable<Expectation['ax']>, ref?: string): Promise<AxLook> {
+  private async observeAx(info: WindowInfo, query: NonNullable<Expectation['ax']>, ref?: string, beyond = false): Promise<AxLook> {
     const ax = this.registry.ax
     if (!ax || info.window < 0) return { unread: 'not_native' }
     const { exactName, role } = query
-    const tree = await ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536 })
+    const tree = await ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536, ...(beyond ? { offscreen: true } : {}) })
     // A sheet's controls are listed in its parent window: its own read is empty, and marked cut so that it proves nothing.
     const sheet = tree.raw.sheet_in_parent_window
     if (sheet) return { unread: 'sheet_in_parent_window', ...(Number.isInteger(sheet) ? { sheet } : {}) }
@@ -1718,7 +2397,12 @@ export class DesktopSession {
     return { matches: 1, ref: node.ref, generation: tree.generation, value, focused, selected, ...partial }
   }
 
-  private async prepareVerification(caller: Caller, info: WindowInfo, expect: Expectation, target: unknown, approvedEarlier?: Set<ActionClass>): Promise<() => Promise<Verification>> {
+  /**
+   * The check after an act, prepared before it. `beyond`, or `found.offscreen` when the check is run, has its AX
+   * reads look past the visible part of the window: the act's target was found there and was not brought into view,
+   * so a read of what is in view could not see it and would call a delivered act a failure.
+   */
+  private async prepareVerification(caller: Caller, info: WindowInfo, expect: Expectation, target: unknown, approvedEarlier?: Set<ActionClass>, beyond = false): Promise<(found?: { offscreen?: boolean }) => Promise<Verification>> {
     validateExpectation(expect)
     const win = expect.window
     let ax = expect.ax
@@ -1733,8 +2417,9 @@ export class DesktopSession {
     if (ax) await this.authorize(caller, 'observe.ax', info, undefined, undefined, approvedEarlier)
     if (win) await this.authorize(caller, 'observe.metadata', info, undefined, undefined, approvedEarlier)
     const before = win ? await this.snapshot(info) : undefined
-    const prior = ax?.valueChanged !== undefined ? await this.observeAx(info, ax, ref) : undefined
-    return async () => {
+    const prior = ax?.valueChanged !== undefined ? await this.observeAx(info, ax, ref, beyond) : undefined
+    return async found => {
+      const past = beyond || found?.offscreen === true
       // `final`: no later read can say anything else (the read was refused, or the window has gone), so a wait ends here.
       const read = async (): Promise<Omit<Verification, 'reads' | 'waitedMs'> & { final?: true }> => {
         const checks: Verification['checks'] = {}
@@ -1753,7 +2438,7 @@ export class DesktopSession {
               checks.opened = compare(evidence.opened.length > 0, win.opened)
             }
             if (win.closed !== undefined) checks.closed = compare(!current, win.closed)
-            if (win.titleContains !== undefined) checks.titleContains = compare(current?.title?.includes(win.titleContains), true)
+            if (win.titleContains !== undefined) checks.titleContains = compare(titleHas(current?.title, win.titleContains), true)
             if (win.titleChanged !== undefined) checks.titleChanged = compare(changed(before.owner.title, current?.title), win.titleChanged)
             if (!current) evidence.closed = true
             // A title is not read off a window that has gone, or off one that gives none.
@@ -1765,7 +2450,7 @@ export class DesktopSession {
               try {
                 const current = await this.helperWindow(info.window) ?? await this.windowInfo(info.window)
                 if (!sameOwner(current, info)) throw new ScreenRefusal('no_window', 'Window ownership changed.')
-                look = await this.observeAx(info, ax, ref)
+                look = await this.observeAx(info, ax, ref, past)
               } catch (error) {
                 if (!(error instanceof ScreenRefusal) || error.code !== 'no_window') throw error
                 // The helper refuses a window that has gone, asked for the window or for its tree. It refuses one
@@ -1937,7 +2622,8 @@ export class DesktopSession {
   /**
    * One low-level act, delivered the way the request says. Holds the window for the caller. `method: foreground`
    * takes the foreground lease for the length of the act (policy permitting) and gives it back afterwards, so a
-   * caller never has to hold it first. A refusal names the blocker on the desktop, when there is one, in its detail.
+   * caller never has to hold it first. A refusal names the blocker on the desktop, when there is one, in its detail,
+   * and so does the error of a result that answers `ok: false`.
    */
   async act(caller: Caller, request: SessionActRequest): Promise<SessionActResult> {
     const info = await this.windowInfo(request.window)
@@ -1982,11 +2668,13 @@ export class DesktopSession {
     const lease = await this.lease(caller, request.window)
     let leave: LeaveForeground | undefined
     let result: SessionActResult | undefined
+    let found: Pick<SessionActResult, 'offscreen' | 'scrolledIntoView'> | undefined
     try {
       // A person may have been asked, and the lease may have been waited for. After an answer the window is read
       // again whatever was read before. Else a reading that is still fresh is used as it is.
       if (pictures && !guarded) current = await (asked ? this.windowAgain(request.window) : this.windowInfo(request.window))
       let resolved: ActTarget | undefined
+      let one: SessionActResult['found']   // the element an exact name stood for
       if (isObject(target) && 'exactName' in target) {
         if (method === 'cdp' || request.window < 0 || typeof target.exactName !== 'string' || !target.exactName.trim()
             || Object.keys(target).some(k => k !== 'exactName' && k !== 'role')
@@ -1994,21 +2682,38 @@ export class DesktopSession {
           throw new ScreenRefusal('bad_request', 'an AX target needs an exactName and optional role')
         }
         const lookup = { window: info.window, exactName: target.exactName, role: target.role, fresh: true }
-        const tree = guarded ? await this.readAx({ ...lookup, agent: caller }) : await this.ax(caller, lookup)
-        if (tree.window !== info.window || !tree.uniqueRef || tree.refs !== 1 || tree.truncated || tree.timedOut || tree.cached || !Number.isInteger(tree.generation)) {
-          throw new ScreenRefusal('stale_ref', 'No unique AX target. Read the window and narrow by role or use a ref.', {
-            detail: { window: info.window, matches: tree.refs, truncated: tree.truncated },
-          })
-        }
-        resolved = { ref: tree.uniqueRef }
+        let tree = guarded ? await this.readAx({ ...lookup, agent: caller }) : await this.ax(caller, lookup)
+        // Nothing in view has that name, and the read left elements outside the visible part of the window: look
+        // there once. Only a whole first read counts, and what is in view is never outvoted by what is not.
+        const beyond = leftOutOfView(tree, info.window)
+        if (beyond) tree = await this.readAx({ ...lookup, offscreen: true, agent: caller })
+        // One element or none: which it is, and the lines of the ones it could be, are the router's answer too.
+        // Several out of view are refused like several in view: the first of them would be a guess.
+        const named = exactAxTarget(tree, lookup)
+        if (!('ref' in named)) throw new ScreenRefusal('stale_ref', named.message, { detail: { window: info.window, ...named.detail, ...(beyond ? { offscreen: true } : {}) } })
+        one = { ref: named.ref, ...(named.line ? { line: named.line } : {}) }
+        resolved = { ref: named.ref }
         rest.generation ??= tree.generation
+        // Found out of view: bring it into view first, where it can scroll itself there. Under a target policy every
+        // helper act is approved on its own, so none is added and the act goes to the element where it is.
+        if (beyond && named.offscreen) {
+          found = { offscreen: true, scrolledIntoView: guarded ? false : await this.registry.ax!.reveal(info.window, named.ref, lease.id, rest.generation) }
+        }
       } else if (target) resolved = this.target(target, current, caller)
+      else if (request.act === 'scroll') {
+        // A point given as `to` or `path` is a place the caller named under the wrong key, and nothing reads it there.
+        if (to || path) throw new ScreenRefusal('bad_request', `scroll takes its point as target, not ${to ? 'to' : 'path'}`)
+        // The helper's words. A page would send a wheel of nothing and call it done.
+        if (!rest.dx && !rest.dy) throw new ScreenRefusal('bad_request', 'scroll needs dx or dy')
+        // A scroll that names no place is the wheel over the middle of the window, where its main content usually is.
+        resolved = { point: { x: Math.round(info.frame.width / 2), y: Math.round(info.frame.height / 2) } }
+      }
       const points = {
         ...(resolved ? { target: resolved } : {}),
         ...(to ? { to: this.target(to, current, caller) } : {}),
         ...(path ? { path: path.map(p => this.target(p, current, caller)) } : {}),
       }
-      const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, target)
+      const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, target, undefined, found?.scrolledIntoView === false)
       if (foreground && !guarded) {
         const taken = !this.leases.holds('foreground', caller.id)
         leave = await this.enterForeground(caller, describe)
@@ -2040,9 +2745,12 @@ export class DesktopSession {
         result = { methodUsed: 'unknown', raw: {}, error: { ...error.toJSON(), retryable: false } }
       }
       if (scrolls && !result.error && !result.blockedBy) this.shots.noteScroll(request.window, caller.id)
+
+      if (one) result.found = one
       if ((request.act === 'click' || request.act === 'press') && !request.mods?.some(m => ['ctrl', 'control'].includes(m))) {
         result = clickEvidence(result, request.button, info.systemChrome)
       }
+      if (found) result = { ...result, ...found }
       const missed = unchangedHeader(result)
       if (missed) { result.ok = false; result.error = missed.toJSON() }
       else if (result.effect === 'no_effect' && !result.blockedBy && resolved && 'ref' in resolved) Object.assign(result, await this.alreadySo(caller, info, request, resolved.ref))
@@ -2051,6 +2759,11 @@ export class DesktopSession {
         result.ok = result.verification.outcome === 'verified' && !result.blockedBy && !result.error
         if (!result.ok) result.error ??= (result.blockedBy ? new ScreenRefusal('no_effect', 'Another window took the input.', { retryable: false })
           : IntentRouter.notVerified(result.verification, { what: request.act, how: result.methodUsed, effect: result.effect })).toJSON()
+      }
+      // An act that answers `ok: false` names what a person must clear, where a refused one does.
+      if (result.ok === false && result.error && !result.error.detail?.blocker) {
+        const blocker = await this.blockerNow(request.window)
+        if (blocker) result.error = { ...result.error, detail: { ...result.error.detail, blocker } }
       }
       if (request.act === 'keys' && result.methodUsed === 'ax_menu') {
         const menu = result.raw.matched_menu ?? (!result.raw.menu_items ? result.raw.menu_item : undefined)
@@ -2215,7 +2928,7 @@ export class DesktopSession {
     let info: WindowInfo
     let lease: Lease
     let routed: Intent
-    let verify: (() => Promise<Verification>) | undefined
+    let verify: CheckedRoute['verify']
     // Policy decides every route and every read again, but a person answers once per kind of thing in one intent:
     // a yes covers the later routes of the same kind, and a no ends the intent. Input that takes the front or the
     // real pointer is a kind of its own with its own memory, because one class can stand for both kinds: every act
@@ -2307,7 +3020,10 @@ export class DesktopSession {
     // Use the same native routes with a per-call delivery guard. Opaque CDP and model
     // operations cannot bind their next input to the target that was approved.
     if (guarded && (!this.registry.helper || info.window < 0)) {
-      return refused(new ScreenRefusal('policy_denied', 'Target policy requires native actions'))
+      const result = refused(new ScreenRefusal('policy_denied', 'Target policy requires native actions'))
+      const blocker = await this.blockerNow(intent.window)
+      if (blocker) result.blocker = blocker
+      return result
     }
     const router = guarded ? new IntentRouter(new CapabilityRegistry({
       surface: this.registry.surface,

@@ -17,7 +17,9 @@ final class Helper {
   private var announced: [UInt32: Int] = [:]   // last generation broadcast per leased window
   private var tracked: [String: CGRect] = [:]   // lease id -> last outline frame
   private let trackLock = NSLock()
-  private struct Cached { let text: String; let refs: Int; let truncated: Bool; let omitted: Int; let element: JSON?; let at: Date }
+  private struct Cached {
+    let text: String; let refs: Int; let truncated: Bool; let omitted: Int; let clipped: Int; let offscreen: Int; let element: JSON?; let at: Date
+  }
   private var axCache: [String: Cached] = [:]
   private let cacheLock = NSLock()
 
@@ -43,6 +45,8 @@ final class Helper {
     tap.onActivity = { [unowned self] at in leases.noteUserActivity(now: at) }
     tap.onOwnControls = { [unowned self] p in overlay.promptContains(p) }
     runner.trace = { log($0) }
+    // The watch an act leaves behind names the app that took focus. It is judged by that act's rules.
+    runner.spawn = { work in DispatchQueue.global(qos: .userInitiated).async(execute: hiddenApps.carrying(work)) }
     runner.onLateFocus = { [unowned self] e in
       log("late focus: \(e["app"] ?? "?") came forward \(e["after_ms"] ?? "?") ms after an action by \(e["name"] ?? "?"); restored=\(e["restored"] ?? false)")
       server.broadcast(e)
@@ -76,12 +80,14 @@ final class Helper {
 
   // MARK: ops
 
-  func handle(_ r: Request, client: String? = nil) throws -> JSON {
-    if let bundles = r.strings("hidden_bundles") { streams.updateHidden(bundles) }
+  /// A request is judged by the app rules it states and by the built-in list, never by what another request said.
+  func handle(_ r: Request, client: String? = nil) throws -> JSON { try hiddenApps.judging(r) { try answer(r, client: client) } }
+
+  private func answer(_ r: Request, client: String?) throws -> JSON {
     // ax and look use ax_tree and capture on the wire. Lease renewals use
     // lease_set. A window number alone does not identify the calling agent.
     switch r.op {
-    case "ax", "ax_tree", "look", "capture", "window_frame", "window_info", "windows",
+    case "ax", "ax_tree", "look", "capture", "read_text", "window_frame", "window_info", "windows",
          "lease_set", "lease_renew", "stream_start", "stream_frame", "pointer_step", "act", "clipboard":
       if let id = Agent.parse(r.raw["agent"])?.id {
         overlay.touch(agent: id)
@@ -105,6 +111,7 @@ final class Helper {
       return ["windows": list]
     case "window_info": return try windowInfo(r)
     case "capture": return try capture(r)
+    case "read_text": return try readText(r)
     case "stream_start": return try streams.start(r, leases: leases)
     case "stream_frame": return try streams.frame(r, leases: leases)
     case "stream_stop": streams.stop(try r.streamID()); return ["stopped": true]
@@ -196,7 +203,7 @@ final class Helper {
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
-                             "watch_launch": true, "set_value_keys": true]]
+                             "set_value_keys": true, "watch_launch": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a
@@ -273,6 +280,40 @@ final class Helper {
     return reply
   }
 
+  /// The text drawn in a window, or in `rect` of it (window points from its top left), recognized on this Mac from
+  /// a capture that stays in memory: for what accessibility cannot see, such as a grid drawn on a canvas. Lines come
+  /// in reading order as `[text, x, y, width, height, confidence]` with the box in window points, so the middle of
+  /// one is a point to click. The capture is the one `capture` takes, with its refusals, at the window's own pixels
+  /// up to `Shot.maxEdge`. `languages` names what to expect besides Latin and Cyrillic; a name the recognizer does
+  /// not know is refused before anything is captured. Nothing is written, and the log does not hold the text.
+  func readText(_ r: Request) throws -> JSON {
+    if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
+    let wid = try r.require(r.windowID("window"), "window")
+    var rect: CGRect?
+    if r.raw["rect"] != nil {
+      guard let parsed = parseRect(r.raw["rect"]), parsed.width > 0, parsed.height > 0 else {
+        throw ScreenError(.badRequest, "rect must be {x, y, width, height} with positive width and height")
+      }
+      rect = parsed
+    }
+    var languages: [String] = []
+    if r.raw["languages"] != nil {
+      guard let asked = r.strings("languages"), !asked.isEmpty, asked.count <= 8 else {
+        throw ScreenError(.badRequest, "languages is a list of one to eight language names such as ja-JP")
+      }
+      languages = try TextReader.expected(asked)
+    }
+    let t0 = Date()
+    let shot = try Capture.shot(["window": Int(wid)], edge: ScreenCore.Shot.maxEdge, rect: rect, displays: Displays.current(), systemChrome: try r.systemChrome())
+    let covers = Windows.occludedBy(wid, region: shot.frame)
+    let window = shot.windowFrame ?? shot.frame
+    let region = shot.rect ?? CGRect(origin: .zero, size: window.size)
+    var reply: JSON = ["window": Int(wid), "rect": rectJSON(region), "scale": shot.scale, "lines": try TextReader.read(shot.image, region: region, languages: languages),
+                       "generation": refs.observe(wid, size: window.size).generation, "ms": Int(Date().timeIntervalSince(t0) * 1000)]
+    if !covers.isEmpty { reply["occluded"] = true; reply["occludedBy"] = covers.map(Int.init) }
+    return reply
+  }
+
   static func axViewport(clip: CGRect?, ref: String?, systemChrome: Bool, scoped: () -> CGRect) -> CGRect? {
     clip != nil && ref != nil && !systemChrome ? scoped() : clip
   }
@@ -296,18 +337,29 @@ final class Helper {
     let maxBytes = AXTree.byteBudget(r.int("max_bytes"), scoped: ref != nil)
     let exactName = nonEmpty("exact_name")
     let skeleton = r.bool("skeleton") ?? false
+    // Labels and values whole instead of cut at the listing width (hello says `ax_full_text` for a helper that reads this).
+    let wholeText = r.bool("full") ?? false
+    // On a query read, the part of a cut text around the match, in a part of its own (`match="…"`). Asked for by a
+    // caller that reads the lines itself; one that takes a name from them never asks, and gets the lines it always got.
+    let excerpt = (r.bool("excerpt") ?? false) && query != nil
+    // Past the visible part of the window too: elements outside it are listed and marked (hello says `ax_offscreen`).
+    let offscreen = r.bool("offscreen") ?? false
+    // `in: web` keeps a whole-window read to the page inside it (hello says `ax_web_scope`).
+    let webOnly = try AXTree.webScope(r.raw["in"] == nil ? nil : r.string("in") ?? "", ref: ref != nil, menubar: wantsMenubar, skeleton: skeleton)
     if r.raw["exact_name"] != nil, exactName == nil || ref != nil || query != nil || wantsMenubar {
       throw ScreenError(.badRequest, "exact_name needs a name, with or without role, for a whole-window read: not with ref, query or menubar")
     }
     let gen = refs.observe(wid, size: w.frame.size).generation
     // Filtered and scoped reads are cached apart from full ones. The window number leads, for invalidate.
-    let key = ["\(wid)", "\(gen)", "\(menubar)", "\(maxBytes)", "\(maxDepth)", "\(inline)", "\(skeleton)", ref ?? "", query ?? "", role ?? ""].joined(separator: "/\u{1F}")
+    let key = ["\(wid)", "\(gen)", "\(menubar)", "\(maxBytes)", "\(maxDepth)", "\(inline)", "\(skeleton)", "\(wholeText)", "\(excerpt)", "\(offscreen)", "\(webOnly)", ref ?? "", query ?? "", role ?? ""].joined(separator: "/\u{1F}")
     // Even a three-second cached tree can miss a newly launched status item or its open menu.
     let cacheTree = exactName == nil && !statusBar
     if cacheTree, r.bool("fresh") != true, let c = cacheLock.withLock({ axCache[key] }), Date().timeIntervalSince(c.at) < 3 {
-      var reply: JSON = ["text": c.text, "refs": c.refs, "generation": gen, "truncated": c.truncated, "cached": true, "window": Int(wid)]
+      var reply: JSON = ["text": c.text, "refs": c.refs, "generation": gen, "truncated": c.truncated, "clipped": c.clipped, "cached": true,
+                         "window": Int(wid)]
       if let e = c.element { reply["element"] = e }
       if c.omitted > 0 { reply["omitted"] = c.omitted }
+      if c.offscreen > 0 { reply["offscreen"] = c.offscreen }
       return reply
     }
     let t0 = Date()
@@ -356,7 +408,8 @@ final class Helper {
     // Frames on lines are window-local; menu bar frames are on the screen, so they carry none. A read gets 6 seconds.
     let options = AXTree.Options(allowZeroFrame: menubar, query: query, role: role, exactName: exactName, includeRoot: ref != nil,
                                  inline: inline, windowFrame: menubar ? nil : w.frame, skeleton: skeleton, breadcrumbs: true,
-                                 collapseAppleMenu: menubar, deadline: Date().addingTimeInterval(6))
+                                 collapseAppleMenu: menubar, full: wholeText, excerpt: excerpt, webOnly: webOnly, offscreen: offscreen,
+                                 deadline: Date().addingTimeInterval(6))
     // What is open over a whole window (sheets, dialogs, popovers, a menu) leads the text. A context or pop-up menu is
     // not in the window's tree, so it is also read in full after the window.
     let windowRoot = w.systemChrome ? nil : root
@@ -392,7 +445,16 @@ final class Helper {
       }
       return j
     }
-    let element = ref.flatMap { r in root.flatMap { AX.elementJSON($0, ref: r, window: w.frame, focused: focused, maxBytes: maxBytes) } }
+    // One element's own text, as the app has it, beside its line: the element a ref names, whole within the read's
+    // bytes, or the only match of a search when its line shows that text only in part, up to a small fixed size.
+    var named: (ref: String, e: AXUIElement)?
+    if let ref, let root {
+      named = (ref, root)
+    } else if let sole = res.soleRef, let hit = try? refs.resolve(sole, window: wid) {
+      named = (sole, hit.e)
+    }
+    let elementBytes = AXTree.elementBytes(maxBytes: maxBytes, sole: ref == nil)
+    let element = named.flatMap { AX.elementJSON($0.e, ref: $0.ref, window: w.frame, focused: focused, maxBytes: elementBytes) }
     let fullRead = role == nil && query == nil && exactName == nil && !skeleton
     let checkParent = res.refs == 0 && ref == nil && !menubar && (fullRead || res.truncated || res.visited == 1)
     let parent = checkParent && !res.timedOut ? AX.sheetParent(of: w, popoverOnly: !fullRead) : nil
@@ -400,16 +462,20 @@ final class Helper {
     if cacheTree {
       cacheLock.withLock {
         axCache[key] = !checkParent && res.cacheable && (status?.skipped ?? 0) == 0
-          ? Cached(text: res.text, refs: res.refs, truncated: res.truncated, omitted: res.omitted, element: element, at: Date()) : nil
+          ? Cached(text: res.text, refs: res.refs, truncated: res.truncated, omitted: res.omitted, clipped: res.clipped,
+                   offscreen: res.offscreen, element: element, at: Date()) : nil
       }
     }
-    var reply: JSON = ["text": res.text, "refs": res.refs, "generation": gen, "truncated": res.truncated, "cached": false,
-                       "window": Int(wid), "ms": Int(Date().timeIntervalSince(t0) * 1000)]
+    var reply: JSON = ["text": res.text, "refs": res.refs, "generation": gen, "truncated": res.truncated, "clipped": res.clipped,
+                       "cached": false, "window": Int(wid), "ms": Int(Date().timeIntervalSince(t0) * 1000)]
     if let parent { reply["sheet_in_parent_window"] = Int(parent); reply["truncated"] = true }
     if let element { reply["element"] = element }
     if let uniqueRef = res.uniqueRef { reply["unique_ref"] = uniqueRef }
     if !surfaces.isEmpty { reply["surfaces"] = surfaces }
     if res.omitted > 0 { reply["omitted"] = res.omitted }
+    // What a clipped read left outside the visible part of the window, and elements that did not answer.
+    if res.offscreen > 0 { reply["offscreen"] = res.offscreen }
+    if res.unanswered > 0 { reply["unanswered"] = res.unanswered }
     if res.timedOut { reply["timed_out"] = true }
     if let status, let statusShift {
       reply["status_items"] = status.items.count
@@ -456,7 +522,9 @@ final class Helper {
     // Like input, managing a window needs core's lease on it: a caller that skips core cannot close or move windows.
     // A minimized window can be leased (Windows.info lists it), so restore works under the lease too.
     _ = try leases.check(lease: r.string("lease"), window: wid, foreground: false, now: Date())
-    guard let el = AX.window(w) else { throw ScreenError(.noWindow, "\(w.app) exposes no accessibility window for \(wid)", extra: Self.pixelFallback(w)) }
+    // By its number alone, as window_frame finds it. A frame or title match is enough to read a window, and here
+    // could close another one of the same app.
+    guard let el = AX.window(pid: w.pid, id: w.id) else { throw ScreenError(.noWindow, "\(w.app) exposes no accessibility window for \(wid)", extra: Self.pixelFallback(w)) }
     let focusBefore = Focus.focusedPid()
     func set(_ attr: String, _ v: CFTypeRef) throws {
       let err = AXUIElementSetAttributeValue(el, attr as CFString, v)

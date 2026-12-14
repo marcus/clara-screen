@@ -3,22 +3,23 @@
  * clara-screen as a stdio MCP server: JSON-RPC 2.0, one message per line, no SDK. The same tool table backs the
  * CLI (`clara-screen call <tool>` and its named commands), so neither surface can do something the other cannot.
  *
- * Porcelain: desktop_intent, desktop_open, desktop_quit, desktop_batch. Plumbing: desktop_windows, desktop_window, desktop_look, desktop_ax,
- * desktop_clipboard, desktop_act, desktop_vla, desktop_cdp, desktop_lease, desktop_health, desktop_policy.
+ * Porcelain: desktop_intent, desktop_open, desktop_quit, desktop_batch. Plumbing: desktop_windows, desktop_window, desktop_look, desktop_read_text,
+ * desktop_ax, desktop_clipboard, desktop_act, desktop_vla, desktop_cdp, desktop_lease, desktop_health, desktop_policy.
  */
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { isDeepStrictEqual } from 'node:util'
 import {
-  ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, ScreenRefusal,
-  SocketHelperPort, VlaBackend, parsePolicyConfig, refuseUnknownKeys,
+  ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
+  SocketHelperPort, VlaBackend, callerColour, hexColour, parsePolicyConfig, refuseUnknownKeys, strayKeys,
 } from '../../core/src/index.ts'
-import { InitialFocusRefusal, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
+import { InitialFocusRefusal, WINDOW_ACTIONS, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { vlaFocus } from '../../core/src/router/router.ts'
-import type { Verification } from '../../core/src/router/session.ts'
-import type { ActionClass, AppLauncher, AuditSink, Caller, ClipboardRequest, HelperPort, Intent, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
+import type { Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
+import type { ActKind, ActionClass, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.1.6'
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '2025-03-26', '2024-11-05']
@@ -37,6 +38,11 @@ export interface RuntimeOptions {
   /** Overrides the policy file's default profile. */
   profile?: string
   caller?: string
+  /**
+   * The caller's cursor colour, as hex (`#2f6fd0`, CLARA_SCREEN_COLOUR or CLARA_SCREEN_COLOR). Default: one of
+   * CALLER_COLOURS, fixed by the caller id, so two agents on one screen are told apart without being told to.
+   */
+  colour?: string
   surface?: SurfaceTarget
   /** Append the audit trail here as JSON lines. */
   auditPath?: string
@@ -50,14 +56,21 @@ export interface RuntimeOptions {
    * a test never writes to the home folder.
    */
   shotsPath?: string
-  /** How long desktop_open watches a just-started app's first window (see SessionOptions.openSettleMs). */
+  /** How long a window that has just opened is watched before desktop_open or "$new" answers with it (see SessionOptions.openSettleMs). */
   openSettleMs?: number
+  /** `false` sends each tools/call result as its text block alone (CLARA_SCREEN_STRUCTURED_CONTENT=off). */
+  structuredContent?: boolean
 }
 
 /** Where shots are kept between CLI invocations unless told otherwise. */
 export const defaultShotsPath = (): string => join(homedir(), 'Library/Caches/clara-screen/shots.json')
 
-export interface Runtime { session: DesktopSession; registry: CapabilityRegistry; caller: Caller; warnings: string[]; policyPath?: string }
+export interface Runtime {
+  session: DesktopSession; registry: CapabilityRegistry; caller: Caller; warnings: string[]; policyPath?: string
+  /** The cursor colour that was asked for, when one was: a caller that changes its id then keeps it. */
+  colour?: string
+  structuredContent?: boolean
+}
 
 const env = (name: string): string | undefined => process.env[name] || undefined
 const list = (value: string | undefined): string[] => (value ?? '').split(',').map(s => s.trim()).filter(Boolean)
@@ -91,13 +104,20 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
   const auditPath = options.auditPath ?? env('CLARA_SCREEN_AUDIT')
   const audit: AuditSink | undefined = auditPath ? { record: entry => appendFileSync(auditPath, JSON.stringify(entry) + '\n') } : undefined
   const id = options.caller ?? env('CLARA_SCREEN_CALLER') ?? `cli-${userInfo().username}`
+  const asked = options.colour ?? env('CLARA_SCREEN_COLOUR') ?? env('CLARA_SCREEN_COLOR')
+  const colour = hexColour(asked)
+  // The helper draws a colour it cannot read in pink and says nothing, so say it here and keep the caller's own.
+  if (asked !== undefined && !colour) warnings.push(`colour: ${String(asked).slice(0, 40)} is not a hex colour such as #2f6fd0; using the one for this caller id`)
   const shotsGiven = options.shotsPath ?? env('CLARA_SCREEN_SHOTS_FILE') ?? (options.helper ? 'off' : defaultShotsPath())
   const shotsPath = shotsGiven === 'off' ? undefined : shotsGiven
   const session = new DesktopSession({
     registry, policy: new PolicyEngine(config, audit ? { audit } : {}), ...(audit ? { audit } : {}), ...(options.launcher ? { launcher: options.launcher } : {}),
     ...(shotsPath ? { shotsPath } : {}), ...(options.openSettleMs !== undefined ? { openSettleMs: options.openSettleMs } : {}),
   })
-  return { session, registry, caller: { id, name: id }, warnings, ...(policyPath ? { policyPath } : {}) }
+  const copies = options.structuredContent === undefined ? env('CLARA_SCREEN_STRUCTURED_CONTENT') : undefined
+  if (copies !== undefined && copies !== 'on' && copies !== 'off') warnings.push(`structured content: CLARA_SCREEN_STRUCTURED_CONTENT is ${JSON.stringify(copies)}, not on or off, and was not used`)
+  const structuredContent = options.structuredContent ?? copies !== 'off'
+  return { session, registry, caller: { id, name: id, colour: colour ?? callerColour(id) }, warnings, ...(structuredContent ? {} : { structuredContent }), ...(policyPath ? { policyPath } : {}), ...(colour ? { colour } : {}) }
 }
 
 // Tools
@@ -115,6 +135,16 @@ const POINT_TARGET = {
   description: 'An object: {ref} from desktop_ax, {point:{x,y}} in window points, or {shot,x,y} in the pixels of a desktop_look image. Or the same as a string: "ref:e12", "point:120,40", "shot:<id>:x,y".',
   anyOf: [{ type: 'object' }, { type: 'string' }],
 }
+
+/**
+ * How many look images one batch attaches over MCP, and how large its whole reply may grow with them. Some clients
+ * drop a tool result past a megabyte, and a batch's reply is also the receipt of its acts, so the pictures are what
+ * gives way. A window at the default size is a few hundred KB of JPEG and a third more in base64: two fit, and a
+ * smaller edge or a crop fits more. The newest image is sent whatever its size: a look alone sends it too, and its
+ * size is the caller's choice of edge and quality.
+ */
+export const MAX_BATCH_IMAGES = 8
+export const MAX_BATCH_REPLY_BYTES = 1_000_000
 
 const WAIT = { type: 'integer', minimum: 0, maximum: 30000 }
 const BOOL = { type: 'boolean' }
@@ -152,7 +182,8 @@ const STEP = {
   type: 'object', additionalProperties: false, required: ['tool'],
   properties: {
     tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, or desktop_vla with instruction. Put roi and trace in args as on the individual tools. Verify with desktop_ax or desktop_look.' },
-    args: { type: 'object' }, waitMs: WAIT, expect: EXPECT,
+    args: { type: 'object', description: 'window "$new" is the new window that stays (one that closes again first is passed over), kept for later steps. Several that stay are refused with their numbers and titles.' },
+    waitMs: WAIT, expect: EXPECT,
     requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. A state verb goes by the state it read back: the one it names passes both (already: true, or visible: true after scroll_to), the other (checked: false after check) fails both. expectChanged: true is the same as true.', anyOf: REQUIRE_EFFECT },
     expectChanged: { description: 'Alias for requireEffect.', anyOf: REQUIRE_EFFECT },
   },
@@ -190,12 +221,24 @@ export const TOOLS: readonly ToolDef[] = [
       includeTypes: { type: 'boolean', description: 'Include type names on read or copy.' },
     } },
   },
-  { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).', inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' }, onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' } } } },
+  {
+    name: 'desktop_windows',
+    description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+      app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' },
+      titleContains: { type: 'string', description: 'Only titles containing this, in any case.' },
+      onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' },
+      waitMs: { ...WAIT, description: 'Wait this long for a window that fits app or titleContains. A timeout fails the call.' },
+      gone: { type: 'boolean', description: 'With waitMs: wait until none fits. neverSeen: none ever did.' },
+      lines: { type: 'boolean', description: 'A line per window instead of an object, in about a third of the bytes. No bundle id or pid.' }, systemChrome: { type: 'boolean', description: 'false leaves out what sits above app windows: the menu bar, the Dock, status items, open menus.' },
+    } },
+  },
   {
     name: 'desktop_window',
-    description: 'Move or resize a native app window in the background. Give at least one coordinate, dimension or display. Global points start at the main display’s top left. Returns before, requested, after, moved, resized and effect. ok is false if the app adjusted or ignored the requested frame.',
+    description: 'Move, resize, close, minimize or restore a native app window in the background. Give action alone, or at least one coordinate, dimension or display. Global points start at the main display’s top left. A frame returns before, requested, after, moved, resized and effect. ok is false if the app adjusted or ignored the requested frame. A close that asks first, as about unsaved changes, is ok false: windows lists what it opened.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: {
       window: { type: 'integer', minimum: 1, description: 'Native app window number from desktop_windows.' },
+      action: { type: 'string', enum: [...WINDOW_ACTIONS] },
       x: { type: 'number', description: 'Global left edge, negative on displays to the left.' },
       y: { type: 'number', description: 'Global top edge, increasing downwards.' },
       width: { type: 'number', exclusiveMinimum: 0, description: 'New width in points. Omit to keep current width.' },
@@ -207,12 +250,18 @@ export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_look',
     description: 'Screenshot a window. Returns a shot id and the image path. When occluded is true, the windows in occludedBy cover the entire image region. Pixels may be stale, so prefer desktop_ax. Shot pixels can be used as targets in this process or a later one. edge sets the longest side in pixels, and the result\'s edge says when the image came back smaller (clamped). crop takes only part of the window, and the result\'s crop says whether it was applied.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side of the image in pixels (default 1280; the helper has a ceiling).' }, crop: { description: 'Part of the window in window points from its top left: {x, y, width, height} or "x,y,w,h".', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image.' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side of the image in pixels (default 1280; the helper has a ceiling).' }, crop: { description: 'Part of the window in window points from its top left: {x, y, width, height} or "x,y,w,h". Or a rectangle seen in an earlier look, in that image\'s pixels, whatever its crop and scale: {shot, x, y, width, height} or "shot:<id>:x,y,w,h". Past that image\'s edge it is cut, and the result\'s crop says cut.', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image.' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
+  },
+  {
+    name: 'desktop_read_text',
+    description: 'Read text drawn in a window that desktop_ax cannot see (canvas grid, chart, terminal, remote view), recognized on the Mac. Returns lines in reading order as [text, x, y, width, height], boxes in window points for point targets. With a crop in a look\'s pixels the boxes are in them too, for shot targets; unit says which. Reads Latin and Cyrillic. For Chinese, Japanese, Korean, Thai or Arabic pass languages; other scripts come back wrong. Look-alike characters (0 and O, 1 and l) can be misread. Read small text in a wide window from a crop.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: { type: 'integer', minimum: 1, description: 'Native app window number from desktop_windows.' }, crop: { description: 'Part to read, as desktop_look takes it: in window points, or in an earlier look\'s pixels with its shot id.', anyOf: [{ type: 'object' }, { type: 'string' }] }, languages: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 8, description: 'Languages to expect, most likely first: "ja-JP", "zh-Hans", "ko-KR", "th-TH", "ar-SA". With any, each line is read in the script it is detected as. Slower.' } } },
   },
   {
     name: 'desktop_ax',
-    description: 'Read a window as text with element refs. ' + MENUBAR + ' If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. A page attached over DevTools is read as an outline that takes query, role, exactName and maxBytes, in waits too; when it leaves elements out, truncated is true and its last line says how many.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' } } },
+    description: 'Read a window as text with element refs. A line says the state the app reports: selected, checked (a menu item), expanded or collapsed, level=N (an outline row), running (a Dock item). A line cuts a long label or value, and clipped counts those: read one by ref (element has its label and value whole, line breaks and quotes kept), or pass full to fit as much of each as maxBytes leaves (no element is dropped; a text still cut is followed by its size, valueBytes=N). Only the visible part of the window is read, and offscreen counts what lies outside it (a page below the fold, rows scrolled away): offscreen: true reads and searches there too, each such line marked offscreen, within maxBytes. in: "web" keeps a read to the page in a browser window, without its toolbar and tabs. ' + MENUBAR + ' If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. CDP pages support query for waits.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, full: { type: 'boolean' }, offscreen: { type: 'boolean' }, in: { type: 'string', enum: ['web'] }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' },
+      gone: { type: 'boolean', description: 'With waitMs: wait until a fresh, complete read of what is in view has no match, or the window closes. neverSeen: no look matched. omitted: rows out of view, not read.' } } },
   },
   {
     name: 'desktop_act',
@@ -222,9 +271,10 @@ export const TOOLS: readonly ToolDef[] = [
       properties: {
         expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match.' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
         method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
-        mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { type: 'array', items: { type: 'string' } }, name: { type: 'string', description: 'For act "action": an action the element lists, or a state verb that reaches a state and reads it back (already: true when it was so): check, uncheck, expand, collapse, clear, scroll_to, select (the element\'s own selected state: a row, a tab, a cell through its row; not a dropdown\'s option).' },
+        mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Keys in order, such as ["cmd+a","delete"]. A string is a list of one.' }, name: { type: 'string', description: 'For act "action": an action the element lists, or a state verb that reaches a state and reads it back (already: true when it was so): check, uncheck, expand, collapse, clear, scroll_to, select (the element\'s own selected state: a row, a tab, a cell through its row; not a dropdown\'s option).' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
         generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since.' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Ms to wait before the effect is read (default 200). Raise it when a slow page reads no_effect.' },
       },
     },
   },
@@ -235,7 +285,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_open',
-    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled). unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. An app that policy hides or makes look-only is refused before it starts.',
+    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled); settling: the windows were still changing. unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. An app that policy hides or makes look-only is refused before it starts.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", its bundle id or the full path of its bundle.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
   },
   {
@@ -245,7 +295,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: 'Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify. A step with an unknown tool, or a key its tool does not take, refuses the batch before step one: nothing runs.',
+    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['steps'],
       properties: {
@@ -306,10 +356,12 @@ export interface BatchResult {
   focusRestored?: boolean | null
   error?: BatchStepResult['error']
   verification?: Verification
+  /** Over MCP: the look steps whose image is not attached, for the cap or because a later step wrote the same file. Each still has its path. */
+  imagesOmitted?: number[]
   results: BatchStepResult[]
 }
 
-function axArgs(input: Args): Args {
+function axArgs(input: Args, at = ''): Args {
   const args = { ...input }
   for (const [alias, name] of [['exact_name', 'exactName'], ['wait_ms', 'waitMs'], ['max_bytes', 'maxBytes']]) {
     if (args[alias] === undefined) continue
@@ -317,7 +369,22 @@ function axArgs(input: Args): Args {
     args[name] = args[alias]
     delete args[alias]
   }
+  // A word in the place of true is not read as true by the helper: the listing would come back cut and stand for the whole one.
+  if (args.full !== undefined && args.full !== null && typeof args.full !== 'boolean') {
+    const given = JSON.stringify(args.full) ?? String(args.full)
+    throw bad(`${at}full is true or false, not ${given.length > 40 ? `${given.slice(0, 40)}...` : given}`)
+  }
   return args
+}
+/**
+ * One change a call to desktop_window, an action or a frame. A frame beside an action would be dropped, or applied to
+ * a window that is going. A window with neither is told both ways on, not only the frame's.
+ */
+function oneWindowChange(args: Args, at = ''): void {
+  const beside = Object.keys(args).filter(key => key !== 'window' && key !== 'action' && args[key] !== undefined)
+  if (args.action === undefined) {
+    if (!beside.length) throw bad(`${at}give an action (${WINDOW_ACTIONS.join(', ')}), or at least one global coordinate, positive dimension or display (main, secondary or numeric id)`)
+  } else if (beside.length) throw bad(`${at}action is given alone, without ${beside.join(', ')}: move or resize the window in a call of its own`)
 }
 const isMutation = (tool: string) => tool === 'desktop_act' || tool === 'desktop_intent'
 /** A step whose reply was lost: a tool throws it as a refusal, an intent returns it in its result. */
@@ -360,13 +427,15 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     const wanted = s.requireEffect ?? s.expectChanged
     if (wanted !== undefined && typeof wanted !== 'boolean' && wanted !== 'changed') throw bad(`steps[${i}]: requireEffect is false, true or "changed"`)
     if (wanted && s.tool !== 'desktop_act' && s.tool !== 'desktop_intent') throw bad(`steps[${i}]: requireEffect goes on a desktop_act or desktop_intent step`)
-    const input = s.tool === 'desktop_ax' ? axArgs((s.args ?? {}) as Args) : { ...((s.args ?? {}) as Args) }
-    // Keys are settled for every step before the first one runs: a typo in step seven must not leave six done.
-    // What a target or a region holds is read when its step runs, on the desktop the step before it left.
+    const input = s.tool === 'desktop_ax' ? axArgs((s.args ?? {}) as Args, `steps[${i}]: `) : { ...((s.args ?? {}) as Args) }
+    // Keys are settled here and values in the rehearsal below, for every step before the first one runs: a typo in
+    // step seven must not leave six done. What a ref, a shot or a generation stands for is read when its step runs,
+    // on the desktop the step before it left.
     // The wait for a new window may ride in the arguments of the step that waits: it is the batch's, not the tool's.
     const { waitMs, ...own } = input
     strictArgs(s.tool, isOpened(input.window) ? own : input, `steps[${i}]: `)
-    nestedKeys(s.tool, input, `steps[${i}]: `)
+    if (s.tool === 'desktop_window') oneWindowChange(own, `steps[${i}]: `)
+    if (s.waitMs !== undefined && !isOpened(input.window)) throw bad(`steps[${i}]: waitMs on a step is the wait for window "$new" or "$opened", which this step does not ask for${Object.hasOwn(TOOLS.find(t => t.name === s.tool)?.inputSchema.properties ?? {}, 'waitMs') ? '. A wait for a match or a listing goes in args' : ''}`)
     const expectations = [input.expect, s.expect, i === lastAct ? args.expect : undefined].filter(v => v !== undefined)
     if (expectations.length) {
       if (!isMutation(s.tool) || expectations.length > 1) throw bad(`steps[${i}]: use one expect on an act or intent`)
@@ -374,7 +443,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       input.expect = expectations[0]
     }
     if (isOpened(input.window)) {
-      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_window', 'desktop_act', 'desktop_intent', 'desktop_vla'].includes(s.tool)) {
+      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_window', 'desktop_act', 'desktop_intent', 'desktop_vla'].includes(s.tool)) {
         throw bad(`steps[${i}]: $new needs a prior act or intent with a window number`)
       }
       if (s.waitMs !== undefined && input.waitMs !== undefined && s.waitMs !== input.waitMs) throw bad('conflicting window waits')
@@ -387,7 +456,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   if (args.holdForeground !== undefined && typeof args.holdForeground !== 'boolean') throw bad('holdForeground must be boolean')
   let focusWindow: number | undefined
   if (args.holdForeground) {
-    const target = calls.find(c => ['desktop_act', 'desktop_intent', 'desktop_ax', 'desktop_look', 'desktop_window', 'desktop_vla'].includes(c.tool))
+    const target = calls.find(c => ['desktop_act', 'desktop_intent', 'desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_window', 'desktop_vla'].includes(c.tool))
     if (!target) throw bad('holdForeground needs a step targeting a native window')
     focusWindow = windowOf(target.args)
     for (const { tool, args: input } of calls) {
@@ -398,6 +467,12 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         input.method ??= 'foreground'
       }
     }
+  }
+  for (const [i, call] of calls.entries()) {
+    // A window that is not there yet stands in as any window, and its wait is the batch's unless a read waits for a match.
+    const { waitMs, ...own } = call.args
+    const args = !isOpened(call.args.window) ? call.args : { ...(call.tool === 'desktop_ax' && (own.exactName || own.query || own.role) ? call.args : own), window: 1 }
+    await rehearse(runtime, call.tool, args, `steps[${i}]: `)
   }
   // A read or a step in another window does not remove the dependency. The next input in this window decides.
   const keyboardNext = new Set<number | '$new'>()
@@ -440,16 +515,21 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         }
         if (isOpened(input.window)) {
           if (!resolveOpened) throw bad('The opening step failed')
-          const child = await resolveOpened(waitBudget(input.waitMs))
+          const took: { bindingMs?: number } = {}
+          const child = await resolveOpened(waitBudget(input.waitMs), took)
           input.window = resolved = child.window
           if (call.tool === 'desktop_act') {
             if (input.generation !== undefined && input.generation !== child.generation) throw new ScreenRefusal('stale_generation', 'Unexpected window generation')
             input.generation = child.generation
           }
-          if (call.tool !== 'desktop_ax' || !(input.exactName || input.query || input.role)) delete input.waitMs
+          if (call.tool !== 'desktop_ax' || !(input.exactName || input.query || input.role || input.gone)) delete input.waitMs
           else input.waitMs = Math.max(0, waitBudget(input.waitMs) - (Date.now() - t0))
+          // A wait that goes on in the window is counted from when the window showed. Binding it (watching that it
+          // stays, then taking it) is the batch's time, not the match's, so what the line above took off for it is
+          // given back.
+          if (input.waitMs !== undefined) input.waitMs = Math.max(0, waitBudget(call.args.waitMs) - Math.max(0, Date.now() - t0 - (took.bindingMs ?? 0)))
         }
-        const result = await callTool(runtime, call.tool, input)
+        const result = await callTool(runtime, call.tool, input, cancelled)
         if (focusWindow !== undefined && isObject(result) && (result.methodUsed === 'foreground' ||
             result.backendUsed === 'foreground' || result.backendUsed === 'vla+foreground' ||
             (call.tool === 'desktop_vla' && input.foreground === true))) {
@@ -469,12 +549,16 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           else if (!verified && (state ? !state.reached : effectOf(result) !== 'changed' && !saidAlready(result))) unverified.push(i)
           if (entry.ok && args.compact === true && call.tool === 'desktop_act' && isObject(result)) {
             const { raw, ...receipt } = result
-            entry.result = receipt
+            entry.result = saidOnce(receipt)
           }
         }
+        // A gone wait that never saw what it waited for answers all the same, and the steps after it run. The step
+        // is listed: that the thing came and went is not something this wait saw.
+        if (entry.ok && isObject(result) && result.neverSeen === true) unverified.push(i)
       } catch (error) {
         entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
       }
+      if (!entry.ok) entry = await blockerOnFailedStep(runtime, entry, call.args.window)
       if (!entry.ok && anchors.has(i)) resolveOpened = undefined
       // The hold has a limit. The step it ended is named, so the caller knows where to pick the work up.
       const failure = entry.ok ? undefined : entry.error ?? (isObject(entry.result) && isObject(entry.result.error) ? entry.result.error as NonNullable<BatchStepResult['error']> : undefined)
@@ -491,6 +575,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     tookFocus = error.tookFocus
     focusError = error.toJSON()
   })
+  // A batch that could not take the focus it was to hold ran no step: its own error says what is in the way.
+  if (focusError && !namesBlocker(focusError)) focusError = naming(focusError, await lookForBlocker(runtime, focusWindow))
   return {
     ...(focusWindow !== undefined ? { tookFocus, focusRestored: focusRestored ?? null } : focusRestored !== undefined ? { focusRestored } : {}),
     ...(focusError ? { error: focusError } : {}),
@@ -501,6 +587,46 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   }
 }
 const bad = (message: string): ScreenRefusal => new ScreenRefusal('bad_request', message)
+
+/**
+ * The image blocks for a batch's look steps, as a desktop_look on its own attaches its image: a model that cannot
+ * open a file has no use for a path. A look step that succeeded and did not say `image: false` has one. From the
+ * newest back, a picture is attached while the batch has fewer than MAX_BATCH_IMAGES and the reply with it stays
+ * within MAX_BATCH_REPLY_BYTES; the newest is attached whatever its size, as a look alone would send it. The blocks
+ * are in step order, each after a line naming its step and shot. `omitted` has the steps whose picture was left out
+ * for the cap, because its file could not be read, or because a later look wrote over its file: what the file holds
+ * then is the later step's picture, whether or not that step attaches it, and it never goes out under the earlier
+ * step's line.
+ */
+async function batchImages(args: Args, batch: BatchResult): Promise<{ content: unknown[]; omitted: number[] }> {
+  const steps: unknown[] = Array.isArray(args.steps) ? args.steps : []
+  const attached: { step: number; shot: unknown; data: Buffer }[] = [], omitted: number[] = []
+  // The files later looks wrote, by what they are and not by how they were spelled.
+  const written = new Set<string>()
+  // The reply carries the result twice, as text and as structured content. The rest is for imagesOmitted and the envelope.
+  const text = JSON.stringify(batch)
+  let room = MAX_BATCH_REPLY_BYTES - Buffer.byteLength(JSON.stringify(text)) - Buffer.byteLength(text) - 2048
+  // A picture in base64, its block and the line naming it.
+  const cost = (bytes: number): number => Math.ceil(bytes / 3) * 4 + 128
+  for (let i = batch.results.length - 1; i >= 0; i--) {
+    const entry = batch.results[i]!, step = steps[i], look = entry.result
+    if (entry.tool !== 'desktop_look' || !entry.ok || !isObject(look) || typeof look.path !== 'string') continue
+    const wanted = !(isObject(step) && isObject(step.args) && step.args.image === false)
+    let data: Buffer | undefined
+    try {
+      const file = await stat(look.path), id = `${file.dev}:${file.ino}`
+      const overwritten = written.has(id)
+      written.add(id)
+      const fits = !attached.length || (attached.length < MAX_BATCH_IMAGES && cost(file.size) <= room)
+      if (wanted && fits && !overwritten) data = await readFile(look.path)
+    } catch { /* A file that cannot be read is left out like the others. Its path is still in the text. */ }
+    if (!wanted) continue
+    if (!data) { omitted.unshift(i); continue }
+    room -= cost(data.length)
+    attached.unshift({ step: i, shot: look.shot, data })
+  }
+  return { content: attached.flatMap(a => [{ type: 'text', text: `steps[${a.step}] ${String(a.shot)}` }, { type: 'image', data: a.data.toString('base64'), mimeType: 'image/jpeg' }]), omitted }
+}
 
 /** What an act or an intent says it did: `effect` on an act result, `detail.effect` on an intent's. */
 export function effectOf(result: unknown): string | undefined {
@@ -553,10 +679,90 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
   // A state verb that read back the other state was sent and seen not to do it: not the same call again.
   return new ScreenRefusal('no_effect', message, { retryable: !other, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(other ? { [state.field]: state.got } : {}), ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
 }
+
+/**
+ * The blocker each caller was last told of in full, by what tells one from another, and when. A session may serve
+ * several callers (a host that embeds the tool table), and what one of them has read the others have not.
+ */
+const BLOCKER_TOLD = new WeakMap<DesktopSession, Map<string, { key: string; at: number }>>()
+/**
+ * How long a telling lasts. A prompt can stay up for hours, and by then the reader may not be the one who was told.
+ * Counted on a clock that only runs forward: the time of day can be set back, which would make a telling last longer.
+ */
+const BLOCKER_TOLD_MS = 5 * 60_000
+/** What finds the blockers desktop_health reports too: the lock screen and the prompts among the windows, not a page's wall. */
+const HEALTH_SEES: readonly string[] = ['helper.hello', 'window_list', 'refusal']
+/** What a shortened result left out, for a batch that fails its step after all. */
+const BLOCKER_LEFT_OUT = new WeakMap<object, BlockerInfo>()
+
+const blockerKey = (blocker: BlockerInfo): string => JSON.stringify([blocker.kind, blocker.surface, blocker.bundle, blocker.app, blocker.window, blocker.title])
+
+/** A caller is being told of this blocker in full, or that there is none, which forgets the last one. */
+function tellBlocker({ session, caller }: Runtime, blocker: BlockerInfo | undefined): void {
+  const told = BLOCKER_TOLD.get(session) ?? new Map<string, { key: string; at: number }>()
+  if (blocker) BLOCKER_TOLD.set(session, told.set(caller.id, { key: blockerKey(blocker), at: performance.now() }))
+  else told.delete(caller.id)
+}
+
+/**
+ * An intent result as a caller reads it. A prompt only a person can clear is named on every intent result while it
+ * is up, and a result that succeeded repeated all of it: some 260 bytes on each step of a batch. Once a caller has
+ * been told, a result that succeeded keeps its `kind` alone, so the signal to stop is still on every result and
+ * desktop_health has the rest. All of it is said again on a failed result, when another blocker takes its place or it
+ * comes back, after five minutes, and every time for one that desktop_health cannot see.
+ */
+function blockerOnce<T extends { ok: boolean; blocker?: BlockerInfo }>(runtime: Runtime, result: T): T | Omit<T, 'blocker'> & { blocker: { kind: BlockerInfo['kind'] } } {
+  const { blocker } = result, last = BLOCKER_TOLD.get(runtime.session)?.get(runtime.caller.id)
+  const told = blocker && last?.key === blockerKey(blocker) && performance.now() - last.at < BLOCKER_TOLD_MS && HEALTH_SEES.includes(blocker.detectedBy)
+  if (!blocker || !told || !result.ok) { tellBlocker(runtime, blocker); return result }
+  const brief = { ...result, blocker: { kind: blocker.kind } }
+  BLOCKER_LEFT_OUT.set(brief, blocker)
+  return brief
+}
+
+type Failure = NonNullable<BatchStepResult['error']>
+const namesBlocker = (error: unknown): boolean => isObject(error) && isObject(error.detail) && isObject(error.detail.blocker)
+/** An error with a blocker in its detail, where a refused act has it. */
+const naming = (error: Failure, blocker: BlockerInfo | undefined): Failure => blocker ? { ...error, detail: { ...error.detail, blocker } } : error
+
+/** What is in the way right now, for a failure that does not say. The caller is being told all of it, or that there is none. */
+async function lookForBlocker(runtime: Runtime, window: unknown): Promise<BlockerInfo | undefined> {
+  let blocker: BlockerInfo | undefined
+  try { blocker = await runtime.session.blocker(Number.isInteger(window) ? window as number : undefined) } catch { /* nothing to add */ }
+  tellBlocker(runtime, blocker)
+  return blocker
+}
+
+/**
+ * A failed step says all of a blocker that is up, whatever its tool and whatever was said before: the step may have
+ * failed because of it, and a failed batch must not leave it to an earlier step that said its kind alone. Three
+ * kinds of step have been looked at by their own call and are not looked at again: an intent, whose result holds
+ * all of it once what a shortened one left out is put back, an act that answers `ok: false` or was refused mid-act,
+ * whose error names it, and a pointer model call with a run that did not finish. Any other failure is looked at
+ * here: a read that was refused, a step the batch failed for lack of effect, and a result of any other tool that
+ * says it failed and names none, so that a tool cannot fail a batch and leave what is in the way unsaid. The
+ * blocker goes in the step's error detail, where a refused act has it, or beside a result that has no error.
+ */
+async function blockerOnFailedStep(runtime: Runtime, entry: BatchStepResult, window: unknown): Promise<BatchStepResult> {
+  const result = isObject(entry.result) ? entry.result : undefined
+  const whole = result && BLOCKER_LEFT_OUT.get(result)
+  if (whole) { result.blocker = whole; tellBlocker(runtime, whole) }
+  if (isObject(result?.blocker) || namesBlocker(result?.error) || namesBlocker(entry.error)) return entry
+  if (result && (entry.tool === 'desktop_intent' || ((entry.tool === 'desktop_act' || entry.tool === 'desktop_vla') && toolFailed(entry.tool, result)))) return entry
+  const blocker = await lookForBlocker(runtime, entry.window ?? window)
+  if (!blocker) return entry
+  return entry.error ? { ...entry, error: naming(entry.error, blocker) } : result ? { ...entry, result: { ...result, blocker } } : entry
+}
+
 const windowOf = (args: Args): number => {
   const w = typeof args.window === 'string' && /^-?\d+$/.test(args.window) ? Number(args.window) : args.window
   if (typeof w !== 'number' || !Number.isInteger(w)) throw bad('window must be a window number')
   return w
+}
+/** How long an act waits before its effect is read. The helper holds any wait to two seconds, so more is refused here, not cut short without a word. */
+const settleOf = (value: unknown): number => {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 2000) throw bad('settleMs must be an integer from 0 to 2000')
+  return value
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
@@ -583,14 +789,15 @@ const POINT_AIM = ['ref', 'point', 'shot', 'x', 'y', 'shotPoint']
 const ACT_TARGET = [...POINT_AIM, 'exactName', 'role']
 /** The keys of each way to aim an act, in the order actTargetOf reads them: the first a target has is its aim. */
 const ACT_AIMS = [['exactName', 'role'], ['ref'], ['point'], ['shotPoint'], ['shot', 'x', 'y'], ['x', 'y']]
-const INTENT_TARGET = ['ref', 'role', 'name', 'text', 'selector', 'point', 'shotPoint', 'description', 'shot', 'x', 'y']
+const INTENT_TARGET = ['ref', 'role', 'name', 'exactName', 'text', 'selector', 'point', 'shotPoint', 'description', 'shot', 'x', 'y']
 const REGION = ['x', 'y', 'width', 'height', 'w', 'h']
+const CROP = [...REGION, 'shot']
 const NO_PROGRESS = Object.keys(VLA_CONTROLS.noProgress.properties)
 
 /**
  * Refuses a key a target does not take, in it and in the point or shot point it holds. A suggestion is made only
- * where taking it gives a target: beside an aim, only that aim's own keys. An intent's name is not offered for an
- * exact name: it also matches a label that only holds the words.
+ * where taking it gives a target: beside an aim, only that aim's own keys. An act's exactName is offered for a name.
+ * An intent takes both, and they differ: its name also fits a label that only holds the words.
  */
 function targetKeys(value: unknown, what: string, accepted: readonly string[]): void {
   if (!isObject(value)) return
@@ -633,19 +840,24 @@ export function actTargetOf(value: unknown, what = 'target'): Record<string, unk
 
 /**
  * A desktop_intent target in either spelling. A string is a name unless it starts with `ref:`, `point:`, `shot:`,
- * `selector:`, `text:`, `name:`, `role:` or `description:`. An object is a target spec; `{shot, x, y}` and `{x, y}`
- * are taken as the shot point and the point they plainly are.
+ * `selector:`, `text:`, `name:`, `exactName:`, `role:` or `description:`. An object is a target spec; `{shot, x, y}`
+ * and `{x, y}` are taken as the shot point and the point they plainly are. An exact name is the whole aim, with a
+ * role at most: refused beside another, in the router's words (IntentRouter.invalid) and before the session is asked.
  */
 export function intentTargetOf(value: unknown, what = 'target'): unknown {
+  const alone = (): ScreenRefusal => bad(`${what}: exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree`)
+  const words = (v: unknown): boolean => typeof v === 'string' && v.trim() !== ''
   if (typeof value === 'string') {
-    const m = /^(ref|point|shot|selector|text|name|role|description):(.*)$/s.exec(value)
+    const m = /^(ref|point|shot|selector|text|name|exactName|role|description):(.*)$/s.exec(value)
     if (!m) return value
     if (m[1] === 'point') return { point: pointOf(m[2], what) }
     if (m[1] === 'shot') { const s = shotXy(m[2]!); if (!s) throw bad(`${what}: a shot point is "shot:<id>:x,y"`); return { shotPoint: s } }
+    if (m[1] === 'exactName') { if (!words(m[2])) throw alone(); return { exactName: m[2]!.trim() } }
     return { [m[1]!]: m[2] }
   }
   if (!isObject(value)) throw bad(`${what} is a name, or an object with any of ref, role, name, text, selector, point, shotPoint, description`)
   targetKeys(value, what, INTENT_TARGET)
+  if (value.exactName !== undefined && (!words(value.exactName) || (value.role !== undefined && !words(value.role)) || Object.keys(value).some(k => k !== 'exactName' && k !== 'role' && value[k] !== undefined))) throw alone()
   const { shot, x, y, ...rest } = value
   const out: Record<string, unknown> = typeof shot === 'string' ? { ...rest, shotPoint: { shot, x, y } } : finite(x) && finite(y) && rest.point === undefined ? { ...rest, point: { x, y } } : { ...value }
   if (out.point !== undefined) out.point = pointOf(out.point, what)
@@ -664,16 +876,34 @@ export function intentTargetOf(value: unknown, what = 'target'): unknown {
  */
 export const menuPathOf = (value: string): string[] => value.split(/[>›]/).map(name => name.trim())
 
-/** A crop in either spelling, `{x, y, width, height}` (or `w`, `h`) or `"x,y,w,h"`, in window points. */
-export function cropOf(value: unknown, name: 'crop' | 'roi' = 'crop'): { x: number; y: number; width: number; height: number } {
-  const wrong = (): ScreenRefusal => bad(`${name} is {x, y, width, height} or "x,y,w,h" in window points, with a width and height above zero`)
-  let n: unknown[]
-  if (typeof value === 'string') { n = value.split(','); if (n.length !== 4 || n.some(v => !String(v).trim())) throw wrong(); n = n.map(Number) }
-  else if (isObject(value)) { refuseUnknownKeys(name, value, REGION); n = [value.x, value.y, value.width ?? value.w, value.height ?? value.h] }
+type Region = { x: number; y: number; width: number; height: number }
+/**
+ * A crop in either spelling. In window points: `{x, y, width, height}` (or `w`, `h`) or `"x,y,w,h"`. In the pixels of
+ * an earlier look, whatever its own crop and scale: the same with the shot's id, `{shot, x, y, width, height}` or
+ * `"shot:<id>:x,y,w,h"`, as a point target has `{shot, x, y}` and `"shot:<id>:x,y"`. A roi is in window points only.
+ */
+export function cropOf(value: unknown, name?: 'crop'): Region | (Region & { shot: string })
+export function cropOf(value: unknown, name: 'roi'): Region
+export function cropOf(value: unknown, name: 'crop' | 'roi' = 'crop'): Region | (Region & { shot: string }) {
+  const byShot = name === 'crop'
+  const wrong = (): ScreenRefusal => bad(`${name} is {x, y, width, height} or "x,y,w,h" in window points${byShot ? ', or {shot, x, y, width, height} or "shot:<id>:x,y,w,h" in the pixels of an earlier look' : ''}, with a width and height above zero`)
+  let n: unknown[], shot: unknown
+  if (typeof value === 'string') {
+    let numbers = value
+    if (byShot && value.trim().startsWith('shot:')) {
+      const rest = value.trim().slice(5), at = rest.lastIndexOf(':')
+      shot = rest.slice(0, Math.max(0, at))
+      numbers = rest.slice(at + 1)
+    }
+    n = numbers.split(','); if (n.length !== 4 || n.some(v => !String(v).trim())) throw wrong(); n = n.map(Number)
+  }
+  else if (isObject(value)) { refuseUnknownKeys(name, value, byShot ? CROP : REGION); n = [value.x, value.y, value.width ?? value.w, value.height ?? value.h]; shot = value.shot }
   else throw wrong()
   const [x, y, width, height] = n
   if (!finite(x) || !finite(y) || !finite(width) || !finite(height) || x < 0 || y < 0 || width <= 0 || height <= 0) throw wrong()
-  return { x, y, width, height }
+  if (shot === undefined) return { x, y, width, height }
+  if (typeof shot !== 'string' || !shot) throw wrong()
+  return { shot, x, y, width, height }
 }
 
 export function vlaControls({ roi, trace, noProgress }: Args): VlaControls {
@@ -695,10 +925,16 @@ export function vlaControls({ roi, trace, noProgress }: Args): VlaControls {
 const pick = (args: Args, keys: readonly string[]): Args => Object.fromEntries(keys.filter(k => args[k] !== undefined && args[k] !== null).map(k => [k, args[k]]))
 
 const aims = (keys: readonly string[]): Record<string, string> => Object.fromEntries(keys.map(key => [key, 'target']))
-/** What spelling cannot tell about a key a tool does not take: the other tool's word for what to do, or an aim given beside target instead of in it. */
+/** A window action given as a key, or a command line option, of its own: it is a value of action. */
+export const ACTION_AS_KEY: Readonly<Record<string, string>> = Object.fromEntries(WINDOW_ACTIONS.map(action => [action, 'action']))
+/** What spelling cannot tell about a key a tool does not take: the other tool's word for what to do, an aim given beside target instead of in it, or a window action given as a key of its own. */
 const MEANT: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  // A wait is waitMs on the two tools that wait for a match, whatever the others call theirs, and a title is asked for by a part of it.
+  desktop_windows: { title: 'titleContains', timeoutMs: 'waitMs' },
+  desktop_ax: { timeoutMs: 'waitMs' },
   desktop_act: { ...aims(ACT_TARGET), verb: 'act', from: 'target' },
   desktop_intent: { ...aims(INTENT_TARGET), act: 'verb' },
+  desktop_window: ACTION_AS_KEY,
 }
 
 /**
@@ -715,29 +951,266 @@ function strictArgs(tool: string, args: unknown, at = ''): void {
     // In a batch, what is the step's is said to be: the tool's list of keys would not tell where it goes.
     const own = ['requireEffect', 'expectChanged'].filter(key => key in args)
     if (own.length) throw new ScreenRefusal('bad_request', `${at}${own.join(', ')} ${own.length > 1 ? 'go' : 'goes'} on the step, beside tool and args, not in args`, { detail: { unknown: own, suggestions: {} } })
-    if ('waitMs' in args && !accepted.includes('waitMs')) throw new ScreenRefusal('bad_request', `${at}waitMs is the wait for window "$new", or for a desktop_ax match: this step has neither`, { detail: { unknown: ['waitMs'], suggestions: {} } })
+    if ('waitMs' in args && !accepted.includes('waitMs')) throw new ScreenRefusal('bad_request', `${at}waitMs is the wait for window "$new", a desktop_ax match or a desktop_windows listing: this step is none of them. ${tool} takes ${accepted.join(', ')}`, { detail: { unknown: ['waitMs'], suggestions: {} } })
   }
   refuseUnknownKeys(at + tool, args, accepted, MEANT[tool])
 }
 
+type Schema = { type?: unknown; enum?: readonly unknown[]; anyOf?: readonly Schema[]; items?: Schema; minimum?: number; maximum?: number; exclusiveMinimum?: number }
+
+/** A value as a refusal shows it: its JSON, cut short. */
+const shown = (value: unknown): string => { const text = JSON.stringify(value) ?? String(value); return text.length > 40 ? `${text.slice(0, 40)}...` : text }
+
+/** Whether a value is what its schema asks for: the type, the listed values, the range. Its keys are strictArgs's. */
+function fits(schema: Schema, value: unknown): boolean {
+  if (schema.anyOf) return schema.anyOf.some(option => fits(option, value))
+  if (schema.enum && !schema.enum.includes(value)) return false
+  switch (schema.type) {
+    case 'string': return typeof value === 'string'
+    case 'boolean': return typeof value === 'boolean'
+    case 'integer': case 'number':
+      return finite(value) && (schema.type === 'number' || Number.isInteger(value))
+        && value >= (schema.minimum ?? -Infinity) && value <= (schema.maximum ?? Infinity) && value > (schema.exclusiveMinimum ?? -Infinity)
+    case 'array': return Array.isArray(value) && value.every(item => !schema.items || fits(schema.items, item))
+    case 'object': return isObject(value)
+    default: return true
+  }
+}
+
+/** What a schema asks for, in the words of a refusal. */
+function asked(schema: Schema): string {
+  if (schema.anyOf) return schema.anyOf.map(asked).join(' or ')
+  if (schema.enum) return `one of ${schema.enum.join(', ')}`
+  const range = schema.maximum !== undefined ? ` from ${schema.minimum ?? 0} to ${schema.maximum}` : schema.minimum !== undefined ? ` of at least ${schema.minimum}` : schema.exclusiveMinimum !== undefined ? ` above ${schema.exclusiveMinimum}` : ''
+  switch (schema.type) {
+    case 'string': return 'a string'
+    case 'boolean': return 'true or false'
+    case 'integer': return `a whole number${range}`
+    case 'number': return `a number${range}`
+    case 'array': return schema.items?.type === 'string' ? 'a list of strings' : 'a list'
+    case 'object': return 'an object'
+    default: return 'another value'
+  }
+}
+
 /**
- * The keys of the targets and regions inside a tool's arguments, for a batch to settle before step one. Each tool
- * refuses the same keys again where it reads them. The names mean the same on every tool that takes them, and
- * strictArgs has refused them on one that does not.
+ * What each kind of act, verb of an intent and action of the clipboard reads, beside what every one of them takes.
+ * The tool knows the other keys and this kind of call would drop them. `meant` is the other tool's word for a key.
+ * `page` has what a kind of act reads on a page alone (toPage), beside its row in `takes`: there the key passes,
+ * and for a window, where the helper would drop it, it is refused like any other the kind does not read.
  */
-function nestedKeys(tool: string, args: Args, at = ''): void {
-  const act = tool === 'desktop_act'
-  for (const key of ['target', 'from', 'to', 'container']) targetKeys(args[key], at + key, !act ? INTENT_TARGET : key === 'target' ? ACT_TARGET : POINT_AIM)
-  if (act && Array.isArray(args.path)) args.path.forEach((p, i) => targetKeys(p, `${at}path[${i}]`, POINT_AIM))
-  for (const key of ['crop', 'roi']) if (isObject(args[key])) refuseUnknownKeys(at + key, args[key], REGION)
-  if (isObject(args.noProgress)) refuseUnknownKeys(`${at}noProgress`, args.noProgress, NO_PROGRESS)
+export const KINDS: Readonly<Record<string, { by: string; takes: Readonly<Record<string, readonly string[]>>; page?: Readonly<Record<string, readonly string[]>>; meant?: Readonly<Record<string, Readonly<Record<string, string>>>> }>> = {
+  desktop_act: {
+    by: 'act',
+    takes: {
+      press: ['target', 'button', 'count', 'mods'], action: ['target', 'name'], dialog: ['name', 'text'], click: ['target', 'button', 'count', 'mods'],
+      drag: ['target', 'to', 'path', 'button', 'mods'], scroll: ['target', 'dx', 'dy', 'unit'], type: ['target', 'text', 'confirm'],
+      keys: ['target', 'keys', 'text', 'mods'], set_value: ['target', 'text', 'confirm'], focus: ['target'],
+    } satisfies Record<ActKind, readonly string[]>,
+    page: {} satisfies Partial<Record<ActKind, readonly string[]>>,
+  },
+  desktop_intent: {
+    by: 'verb',
+    takes: {
+      click: ['target', 'button', 'count'], drag: ['from', 'to'], set_field: ['target', 'text', 'submit'], choose: ['target', 'text'], menu: ['path'],
+      scroll_until: ['container', 'targetText', 'direction', 'maxSteps', 'step'],
+    } satisfies Record<IntentVerb, readonly string[]>,
+    meant: { drag: { target: 'from' }, scroll_until: { text: 'targetText' } },
+  },
+  desktop_clipboard: { by: 'action', takes: { read: ['includeTypes'], write: ['text'], copy: ['window', 'includeTypes'] } },
+}
+
+const given = (args: Args, key: string): boolean => args[key] !== undefined && args[key] !== null
+/** Whether an act is for a page and not a window: method cdp, or a window below zero, as the session routes it. */
+const toPage = (args: Args): boolean => args.method === 'cdp' || Number(args.window) < 0
+
+/** What the helper and the router use for a key that is left out. */
+const DEFAULTS: Readonly<Record<string, unknown>> = { button: 'left', count: 1, unit: 'line', dx: 0, dy: 0, direction: 'down' }
+/**
+ * Whether a key is at a value that asks for nothing: false, a string or a list with nothing in it, or the default.
+ * A client that writes out every key of a tool sends these for the ones a call does not use.
+ */
+const idle = (args: Args, key: string): boolean => {
+  const value = args[key]
+  return value === false || value === '' || (Array.isArray(value) && !value.length) || value === DEFAULTS[key]
+}
+
+/**
+ * Refuses a key the tool takes and this kind of call does not read, and says which kinds do. Dropped, it does
+ * something else than was asked: `name` beside `act: "type"` aims at nothing, and the text goes to whatever has
+ * the focus. One that asks for nothing is let through as it always was: nothing was lost by dropping it.
+ */
+function kindKeys(tool: string, kind: string, args: Args): void {
+  const { by, takes, page = {}, meant } = KINDS[tool]!
+  const reads = [...takes[kind]!, ...(kind === 'action' && args.name === 'choose' ? ['text'] : []), ...(toPage(args) ? page[kind] ?? [] : [])], some = [...Object.values(takes), ...Object.values(page)].flat()
+  const stray = Object.keys(args).filter(key => given(args, key) && !idle(args, key) && some.includes(key) && !reads.includes(key))
+  if (!stray.length) return
+  const suggestions: Record<string, string> = {}
+  for (const key of stray) { const near = meant?.[kind]?.[key]; if (near) suggestions[key] = near }
+  // What this kind takes, beside the key that names the kind: the call has that one, or it would not be here.
+  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key)))
+  // The name is said back where it fits, as the target to give. Where it would take the refusal past 200 bytes it is not.
+  const say = (echo: boolean): string => `${by} ${kind} does not take ${stray.map(key => {
+    if (suggestions[key]) return `${key} (did you mean ${suggestions[key]}?)`
+    // The kinds that read it for a window and a page alike, or failing those the ones that read it for a page.
+    const [both, paged] = [takes, page].map(rows => Object.keys(rows).filter(k => rows[k]!.includes(key))) as [string[], string[]]
+    const readers = both.length ? both : paged
+    const aim = tool === 'desktop_act' && key === 'name' && typeof args.name === 'string' ? `, as its action; to aim by name give target ${echo ? JSON.stringify(`name:${args.name}`) : '"name:..."'}` : ''
+    return `${key} (${readers.join(', ')} ${readers.length > 1 ? 'take' : 'takes'} it${both.length ? '' : ' for a page'}${aim})`
+  }).join(', ')}. It takes ${accepted.join(', ')}`
+  throw new ScreenRefusal('bad_request', Buffer.byteLength(say(true)) > 200 ? say(false) : say(true), { detail: { unknown: stray, suggestions } })
+}
+
+/**
+ * The keys the helper asks of each kind of act, asked before the session is, in the helper's words: no lease is
+ * taken for an act that cannot run, and a batch knows before its first step. What a target must be for its act is
+ * still the helper's to say, and an act sent to a page (method cdp, a window below zero) is the page's to judge,
+ * but for keys with no key in them: a page has no word for that, and presses nothing.
+ */
+function actNeeds(args: Args): void {
+  const kind = args.act as ActKind, has = (key: string): boolean => given(args, key)
+  if (kind === 'keys' && has('keys')) {
+    // Beside keys the helper reads neither, so a modifier given apart was dropped and the bare key sent.
+    if (has('text') && !idle(args, 'text')) throw bad('keys takes keys, or one key as text, not both')
+    if (has('mods') && !idle(args, 'mods')) throw bad('mods go with one key given as text. Beside keys, write them in each combination, as "cmd+s"')
+    // Nothing in keys, or in one of them, is no key, to the helper or to a page: the helper passed over an empty
+    // one and a page was sent a key with no name.
+    const keys = [args.keys].flat() as string[], empty = keys.indexOf('')
+    if (!keys.length || empty >= 0) throw bad(keys.length < 2 ? 'keys needs keys' : `keys[${empty}] is empty. Each is a key or a combination, as "return" or "cmd+s"`)
+  }
+  // No key at all, left out or as a text with nothing in it, is none on either route: a page pressed nothing and
+  // answered done, and the helper was asked, lease and all, for what it refuses.
+  if (kind === 'keys' && !has('keys') && !args.text) throw bad('keys needs keys')
+  if (toPage(args)) return
+  const needs = (met: boolean, message: string): void => { if (!met) throw bad(message) }
+  switch (kind) {
+    case 'press': case 'click': needs(has('target'), `${kind} needs target`); break
+    case 'scroll': needs(!!args.dx || !!args.dy, 'scroll needs dx or dy'); break
+    case 'focus': needs(has('target') || args.method === 'foreground', 'focus needs target, or method foreground to bring the window forward'); break
+    case 'action': needs(has('target') && has('name'), 'action needs target {ref} and name'); break
+    case 'set_value': needs(has('target') && has('text'), 'set_value needs target and text'); break
+    // A path that is not a list is the tool's to refuse, in its own words.
+    case 'drag': needs(has('target') && (has('to') || (has('path') && !(Array.isArray(args.path) && !args.path.length))), 'drag needs target and to'); break
+    case 'type': needs(has('text'), 'type needs text'); break
+    // Blank is nothing to the helper, which divides what is written at its spaces. To a page it names the space bar.
+    case 'keys': needs([args.keys ?? args.text].flat().some(key => typeof key === 'string' && !!key.trim()), 'keys needs keys'); break
+  }
+}
+
+/**
+ * What the router asks of each verb (IntentRouter.invalid), asked of the intent as it will be sent, before the
+ * session is, for the same reasons and in the same words.
+ */
+function intentNeeds({ verb, hint, text, path, targetText, ...intent }: Args): void {
+  const aims = (key: string): boolean => {
+    const t = intent[key]
+    return typeof t === 'string' ? !!t : isObject(t) && ['ref', 'exactName', 'name', 'text', 'role', 'selector', 'point', 'shotPoint', 'description'].some(part => t[part])
+  }
+  if (verb === 'click' && !aims('target') && !hint) throw bad('click needs a target: a ref, a name, text, a selector, a point, or a hint for a pointer model')
+  if (verb === 'drag' && !(aims('from') && aims('to')) && !hint) throw bad('drag needs from and to, or a hint for a pointer model')
+  if (verb === 'set_field' && !(aims('target') && typeof text === 'string')) throw bad('set_field needs a target and text')
+  if (verb === 'menu' && !(Array.isArray(path) && path.length && path.every(item => typeof item === 'string' && item.trim()))) throw bad('menu needs a path of item names')
+  if (verb === 'scroll_until' && !(typeof targetText === 'string' && targetText.trim())) throw bad('scroll_until needs targetText')
+}
+
+/** The keys whose values a parser of their own reads, and says more about than a type can. */
+const PARSED = ['expect', 'steps', 'target', 'from', 'to', 'container', 'crop', 'roi', 'settleMs']
+
+/**
+ * Refuses a value that is not what its key takes, and a key that this kind of call does not read, before anything
+ * is asked of the desktop. Coerced or dropped, either does something else than was asked: "false" submits a form,
+ * a list for an app name lists every window. Null is not given, as everywhere else. What a kind needs is asked
+ * once its targets are read (actNeeds, intentNeeds), so a target that cannot be read is named first.
+ */
+function checkValues(tool: string, args: Args): void {
+  const properties = TOOLS.find(t => t.name === tool)?.inputSchema.properties as Record<string, Schema> | undefined
+  if (!properties) return
+  for (const [key, value] of Object.entries(args)) {
+    if (value === undefined || value === null) continue
+    if (key === 'window') {
+      // A window is a number or its digits, as windowOf reads it. The clipboard takes the number only.
+      const digits = typeof value === 'string' && /^-?\d+$/.test(value) && tool !== 'desktop_clipboard'
+      if (!fits(properties.window!, digits ? Number(value) : value)) throw bad('window must be a window number')
+    } else if (!PARSED.includes(key) && !(key === 'path' && tool === 'desktop_act') && !fits(properties[key]!, value)) {
+      throw bad(`${key} is ${asked(properties[key]!)}, not ${shown(value)}`)
+    }
+  }
+  const kinds = KINDS[tool]
+  if (!kinds) return
+  const kind = tool === 'desktop_intent' ? intentArgs(args).verb : args[kinds.by]
+  if (typeof kind !== 'string' || !Object.hasOwn(kinds.takes, kind)) throw bad(`${kinds.by} is ${asked(properties[kinds.by]!)}`)
+  kindKeys(tool, kind, args)
+  if (tool === 'desktop_clipboard' && kind !== 'read' && !given(args, kind === 'write' ? 'text' : 'window')) throw bad(`action ${kind} needs ${kind === 'write' ? 'text' : 'window'}`)
+}
+
+/** Thrown by `dry`: the call got as far as the desktop. */
+const REHEARSED = Symbol('rehearsed')
+/** Stands in for the session and the registry, and stops whatever is called on it. */
+const dry: any = new Proxy(function () {}, { get: () => dry, apply: () => { throw REHEARSED } })
+
+/**
+ * Makes a call as far as the desktop and no further. Whatever the tool refuses about its arguments before it asks
+ * anything of the session, it refuses here in the same words, with where it was found in front. A batch does this
+ * for every step before it runs the first.
+ */
+async function rehearse(runtime: Runtime, tool: string, args: Args, at: string): Promise<void> {
+  try { await callTool({ ...runtime, session: dry, registry: dry }, tool, args) } catch (error) {
+    if (error === REHEARSED) return
+    if (!(error instanceof ScreenRefusal)) throw error
+    throw new ScreenRefusal(error.code, at + error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), ...(error.detail ? { detail: error.detail } : {}) })
+  }
+}
+
+/**
+ * A minimized window refuses every read and act, and the helper can only say to restore it: this names the call that
+ * does, to a caller policy would let make it. One that may only look gets the refusal as it came. The number is the
+ * one the call gave, or the one the helper names.
+ */
+async function restoreFirst(runtime: Runtime, message: string, window: unknown): Promise<string> {
+  const id = Number(typeof window === 'number' || (typeof window === 'string' && /^\d+$/.test(window)) ? window : /\bwindow (\d+) is minimized\b/.exec(message)?.[1])
+  if (!Number.isInteger(id) || !await runtime.session.mayAct(runtime.caller, id)) return message
+  return `${message.replace(/\.\s*$/, '')}. Call desktop_window with action "restore" (CLI: window ${id} --action restore), then retry.`
+}
+
+/** A window as the list has it. The helper adds who holds its lease. */
+type Listed = Awaited<ReturnType<DesktopSession['windows']>>[number] & { heldBy?: string }
+
+/**
+ * A window list as text, a line a window: `4800 Ferry Desk "Timetable" @40,38 1440×900 front`. A line has what a
+ * window is picked by (its number, app, title and frame, and whether it is in front, minimized, off screen or system
+ * chrome) in about a third of the bytes of the object. The frame is written as a tree line writes one. A display is
+ * named only when the list spans several. The bundle id and pid are left to the objects, except that a window whose
+ * owner has no name is called by its bundle id.
+ */
+function windowLines(windows: readonly Listed[]): string[] {
+  const displays = new Set(windows.map(w => w.display).filter(Boolean))
+  return windows.map(w => [
+    w.window, w.app || w.bundle || '?', JSON.stringify(w.title ?? ''), `@${w.frame.x},${w.frame.y}`, `${w.frame.width}×${w.frame.height}`,
+    ...(w.front ? ['front'] : []), ...(w.minimized ? ['minimized'] : []), ...(w.onScreen === false ? ['offscreen'] : []), ...(w.systemChrome ? ['system'] : []),
+    ...(displays.size > 1 && w.display ? [`display ${w.display}`] : []),
+    ...(w.panelFor ? [`panel for ${JSON.stringify(w.panelFor)}`] : []), ...(w.heldBy ? [`held by ${JSON.stringify(w.heldBy)}`] : []),
+  ].join(' '))
 }
 
 /** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
 export async function callTool(runtime: Runtime, name: string, args: Args = {}, cancelled?: AbortSignal): Promise<unknown> {
+  try {
+    const result = await runTool(runtime, name, args, cancelled)
+    if (name === 'desktop_intent' && isObject(result) && isObject(result.error) && result.error.code === 'minimized' && typeof result.error.message === 'string') {
+      result.error = { ...result.error, message: await restoreFirst(runtime, result.error.message, args.window) }
+    }
+    return result
+  } catch (error) {
+    if (!(error instanceof ScreenRefusal) || error.code !== 'minimized') throw error
+    throw new ScreenRefusal('minimized', await restoreFirst(runtime, error.message, args.window), { retryable: error.retryable, detail: error.detail })
+  }
+}
+
+async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: AbortSignal): Promise<unknown> {
   const { session, registry } = runtime
   const caller = runtime.caller
   strictArgs(name, args)
+  checkValues(name, args)
   if (isMutation(name) && args.expect !== undefined) validateExpectation(args.expect)
   switch (name) {
     case 'desktop_intent': {
@@ -747,32 +1220,70 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}, 
       const picked = pick(args, ['expect', 'verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs'])
       for (const key of ['target', 'from', 'to', 'container']) if (picked[key] !== undefined) picked[key] = intentTargetOf(picked[key], key)
       if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = menuPathOf(picked.path)
+      intentNeeds(picked)
       const intent = { ...picked, window: windowOf(args), ...vlaControls(args) } as unknown as Intent
-      return session.intent(caller, intent)
+      return blockerOnce(runtime, await session.intent(caller, intent))
     }
     case 'desktop_clipboard': return session.clipboard(caller, args as ClipboardRequest)
-    case 'desktop_window': return session.windowFrame(caller, { ...args, window: windowOf(args) })
-    case 'desktop_windows': return session.listing(caller, { ...(typeof args.app === 'string' ? { app: args.app } : {}), onScreenOnly: args.onScreenOnly === true })
+    case 'desktop_window': {
+      const window = windowOf(args)
+      oneWindowChange(args)
+      if (args.action === undefined) return session.windowFrame(caller, { ...args, window })
+      return session.windowAction(caller, { window, action: args.action as WindowAction })
+    }
+    case 'desktop_windows': {
+      const filter = { ...(typeof args.app === 'string' ? { app: args.app } : {}), ...pick(args, ['titleContains', 'systemChrome']), onScreenOnly: args.onScreenOnly === true }
+      // waitMs makes the listing a wait. gone alone goes there too, to be refused: listed, it would read as "none left".
+      const wait = pick(args, ['waitMs', 'gone'])
+      const { windows, ...metadata } = (wait.waitMs === undefined && (wait.gone === undefined || wait.gone === false)) ? { windows: await session.windows(caller, filter) }
+        : await session.waitWindows(caller, { ...filter, ...wait, ...(cancelled ? { signal: cancelled } : {}) } as WindowsWait)
+      return args.lines === true ? { ...metadata, lines: windowLines(windows) } : { ...metadata, windows }
+    }
     case 'desktop_look': {
       if (args.edge !== undefined && args.edge !== null && (!finite(args.edge) || args.edge < 1)) throw bad('edge is the longest side of the image in pixels')
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined
       return session.look(caller, { window: windowOf(args), ...pick(args, ['out', 'edge', 'quality', 'annotate']), ...(crop ? { crop } : {}) })
     }
-    case 'desktop_ax': args = axArgs(args); return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'fresh', 'waitMs', 'maxBytes']) })
+    case 'desktop_read_text': {
+      const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined
+      const languages = args.languages
+      if (languages !== undefined && languages !== null && !(Array.isArray(languages) && languages.length >= 1 && languages.length <= 8 && languages.every(l => typeof l === 'string' && l.trim() !== ''))) {
+        throw bad('languages is a list of one to eight language names such as "ja-JP"')
+      }
+      return session.readText(caller, { window: windowOf(args), ...(crop ? { crop } : {}), ...(Array.isArray(languages) ? { languages: languages.map(l => String(l).trim()) } : {}) })
+    }
+    case 'desktop_ax': {
+      args = axArgs(args)
+      // The caller reads these lines itself, so a search shows the part of a cut text that matched. Lookups inside the session never ask.
+      const excerpt = typeof args.query === 'string' && args.query.trim() !== ''
+      return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'waitMs', 'gone', 'maxBytes']), ...(cancelled ? { signal: cancelled } : {}), ...(excerpt ? { excerpt } : {}) })
+    }
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
       const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive'])
+      // One string is a list of one, for the helper and a page alike. The helper reads a string itself and a page
+      // pressed it letter by letter. It is not split here: how a written sequence divides is the helper's to say.
+      if (args.act === 'keys' && typeof picked.keys === 'string') picked.keys = [picked.keys]
+      // Keys with nothing in them beside another act, and a path with nothing in it, ask for nothing and were let
+      // through (kindKeys). The helper refuses both wherever they are, once the lease is taken, so they go as if
+      // they had been left out: the call that was let through is the call that arrives.
+      if (args.act !== 'keys' && (picked.keys === '' || (Array.isArray(picked.keys) && !picked.keys.length))) delete picked.keys
+      if (Array.isArray(picked.path) && !picked.path.length) delete picked.path
+      if (args.settleMs !== undefined && args.settleMs !== null) picked.settleMs = settleOf(args.settleMs)
       for (const key of ['target', 'to']) if (picked[key] !== undefined) picked[key] = actTargetOf(picked[key], key)
       if (picked.path !== undefined) {
         if (!Array.isArray(picked.path)) throw bad('path is a list of targets')
         picked.path = picked.path.map((p, i) => actTargetOf(p, `path[${i}]`))
       }
+      actNeeds(args)
       const request = { ...picked, window: windowOf(args) } as unknown as SessionActRequest
-      return session.act(caller, request)
+      return actReceipt(await session.act(caller, request))
     }
     case 'desktop_vla': {
       const results = await session.vla(caller, { window: windowOf(args), ...vlaControls(args), ...pick(args, ['instruction', 'instructions', 'endRule', 'timeoutMs', 'foreground', 'warmup']) })
-      return { results, ...vlaFocus(results) }
+      // A run that did not finish is a failed result, and like any other it says what a person must clear.
+      const blocker = results.some(run => run.ok === false) ? await lookForBlocker(runtime, args.window) : undefined
+      return { results, ...vlaFocus(results), ...(blocker ? { blocker } : {}) }
     }
     case 'desktop_open': {
       if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "Numbers"')
@@ -805,6 +1316,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}, 
     }
     case 'desktop_health': {
       const health = await session.health({ force: args.force === true })
+      tellBlocker(runtime, health.blocker)
       return { ...health, vla: registry.vla?.status() ?? { configured: false, queued: 0, endpoints: [] }, ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
     }
     case 'desktop_policy': {
@@ -819,10 +1331,51 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}, 
       }
       if (action !== 'show') throw bad('action is show, profiles or check')
       const binding = session.policy.profileFor(who)
-      return { caller: who.id, profile: binding.profile, source: binding.source, systemChrome: session.systemChrome, bundles: session.policy.bundleRules(), ...(runtime.policyPath ? { file: runtime.policyPath } : {}), ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
+      // The user's rules in full, and the built-in hidden list by its keys alone: no rule replaces an entry on it.
+      const rules = session.policy.bundleRules()
+      const bundles = rules.filter(r => r.source === 'set'), builtinHidden = rules.filter(r => r.source === 'default').map(r => r.bundle)
+      return { caller: who.id, profile: binding.profile, source: binding.source, systemChrome: session.systemChrome, bundles, builtinHidden, ...(runtime.policyPath ? { file: runtime.policyPath } : {}), ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
     }
     default: throw bad(`unknown tool ${name}`)
   }
+}
+
+// Results
+
+const camel = (key: string): string => key.replace(/_([a-z0-9])/g, (_, letter: string) => letter.toUpperCase())
+
+/**
+ * An act result as a caller reads it. `raw` is the helper's reply as it came, and nearly all of it is said again by
+ * a field beside it. A key stays in `raw` unless the field of its name in camelCase holds the same value, so one a
+ * newer helper adds, or one a field says differently, still arrives. The request id and `ok: true` are the socket's
+ * and say nothing of the act. With nothing left there is no `raw`.
+ */
+function actReceipt<T extends { raw: Record<string, unknown> }>(result: T): Omit<T, 'raw'> & { raw?: Record<string, unknown> } {
+  const { raw, ...named } = result
+  const said: Record<string, unknown> = named
+  const left = Object.entries(raw).filter(([key, value]) => key !== 'id' && !(key === 'ok' && value === true) && !isDeepStrictEqual(said[camel(key)], value))
+  return left.length ? { ...named, raw: Object.fromEntries(left) } : named
+}
+
+/**
+ * A compact step with what the helper says twice said once. The element a click by point was pressed on comes as
+ * `picked`, a line of its role and label, and as `acted`, which holds both: `picked` goes when it is that line. The
+ * menu item one key combination was pressed through comes as `menuItem` and as `matchedMenu`: `menuItem` goes when
+ * they are the same. Anything else either of them says stays.
+ */
+function saidOnce(receipt: Record<string, unknown>): Record<string, unknown> {
+  const { acted, picked, menuItem, matchedMenu } = receipt
+  if (typeof picked === 'string' && isObject(acted) && typeof acted.role === 'string' && typeof acted.label === 'string' && isLineOf(picked, acted.role, acted.label)) delete receipt.picked
+  if (menuItem !== undefined && menuItem === matchedMenu) delete receipt.menuItem
+  return receipt
+}
+
+/** Whether a line is the one the helper writes for an element: its role, then its label on one line in plain quotes, cut at forty characters. */
+function isLineOf(line: string, role: string, label: string): boolean {
+  const whole = `${role} "${label.replace(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/g, ' ').replaceAll('"', "'")}"`
+  // A label that was cut ends in an ellipsis where the rest would be. A window button with no label of its own has only its role.
+  const kept = line.slice(0, -2)
+  return line === role || line === whole || (line.endsWith('…"') && whole.startsWith(kept) && [...kept].length >= [...role].length + 2 + 40)
 }
 
 // JSON-RPC
@@ -874,7 +1427,10 @@ export class McpServer {
         const asked = params?.protocolVersion
         // A client that names itself is the caller, unless the host already said who it is.
         const client = params?.clientInfo?.name
-        if (typeof client === 'string' && client && !process.env.CLARA_SCREEN_CALLER && this.runtime.caller.id.startsWith('cli-')) this.runtime.caller = { id: `mcp-${client}-${process.pid}`, name: client }
+        if (typeof client === 'string' && client && !process.env.CLARA_SCREEN_CALLER && this.runtime.caller.id.startsWith('cli-')) {
+          const id = `mcp-${client}-${process.pid}`
+          this.runtime.caller = { id, name: client, colour: this.runtime.colour ?? callerColour(id) }
+        }
         return reply({
           protocolVersion: MCP_PROTOCOL_VERSIONS.includes(asked) ? asked : MCP_PROTOCOL_VERSIONS[0],
           capabilities: { tools: { listChanged: false } },
@@ -895,18 +1451,24 @@ export class McpServer {
         const name = params?.name
         if (typeof name !== 'string' || !TOOLS.some(t => t.name === name)) return notification ? undefined : rpcError(id, -32602, `unknown tool ${String(name)}`)
         const args: Args = params?.arguments ?? {}
+        // The result goes twice, as the text block the protocol asks for beside structuredContent. Most clients hand
+        // their model one of the two. One that hands it both can be served the text alone, which every client reads.
+        const structured = (body: unknown): { structuredContent?: unknown } => this.runtime.structuredContent === false ? {} : { structuredContent: body }
         try {
-          const result = await this.cancellable(id, cancelled => callTool(this.runtime, name, args, cancelled))
+          let result = await this.cancellable(id, cancelled => callTool(this.runtime, name, args, cancelled))
           // Per MCP a cancelled request gets no reply.
           if (result === CANCELLED) return undefined
+          const pictures = name === 'desktop_batch' ? await batchImages(args, result as BatchResult) : undefined
+          if (pictures?.omitted.length) result = { ...(result as BatchResult), imagesOmitted: pictures.omitted }
           const content: unknown[] = [{ type: 'text', text: JSON.stringify(result) }]
           if (name === 'desktop_look' && args.image !== false) {
             try { content.push({ type: 'image', data: (await readFile((result as { path: string }).path)).toString('base64'), mimeType: 'image/jpeg' }) } catch { /* the path is still in the text */ }
           }
-          return reply({ content, structuredContent: result, isError: toolFailed(name, result) })
+          if (pictures) content.push(...pictures.content)
+          return reply({ content, ...structured(result), isError: toolFailed(name, result) })
         } catch (error) {
           const body = error instanceof ScreenRefusal ? { error: error.toJSON() } : { error: { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
-          return reply({ content: [{ type: 'text', text: JSON.stringify(body) }], structuredContent: body, isError: true })
+          return reply({ content: [{ type: 'text', text: JSON.stringify(body) }], ...structured(body), isError: true })
         }
       }
       default:
@@ -988,7 +1550,15 @@ export async function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream 
   }
 }
 
-/** `--name value` and `--name=value` flags for the server's own command line. */
+/** A command line that cannot be read. The exit status is 2. */
+export class OptionError extends Error {}
+
+/** The runtime's options, each with a value: what the server takes, and every command of the CLI. */
+export const RUNTIME_OPTIONS: readonly string[] = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'colour', 'color', 'surface', 'audit', 'shots-file']
+/** All the server takes: those and, after them, one that the server alone reads. The mcp command lists such a one as its own. */
+export const SERVER_OPTIONS: readonly string[] = [...RUNTIME_OPTIONS, 'structured-content']
+
+/** `--name value` and `--name=value` runtime options, wherever they are on a command line. A value its option does not take is an OptionError. */
 export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions {
   const options: RuntimeOptions = {}
   const vla: string[] = []
@@ -998,20 +1568,37 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
     const eq = arg.indexOf('=')
     const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2)
     const value = eq > 0 ? arg.slice(eq + 1) : argv[i + 1]
-    if (value === undefined) continue
+    // An option with no value after it is left out, except the one whose absence would go unsaid.
+    if (value === undefined) { if (name === 'structured-content') throw new OptionError('--structured-content needs a value'); continue }
+    // Nothing where a value goes, as a shell variable that is not set leaves it, is no value: read as one it was
+    // the default profile or helper, and for --policy no policy file at all.
+    if (value === '' && SERVER_OPTIONS.includes(name)) throw new OptionError(`--${name} needs a value`)
     const used = (): void => { if (eq < 0) i++ }
     switch (name) {
       case 'text': used(); break // A literal value may itself look like a runtime option.
       case 'socket': options.socket = value; used(); break
       case 'vla-url': vla.push(...list(value)); used(); break
       case 'cdp-url': options.cdpUrl = value; used(); break
-      case 'cdp-window': options.cdpWindow = Number(value); used(); break
+      case 'cdp-window':
+        if (!/^-?\d+$/.test(value)) throw new OptionError('--cdp-window is a window number')
+        options.cdpWindow = Number(value); used(); break
       case 'policy': options.policyPath = value; used(); break
       case 'profile': options.profile = value; used(); break
       case 'caller': options.caller = value; used(); break
-      case 'surface': options.surface = value as SurfaceTarget; used(); break
+      case 'colour': case 'color':
+        // Written here it is a mistake to refuse, not to warn about: the server would start in a colour nobody chose.
+        if (!hexColour(value)) throw new OptionError('--colour takes a hex colour such as #2f6fd0')
+        options.colour = value; used(); break
+      case 'surface':
+        // A surface that is none of these was taken, and on it the user counts as never active.
+        if (!SURFACE_TARGETS.includes(value as SurfaceTarget)) throw new OptionError(`--surface is one of ${SURFACE_TARGETS.join(', ')}`)
+        options.surface = value as SurfaceTarget; used(); break
       case 'audit': options.auditPath = value; used(); break
       case 'shots-file': options.shotsPath = value; used(); break
+      case 'structured-content':
+        // Any other word would be read as on, and a mistyped off would go on sending both copies unsaid.
+        if (value !== 'on' && value !== 'off') throw new OptionError('--structured-content expects on or off')
+        options.structuredContent = value === 'on'; used(); break
       default: break
     }
   }
@@ -1019,10 +1606,39 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
   return options
 }
 
+/**
+ * The server's own command line: its options and nothing else. One it does not take would be left out, and the
+ * server would start under the default profile, policy file or helper instead of the one that was meant.
+ */
+export function serverOptionsFromArgv(argv: readonly string[]): RuntimeOptions {
+  const names: string[] = []
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!
+    if (!arg.startsWith('--') || arg === '--') throw new OptionError(`the server takes options only, not ${arg.length > 40 ? `${arg.slice(0, 40)}...` : arg}`)
+    const eq = arg.indexOf('=')
+    const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2)
+    names.push(name)
+    if (eq > 0) continue
+    if (argv[i + 1] === undefined && SERVER_OPTIONS.includes(name)) throw new OptionError(`--${name} needs a value`)
+    i++
+  }
+  const { stray, more } = strayKeys(names, SERVER_OPTIONS)
+  if (stray.length) throw new OptionError(`the server does not take ${stray.map(([name, near]) => near ? `--${name} (did you mean --${near}?)` : `--${name}`).join(', ')}${more ? ` and ${more} more` : ''}. It takes ${SERVER_OPTIONS.map(name => `--${name}`).join(', ')}`)
+  return runtimeOptionsFromArgv(argv)
+}
+
+/** What `clara-screen-mcp --help` prints. */
+export const SERVER_USAGE = `Usage: clara-screen-mcp [options]
+
+Serves the Clara Screen tools to an MCP client on stdio. Each option takes a value:
+${SERVER_OPTIONS.map(name => `--${name}`).join(', ')}
+Run clara-screen help for what each one is.`
+
 if (import.meta.main) {
   process.title = 'clara-screen-mcp'
-  createRuntime(runtimeOptionsFromArgv(process.argv.slice(2))).then(runtime => serveStdio(runtime)).catch(error => {
+  if (process.argv.includes('--help')) process.stdout.write(SERVER_USAGE + '\n')
+  else Promise.resolve().then(() => createRuntime(serverOptionsFromArgv(process.argv.slice(2)))).then(runtime => serveStdio(runtime)).catch(error => {
     process.stderr.write(`clara-screen-mcp: ${error instanceof Error ? error.message : String(error)}\n`)
-    process.exitCode = 1
+    process.exitCode = error instanceof OptionError ? 2 : 1
   })
 }

@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HARNESSES, installSkill } from './install-skill.ts'
-import { TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, dismissedOnExit, intentTargetOf, menuPathOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
+import { ACTION_AS_KEY, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, dismissedOnExit, menuPathOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -24,16 +24,34 @@ Commands
                                         --list checks all by default. --dry-run previews. --force replaces local edits
   launch-at-login [status|on|off]       check or change the installed menu app’s login setting
   health [--force]                      which backends work, blockers, leases, pointer model endpoints
-  policy show|profiles|check            policy for this caller; check takes --class, --bundle, --user-active|--user-idle
+  policy show|profiles|check            policy for this caller, or for another with --for <caller> [--trust-tier <tier>]
+                                        check takes --class, --bundle, --user-active|--user-idle
   clipboard read [--types] | write --text TEXT | copy --window N [--types]
-  windows [--app Numbers] [--on-screen-only]   filter by app name or bundle id. Skip off-screen windows for a faster list
+  windows [--app Numbers] [--title-contains text] [--on-screen-only] [--wait-ms n] [--gone] [--lines] [--no-system-chrome]
+                                        filter by app name or bundle id, or by part of the title. Skip off-screen windows
+                                        for a faster list. --wait-ms 5000 waits for a window that fits to exist, or with
+                                        --gone for none to be left. A timeout fails, and says which windows are still there
+                                        --no-system-chrome leaves out what sits above app windows: the menu bar, the
+                                        Dock, status items and open menus, an app's own among them
+                                        --lines prints a line per window in about a third of the bytes: number, app,
+                                        "title", @x,y width×height, then what applies of front, minimized, offscreen,
+                                        system, display N (only when the list spans several displays), panel for
+                                        "App" and held by "caller". No bundle id or pid
   window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]
                                         move or resize in the background with global points (negative x allowed)
                                         --display centers omitted axes and fits placement inside the usable display area
                                         requested coordinates and dimensions round to whole points
+  window <id> --action close|minimize|restore
+                                        close, minimize or restore in the background, with no other window option
+                                        closed and minimized are what the window became. effect no_effect: it already was
+                                        a close with ok: false left the window open, usually asking about unsaved
+                                        changes: windows is what its app opened instead. Read that with ax and answer it
+                                        a minimized window refuses reads and input until --action restore
   open --app "Numbers" [--activate] [--timeout-ms n]
                                         start an app behind what is in front and wait for its window; a splash
                                         screen is waited out. activated is what was asked, front what happened
+                                        settling: true means its windows were still changing when the wait for them to
+                                        hold still ended: list them again before choosing one
                                         unexpectedActivation flags a background launch that came forward. Check focusRestored
                                         --app is a name, a bundle id (com.apple.TextEdit) or the full path of the .app, for quit too
                                         an app that is not installed is refused at once, with the closest installed names
@@ -44,8 +62,21 @@ Commands
                                         --edge is the longest side in pixels; the reply's edge says when it was
                                         clamped. --crop is part of the window in window points; the reply's crop
                                         says whether it was applied. The shot id works in later commands too
+                                        --crop shot:<id>:x,y,w,h is a rectangle seen in an earlier look, in that
+                                        image's pixels: its crop and scale are applied for you. Past that image's
+                                        edge it is cut, and the reply's crop says cut
                                         occluded means the image may be stale. Check occludedBy and prefer ax
-  ax --window N [--query text] [--role r] [--exact-name s] [--menubar] [--ref e12] [--skeleton] [--fresh] [--max-bytes n] [--wait-ms n]
+  read-text --window N [--crop x,y,w,h] [--languages ja-JP,ko-KR]
+                                        text drawn in the window that ax cannot see (a canvas grid, a chart, a
+                                        terminal), recognized on this Mac. lines come in reading order as
+                                        [text, x, y, width, height], boxes in window points. With
+                                        --crop shot:<id>:x,y,w,h, a rectangle in an earlier look's pixels, the
+                                        boxes are in that look's pixels too, and unit says which
+                                        Latin and Cyrillic are read. --languages names what else to expect,
+                                        most likely first (ja-JP, zh-Hans, ko-KR, th-TH, ar-SA): with it each
+                                        line is read in the script it is detected as, which takes longer
+  ax --window N [--query text] [--role r] [--exact-name s] [--menubar] [--ref e12] [--skeleton] [--full] [--offscreen] [--in web]
+     [--fresh] [--max-bytes n] [--wait-ms n] [--gone]
                                         --menubar reads the left-side main menu (File, Edit) of an app window.
                                         For right-side status items, find the Menubar window with windows --app "Window Server"
                                         and use ax --window N --query label. Press the item and read its menu with --ref.
@@ -54,10 +85,31 @@ Commands
                                         --wait-ms 5000 polls fresh reads for a query, role or exact name.
                                         The wait budget limits new reads and fails on timeout. A page attached over DevTools
                                         takes --query, --role, --exact-name and --max-bytes, in waits too
+                                        --gone waits for no match instead: only a fresh, complete read of what is in view
+                                        with none counts, or the window closing. neverSeen in the answer: no look found a
+                                        match, in the second the wait gives one to show (less with a shorter --wait-ms).
+                                        omitted: rows scrolled out of view that were not read
+                                        A timeout says what is still there
                                         --max-bytes is the budget for the text (512 to 65536)
-  intent <click|drag|set_field|menu|scroll_until|choose> --window N
-         [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]
-         [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--button right] [--count 2] [--submit]
+                                        a line says the state the app reports, after disabled and focused: selected,
+                                        checked (menu item), expanded or collapsed, level=2 (outline row), running (Dock)
+                                        a line cuts a label at 80 characters and a value at 60; clipped counts those.
+                                        --query follows a cut text with the part that matched: match="…the words…"
+                                        --ref e12 adds element: that label and value whole, line breaks and quotes kept
+                                        --full gives those texts the bytes the listing leaves under --max-bytes: the same
+                                        elements, the shortest texts whole, and a text still cut says its size: valueBytes=2048
+                                        offscreen counts what a read left outside the visible part of the window
+                                        (a page below the fold, rows scrolled away); --offscreen reads and searches there too,
+                                        each such line marked offscreen, within --max-bytes
+                                        --in web keeps a read to the page in a browser window, without its toolbar and tabs
+  intent <click|drag|set_field|menu|scroll_until|choose> --window N [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--timeout-ms n]
+         click --target T [--button right] [--count 2]
+         drag --from T --to T
+         set_field --target T --text s [--submit]
+         menu --path "File>Export>PNG"
+         scroll_until --target-text s [--container T] [--direction down|up] [--max-steps n] [--step n]
+         each verb reads its own options, and one of another verb is refused, not dropped
+         --hint is the instruction for a pointer model, and can stand in for the target of a click or a drag
          menu takes --path as whole item titles from the menu bar down to a command; > or › separates them and
          a trailing … may be left out. A path that cannot be followed is refused with nothing pressed
          intent choose --target "Deck" --text "Upper deck" brings a dropdown to that option: a pop-up button,
@@ -71,9 +123,17 @@ Commands
          A list that only opens as a menu takes the keyboard of the whole desktop, so the background route
          leaves it closed and the foreground route opens it. One approval per route covers what the route
          sends: a focus, the keys, the presses, a click and the Escape
-  act <press|action|click|drag|scroll|type|keys|set_value|focus|dialog> --window N
-         [--target P] [--to P] [--method auto|ax|event|foreground|cdp] [--text s] [--keys cmd+s,return] [--name action]
-         [--dx n] [--dy n] [--button right] [--count 2] [--confirm]
+  act <press|action|click|drag|scroll|type|keys|set_value|focus|dialog> --window N [--method auto|ax|event|foreground|cdp] [--sensitive]
+         press, click --target P [--button right] [--count 2] [--mods cmd,shift]
+         action --target P --name action
+         drag --target P --to P [--button right] [--mods shift]
+         scroll --target P [--dx n] [--dy n] [--unit line|pixel]
+         type --text s [--target P] [--confirm]
+         keys --keys cmd+s,return [--target P], or one key as --text s [--mods cmd]
+         set_value --target P --text s [--confirm]
+         focus [--target P], or --method foreground alone to bring the window forward
+         each kind reads its own options, and one of another kind is refused, not dropped: --name is the
+         action of act action, never an aim. --confirm needs a ref or a name as its target
          native drag needs --method foreground. drag also takes --from P for --target. intent drag routes automatically
          a menu bar command by ref is needs_foreground, reason key_window, while another window of its app is
          the key window: press it in a batch with --hold-foreground. the Apple menu is refused by path and by ref
@@ -81,6 +141,10 @@ Commands
          act action --name choose --text "Upper deck" --target e12 is the one act behind intent choose. With no
          method it stays in the background and answers needs_foreground where a menu has to open or keys
          would not reach the window. retryable is true only where nothing was sent and the same call may work
+
+         --keys takes combinations separated by commas or spaces. A comma straight after a plus is the comma key: "cmd+,"
+         scroll with no --target scrolls at the middle of the window
+         --settle-ms n waits that long before the effect is read (0 to 2000, default 200), for a page that is slow to show it
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again
          act dialog --name accept|dismiss [--text s] answers a JavaScript dialog (alert, confirm, prompt, or the
@@ -105,7 +169,7 @@ Commands
          already on a press or a write that reported no_effect: the tab was selected, the field had the keyboard
          or held the text. Nothing needed doing.
          A single auto command shortcut reports matchedMenu or needs_foreground for a disabled item.
-  vla --window N --instruction "Click the Save button" [--end-rule release|status] [--foreground] [--timeout-ms n]
+  vla --window N --instruction "Click the Save button" [--end-rule release|status] [--foreground] [--timeout-ms n] [--warmup]
   vla and intent accept --roi x,y,w,h or JSON '{"x":100,"y":40,"width":300,"height":200}' in window points
          to magnify a region for Dexter (native windows only). --trace adds timing and pointer state per observation.
          Each run's view reports effectiveRoi, jpegSize and magnification. A null focusRestored means no handback was reported.
@@ -125,18 +189,24 @@ Commands
                                         a state verb goes by the state it read back instead: the one it names passes both (already: true,
                                         or visible: true after scroll_to, which always asks), the other (checked: false after check) fails both
                                         ok covers delivery and checks. unverified lists steps without observed changes
+                                        a gone wait that never saw what it waited for is listed there too
                                         tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}
                                         expect goes on a step or its args. Batch --expect checks the final act or intent
-                                        window "$new" or "$opened" waits for one new same-owner window after an act or intent
+                                        window "$new" or "$opened" waits for the one new same-owner window that stays after an act or intent
+                                        one that closes again first is passed over; several that stay are refused with numbers and titles
                                         waitMs is bounded to 30000. AX also takes exact_name, wait_ms and max_bytes
                                         --compact-steps omits raw data from successful acts. Failures keep their evidence
                                         use desktop_intent with verb and e.g. path "File>Export"
   lease list|hold|release [--window N|foreground]
   tools                                 the tool table shared with the MCP server
   call <tool> [--args '{...}']          run any tool with JSON arguments
-  mcp                                   serve MCP on stdio (same as clara-screen-mcp)
+  mcp [--structured-content off]        serve MCP on stdio (same as clara-screen-mcp). A result goes as a text block
+                                        and as structuredContent. off sends the text alone, for a client that
+                                        hands its model both (CLARA_SCREEN_STRUCTURED_CONTENT)
 
 A target T is a name ("Save"), or ref:e12, point:120,40, shot:<id>:x,y, selector:#save, text:Save, or JSON.
+A name fits a label that holds the words. exactName:Go Back, or '{"exactName":"Go Back","role":"button"}', is the whole
+label of one element. A name that fits several elements of one kind acts on none: the error lists them, each with its ref.
 An act target P is ref:e12 (or e12), point:120,40 (or 120,40), shot:<id>:x,y, or JSON.
 For a unique fresh AX match use --target "name:Go Back" or --target '{"exactName":"Go Back","role":"button"}'.
 point:x,y is in window points and shot:<id>:x,y in the pixels of that look: they differ on a retina display and in a
@@ -151,29 +221,44 @@ Options
   --policy <file>         policy file (CLARA_SCREEN_POLICY, else ~/.config/clara-screen/policy.json)
   --profile <name>        override the default profile: readonly, supervised, concurrent, unattended
   --caller <id>           who is asking (CLARA_SCREEN_CALLER)
+  --surface <name>        local-macos, headless-cdp, tart-vm, linux-wayland
+  --help                  this text
+  --colour <#rrggbb>      this caller's cursor colour (--color, CLARA_SCREEN_COLOUR); otherwise one of twelve,
+                          fixed by the caller id, so agents sharing a screen are told apart (agent-1, agent-2
+                          and so on each get another)
   --audit <file>          append the audit trail as JSON lines (CLARA_SCREEN_AUDIT)
   --shots-file <file|off> where shot ids are kept between commands (CLARA_SCREEN_SHOTS_FILE,
                           else ~/Library/Caches/clara-screen/shots.json); off keeps them in memory only
-  --compact               one-line JSON
+  --compact               one-line JSON, which is the default unless stdout is a terminal
+  --pretty                indented JSON, which is the default when stdout is a terminal
 `
 
-const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
+const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
-const EVERYWHERE = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'surface', 'audit', 'shots-file', 'compact', 'help']
+const EVERYWHERE = [...RUNTIME_OPTIONS, 'pretty', 'compact', 'help']
 const POINTER_MODEL = ['roi', 'trace', 'no-progress-ms', 'no-progress-calls']
-/** An aim given as an option of its own. On act and intent it goes in --target. */
-const AIMS = Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'exact-name', 'name', 'role', 'selector', 'description'].map(name => [name, 'target']))
+/** An aim given as an option of its own goes in --target, on the command whose target takes it. */
+const AIMS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  window: ACTION_AS_KEY,
+  act: Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'exact-name', 'role'].map(name => [name, 'target'])),
+  intent: Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'name', 'exact-name', 'role', 'selector', 'description'].map(name => [name, 'target'])),
+}
+/** The word each command takes after its name. The others take none. */
+const WORDS: Readonly<Record<string, string>> = {
+  window: 'the window number', policy: 'show, profiles or check', lease: 'list, hold or release', intent: 'the verb', act: 'the kind of act',
+  call: 'the tool', open: 'the app', quit: 'the app', clipboard: 'read, write or copy', 'launch-at-login': 'status, on or off',
+}
 /** The options each command reads, beside those. install-skill checks its own. */
 export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
-  setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: [],
+  setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: ['structured-content'],
   health: ['force'], policy: ['class', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
-  windows: ['app', 'on-screen-only'], window: ['x', 'y', 'width', 'height', 'display'],
+  windows: ['app', 'title-contains', 'on-screen-only', 'wait-ms', 'gone', 'lines', 'no-system-chrome'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
   open: ['app', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
-  look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'],
-  ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'fresh', 'max-bytes', 'wait-ms'],
+  look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
+  ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone'],
   intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'expect', ...POINTER_MODEL],
-  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect'],
+  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms'],
   vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
   cdp: ['window', 'method', 'params'], batch: ['steps', 'expect', 'continue-on-error', 'hold-foreground', 'compact-steps'],
   lease: ['window'], call: ['args'], clipboard: ['window', 'text', 'types'],
@@ -181,26 +266,31 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
 
 class UsageError extends Error {}
 
-interface Parsed { positional: string[]; flags: Record<string, string | boolean> }
+interface Parsed { runtimeArgs: string[]; positional: string[]; flags: Record<string, string | boolean> }
 
 function parse(argv: readonly string[]): Parsed {
-  const positional: string[] = [], flags: Record<string, string | boolean> = {}
+  const runtimeArgs: string[] = [], positional: string[] = [], flags: Record<string, string | boolean> = {}
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
     if (!arg.startsWith('--') || arg === '--') { positional.push(arg); continue }
     const eq = arg.indexOf('=')
     const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2)
     if (BOOLEAN.has(name)) {
-      if (name === 'force' && eq > 0 && !['true', 'false'].includes(arg.slice(eq + 1))) throw new UsageError('--force expects true or false')
+      // A switch is on by being there. The word after it would be dropped, and a value that is not false read as true.
+      const next = argv[i + 1]
+      if (eq > 0 && !['true', 'false'].includes(arg.slice(eq + 1))) throw new UsageError(`--${name} expects true or false`)
+      if (eq < 0 && (next === 'true' || next === 'false')) throw new UsageError(`--${name} is a switch and takes no value: ${next === 'true' ? 'write it alone' : 'leave it out'}, or write --${name}=${next}`)
       flags[name] = eq > 0 ? arg.slice(eq + 1) !== 'false' : true
       continue
     }
     const value = eq > 0 ? arg.slice(eq + 1) : argv[++i]
     // Last on the line, a misspelt switch has no value to take: say it is not one of the command's, as anywhere else.
     if (value === undefined) throw new UsageError(strayOption(positional[0] ?? '', { [name]: true }) ?? `--${name} needs a value`)
+    // Keep repeated options, but never reparse a literal such as --query "--colour=red" as an option.
+    if (SERVER_OPTIONS.includes(name)) runtimeArgs.push(`--${name}=${value}`)
     flags[name] = REPEATED.has(name) && typeof flags[name] === 'string' ? `${flags[name]},${value}` : value
   }
-  return { positional, flags }
+  return { runtimeArgs, positional, flags }
 }
 
 /**
@@ -211,10 +301,25 @@ function parse(argv: readonly string[]): Parsed {
 function strayOption(command: string, flags: Parsed['flags']): string | undefined {
   if (!Object.hasOwn(COMMAND_OPTIONS, command)) return undefined
   const takes = COMMAND_OPTIONS[command]!
-  const { stray, more } = strayKeys(Object.keys(flags), [...takes, ...EVERYWHERE], command === 'act' || command === 'intent' ? AIMS : {})
+  const { stray, more } = strayKeys(Object.keys(flags), [...takes, ...EVERYWHERE], Object.hasOwn(AIMS, command) ? AIMS[command] : {})
   if (!stray.length) return undefined
   const named = stray.map(([name, near]) => near ? `--${name} (did you mean --${near}?)` : `--${name}`).join(', ')
   return `${command} does not take ${named}${more ? ` and ${more} more` : ''}. It takes ${takes.length ? takes.map(name => `--${name}`).join(', ') + ' and' : 'only'} the options every command does`
+}
+
+/**
+ * What is wrong with a word the command does not take, if it was given one. Left unread, it ran something else
+ * than was typed: `windows Notes` listed every window, and so did `call desktop_windows '{"app":"Notes"}'`.
+ */
+function strayWords(command: string, words: readonly string[], flags: Parsed['flags']): string | undefined {
+  if (!Object.hasOwn(COMMAND_OPTIONS, command)) return undefined
+  if ((command === 'open' || command === 'quit') && flags.app !== undefined) return words.length ? `${command} takes the app as --app or as one word after it, not both` : undefined
+  const word = Object.hasOwn(WORDS, command) ? WORDS[command] : undefined
+  const extra = words.slice(word ? 1 : 0)
+  if (!extra.length) return undefined
+  const named = extra.slice(0, 3).map(w => w.length > 40 ? `${w.slice(0, 40)}...` : w).join(' ') + (extra.length > 3 ? ` and ${extra.length - 3} more` : '')
+  const instead = command === 'windows' ? '. Filter by app with --app' : command === 'call' ? ". The tool's arguments go in --args '{...}'" : ''
+  return `${command} takes ${word ? `one word after it, ${word}` : 'no word after it'}, not ${named}${instead}`
 }
 
 const text = (flags: Parsed['flags'], name: string): string | undefined => typeof flags[name] === 'string' ? flags[name] : undefined
@@ -222,7 +327,7 @@ const text = (flags: Parsed['flags'], name: string): string | undefined => typeo
 function installOptions({ positional, flags }: Parsed) {
   if (positional.length !== 1) throw new UsageError('install-skill takes options only')
   for (const name of Object.keys(flags)) {
-    if (!['home', 'harness', 'all', 'list', 'dry-run', 'force', 'compact', 'json', 'socket'].includes(name)) {
+    if (!['home', 'harness', 'all', 'list', 'dry-run', 'force', 'compact', 'pretty', 'json', 'socket'].includes(name)) {
       throw new UsageError(`unknown install-skill option --${name}`)
     }
   }
@@ -242,8 +347,9 @@ function installOptions({ positional, flags }: Parsed) {
 const number = (flags: Parsed['flags'], name: string): number | undefined => {
   const v = text(flags, name)
   if (v === undefined) return undefined
+  // Nothing, or a blank, is not a number: Number reads it as 0, which is a count, a wait or a window of its own.
   const n = Number(v)
-  if (!Number.isFinite(n)) throw new UsageError(`--${name} must be a number`)
+  if (!v.trim() || !Number.isFinite(n)) throw new UsageError(`--${name} must be a number`)
   return n
 }
 const json = (value: string, name: string): unknown => { try { return JSON.parse(value) } catch { throw new UsageError(`--${name} must be JSON`) } }
@@ -269,6 +375,28 @@ function actTarget(value: string | undefined, name: string): unknown {
 
 const defined = (fields: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined))
 
+/**
+ * `--keys` as the helper splits a sequence (Keys.splitSequence): commas and spaces separate the combinations, and a
+ * comma straight after a plus, or alone, is the comma key. `cmd+,` is one combination and `cmd+a,cmd+c` is two.
+ */
+function keySequence(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined
+  if (value.trim() === ',') return [',']
+  const keys: string[] = []
+  let key = ''
+  for (const ch of value) {
+    if (' \t\n'.includes(ch) || (ch === ',' && !key.endsWith('+'))) { if (key) keys.push(key); key = '' } else key += ch
+  }
+  if (key) keys.push(key)
+  return keys
+}
+
+/** `--settle-ms`. An empty value is refused: read as the 0 that Number makes of it, it would turn the wait off. */
+function settleFlag(flags: Parsed['flags']): number | undefined {
+  if (text(flags, 'settle-ms')?.trim() === '') throw new UsageError('--settle-ms must be a number')
+  return number(flags, 'settle-ms')
+}
+
 function vlaFlags(flags: Parsed['flags']) {
   const roi = text(flags, 'roi')?.trim()
   const windowMs = number(flags, 'no-progress-ms'), minCalls = number(flags, 'no-progress-calls')
@@ -290,10 +418,10 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       const display = text(flags, 'display')
       return { name: 'desktop_window', args: defined({ window: Number(sub), x: number(flags, 'x'), y: number(flags, 'y'),
         width: number(flags, 'width'), height: number(flags, 'height'),
-        display: display === 'main' || display === 'secondary' ? display : number(flags, 'display') }) }
+        display: display === 'main' || display === 'secondary' ? display : number(flags, 'display'), action: text(flags, 'action') }) }
     }
     case 'clipboard': return { name: 'desktop_clipboard', args: defined({ action: sub, window, text: text(flags, 'text'), includeTypes: flags.types }) }
-    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), onScreenOnly: flags['on-screen-only'] }) }
+    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), titleContains: text(flags, 'title-contains'), lines: flags.lines, systemChrome: flags['no-system-chrome'] ? false : undefined, onScreenOnly: flags['on-screen-only'], waitMs: number(flags, 'wait-ms'), gone: flags.gone }) }
     case 'policy': {
       const action = sub ?? 'show'
       const userActive = flags['user-active'] ? true : flags['user-idle'] ? false : undefined
@@ -303,7 +431,13 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       const crop = text(flags, 'crop')
       return { name: 'desktop_look', args: defined({ window, out: text(flags, 'out'), edge: number(flags, 'edge'), crop: crop === undefined ? undefined : usage(() => cropOf(crop.startsWith('{') ? json(crop, 'crop') : crop)), quality: number(flags, 'quality'), annotate: flags.annotate }) }
     }
-    case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
+    case 'read-text': {
+      const crop = text(flags, 'crop')
+      const languages = text(flags, 'languages')?.split(',').map(s => s.trim()).filter(Boolean)
+      if (flags.languages !== undefined && !languages?.length) throw new UsageError('--languages needs language names such as ja-JP,ko-KR')
+      return { name: 'desktop_read_text', args: defined({ window, crop: crop === undefined ? undefined : usage(() => cropOf(crop.startsWith('{') ? json(crop, 'crop') : crop)), languages }) }
+    }
+    case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, full: flags.full, offscreen: flags.offscreen, in: text(flags, 'in'), gone: flags.gone, fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
     case 'intent': {
       if (!sub) throw new UsageError('intent needs a verb: click, drag, set_field, menu, scroll_until or choose')
       const path = text(flags, 'path')
@@ -319,14 +453,17 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
     }
     case 'act': {
       if (!sub) throw new UsageError('act needs a kind: press, action, click, drag, scroll, type, keys, set_value, focus or dialog')
+      if (text(flags, 'target') !== undefined && text(flags, 'from') !== undefined) throw new UsageError('act takes --target or --from, another name for it, not both')
+      if (text(flags, 'from') !== undefined && sub !== 'drag') throw new UsageError(`act ${sub} does not take --from, the start of a drag. Aim with --target`)
       return {
         name: 'desktop_act',
         args: defined({
           // `--from` is what intent drag calls the start, so act takes it too.
           act: sub.replace(/-/g, '_'), window, expect, target: actTarget(text(flags, 'target') ?? text(flags, 'from'), text(flags, 'target') !== undefined ? 'target' : 'from'), to: actTarget(text(flags, 'to'), 'to'), method: text(flags, 'method'),
-          text: text(flags, 'text'), keys: text(flags, 'keys')?.split(',').map(s => s.trim()).filter(Boolean), name: text(flags, 'name'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
+          text: text(flags, 'text'), keys: keySequence(text(flags, 'keys')), name: text(flags, 'name'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
           unit: text(flags, 'unit'), button: text(flags, 'button'), count: number(flags, 'count'), confirm: flags.confirm, sensitive: flags.sensitive,
           mods: text(flags, 'mods')?.split(',').map(s => s.trim()).filter(Boolean),
+          settleMs: settleFlag(flags),
         }),
       }
     }
@@ -368,16 +505,25 @@ async function vlaCheck(urls: string[]): Promise<{ report: unknown; available: b
   }
 }
 
-export async function main(argv: readonly string[], out: (line: string) => void = line => process.stdout.write(line + '\n'), err: (line: string) => void = line => process.stderr.write(line + '\n'),
-                           locations = { system: '/Applications', user: join(homedir(), 'Applications') }): Promise<number> {
+const toStdout = (line: string): void => { process.stdout.write(line + '\n') }
+
+/** `terminal` says a person is reading the output. Default: this process writes to stdout and stdout is a terminal. */
+export async function main(argv: readonly string[], out: (line: string) => void = toStdout, err: (line: string) => void = line => process.stderr.write(line + '\n'),
+                           locations = { system: '/Applications', user: join(homedir(), 'Applications') }, terminal: boolean = out === toStdout && process.stdout.isTTY === true): Promise<number> {
   let parsed: Parsed
   try { parsed = parse(argv) } catch (error) { err(`clara-screen: ${(error as Error).message}`); return 2 }
   const { positional, flags } = parsed
-  const print = (value: unknown): void => out(flags.compact ? JSON.stringify(value) : JSON.stringify(value, null, 2))
+  // One line for a program, indented for a person. --compact and --pretty say which. Unsaid, a terminal is a person.
+  const indented = flags.pretty === true || flags.compact === false || (flags.pretty === undefined && flags.compact === undefined && terminal)
+  const print = (value: unknown): void => out(indented ? JSON.stringify(value, null, 2) : JSON.stringify(value))
   const command = positional[0]
   if (flags.help || !command || command === 'help') { (command || flags.help ? out : err)(USAGE); return command || flags.help ? 0 : 2 }
-  const stray = strayOption(command, flags)
-  if (stray) { err(`clara-screen: ${stray}`); err('Run clara-screen help for the commands.'); return 2 }
+  const stray = strayOption(command, flags) ?? strayWords(command, positional.slice(1), flags)
+  const wrong = stray ?? (typeof flags.compact === 'boolean' && flags.compact === flags.pretty ? 'choose --compact or --pretty'
+    : undefined)
+  if (wrong) { err(`clara-screen: ${wrong}`); err('Run clara-screen help for the commands.'); return 2 }
+  let options
+  try { options = runtimeOptionsFromArgv(parsed.runtimeArgs) } catch (error) { err(`clara-screen: ${(error as Error).message}`); return 2 }
   if (command === 'setup' || command === 'launch-at-login') {
     const executable = 'Clara Screen.app/Contents/MacOS/clara-screen'
     const native = [locations.system, locations.user].map(dir => join(dir, executable)).find(existsSync)
@@ -404,7 +550,6 @@ export async function main(argv: readonly string[], out: (line: string) => void 
       print(report)
       return report.ok ? 0 : 1
     }
-    const options = runtimeOptionsFromArgv(argv)
     if (command === 'vla-check') {
       const urls = options.vlaUrls ?? (process.env.CLARA_SCREEN_VLA_URLS ?? '').split(',').map(s => s.trim()).filter(Boolean)
       const { report, available } = await vlaCheck(urls)
@@ -420,7 +565,9 @@ export async function main(argv: readonly string[], out: (line: string) => void 
       return toolFailed(call.name, result) ? 1 : 0
     } finally { await closeRuntime(runtime) }
   } catch (error) {
-    if (error instanceof UsageError) { err(`clara-screen: ${error.message}`); err('Run clara-screen help for the commands.'); return 2 }
+    if (error instanceof UsageError || error instanceof OptionError) { err(`clara-screen: ${error.message}`); err('Run clara-screen help for the commands.'); return 2 }
+    // Stdout is the protocol's channel: why the server did not start goes to stderr, as clara-screen-mcp says it.
+    if (command === 'mcp') { err(`clara-screen: ${error instanceof Error ? error.message : String(error)}`); err('The MCP server did not start.'); return 1 }
     print({ error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } })
     return 1
   }

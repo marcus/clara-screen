@@ -16,10 +16,14 @@ public struct WindowInfo: Equatable {
   /// System chrome (the Dock, the menu bar, a status item) rather than an app's own window: always over the app
   /// windows, never activated or raised, and its elements belong to no accessibility window.
   public var systemChrome: Bool
+  /// The window-server layer it is drawn at: 0 for an ordinary window and for a sheet, 3 for a floating panel, 8 for
+  /// a modal panel or an alert, 101 for a pop-up menu. A listing says it when it is not 0, which is what tells two
+  /// windows with no title apart.
+  public var layer: Int
   public init(id: UInt32, pid: Int32, bundle: String, app: String, title: String = "", frame: CGRect,
-              onscreen: Bool = true, minimized: Bool = false, systemChrome: Bool = false) {
+              onscreen: Bool = true, minimized: Bool = false, systemChrome: Bool = false, layer: Int = 0) {
     self.id = id; self.pid = pid; self.bundle = bundle; self.app = app; self.title = title; self.frame = frame
-    self.onscreen = onscreen; self.minimized = minimized; self.systemChrome = systemChrome
+    self.onscreen = onscreen; self.minimized = minimized; self.systemChrome = systemChrome; self.layer = layer
   }
 
   /// The window as `windows` lists it and `window_info` returns it, so the two never differ in shape. `display` is
@@ -29,6 +33,7 @@ public struct WindowInfo: Equatable {
     var j: JSON = ["window": Int(id), "pid": Int(pid), "bundle": bundle, "app": app, "title": title, "frame": rectJSON(frame),
                    "display": Int(display ?? 0), "front": front, "minimized": minimized, "onscreen": onscreen]
     if systemChrome { j["system_chrome"] = true }
+    if layer != 0 { j["layer"] = layer }
     if let heldBy { j["held_by"] = heldBy }
     if let panelFor, bundle == Stacking.openSavePanelBundle { j["panel_for"] = panelFor }
     return j

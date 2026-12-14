@@ -39,13 +39,27 @@ Merge the entry into `mcpServers` in [Cursor’s MCP configuration](https://curs
 
 For a **source checkout**, run `npm ci` first. Use the absolute path from `node -p 'process.execPath'` as the executable and replace the leading `mcp` argument with the absolute path to `packages/cli/src/mcp.ts`. GUI clients may have a different PATH from Terminal. Keep the checkout in place.
 
+## Tell agents apart
+
+Each caller’s cursor, action pill and window outline share one colour. A caller that names none gets one of twelve, fixed by its `--caller` name, so `claude-code` and `codex` keep their own from one session to the next. The four names used in this guide and in the app’s setup tab (`claude-code`, `codex`, `cursor` and `mcp-client`) get four colours that are easy to tell apart.
+
+Names that differ only by a number at the end get different colours, twelve in a row before one comes round again: `agent-4`, `agent-5` and `agent-6`, or `claude-code` and `claude-code-2`. Two names that differ in anything else land on the same colour one time in twelve, so among four such callers some two share one about four times in ten. Where that matters, choose the colours yourself.
+
+Sessions that share a name share a colour and a cursor. To tell two sessions of one client apart, give each its own `--caller`. A policy file that binds a caller by name covers only that name, so bind the new one too. A server started without `--caller` or `CLARA_SCREEN_CALLER` is named after its client and its process number, so it does not keep a colour from one start to the next.
+
+To choose a colour, add `--colour` with a hex value such as `#2f6fd0` to the arguments, or set `CLARA_SCREEN_COLOUR`. The spellings `--color` and `CLARA_SCREEN_COLOR` work too. A value that is not a hex colour is refused on the command line. From the environment it is ignored, and `desktop_health` and `desktop_policy` list a warning.
+
+## Results
+
+Each tool result is sent twice, as the MCP specification recommends for structured results: as JSON in a text block and as `structuredContent`. Most clients hand their model one of the two, and with those there is nothing to save: Claude Code gave its model the same result, at the same count of tokens, with the option below and without it. Only the line on the pipe was shorter. For a client that hands its model both, or that leaves out the image of a `desktop_look` when `structuredContent` is present, add `--structured-content off` to the server's command line (`clara-screen mcp` and `clara-screen-mcp` both take it) or set `CLARA_SCREEN_STRUCTURED_CONTENT=off`. Results then carry the text block alone, with the same JSON, the same failure mark and the image. The value is `on` or `off`. A command line with any other word, or with no value after the option, is refused with exit status 2 before anything is served. A variable that is neither is not used, and `desktop_health` says so in `warnings`.
+
 ## Verify the connection
 
 Restart the client or reload its MCP configuration. In a new session ask it to perform these steps in order.
 
 1. Call `desktop_policy` with `{"action":"show"}`. Confirm `profile.name` is `readonly`, check `source` and resolve any warnings.
 2. Call `desktop_health` with `{}`. Check the backends you intend to use. A missing VLA server is normal.
-3. With a blank document open, call `desktop_windows` with `{"app":"TextEdit"}`. Pass the returned window number to `desktop_ax`. Screenshots from `desktop_look` include an image by default. Avoid capturing private content.
+3. With a blank document open, call `desktop_windows` with `{"app":"TextEdit"}`. Pass the returned window number to `desktop_ax`. Screenshots from `desktop_look` include an image by default. Avoid capturing private content. A `desktop_look` step inside `desktop_batch` attaches its image too, under a line naming its step. The newest picture is always attached, at any size, as a look on its own would attach it. Earlier ones are added newest first while the batch has at most 8 images and its reply stays within 1 MB, which some clients require: the megabyte limits the earlier pictures, not the newest. `imagesOmitted` lists the steps whose picture was left out: for that limit, because a later step wrote its picture to the same file, or because the file could not be read. A picture is a third larger in the reply than on disk, so two fit while each is under about 370 KB of JPEG and eight while each is under about 90 KB. A smaller `edge`, a lower `quality` or a `crop` fits more. Set `image: false` on a step to get its path alone.
 
 To preview a refusal without sending input, call `desktop_policy` with
 

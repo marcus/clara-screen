@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { runInNewContext } from 'node:vm'
 import { CapabilityRegistry, CdpBackend, VlaBackend } from '../src/capabilities/index.ts'
 import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState, PageLayout } from '../src/capabilities/index.ts'
 import { readMenuBar } from './menu-bar.ts'
@@ -47,7 +48,9 @@ class Desktop implements HelperPort {
     { window: SETTINGS, pid: 4, bundle: 'com.apple.systempreferences', app: 'System Settings', title: 'Privacy', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true },
     { window: NAMELESS, pid: 5, bundle: '', app: 'tool', title: '', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true },
   ]
-  tree: string | ((window: number) => string) = TREE
+  tree: string | ((window: number, fields: Record<string, any>) => string) = TREE
+  /** How many elements a read says it left outside the visible part of the window. */
+  outside = 0
   /** What a read of a window reports open over it, and whether the read was cut short before the end of the tree. */
   surfaces: unknown[] = []
   cutShort = false
@@ -73,12 +76,20 @@ class Desktop implements HelperPort {
       case 'hello': return this.hello
       case 'windows': if (this.hello.locked) throw new ScreenRefusal('locked', 'the screen is locked or asleep'); return { windows: this.windows }
       case 'ax_tree': {
-        const text = f.menubar ? (typeof this.menubar === 'function' ? this.menubar() : this.menubar) : typeof this.tree === 'function' ? this.tree(f.window) : this.tree
+        const text = f.menubar ? (typeof this.menubar === 'function' ? this.menubar() : this.menubar) : typeof this.tree === 'function' ? this.tree(f.window, f) : this.tree
         // A menu path reads the bar a level at a time: its own items, then what is under one of them.
         if (f.menubar && (f.ref !== undefined || f.max_depth !== undefined)) return { ...readMenuBar(text, f), generation: 1 }
         // Like the helper: a query keeps the lines that contain it.
         const lines = f.query ? text.split('\n').filter(l => l.toLowerCase().includes(String(f.query).toLowerCase())) : text.split('\n')
-        return { text: lines.join('\n'), refs: lines.length, truncated: this.cutShort, window: f.window, generation: 1, ...(this.surfaces.length && !f.menubar ? { surfaces: this.surfaces } : {}) }
+        // What a read of the visible part left outside it, as the helper counts it.
+        const outside = this.outside && !f.offscreen && !f.menubar ? { offscreen: this.outside } : {}
+        // And an exact name keeps the elements whose whole label it is, and names the one that is alone.
+        if (f.exact_name) {
+          const role = (r: unknown) => String(r).replace(/^AX/, '').toLowerCase()
+          const named = text.split('\n').map(l => l.trim()).filter(l => l.split('"')[1] === f.exact_name && (!f.role || role(l.split(' ')[1]) === role(f.role)))
+          return { text: named.join('\n'), refs: named.length, truncated: false, cached: false, window: f.window, generation: 1, ...(named.length === 1 ? { unique_ref: named[0]!.split(' ')[0] } : {}), ...outside }
+        }
+        return { ...outside, text: lines.join('\n'), refs: lines.length, truncated: this.cutShort, window: f.window, generation: 1, ...(this.surfaces.length && !f.menubar ? { surfaces: this.surfaces } : {}) }
       }
       case 'capture': return { path: `/tmp/shot-${f.target.window}.jpg`, size: { width: 1600, height: 1200 }, scale: 2, frame: this.windows.find(w => w.window === f.target.window)!.frame, window: f.target.window, generation: 1 }
       case 'stream_start': return { roi: f.roi, stream: `S${f.window}`, window: f.window, frame: { x: 0, y: 0, width: 800, height: 600 }, width: 800, height: 600, fps: 15 }
@@ -271,6 +282,118 @@ test('a click that tried more than one way says which, and one that left the con
   assert.deepEqual([checked.ok, checked.triedBackends, checked.verification?.outcome, checked.error?.detail?.reason, d.desktop.acts()],
     [false, ['ax'], 'failed', 'still_closed', ['press:ax']])
   await d.session.close()
+})
+
+// A ferry timetable: two tabs and the window each have a button that closes something, and every sailing has a Book button.
+const TIMETABLE = [
+  'e1 AXWindow "Timetable"',
+  '  e10 AXButton "Close" press @328,6 16×16',
+  '  e11 AXButton "Close" press @566,6 16×16',
+  '  e12 AXButton "close" press @12,13 14×14',
+  '  e20 AXButton "Close all tabs" press @700,6 90×16',
+  '  e30 AXRow "Harbour line"',
+  '    e31 AXStaticText "Harbour line"',
+  '  e40 AXTextField "From" value="" @20,60 200×24',
+  '  e41 AXTextField "To" value="" @240,60 200×24',
+  '  e50 AXButton "Search" press @460,60 70×24',
+  '  e51 AXButton "Search again" press @540,60 110×24',
+].join('\n')
+const CLOSERS = ['e10 AXButton "Close" press @328,6 16×16', 'e11 AXButton "Close" press @566,6 16×16', 'e12 AXButton "close" press @12,13 14×14']
+
+test('a name that fits several elements of one kind stops the intent with their lines, and no route guesses', async () => {
+  const { model, vla } = pointerModel()
+  const page = fakePage()
+  const { desktop, router } = setup({ vla, page: page.cdp })
+  desktop.tree = TIMETABLE
+  const several = await router.click(MAIL, 'Close')
+  assert.deepEqual([several.ok, several.error?.code, several.triedBackends, several.backendUsed], [false, 'not_found', ['ax'], undefined])
+  assert.equal(several.error?.message, '3 AXButton elements match "Close". Aim at one by its ref.')
+  assert.deepEqual(several.error?.detail, { matches: 3, candidates: CLOSERS })
+  assert.equal(desktop.of('act').length, 0, 'the first of the three is not pressed')
+  assert.deepEqual([model.instructions, page.log], [[], []], 'and neither the page nor the pointer model is asked to pick one')
+  // Every route that reads the tree answers the same way, whichever is pinned.
+  for (const strategy of ['ax', 'event', 'foreground'] as const) {
+    const pinned = await router.click(MAIL, { name: 'Close', role: 'AXButton' }, { strategy })
+    assert.deepEqual([pinned.error?.code, pinned.triedBackends.length, pinned.error?.detail?.matches], ['not_found', 1, 3], strategy)
+  }
+  assert.equal(desktop.of('act').length, 0)
+  // A candidate's ref can be used at once.
+  const [second] = (several.error!.detail!.candidates as string[])[1]!.split(' ')
+  assert.equal((await router.click(MAIL, { ref: second })).ok, true)
+  assert.deepEqual(desktop.of('act'), [{ act: 'press', window: MAIL, target: { ref: 'e11' }, method: 'ax' }])
+
+  // What a name meant before, it still means when one element is best.
+  desktop.calls = []
+  const pressed = async (target: Parameters<typeof router.click>[1]) => { const r = await router.click(MAIL, target); return [r.ok, desktop.of('act').at(-1)?.target.ref] }
+  assert.deepEqual(await pressed('Search'), [true, 'e50'], 'an exact label wins over one that holds the words, and is not called ambiguous')
+  assert.deepEqual(await pressed('again'), [true, 'e51'], 'words that only one label holds')
+  assert.deepEqual(await pressed('Harbour line'), [true, 'e30'], 'a row and the text in it are one thing: the row, as before')
+  assert.deepEqual(await pressed({ role: 'AXWindow' }), [true, 'e1'], 'a role that one element has')
+
+  // The same for a field, for both ends of a drag and for what a scroll is aimed at.
+  desktop.calls = []
+  const fields = await router.setField(MAIL, { role: 'AXTextField' }, 'Quay 4')
+  assert.deepEqual([fields.ok, fields.error?.code, fields.triedBackends], [false, 'not_found', ['ax']])
+  assert.equal(fields.error?.message, '2 elements have role AXTextField. Aim at one by its ref, or add a name.')
+  assert.deepEqual(fields.error?.detail, { matches: 2, candidates: ['e40 AXTextField "From" value="" @20,60 200×24', 'e41 AXTextField "To" value="" @240,60 200×24'] })
+  const drag = await router.drag(MAIL, 'Harbour line', 'Close', { strategy: 'foreground' })
+  assert.deepEqual([drag.error?.code, drag.error?.detail?.matches], ['not_found', 3])
+  const scroll = await router.scrollUntil(MAIL, 'Close', 'Sailing 40', { strategy: 'event' })
+  assert.deepEqual([scroll.error?.code, scroll.error?.detail?.matches], ['not_found', 3])
+  assert.equal(desktop.of('act').length, 0)
+  assert.equal((await router.setField(MAIL, { role: 'AXTextField', name: 'To' }, 'Quay 4')).ok, true)
+  assert.deepEqual(desktop.of('act').map(f => [f.act, f.target.ref]), [['set_value', 'e41']])
+
+  // More than eight: eight lines, and how many there are.
+  desktop.tree = Array.from({ length: 12 }, (_, i) => `e${60 + i} AXButton "Book" press @700,${90 + i * 30} 60×22`).join('\n')
+  const many = await router.click(MAIL, 'Book')
+  assert.deepEqual([many.error?.detail?.matches, (many.error?.detail?.candidates as string[]).length, (many.error?.detail?.candidates as string[])[7]], [12, 8, 'e67 AXButton "Book" press @700,300 60×22'])
+})
+
+test('an intent target takes exactName as a named act does: the whole label of one element, in a fresh read', async () => {
+  const { model, vla } = pointerModel()
+  const page = fakePage()
+  const { desktop, router } = setup({ vla, page: page.cdp })
+  desktop.tree = TIMETABLE
+  // The window's own button, which a name could not tell from the two on the tabs.
+  const one = await router.click(MAIL, { exactName: 'close', role: 'AXButton' })
+  assert.deepEqual([one.ok, one.backendUsed, one.detail?.ref], [true, 'ax', 'e12'])
+  assert.deepEqual(desktop.of('ax_tree').map(f => [f.exact_name, f.role, f.fresh, f.query]), [['close', 'AXButton', true, undefined]])
+  assert.deepEqual(desktop.of('act'), [{ act: 'press', window: MAIL, target: { ref: 'e12' }, method: 'ax' }])
+  // The words alone are not enough: "Close all tabs" holds them, and is not named them.
+  const two = await router.click(MAIL, { exactName: 'Close' })
+  assert.deepEqual([two.ok, two.error?.code, two.triedBackends], [false, 'not_found', ['ax']])
+  assert.equal(two.error?.message, '2 elements are named "Close". Aim at one by its ref, or narrow by role.')
+  assert.deepEqual(two.error?.detail, { matches: 2, truncated: false, candidates: CLOSERS.slice(0, 2) })
+  const none = await router.click(MAIL, { exactName: 'Clos', role: 'button' })
+  assert.deepEqual([none.ok, none.error?.code, none.triedBackends], [false, 'not_found', ['ax']], 'no other route reads the same tree again')
+  assert.equal(none.error?.message, 'No element is named "Clos" with role button. An exact name is the whole label, in the same case. Read the window for what is there.')
+  assert.deepEqual(none.error?.detail, { matches: 0, truncated: false })
+  assert.equal(desktop.of('act').length, 1)
+
+  // On every verb and every route that aims through the tree.
+  desktop.calls = []
+  desktop.only('event', 'foreground')
+  const viaEvent = await router.click(MAIL, { exactName: 'Search' })
+  assert.deepEqual([viaEvent.ok, viaEvent.backendUsed, viaEvent.triedBackends], [true, 'window_event', ['ax', 'window_event']])
+  desktop.onAct = f => ({ method_used: f.method ?? 'auto' })
+  assert.equal((await router.setField(MAIL, { exactName: 'To', role: 'AXTextField' }, 'Quay 4')).ok, true)
+  assert.equal((await router.drag(MAIL, { exactName: 'From' }, { exactName: 'To' })).backendUsed, 'foreground')
+  assert.equal((await router.scrollUntil(MAIL, { exactName: 'Harbour line', role: 'AXRow' }, 'Sailing 40', { strategy: 'event', maxSteps: 1 })).error?.detail?.reason, 'max_steps')
+  assert.deepEqual(desktop.of('act').map(f => [f.act, f.method, f.target.ref, f.path?.[0]?.ref]), [
+    ['press', 'ax', 'e50', undefined], ['click', 'event', 'e50', undefined], ['set_value', 'ax', 'e41', undefined], ['drag', 'foreground', 'e40', 'e41'], ['scroll', 'event', 'e30', undefined],
+  ])
+  assert.ok(desktop.of('ax_tree').filter(f => f.exact_name).every(f => f.fresh === true))
+
+  // An exact name is the whole aim. Beside another one, which of the two a route took would depend on the route.
+  desktop.calls = []
+  for (const target of [{ exactName: 'close', name: 'close' }, { exactName: 'close', ref: 'e12' }, { exactName: 'close', point: { x: 1, y: 2 } }, { exactName: 'close', description: 'the red dot' }, { exactName: ' ' }, { exactName: 7 }, { exactName: 'close', role: ' ' }, { exactName: 'close', role: 7 }] as never[]) {
+    const bad = await router.click(MAIL, target)
+    assert.deepEqual([bad.error?.code, bad.error?.message, bad.triedBackends], ['bad_request', 'target: exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree', []], JSON.stringify(target))
+  }
+  assert.equal((await router.drag(MAIL, 'Harbour line', { exactName: 'To', text: 'To' } as never)).error?.message, 'to: exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree')
+  assert.equal(desktop.calls.length, 0)
+  assert.deepEqual([model.instructions, page.log], [[], []], 'a page and a pointer model are never asked for an exact name')
 })
 
 test('click with Dexter healthy falls back ax > cdp > vla, and past it to events and the foreground when the model fails too', async () => {
@@ -1485,6 +1608,276 @@ test('scroll_until scrolls a step, checks for the text itself, and stops at the 
   assert.deepEqual(e.desktop.of('act').map(x => x.target), [{ point: { x: 400, y: 300 } }, { point: { x: 400, y: 300 } }], 'with no container the middle of the window is scrolled')
 })
 
+test('a named target that is not in view is looked for past it and scrolled into view before the act, and the result says so', async () => {
+  const below = '  e9 AXButton "Send order" press offscreen @20,860 120×24'
+  const far = () => {
+    const rig = setup()
+    rig.desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n${below}\n  e10 AXTextField "Berth" value="" offscreen @20,900 300×24` : TREE
+    rig.desktop.outside = 5
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    rig.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+    return rig
+  }
+  // By accessibility: one more read, a scroll, then the press.
+  const a = far()
+  const pressed = await a.router.click(MAIL, { name: 'Send order', role: 'button' })
+  assert.deepEqual([pressed.ok, pressed.backendUsed, pressed.detail?.ref, pressed.detail?.offscreen, pressed.detail?.scrolledIntoView], [true, 'ax', 'e9', true, true])
+  assert.deepEqual(a.desktop.of('ax_tree').map(t => t.offscreen ?? false), [false, true])
+  assert.deepEqual(a.desktop.of('act').map(x => [x.act, x.name, x.target.ref, x.method]), [['action', 'scroll_to', 'e9', 'ax'], ['press', undefined, 'e9', 'ax']])
+
+  // What is in view is found by the first read and gets no scroll and no word about it, as before.
+  const b = far()
+  const near = await b.router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([near.ok, near.detail?.ref, 'offscreen' in near.detail!, 'scrolledIntoView' in near.detail!], [true, 'e3', false, false])
+  assert.equal(b.desktop.of('ax_tree').length, 1)
+  assert.deepEqual(b.desktop.acts(), ['press:ax'])
+
+  // An element that cannot scroll itself into view is pressed where it is, and the result says it stayed there.
+  const c = far()
+  c.desktop.onAct = f => {
+    if (f.name === 'scroll_to') throw new ScreenRefusal('unavailable', 'button cannot scroll itself into view (no AXScrollToVisible); scroll its container instead', { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'unsupported_action' } })
+    return { method_used: f.method }
+  }
+  const stayed = await c.router.click(MAIL, { name: 'Send order' })
+  assert.deepEqual([stayed.ok, stayed.backendUsed, stayed.detail?.offscreen, stayed.detail?.scrolledIntoView], [true, 'ax', true, false])
+  assert.deepEqual(c.desktop.acts(), ['action:ax', 'press:ax'])
+
+  // A pointer route aims at the same ref once it is in view.
+  const d = far()
+  const event = await d.router.click(MAIL, { name: 'Send order' }, { strategy: 'event' })
+  assert.deepEqual([event.ok, event.backendUsed, event.detail?.offscreen, event.detail?.scrolledIntoView], [true, 'window_event', true, true])
+  assert.deepEqual(d.desktop.of('act').map(x => [x.act, x.target.ref, x.method]), [['action', 'e9', 'ax'], ['click', 'e9', 'event']])
+
+  // A field is set the same way.
+  const e = far()
+  const set = await e.router.setField(MAIL, { name: 'Berth' }, '12')
+  assert.deepEqual([set.ok, set.backendUsed, set.detail?.ref, set.detail?.offscreen, set.detail?.scrolledIntoView], [true, 'ax', 'e10', true, true])
+  assert.deepEqual(e.desktop.of('act').map(x => [x.act, x.target.ref]), [['action', 'e10'], ['set_value', 'e10']])
+
+  // Under a target policy every helper act is approved on its own, so no scroll is slipped in ahead of the one asked for.
+  const g = far()
+  const guarded = await g.router.run({ verb: 'click', window: MAIL, target: { name: 'Send order' } }, { guarded: true })
+  assert.deepEqual([guarded.ok, guarded.detail?.offscreen, guarded.detail?.scrolledIntoView], [true, true, false])
+  assert.deepEqual(g.desktop.acts(), ['press:ax'])
+
+  // A scroll that fails for a reason of its own ends the route with that reason, and nothing is pressed.
+  const k = far()
+  k.desktop.onAct = f => { if (f.name === 'scroll_to') throw new ScreenRefusal('not_leased', 'window 11 is not held'); return { method_used: f.method } }
+  const refused = await k.router.click(MAIL, { name: 'Send order' }, { strategy: 'ax' })
+  assert.deepEqual([refused.ok, refused.error?.code], [false, 'not_leased'])
+  assert.deepEqual(k.desktop.acts(), ['action:ax'])
+
+  // Nothing by that name anywhere: not found, after the one extra read.
+  const h = far()
+  const missing = await h.router.click(MAIL, { name: 'Refund' }, { strategy: 'ax' })
+  assert.deepEqual([missing.ok, missing.error?.code], [false, 'not_found'])
+  assert.deepEqual(h.desktop.of('ax_tree').map(t => t.offscreen ?? false), [false, true])
+  assert.equal(h.desktop.of('act').length, 0)
+  // And when the read left nothing outside the window, it is the only read.
+  h.desktop.outside = 0
+  h.desktop.calls = []
+  assert.equal((await h.router.click(MAIL, { name: 'Refund' }, { strategy: 'ax' })).error?.code, 'not_found')
+  assert.equal(h.desktop.of('ax_tree').length, 1)
+})
+
+test('out of view a name stands for one element or none, as in view: several alike are listed and none is acted on', async () => {
+  const far = (...lines: string[]) => {
+    const rig = setup()
+    rig.desktop.tree = (_window, f) => f.offscreen ? [TREE, ...lines].join('\n') : TREE
+    rig.desktop.outside = 5
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    rig.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+    return rig
+  }
+  const twins = ['  e9 AXButton "Send order" press offscreen @20,860 120×24', '  e19 AXButton "Send order" press offscreen @20,1460 120×24']
+  const candidates = twins.map(line => line.trim())
+
+  // By name. The first of the two would be a guess, below the fold as above it.
+  const a = far(...twins)
+  const several = await a.router.click(MAIL, 'Send order')
+  assert.deepEqual([several.ok, several.error?.code, several.triedBackends, several.backendUsed], [false, 'not_found', ['ax'], undefined])
+  assert.equal(several.error?.message, '2 AXButton elements match "Send order". Aim at one by its ref.')
+  assert.deepEqual(several.error?.detail, { matches: 2, candidates, offscreen: true }, 'the lines say where they are, and so does the detail')
+  assert.deepEqual(a.desktop.of('ax_tree').map(t => t.offscreen ?? false), [false, true])
+  assert.equal(a.desktop.of('act').length, 0, 'nothing is scrolled and nothing is pressed')
+  // Every route that reads the tree answers the same way.
+  for (const strategy of ['ax', 'event', 'foreground'] as const) {
+    const pinned = await a.router.click(MAIL, { name: 'Send order', role: 'button' }, { strategy })
+    assert.deepEqual([pinned.error?.code, pinned.triedBackends.length, pinned.error?.detail?.matches, pinned.error?.detail?.offscreen], ['not_found', 1, 2, true], strategy)
+  }
+  assert.equal(a.desktop.of('act').length, 0)
+  // A candidate's ref is the way on.
+  assert.equal((await a.router.click(MAIL, { ref: candidates[1]!.split(' ')[0]! })).ok, true)
+  assert.deepEqual(a.desktop.of('act'), [{ act: 'press', window: MAIL, target: { ref: 'e19' }, method: 'ax' }])
+
+  // By exact name. One element out of view is the target and is brought into view, as on a named act.
+  const b = far(twins[0]!)
+  const one = await b.router.click(MAIL, { exactName: 'Send order', role: 'AXButton' })
+  assert.deepEqual([one.ok, one.backendUsed, one.detail?.ref, one.detail?.offscreen, one.detail?.scrolledIntoView], [true, 'ax', 'e9', true, true])
+  assert.deepEqual(b.desktop.of('ax_tree').map(t => [t.exact_name, t.role, t.fresh, t.offscreen ?? false]), [['Send order', 'AXButton', true, false], ['Send order', 'AXButton', true, true]])
+  assert.deepEqual(b.desktop.of('act').map(x => [x.act, x.name, x.target.ref]), [['action', 'scroll_to', 'e9'], ['press', undefined, 'e9']])
+  // Two of that name are not one element.
+  const c = far(...twins)
+  const two = await c.router.click(MAIL, { exactName: 'Send order' })
+  assert.deepEqual([two.ok, two.error?.code, two.triedBackends], [false, 'not_found', ['ax']])
+  assert.equal(two.error?.message, '2 elements are named "Send order". Aim at one by its ref, or narrow by role.')
+  assert.deepEqual(two.error?.detail, { matches: 2, truncated: false, candidates, offscreen: true })
+  assert.equal(c.desktop.of('act').length, 0)
+  // No element of that name anywhere: the answer of a whole read, after the one look past view.
+  const none = await c.router.click(MAIL, { exactName: 'Send orders' })
+  assert.equal(none.error?.message, 'No element is named "Send orders". An exact name is the whole label, in the same case. Read the window for what is there.')
+  assert.deepEqual(none.error?.detail, { matches: 0, truncated: false, offscreen: true })
+
+  // A field is still taken before the text that labels it: they are not alike, so the name is one element.
+  const d = far('  e30 AXStaticText "Berth" offscreen @20,900 60×24', '  e31 AXTextField "Berth" value="" offscreen @90,900 300×24')
+  const set = await d.router.setField(MAIL, { name: 'Berth' }, '12')
+  assert.deepEqual([set.ok, set.backendUsed, set.detail?.ref, set.detail?.offscreen, set.detail?.scrolledIntoView], [true, 'ax', 'e31', true, true])
+  assert.deepEqual(d.desktop.of('act').map(x => [x.act, x.target.ref]), [['action', 'e31'], ['set_value', 'e31']])
+  // Two fields of one name there are candidates, like two in view.
+  const e = far('  e31 AXTextField "Berth" value="" offscreen @90,900 300×24', '  e32 AXTextField "Berth" value="" offscreen @90,940 300×24')
+  const fields = await e.router.setField(MAIL, { name: 'Berth' }, '12')
+  assert.deepEqual([fields.ok, fields.error?.code, fields.error?.detail?.matches, fields.error?.detail?.offscreen], [false, 'not_found', 2, true])
+  assert.equal(e.desktop.of('act').length, 0)
+
+  // What is in view is never outvoted by what is not: one Save in view is the target, whatever lies outside.
+  const g = far('  e50 AXButton "Save" press offscreen @20,860 120×24', '  e51 AXButton "Save" press offscreen @20,900 120×24')
+  const near = await g.router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([near.ok, near.detail?.ref, 'offscreen' in near.detail!], [true, 'e3', false])
+  assert.equal(g.desktop.of('ax_tree').length, 1)
+})
+
+test('a weak match in view does not hide the element of that very name below the fold: a name is looked for past the view unless its match in view is exact', async () => {
+  const far = (view: string[], below: string[], capable = true) => {
+    const rig = setup()
+    const top = ['e1 AXWindow "Orders"', ...view].join('\n')
+    rig.desktop.tree = (_window, f) => f.offscreen ? [top, ...below].join('\n') : top
+    rig.desktop.outside = capable ? 5 : 0
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ...(capable ? { ax_offscreen: true } : {}) } }
+    rig.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+    return rig
+  }
+  const reads = (rig: ReturnType<typeof far>) => rig.desktop.of('ax_tree').map(t => t.offscreen ?? false)
+  const later = '  e3 AXButton "Send order later" press @20,60 160×24', now = '  e4 AXButton "Send order now" press @20,90 160×24'
+  const exact = '  e40 AXButton "Send order" press offscreen @20,860 120×24', form = '  e41 AXButton "Send order form" press offscreen @20,900 160×24'
+
+  // In view a button whose label only holds the words, below the fold the button of that name: the name means the second.
+  const a = far([later], [exact])
+  const hit = await a.router.click(MAIL, 'Send order')
+  assert.deepEqual([hit.ok, hit.backendUsed, hit.detail?.ref, hit.detail?.offscreen, hit.detail?.scrolledIntoView], [true, 'ax', 'e40', true, true])
+  assert.deepEqual(reads(a), [false, true])
+  assert.deepEqual(a.desktop.of('act').map(x => [x.act, x.name, x.target.ref]), [['action', 'scroll_to', 'e40'], ['press', undefined, 'e40']])
+
+  // The element of that name is in view: it is the target, and nothing is read past it, whatever is there.
+  const b = far(['  e3 AXButton "Send order" press @20,60 160×24', now], [exact])
+  const near = await b.router.click(MAIL, 'Send order')
+  assert.deepEqual([near.ok, near.detail?.ref, 'offscreen' in near.detail!], [true, 'e3', false])
+  assert.deepEqual(reads(b), [false])
+
+  // Nothing past the view has the very name either: what was the target in view still is, whatever else holds the words there.
+  const c = far([later], [form])
+  const weak = await c.router.click(MAIL, 'Send order')
+  assert.deepEqual([weak.ok, weak.detail?.ref, 'offscreen' in weak.detail!], [true, 'e3', false])
+  assert.deepEqual(reads(c), [false, true])
+
+  // Two in view that only hold the words were candidates. With the very name below the fold, that one is the target.
+  const d = far([later, now], [exact, form])
+  const settled = await d.router.click(MAIL, 'Send order')
+  assert.deepEqual([settled.ok, settled.detail?.ref, settled.detail?.offscreen], [true, 'e40', true])
+  // Without it they still are, as the lines in view, and what holds the words below the fold is not added to them.
+  const e = far([later, now], [form])
+  const open = await e.router.click(MAIL, 'Send order')
+  assert.deepEqual([open.ok, open.error?.code, open.error?.message], [false, 'not_found', '2 AXButton elements match "Send order". Aim at one by its ref.'])
+  assert.deepEqual(open.error?.detail, { matches: 2, candidates: [later.trim(), now.trim()] })
+  assert.equal(e.desktop.of('act').length, 0)
+
+  // Two of the very name below the fold are not one element: they are the candidates, and the weak match in view is not pressed in their place.
+  const twin = '  e44 AXButton "Send order" press offscreen @20,1460 120×24'
+  const f = far([later], [exact, twin])
+  const two = await f.router.click(MAIL, 'Send order')
+  assert.deepEqual([two.ok, two.error?.code, two.error?.message], [false, 'not_found', '2 AXButton elements match "Send order". Aim at one by its ref.'])
+  assert.deepEqual(two.error?.detail, { matches: 2, candidates: [exact.trim(), twin.trim()], offscreen: true })
+  assert.equal(f.desktop.of('act').length, 0)
+
+  // The order of kinds holds across the fold as in view: a field that holds the words is taken before a text of that name.
+  const g = far(['  e5 AXTextField "Berth number" value="" @90,60 300×24'], ['  e30 AXStaticText "Berth" offscreen @20,900 60×24'])
+  const set = await g.router.setField(MAIL, { name: 'Berth' }, '12')
+  assert.deepEqual([set.ok, set.detail?.ref, 'offscreen' in set.detail!], [true, 'e5', false])
+
+  // A role alone names nothing more exactly than the one element in view that has it.
+  const h = far(['  e5 AXTextField "Berth number" value="" @90,60 300×24'], ['  e31 AXTextField "Pier" value="" offscreen @90,900 300×24'])
+  const field = await h.router.click(MAIL, { role: 'AXTextField' })
+  assert.deepEqual([field.ok, field.detail?.ref], [true, 'e5'])
+  assert.deepEqual(reads(h), [false])
+
+  // A helper that does not read past the view is asked once, and the match in view is the target as it was.
+  const old = far([later], [exact], false)
+  const plain = await old.router.click(MAIL, 'Send order')
+  assert.deepEqual([plain.ok, plain.detail?.ref], [true, 'e3'])
+  assert.deepEqual(reads(old), [false])
+})
+
+test('scroll_until asks text that is in the tree but out of view to show itself, and believes only what is then in view', async () => {
+  const rig = setup()
+  rig.desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n    e40 AXStaticText "Message 40" offscreen` : TREE
+  rig.desktop.outside = 39
+  rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+  let visible = true
+  rig.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { visible } : {}) })
+  const found = await rig.router.scrollUntil(MAIL, undefined, 'Message 40')
+  assert.deepEqual([found.ok, found.backendUsed, found.detail?.found, found.detail?.steps, found.detail?.ref, found.detail?.offscreen], [true, 'ax', true, 0, 'e40', true])
+  assert.deepEqual(rig.desktop.of('act').map(x => [x.act, x.name, x.target.ref]), [['action', 'scroll_to', 'e40']])
+
+  // The scroll ran and the text is still outside the window: the step-by-step route takes over, and its own check
+  // looks only at what is on screen.
+  visible = false
+  rig.desktop.calls = []
+  const stepped = await rig.router.scrollUntil(MAIL, undefined, 'Message 40', { maxSteps: 1 })
+  assert.deepEqual([stepped.ok, stepped.triedBackends, stepped.error?.detail?.reason], [false, ['ax', 'window_event'], 'max_steps'])
+  assert.deepEqual(rig.desktop.of('ax_tree').filter(t => t.offscreen).length, 1, 'only the first search looked past the window')
+})
+
+test('a check after an act on a target that stayed out of view looks where the act found it', async () => {
+  const below = '  e9 AXButton "Send order" press offscreen @20,860 120×24'
+  const expect = { ax: { exactName: 'Send order', role: 'button', exists: true }, waitMs: 0 }
+  const far = () => {
+    const rig = sessionFor()
+    rig.desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n${below}` : TREE
+    rig.desktop.outside = 5
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    return rig
+  }
+  // The button cannot scroll itself into view, so it is pressed where it is. A check that read only what is in view
+  // would call a press that was delivered a failure.
+  const a = far()
+  a.desktop.onAct = f => {
+    if (f.name === 'scroll_to') throw new ScreenRefusal('unavailable', 'button cannot scroll itself into view (no AXScrollToVisible); scroll its container instead', { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'unsupported_action' } })
+    return { method_used: f.method }
+  }
+  const stayed = await a.session.intent(alice, { window: MAIL, verb: 'click', target: { name: 'Send order' }, strategy: 'ax', expect })
+  assert.deepEqual([stayed.ok, stayed.detail?.offscreen, stayed.detail?.scrolledIntoView, stayed.verification?.outcome, stayed.verification?.matches], [true, true, false, 'verified', 1])
+  assert.equal(a.desktop.of('ax_tree').at(-1)!.offscreen, true, 'the check read past the visible part')
+  assert.deepEqual(a.desktop.acts(), ['action:ax', 'press:ax'])
+  await a.session.close()
+
+  // Brought into view, it is checked like anything else: in view.
+  const b = far()
+  let shown = false
+  b.desktop.tree = (_window, f) => shown ? `${TREE}\n  e9 AXButton "Send order" press @20,300 120×24` : f.offscreen ? `${TREE}\n${below}` : TREE
+  b.desktop.onAct = f => { if (f.name === 'scroll_to') { shown = true; return { method_used: f.method, visible: true } } return { method_used: f.method } }
+  const moved = await b.session.intent(alice, { window: MAIL, verb: 'click', target: { name: 'Send order' }, strategy: 'ax', expect })
+  assert.deepEqual([moved.ok, moved.detail?.scrolledIntoView, moved.verification?.outcome], [true, true, 'verified'])
+  assert.equal('offscreen' in b.desktop.of('ax_tree').at(-1)!, false)
+  await b.session.close()
+
+  // A check that names something else is not widened by this: what is out of view is still not looked at.
+  const c = far()
+  c.desktop.onAct = f => ({ method_used: f.method })
+  const other = await c.session.intent(alice, { window: MAIL, verb: 'click', target: { ref: 'e3' }, expect })
+  assert.deepEqual([other.ok, other.verification?.outcome === 'verified', c.desktop.acts()], [false, false, ['press:ax']])
+  assert.equal(c.desktop.of('ax_tree').some(t => t.offscreen), false)
+  await c.session.close()
+})
+
 test('a pointer model saying it is done scrolling is not believed without the check', async () => {
   const { vla, model } = pointerModel({ rows: () => [[0.5, 0.5, 0, 0, -1]], status: 'complete' })
   const hidden = fakePage({ visibleAfter: 99 })
@@ -1563,7 +1956,7 @@ test('a hidden app is refused everywhere and never reaches the helper', async ()
   const { desktop, session, audit } = sessionFor()
   const windows = await session.windows(alice)
   assert.deepEqual(windows.map(w => w.window), [MAIL, NOTES, SETTINGS, NAMELESS], '1Password is not even listed')
-  assert.deepEqual(desktop.of('windows')[0]!.hidden_bundles?.includes('com.1password.1password'), true, 'and the helper is told to keep it out of captures')
+  assert.deepEqual(desktop.of('windows')[0]!.hidden_bundles?.includes('com.1password.*'), true, 'and the helper is told to keep it out of captures')
   desktop.calls = []
   await assert.rejects(session.look(alice, { window: VAULT }), refusal('hidden_app'))
   await assert.rejects(session.ax(alice, { window: VAULT }), refusal('hidden_app'))
@@ -1575,12 +1968,14 @@ test('a hidden app is refused everywhere and never reaches the helper', async ()
   assert.equal(session.leases.all().length, 0)
   const denials = audit.filter(e => e.event === 'policy.decision' && e.effect === 'deny')
   assert.equal(denials.length, 5)
-  assert.ok(denials.every(e => e.detail?.matchedRule === 'default:com.1password.1password:hidden'))
+  assert.ok(denials.every(e => e.detail?.matchedRule === 'default:com.1password.*:hidden'))
 
-  // The user can open it up, and then it behaves like any app.
-  const opened = sessionFor({ config: { bundles: { 'com.1password.1password': 'drive' } } })
-  assert.equal((await opened.session.windows(alice)).length, 5)
-  assert.equal((await opened.session.intent(alice, { verb: 'click', window: VAULT, target: { point: { x: 1, y: 1 } }, strategy: 'event' })).ok, true)
+  // No rule opens it: the helper would hide it all the same, so the session does not answer otherwise.
+  const named = sessionFor({ config: { bundles: { 'com.1password.1password': 'drive', 'com.apple.Notes': 'look' } } })
+  assert.deepEqual((await named.session.windows(alice)).map(w => w.window), [MAIL, NOTES, SETTINGS, NAMELESS])
+  assert.deepEqual(named.desktop.of('windows')[0]!.visible_bundles, ['com.apple.Notes'], 'and the helper is not asked to open it')
+  const refused = await named.session.intent(alice, { verb: 'click', window: VAULT, target: { point: { x: 1, y: 1 } }, strategy: 'event' })
+  assert.deepEqual([refused.ok, refused.error?.code, refused.triedBackends], [false, 'hidden_app', []])
 })
 
 test('the readonly profile observes but denies every act', async () => {
@@ -2297,6 +2692,13 @@ test('open waits out a splash screen and says what is in front, apart from what 
   // And when none ever comes, that is a timeout, not a dead window number.
   const dead = await scripted(desktop => { desktop.windows = desktop.windows.filter(w => w.window !== 70) }).session.open(alice, { app: 'Audacity', timeoutMs: 200 })
   assert.deepEqual([dead.windows, dead.timedOut], [[], true])
+  // The main window joins a splash that is still up. The look that first shows it is not the answer either: it is
+  // looked at again, and by then the splash has gone.
+  const joined = await scripted(desktop => {
+    desktop.windows.push({ ...main, front: false })
+    setTimeout(() => { desktop.windows = desktop.windows.filter(w => w.window !== 70) }, 80)
+  }).session.open(alice, { app: 'Audacity' })
+  assert.deepEqual([joined.windows.map(w => w.window), joined.settled], [[71], true])
 
   // A window that stays is returned unchanged, and an app that already had one is not waited on.
   const steady = scripted(() => {})
@@ -2305,6 +2707,58 @@ test('open waits out a splash screen and says what is in front, apart from what 
   const lists = steady.desktop.of('windows').length
   await steady.session.open(alice, { app: 'Audacity', activate: true })
   assert.equal(steady.desktop.of('windows').length, lists + 2, 'one list before the launch and one after: no settle read')
+})
+
+test('open on a window list that never holds still answers when its settle time is used up, and says so', async () => {
+  const app = { pid: 9, bundle: 'org.example.reel', app: 'Reel', frame: { x: 0, y: 0, width: 500, height: 400 }, onscreen: true }
+  // `launch` puts the first window up, and `onList` runs before every window list after it.
+  const scripted = (first: number, onList: (desktop: Desktop, lists: number) => void, openSettleLimitMs = 150) => {
+    const made = sessionFor({ openSettleMs: 40, openSettleLimitMs, launcher: { bundleOf: async () => app.bundle, launch: async () => {
+      made.desktop.windows.push({ ...app, window: first, title: 'Reel' })
+      const request = made.desktop.request.bind(made.desktop)
+      let lists = 0
+      made.desktop.request = async (op, fields) => {
+        if (op === 'windows') onList(made.desktop, ++lists)
+        return request(op, fields)
+      }
+    } } })
+    return made.session.open(alice, { app: 'Reel', timeoutMs: 4_000 })
+  }
+  const without = (desktop: Desktop, window: number): void => { desktop.windows = desktop.windows.filter(w => w.window !== window) }
+
+  // A window that is a different size at every look: the looks stop, and the answer is the last one, marked.
+  let looks = 0
+  const moving = await scripted(71, (desktop, lists) => { looks = lists; desktop.windows.find(w => w.window === 71)!.frame = { ...app.frame, width: 500 + lists } })
+  assert.deepEqual([moving.windows.map(w => w.window), moving.settling, moving.settled, moving.timedOut], [[71], true, undefined, undefined])
+  assert.ok(looks > 2 && moving.waitedMs < 2_000, `${looks} looks in ${moving.waitedMs} ms, of the 4,000 it may wait for a window`)
+  assert.equal(moving.windows[0]!.frame.width, 500 + looks, 'what the last look showed')
+
+  // Windows that keep coming, one more at every look: all that are listed, and not called settled.
+  const more = await scripted(71, (desktop, lists) => { desktop.windows.push({ ...app, window: 71 + lists, title: `Reel ${lists}` }) })
+  assert.deepEqual([more.windows[0]!.window, more.windows.length > 2, more.settling, more.settled], [71, true, true, undefined])
+  assert.ok(more.waitedMs < 2_000, `answered after ${more.waitedMs} ms`)
+
+  // A window that is there at one look and gone at the next, again and again, uses the settle time up too.
+  const blinking = await scripted(71, (desktop, lists) => {
+    without(desktop, 71)
+    if (lists % 2 === 0) desktop.windows.push({ ...app, window: 71, title: 'Reel' })
+  })
+  assert.deepEqual([blinking.windows.map(w => w.window), blinking.settling, blinking.settled, blinking.timedOut], [[71], true, undefined, undefined])
+  assert.ok(blinking.waitedMs < 3_000, `answered after ${blinking.waitedMs} ms`)
+
+  // A list that changes and then holds still inside that time is an answer like any other.
+  const twice = await scripted(71, (desktop, lists) => { if (lists <= 2) desktop.windows.find(w => w.window === 71)!.frame = { ...app.frame, width: 500 + lists } }, 2_000)
+  assert.deepEqual([twice.windows.map(w => w.window), twice.windows[0]!.frame.width, twice.settling, twice.settled], [[71], 502, undefined, undefined])
+
+  // The time with no window listed is the wait for a window, not settle time: after a splash screen went, a main
+  // window that comes later than the settle time is long is still looked at twice.
+  const late = await scripted(70, (desktop, lists) => {
+    if (lists !== 2) return
+    without(desktop, 70)
+    setTimeout(() => desktop.windows.push({ ...app, window: 71, title: 'Reel' }), 700)
+  }, 400)
+  assert.deepEqual([late.windows.map(w => w.window), late.settled, late.settling], [[71], true, undefined])
+  assert.ok(late.waitedMs >= 700, `the main window came 700 ms after the splash went (${late.waitedMs})`)
 })
 
 test('an act says what it did apart from how it was delivered, and a look says when its edge was clamped or its crop applied', async () => {
@@ -2331,6 +2785,53 @@ test('an act says what it did apart from how it was delivered, and a look says w
   assert.deepEqual([plain.edge, 'edge' in desktop.of('capture').at(-1)!, 'rect' in desktop.of('capture').at(-1)!], [undefined, false, false])
 })
 
+test('a scroll that names no place is the wheel over the middle of the window, on a page as in a native window', async () => {
+  const { desktop, session } = sessionFor()
+  const aimed = () => desktop.of('act').at(-1)!.target
+  // Notes is 600 by 400 points with its corner at 100,100. A target point is the window's own, so the corner does not count.
+  await session.act(alice, { act: 'scroll', window: NOTES, dy: 3 })
+  assert.deepEqual(aimed(), { point: { x: 300, y: 200 } })
+  await session.act(alice, { act: 'scroll', window: NOTES, dy: 3, target: { ref: 'e7' } })
+  assert.deepEqual(aimed(), { ref: 'e7' }, 'a place that is named is kept')
+  await session.act(alice, { act: 'scroll', window: NOTES, dy: 3, target: { point: { x: 0, y: 0 } } })
+  assert.deepEqual(aimed(), { point: { x: 0, y: 0 } }, 'and the corner is a place')
+  // Only a scroll has a middle to fall back on: typing with no target still goes to whatever has the focus.
+  await session.act(alice, { act: 'type', window: NOTES, text: 'Drink' })
+  assert.equal('target' in desktop.of('act').at(-1)!, false)
+
+  // A page with no window of its own is as large as its viewport.
+  const { cdp } = fakePage()
+  const wheels: number[][] = []
+  cdp.wheel = async (x, y, dx, dy) => { wheels.push([x, y, dx, dy]) }
+  const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
+  const page = registry.attachCdp(cdp)
+  await new DesktopSession({ registry }).act(alice, { act: 'scroll', window: page, dy: 3 })
+  assert.deepEqual(wheels, [[640, 400, 0, 120]])
+})
+
+test('a scroll given its point as to or path is refused and told where the point goes, not sent to the middle', async () => {
+  const { desktop, session } = sessionFor()
+  const says = (message: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request' && e.message === message
+  // The middle is for a scroll that names no place. A point in another key is a place the caller named.
+  await assert.rejects(session.act(alice, { act: 'scroll', window: NOTES, dy: 3, to: { point: { x: 100, y: 100 } } }), says('scroll takes its point as target, not to'))
+  await assert.rejects(session.act(alice, { act: 'scroll', window: NOTES, dy: 3, path: [{ point: { x: 100, y: 100 } }] }), says('scroll takes its point as target, not path'))
+  // Nor does the middle stand in for an amount: a scroll by nothing is refused in the helper's words.
+  await assert.rejects(session.act(alice, { act: 'scroll', window: NOTES }), says('scroll needs dx or dy'))
+  await assert.rejects(session.act(alice, { act: 'scroll', window: NOTES, dx: 0, dy: 0 }), says('scroll needs dx or dy'))
+  assert.equal(desktop.of('act').length, 0, 'the helper was sent no wheel')
+
+  // A page is held to the same. Before it had a middle to fall back on, it refused both for the missing target.
+  const { cdp } = fakePage()
+  const wheels: number[][] = []
+  cdp.wheel = async (x, y, dx, dy) => { wheels.push([x, y, dx, dy]) }
+  const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
+  const page = registry.attachCdp(cdp)
+  const pages = new DesktopSession({ registry })
+  await assert.rejects(pages.act(alice, { act: 'scroll', window: page, dy: -10, to: { point: { x: 100, y: 100 } } }), says('scroll takes its point as target, not to'))
+  await assert.rejects(pages.act(alice, { act: 'scroll', window: page }), says('scroll needs dx or dy'))
+  assert.deepEqual(wheels, [], 'and the page none')
+})
+
 test('look keeps the shot and reports native occlusion only for the captured region', async () => {
   const { session, desktop } = sessionFor()
   const request = desktop.request.bind(desktop)
@@ -2349,6 +2850,111 @@ test('look keeps the shot and reports native occlusion only for the captured reg
   const full = await session.look(alice, { window: MAIL })
   assert.deepEqual([full.occluded, full.occludedBy], [true, [NOTES]])
   assert.ok(full.shot && full.path)
+  await session.close()
+})
+
+test('a crop given in the pixels of an earlier look reaches the helper in window points, also from inside a crop', async () => {
+  const { session, desktop } = sessionFor()
+  // This helper crops: the image is the rectangle asked for, at 4 pixels a point.
+  const request = desktop.request.bind(desktop)
+  let crops = true
+  desktop.request = async (op, fields) => {
+    const reply = await request(op, fields)
+    const rect = op === 'capture' && crops ? fields?.rect as { x: number; y: number; width: number; height: number } | undefined : undefined
+    if (!rect) return reply
+    return { ...reply, rect, frame: { ...rect, x: reply.frame.x + rect.x, y: reply.frame.y + rect.y }, window_frame: reply.frame, scale: 4, size: { width: rect.width * 4, height: rect.height * 4 } }
+  }
+  const captures = () => desktop.of('capture').length
+  // The whole window is 800 by 600 points, drawn at 2 pixels a point.
+  const whole = await session.look(alice, { window: MAIL })
+  const zoom = await session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 400, y: 300, width: 600, height: 200 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 200, y: 150, width: 300, height: 100 })
+  assert.deepEqual(zoom.crop, { requested: { x: 200, y: 150, width: 300, height: 100 }, applied: true, rect: { x: 200, y: 150, width: 300, height: 100 } })
+  assert.deepEqual([zoom.size, zoom.scale], [{ width: 1200, height: 400 }, 4])
+  // A rectangle seen in the crop is in the crop's pixels: its corner and its scale are the tool's to apply.
+  const closer = await session.look(alice, { window: MAIL, crop: { shot: zoom.shot, x: 400, y: 100, width: 400, height: 200 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 300, y: 175, width: 100, height: 50 })
+  await session.act(alice, { act: 'click', window: MAIL, target: { shot: closer.shot, x: 200, y: 100 }, method: 'event' })
+  assert.deepEqual(desktop.of('act').at(-1)!.target, { point: { x: 350, y: 200 } })
+  // A rectangle that runs past the image is cut at the image, and the reply says so: requested is what was left of it.
+  const past = await session.look(alice, { window: MAIL, crop: { shot: zoom.shot, x: 1000, y: 300, width: 900, height: 900 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 450, y: 225, width: 50, height: 25 })
+  assert.deepEqual(past.crop, { requested: { x: 450, y: 225, width: 50, height: 25 }, applied: true, rect: { x: 450, y: 225, width: 50, height: 25 }, cut: true })
+  const edge = await session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: -10, y: 0, width: 110, height: 100 } })
+  assert.deepEqual([edge.crop?.requested, edge.crop?.cut], [{ x: 0, y: 0, width: 50, height: 50 }, true])
+  // One that reaches the last pixel and no further was not cut, and neither was one given in window points.
+  const whole2 = await session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 1400, y: 1000, width: 200, height: 200 } })
+  const points = await session.look(alice, { window: MAIL, crop: { x: 700, y: 500, width: 400, height: 400 } })
+  assert.deepEqual(['cut' in whole2.crop!, 'cut' in points.crop!, 'cut' in zoom.crop!], [false, false, false])
+
+  // Refused as a shot point is, before the helper is asked for a picture.
+  const taken = captures()
+  const other = await session.look(alice, { window: NOTES })
+  const crop = (shot: string, x = 0) => session.look(alice, { window: MAIL, crop: { shot, x, y: 0, width: 100, height: 100 } })
+  await assert.rejects(crop('shot_nope'), refusal('no_shot'))
+  await assert.rejects(crop(whole.shot, 1600), refusal('bad_point'))
+  await assert.rejects(crop(other.shot), refusal('bad_point'))
+  desktop.windows[0] = { ...desktop.windows[0], frame: { x: 0, y: 0, width: 900, height: 600 } }
+  desktop.emit({ event: 'window_changed', window: MAIL, generation: 2 })
+  await assert.rejects(crop(whole.shot), refusal('stale_shot'))
+  assert.equal(captures(), taken + 1, 'only the look at the other window reached the helper')
+
+  // A helper that cannot crop: the reply says so, with the rectangle in window points.
+  crops = false
+  const again = await session.look(alice, { window: MAIL })
+  const uncut = await session.look(alice, { window: MAIL, crop: { shot: again.shot, x: 20, y: 40, width: 600, height: 80 } })
+  assert.deepEqual(uncut.crop, { requested: { x: 10, y: 20, width: 300, height: 40 }, applied: false })
+  await session.close()
+})
+
+test('a crop with less than a point inside the window is refused with its size, before the helper is asked', async () => {
+  const { session, desktop } = sessionFor()
+  // 800 by 600 points at 2 pixels a point: one pixel of this picture is half a point.
+  const whole = await session.look(alice, { window: MAIL })
+  const taken = desktop.of('capture').length
+  const small = (text: RegExp) => (error: unknown) => error instanceof ScreenRefusal && error.code === 'bad_request' && text.test(error.message)
+  await assert.rejects(session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 10, y: 10, width: 1, height: 1 } }), small(new RegExp(`^crop is 0\\.5x0\\.5 points inside window ${MAIL}: it needs at least 1 point each way, which is 2 px in shot ${whole.shot}$`)))
+  // What the picture's edge left of it counts, not what was asked for.
+  await assert.rejects(session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 1599, y: 0, width: 400, height: 400 } }), small(/^crop is 0\.5x200 points inside window/))
+  // In window points too, also when the window's edge is what left less than a point.
+  await assert.rejects(session.look(alice, { window: MAIL, crop: { x: 10, y: 10, width: 40, height: 0.5 } }), small(new RegExp(`^crop is 40x0\\.5 points inside window ${MAIL}: it needs at least 1 point each way$`)))
+  await assert.rejects(session.look(alice, { window: MAIL, crop: { x: 799.5, y: 10, width: 40, height: 40 } }), small(/^crop is 0\.5x40 points inside window/))
+  assert.equal(desktop.of('capture').length, taken)
+
+  // One point is enough. A crop that misses the window altogether is the helper's to answer, as before.
+  await session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 10, y: 10, width: 2, height: 2 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 5, y: 5, width: 1, height: 1 })
+  await session.look(alice, { window: MAIL, crop: { x: 900, y: 10, width: 40, height: 40 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 900, y: 10, width: 40, height: 40 })
+  await session.close()
+})
+
+test('a crop read off a picture that cannot be used is refused before anyone is asked to allow the look, and a rule that denies still answers first', async () => {
+  const effects = { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'act.background': 'allow', 'act.foreground': 'deny', 'act.sensitive': 'deny' } as const
+  const asked: ApprovalRequest[] = []
+  const { session, desktop } = sessionFor({
+    config: { defaultProfile: 'asks', callers: { 'agent-b': 'blind' }, profiles: { asks: { name: 'asks', effects: { ...effects, 'observe.pixels': 'prompt' } }, blind: { name: 'blind', effects: { ...effects, 'observe.pixels': 'deny' } } } },
+    approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } },
+  })
+  const whole = await session.look(alice, { window: MAIL })
+  const other = await session.look(alice, { window: NOTES })
+  assert.equal(asked.length, 2)
+  const crop = (who: Caller, shot: string, x = 0, width = 100) => session.look(who, { window: MAIL, crop: { shot, x, y: 0, width, height: 100 } })
+  await assert.rejects(crop(alice, 'shot_nope'), refusal('no_shot'))
+  await assert.rejects(crop(alice, whole.shot, 1600), refusal('bad_point'))
+  await assert.rejects(crop(alice, other.shot), refusal('bad_point'))
+  await assert.rejects(crop(alice, whole.shot, 0, 1), refusal('bad_request'))
+  desktop.windows[0] = { ...desktop.windows[0], frame: { x: 0, y: 0, width: 900, height: 600 } }
+  desktop.emit({ event: 'window_changed', window: MAIL, generation: 2 })
+  await assert.rejects(crop(alice, whole.shot), refusal('stale_shot'))
+  assert.equal(asked.length, 2, 'no question for a look that could not be taken')
+  // Whoever may not look is told that, whatever the crop says.
+  await assert.rejects(crop(bob, 'shot_nope'), refusal('policy_denied'))
+  await assert.rejects(crop(bob, whole.shot), refusal('policy_denied'))
+  // A crop that can be taken is asked about once, and taken.
+  const again = await session.look(alice, { window: MAIL })
+  const zoom = await crop(alice, again.shot)
+  assert.deepEqual([asked.length, zoom.crop?.requested], [4, { x: 0, y: 0, width: 50, height: 50 }])
   await session.close()
 })
 
@@ -3599,7 +4205,7 @@ test('the pointer model plumbing refuses as vla_unavailable when there is none, 
 })
 
 test('every call leaves an audit entry: the decision, and what came of it', async () => {
-  const { session, audit } = sessionFor()
+  const { desktop, session, audit } = sessionFor()
   await session.windows(alice)
   await session.ax(alice, { window: MAIL })
   await session.look(alice, { window: MAIL })
@@ -3613,6 +4219,14 @@ test('every call leaves an audit entry: the decision, and what came of it', asyn
   const outcome = audit.find(e => e.event === 'intent.result')!
   assert.deepEqual([outcome.effect, outcome.bundle, outcome.detail?.backendUsed, outcome.detail?.triedBackends], ['ok', 'com.apple.Mail', 'ax', ['ax']])
   assert.deepEqual(audit.filter(e => e.event.startsWith('screen.')).map(e => e.event), ['screen.look', 'screen.act'])
+  // An entry says who asked, and the tier that decided for them. The colour their cursor is drawn in is no part of
+  // that: it stays out of the trail, though the helper is told it with every call.
+  const tiered: Caller = { ...alice, trustTier: 'small-model', metadata: { run: 7 } }
+  await session.act(tiered, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  assert.deepEqual(audit.filter(e => !e.caller || 'colour' in e.caller), [])
+  assert.deepEqual([audit[0]!.caller, audit.at(-1)!.caller], [{ id: 'agent-a', name: 'Agent A' }, { id: 'agent-a', name: 'Agent A', trustTier: 'small-model', metadata: { run: 7 } }])
+  assert.deepEqual([...new Set(desktop.calls.filter(c => c.fields.agent).map(c => c.fields.agent.colour))], ['#e55'])
+  assert.equal(tiered.colour, '#e55', 'the caller itself is left as it was given')
   // A sink that throws does not break the call.
   const broken = sessionFor({ audit: { record: () => { throw new Error('disk full') } } })
   assert.equal((await broken.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).ok, true)
@@ -3846,6 +4460,25 @@ test('health names what works, what is in the way and who holds what', async () 
   assert.equal((await session.blocker())?.kind, 'locked')
   session.close()
   assert.equal(session.leases.all().length, 0)
+})
+
+test('a page outline marks and counts a label it cut, and has no whole-text read to offer', async () => {
+  const { cdp } = fakePage()
+  // The outline is a script the page runs. Run it here, on elements that answer what it asks of them.
+  const element = (tag: string, text: string, top: number) => ({ tagName: tag.toUpperCase(), innerText: text, getAttribute: () => null, getBoundingClientRect: () => ({ left: 10, top, width: 300, height: 20 }) })
+  const long = 'quay '.repeat(16) + '.', exact = 'quay '.repeat(15) + 'quay.'
+  assert.deepEqual([long.length, exact.length], [81, 80])
+  const elements = [element('button', 'Save', 10), element('h1', long, 40), element('h2', exact, 70), element('label', 'Say "when"\n  twice', 100)]
+  Object.assign(cdp, { evaluate: async (expression: string) => runInNewContext(expression, { document: { querySelectorAll: () => elements } }) })
+  const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
+  const page = registry.attachCdp(cdp)
+  const session = new DesktopSession({ registry })
+  const outline = await session.ax(alice, { window: page })
+  assert.deepEqual(outline.text.split('\n'), ['button "Save" 10,10 300x20', `h1 "${long.slice(0, 80)}…" 10,40 300x20`, `h2 "${exact}" 10,70 300x20`, `label "Say 'when' twice" 10,100 300x20`])
+  assert.deepEqual([outline.clipped, outline.truncated], [1, false])
+  assert.equal('clipped' in await session.ax(alice, { window: page, query: 'save' }), false)
+  assert.equal((await session.ax(alice, { window: page, query: 'quay' })).clipped, 1)
+  await assert.rejects(session.ax(alice, { window: page, full: true }), (e: unknown) => refusal('bad_request')(e) && /desktop_cdp/.test((e as ScreenRefusal).message))
 })
 
 // Session: a headless page with no helper at all
@@ -4441,6 +5074,18 @@ test('a prompt only a person can clear is named on every intent result, and on a
   const ok = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
   assert.deepEqual([ok.ok, ok.backendUsed, ok.blocker?.kind, ok.blocker?.app, ok.blocker?.window, ok.blocker?.detectedBy], [true, 'ax', 'tcc_modal', 'UserNotificationCenter', 77, 'window_list'])
 
+  // Delivered, and what was expected did not follow: a failure too. The intent names the prompt, and the act says
+  // it where a refused one does, beside whatever its error already holds.
+  const unmet = { ax: { exactName: 'Archive', exists: true }, waitMs: 0 }
+  const short = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect: unmet })
+  assert.deepEqual([short.ok, short.error?.code, short.backendUsed, short.blocker?.kind, short.blocker?.window], [false, 'no_effect', 'ax', 'tcc_modal', 77])
+  const pressed = await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' }, expect: unmet })
+  assert.deepEqual([pressed.ok, pressed.error?.code, pressed.error?.detail], [false, 'no_effect', { blocker: ok.blocker }])
+  desktop.onAct = () => ({ method_used: 'ax_press', effect: 'no_effect', column_header: true })
+  const header = await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  assert.deepEqual([header.ok, header.error?.detail], [false, { methodUsed: 'ax_press', effect: 'no_effect', columnHeader: true, blocker: ok.blocker }])
+  desktop.onAct = fields => ({ method_used: fields.method ?? 'auto' })
+
   // No effect anywhere: the blocker is the first thing to read.
   desktop.only()
   const failed = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
@@ -4473,6 +5118,15 @@ test('a prompt only a person can clear is named on every intent result, and on a
   locked.desktop.hello = { ...locked.desktop.hello, locked: true }
   const result = await locked.session.intent(alice, { verb: 'click', window: 999, target: 'Save' })
   assert.deepEqual([result.ok, result.blocker?.kind, result.blocker?.detectedBy], [false, 'locked', 'helper.hello'])
+
+  // Under a host's target classifier a page is refused before any route, and its verification wall is named all the same.
+  const { cdp } = fakePage()
+  const wall = { kind: 'verification_gate' as const, message: 'a verification gate is waiting for a person', surface: 'headless-cdp' as const, detectedBy: 'page_text' as const }
+  const pages = new CapabilityRegistry({ surface: 'headless-cdp' })
+  const page = pages.attachCdp(Object.assign(cdp, { blocker: async () => wall }))
+  const hosted = new DesktopSession({ registry: pages, policy: new PolicyEngine({}, { classify: () => 'allow' }) })
+  const native = await hosted.intent(alice, { verb: 'click', window: page, target: { selector: '#save' } })
+  assert.deepEqual([native.ok, native.error?.code, native.triedBackends, native.blocker], [false, 'policy_denied', [], { ...wall, window: page }])
 })
 
 test('system chrome is listed and driven unless the policy or the host switches it off', async () => {
@@ -4959,6 +5613,202 @@ test('with the Mac\'s own launcher an app that is not installed is refused at on
   }
 })
 
+// Closing, minimizing and restoring a window
+
+/**
+ * A desktop whose windows can be closed, minimized and restored: window_info answers from the list and window_manage
+ * changes it, as the helper's do. `script.manage` answers instead when a test wants an app that does something else.
+ */
+function managing(options: Parameters<typeof sessionFor>[0] = {}) {
+  const made = sessionFor(options)
+  const known = made.desktop.request.bind(made.desktop)
+  const script: { manage?: (fields: Record<string, any>) => HelperReply | undefined } = {}
+  made.desktop.request = async (op, fields = {}) => {
+    const at = made.desktop.windows.findIndex(w => w.window === fields.window)
+    const found = made.desktop.windows[at]
+    if (op !== 'window_info' && op !== 'window_manage') {
+      if (op === 'ax_tree' && found?.minimized) { made.desktop.calls.push({ op, fields }); throw new ScreenRefusal('minimized', `window ${fields.window} is minimized`) }
+      return known(op, fields)
+    }
+    made.desktop.calls.push({ op, fields })
+    if (!found) throw new ScreenRefusal('no_window', `window ${fields.window} is gone`)
+    if (op === 'window_info') return { window: found }
+    const scripted = script.manage?.(fields as Record<string, any>)
+    if (scripted) return scripted
+    if (fields.action === 'close') made.desktop.windows.splice(at, 1)
+    else found.minimized = fields.action === 'minimize'
+    return { window: fields.window, action: fields.action, closed: fields.action === 'close', minimized: fields.action === 'minimize' }
+  }
+  return { ...made, script }
+}
+
+test('a window is minimized, restored and closed in the background under its lease, and what it became decides', async () => {
+  const { desktop, session, audit } = managing()
+  const minimized = await session.windowAction(alice, { window: MAIL, action: 'minimize' })
+  assert.deepEqual(minimized, { window: MAIL, ok: true, action: 'minimize', closed: false, minimized: true, effect: 'changed' })
+  const lease = session.leases.get(MAIL)!
+  assert.deepEqual(desktop.of('window_manage').map(f => [f.window, f.action, f.lease]), [[MAIL, 'minimize', lease.id]])
+  assert.deepEqual(desktop.of('lease_set').map(l => [l.window, l.foreground]), [[MAIL, undefined]], 'the window lease, and never the foreground')
+  assert.equal((await session.windows(alice)).find(w => w.window === MAIL)!.minimized, true)
+  // Asked again, nothing is left to change: an honest no-op, not an error.
+  assert.deepEqual(await session.windowAction(alice, { window: MAIL, action: 'minimize' }), { window: MAIL, ok: true, action: 'minimize', closed: false, minimized: true, effect: 'no_effect' })
+  assert.deepEqual(await session.windowAction(alice, { window: MAIL, action: 'restore' }), { window: MAIL, ok: true, action: 'restore', closed: false, minimized: false, effect: 'changed' })
+  assert.deepEqual(await session.windowAction(alice, { window: MAIL, action: 'restore' }), { window: MAIL, ok: true, action: 'restore', closed: false, minimized: false, effect: 'no_effect' })
+  assert.equal(desktop.of('lease_set').length, 1, 'one lease for the run')
+  // What the window was is asked for each time, past the cache: a person may have minimized it since.
+  desktop.windows.find(w => w.window === MAIL)!.minimized = true
+  assert.equal((await session.windowAction(alice, { window: MAIL, action: 'minimize' })).effect, 'no_effect')
+  assert.equal(desktop.of('window_info').filter(f => f.window === MAIL).length, 5)
+
+  const closed = await session.windowAction(alice, { window: MAIL, action: 'close' })
+  assert.deepEqual(closed, { window: MAIL, ok: true, action: 'close', closed: true, minimized: false, effect: 'changed' })
+  // The lease goes with the window, here and in the helper, and the window is not remembered.
+  assert.deepEqual([session.leases.all(), desktop.of('lease_clear').map(c => c.lease)], [[], [lease.id]])
+  await assert.rejects(session.ax(alice, { window: MAIL }), refusal('no_window'))
+  // A window that is gone is refused before anything is asked of it.
+  desktop.calls = []
+  await assert.rejects(session.windowAction(alice, { window: MAIL, action: 'close' }), refusal('no_window'))
+  assert.deepEqual([desktop.calls.map(c => c.op), session.leases.all()], [['window_info'], []])
+
+  const entries = audit.filter(e => e.event === 'screen.window')
+  assert.deepEqual(entries.map(e => [e.actionClass, e.bundle, e.effect, e.detail?.action, e.detail?.ok]), [
+    ['act.background', 'com.apple.Mail', 'changed', 'minimize', true], ['act.background', 'com.apple.Mail', 'no_effect', 'minimize', true],
+    ['act.background', 'com.apple.Mail', 'changed', 'restore', true], ['act.background', 'com.apple.Mail', 'no_effect', 'restore', true],
+    ['act.background', 'com.apple.Mail', 'no_effect', 'minimize', true], ['act.background', 'com.apple.Mail', 'changed', 'close', true],
+  ])
+  assert.deepEqual(entries.at(-1)!.detail, { window: MAIL, action: 'close', ok: true, closed: true, minimized: false })
+
+  // A window the list leaves out, as it does an untitled one on another Space, is closed all the same: the helper has it.
+  const listing = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    const reply = await listing(op, fields)
+    return op === 'windows' ? { windows: reply.windows.filter((w: { window: number }) => w.window !== NOTES) } : reply
+  }
+  assert.deepEqual(await session.windowAction(alice, { window: NOTES, action: 'close' }), { window: NOTES, ok: true, action: 'close', closed: true, minimized: false, effect: 'changed' })
+})
+
+test('a minimized window nobody has leased is restored by the call itself, and can be read again', async () => {
+  const { desktop, session } = managing()
+  desktop.windows.find(w => w.window === MAIL)!.minimized = true
+  await assert.rejects(session.ax(alice, { window: MAIL }), refusal('minimized'))
+  assert.deepEqual(session.leases.all(), [], 'the refused read holds nothing')
+  const restored = await session.windowAction(alice, { window: MAIL, action: 'restore' })
+  assert.deepEqual(restored, { window: MAIL, ok: true, action: 'restore', closed: false, minimized: false, effect: 'changed' })
+  // No lease to take first: the call took the window's itself, minimized as it was, and then asked for the restore.
+  assert.deepEqual(desktop.calls.filter(c => c.op === 'lease_set' || c.op === 'window_manage').map(c => [c.op, c.fields.window]), [['lease_set', MAIL], ['window_manage', MAIL]])
+  assert.equal(session.leases.holds(MAIL, alice.id), true)
+  assert.equal((await session.ax(alice, { window: MAIL })).text, TREE)
+  await session.close()
+})
+
+test('a close the app answers with a question is not closed: what it opened is named, and the lease is kept for the answer', async () => {
+  const frame = { x: 0, y: 0, width: 400, height: 300 }
+  const sheet = { window: 21, pid: 1, bundle: 'com.apple.Mail', app: 'Mail', title: 'Save', frame, onscreen: true }
+  const panel = { window: 22, pid: 9, bundle: PANEL, app: 'Open and Save Panel Service', panel_for: 'Mail', title: 'Save', frame, onscreen: true }
+  const still = (fields: Record<string, any>): HelperReply => ({ window: fields.window, action: fields.action, closed: false, minimized: false })
+
+  // Unsaved changes: the app puts up a sheet instead, a window of its own.
+  const asking = managing()
+  asking.script.manage = fields => { asking.desktop.windows.push(sheet, { ...sheet, window: 23, pid: 99, bundle: 'com.example.other' }); return still(fields) }
+  const held = await asking.session.windowAction(alice, { window: MAIL, action: 'close' })
+  assert.deepEqual([held.ok, held.closed, held.effect, held.windows?.map(w => [w.window, w.title])], [false, false, 'changed', [[21, 'Save']]])
+  assert.equal(asking.session.leases.holds(MAIL, alice.id), true)
+  assert.deepEqual(asking.desktop.of('lease_clear'), [])
+  const entry = asking.audit.find(e => e.event === 'screen.window')!
+  assert.deepEqual([entry.effect, entry.detail], ['changed', { window: MAIL, action: 'close', ok: false, closed: false, minimized: false }])
+  // The Save panel macOS runs for the app counts as its own, and one opened a moment after the helper answered is waited for.
+  const saving = managing()
+  saving.script.manage = fields => { setTimeout(() => saving.desktop.windows.push(panel), 80); return still(fields) }
+  const panelled = await saving.session.windowAction(alice, { window: MAIL, action: 'close' })
+  assert.deepEqual([panelled.ok, panelled.effect, panelled.windows?.map(w => [w.window, w.panelFor])], [false, 'changed', [[22, 'Mail']]])
+
+  // A window slower to go than the helper waits is closed all the same.
+  const slow = managing()
+  slow.script.manage = fields => { setTimeout(() => { slow.desktop.windows = slow.desktop.windows.filter(w => w.window !== MAIL) }, 80); return still(fields) }
+  const late = await slow.session.windowAction(alice, { window: MAIL, action: 'close' })
+  assert.deepEqual(late, { window: MAIL, ok: true, action: 'close', closed: true, minimized: false, effect: 'changed' })
+  assert.deepEqual(slow.session.leases.all(), [])
+
+  // An app that shows another window as this one goes, a welcome window after its last document, has closed it.
+  // Gone is what decides: what opened is no question to answer, and the lease does not stay on a window that is not there.
+  for (const after of [0, 80]) {
+    const greeting = managing()
+    const swap = () => { greeting.desktop.windows = [...greeting.desktop.windows.filter(w => w.window !== MAIL), { ...sheet, window: 24, title: 'Welcome' }] }
+    greeting.script.manage = fields => { if (after) setTimeout(swap, after); else swap(); return still(fields) }
+    const replaced = await greeting.session.windowAction(alice, { window: MAIL, action: 'close' })
+    assert.deepEqual(replaced, { window: MAIL, ok: true, action: 'close', closed: true, minimized: false, effect: 'changed' }, `welcomed after ${after} ms`)
+    assert.deepEqual([greeting.session.leases.all(), greeting.desktop.of('lease_clear').length], [[], 1])
+    assert.deepEqual(greeting.audit.find(e => e.event === 'screen.window')!.detail, { window: MAIL, action: 'close', ok: true, closed: true, minimized: false })
+  }
+
+  // An app that ignores the press: nothing closed and nothing opened, said as it is after the wait.
+  const deaf = managing()
+  deaf.script.manage = still
+  const t0 = Date.now()
+  const ignored = await deaf.session.windowAction(alice, { window: MAIL, action: 'close' })
+  assert.deepEqual(ignored, { window: MAIL, ok: false, action: 'close', closed: false, minimized: false, effect: 'no_effect', windows: [] })
+  assert.ok(Date.now() - t0 >= 900, 'it was watched for a moment first')
+  assert.equal(deaf.session.leases.holds(MAIL, alice.id), true)
+
+  // A window that will not minimize or come back is not ok either, and one that closed instead says so.
+  const stuck = managing()
+  stuck.script.manage = still
+  assert.deepEqual(await stuck.session.windowAction(alice, { window: MAIL, action: 'minimize' }), { window: MAIL, ok: false, action: 'minimize', closed: false, minimized: false, effect: 'no_effect' })
+  stuck.script.manage = fields => ({ ...still(fields), closed: true, minimized: true })
+  assert.deepEqual(await stuck.session.windowAction(alice, { window: MAIL, action: 'restore' }), { window: MAIL, ok: false, action: 'restore', closed: true, minimized: false, effect: 'changed' })
+})
+
+test('window actions are refused like any act: by policy, behind another caller, and in the helper\'s own words', async () => {
+  const asked: ApprovalRequest[] = []
+  const { desktop, session, audit, script } = managing({
+    leaseTimeoutMs: 40, config: { bundles: { 'com.apple.Notes': 'look', 'com.apple.systempreferences': 'prompt' }, callers: { 'agent-b': 'readonly' } },
+    approvals: { requestApproval: async request => { asked.push(request); return { approved: false } } },
+  })
+  // A bad request asks nothing of the desktop.
+  for (const bad of [{ window: MAIL, action: 'shut' }, { window: MAIL }, { window: -1, action: 'close' }, { window: 0, action: 'close' }, { window: 1.5, action: 'close' }, { action: 'close' }]) {
+    await assert.rejects(session.windowAction(alice, bad as never), refusal('bad_request'), JSON.stringify(bad))
+  }
+  assert.deepEqual(desktop.calls, [])
+  // Policy decides as it does for a background act on that window.
+  await assert.rejects(session.windowAction(bob, { window: MAIL, action: 'close' }), refusal('policy_denied'))
+  await assert.rejects(session.windowAction(alice, { window: NOTES, action: 'minimize' }), refusal('look_only'))
+  await assert.rejects(session.windowAction(alice, { window: NAMELESS, action: 'restore' }), refusal('look_only'))
+  await assert.rejects(session.windowAction(alice, { window: VAULT, action: 'close' }), refusal('hidden_app'))
+  await assert.rejects(session.windowAction(alice, { window: SETTINGS, action: 'close' }), refusal('approval_denied'))
+  assert.deepEqual(asked.map(r => [r.actionClass, r.bundle, r.targetDescription]), [['act.background', 'com.apple.systempreferences', 'close window 14 of System Settings']])
+  desktop.windows.push({ window: 16, pid: 6, bundle: 'com.apple.SecurityAgent', app: 'SecurityAgent', title: '', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true })
+  await assert.rejects(session.windowAction(alice, { window: 16, action: 'close' }), refusal('approval_denied'))
+  assert.equal(asked.at(-1)!.actionClass, 'act.sensitive')
+  assert.deepEqual([desktop.of('window_manage'), desktop.of('lease_set'), session.leases.all()], [[], [], []], 'none of those reached a window or took a lease')
+  // Whether a caller may act on a window at all is answered without asking anyone: an app that prompts may be
+  // acted on once approved, a look-only or hidden one may not, nor may a caller that only reads or a window that is gone.
+  const may = [[alice, MAIL], [alice, SETTINGS], [alice, 16], [alice, NOTES], [alice, NAMELESS], [alice, VAULT], [bob, MAIL], [alice, 999]] as const
+  assert.deepEqual(await Promise.all(may.map(([who, window]) => session.mayAct(who, window))), [true, true, true, false, false, false, false, false])
+  assert.deepEqual([asked.length, desktop.of('window_manage'), desktop.of('lease_set')], [2, [], []], 'and nobody was asked')
+
+  // Another caller holds the window: refused as busy after the wait, with the holder named, and nothing sent.
+  await session.lease(bob, MAIL)
+  await assert.rejects(session.windowAction(alice, { window: MAIL, action: 'close' }), (e: unknown) => refusal('busy')(e) && (e as ScreenRefusal).detail?.holderId === 'agent-b')
+  assert.deepEqual(desktop.of('window_manage'), [])
+  session.release(bob, MAIL)
+
+  // The helper's refusals arrive as they are: no accessibility window, no close button, a lease it does not know.
+  for (const [code, message] of [['no_window', 'Mail exposes no accessibility window for 11'], ['unavailable', 'window 11 has no close button'], ['not_leased', 'window 11 is not leased to this caller'], ['user_active', 'The user is using this window']] as const) {
+    script.manage = () => { throw new ScreenRefusal(code, message, { detail: { helper: true } }) }
+    await assert.rejects(session.windowAction(alice, { window: MAIL, action: 'close' }), (e: unknown) => refusal(code)(e) && (e as Error).message === message)
+  }
+  assert.equal(audit.filter(e => e.event === 'screen.window' && e.effect === 'refused' && e.detail?.action === 'close').length, 4)
+  // A reply with no readback is not taken for a success.
+  script.manage = () => ({ window: MAIL, action: 'close' })
+  await assert.rejects(session.windowAction(alice, { window: MAIL, action: 'close' }), (e: unknown) => refusal('unavailable')(e) && /readback/.test((e as Error).message))
+  assert.equal(desktop.windows.some(w => w.window === MAIL), true)
+  // A page attached over DevTools has no native window to act on.
+  const { cdp } = fakePage()
+  const paged = sessionFor()
+  await assert.rejects(paged.session.windowAction(alice, { window: paged.registry.attachCdp(cdp), action: 'close' }), refusal('bad_request'))
+  await session.close()
+})
+
 // Round 4: batch-scoped foreground hold, windows --app, open's running
 
 const foregroundLeases = (desktop: Desktop) => desktop.calls.filter(c => c.op === 'lease_set' && c.fields.foreground === true).length
@@ -5246,6 +6096,23 @@ test('one AX wait authorizes and audits once across fresh reads', async () => {
   assert.equal(audit.filter(e => e.event === 'policy.decision' && e.actionClass === 'observe.ax').length, 1)
 })
 
+test('one gone wait authorizes once too, and stops when the window number passes to another app instead of reading it', async () => {
+  const { session, desktop, audit } = sessionFor()
+  desktop.tree = () => desktop.of('ax_tree').length < 3 ? TREE : 'e1 AXWindow "Inbox"'
+  const gone = await session.ax(alice, { window: MAIL, query: 'Save', gone: true, waitMs: 5000 })
+  assert.deepEqual([gone.gone, gone.reads, gone.refs, gone.windowClosed], [true, 3, 0, undefined])
+  assert.equal(audit.filter(e => e.event === 'policy.decision' && e.actionClass === 'observe.ax').length, 1)
+  // The number now names a window of an app the caller was never cleared to read. That is not "gone", and it is not read.
+  desktop.calls = []
+  desktop.tree = () => {
+    desktop.windows[0] = { ...desktop.windows[0], pid: 3, bundle: 'com.1password.1password', app: '1Password' }
+    desktop.emit({ event: 'window_changed', window: MAIL })
+    return TREE
+  }
+  await assert.rejects(session.ax(alice, { window: MAIL, query: 'Save', gone: true, waitMs: 5000 }), (e: any) => e.code === 'no_window' && /changed during the AX wait/.test(e.message))
+  assert.equal(desktop.of('ax_tree').length, 1)
+})
+
 test('releasing a grant still waiting on the previous caller never returns their handback', async () => {
   const { session, desktop } = sessionFor()
   const request = desktop.request.bind(desktop)
@@ -5368,6 +6235,19 @@ test('one visible blocker read per intent, including a missed target and scroll 
   const invalid = await session.intent(alice, { verb: 'menu', window: MAIL, path: [] })
   assert.equal(invalid.blocker?.kind, 'tcc_modal')
   assert.deepEqual(desktop.of('windows').map(f => f.on_screen_only), [true, true, true])
+
+  // An unmet postcondition is one read too, on an intent and on an act, and with nothing up neither names anything.
+  const reads = () => desktop.of('windows').filter(f => f.on_screen_only).length
+  const unmet = { ax: { exactName: 'Archive', exists: true }, waitMs: 0 }
+  const short = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect: unmet })
+  assert.deepEqual([short.ok, short.blocker?.kind, reads()], [false, 'tcc_modal', 4])
+  const pressed = await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' }, expect: unmet })
+  assert.deepEqual([pressed.ok, (pressed.error?.detail?.blocker as { kind?: string } | undefined)?.kind, reads()], [false, 'tcc_modal', 5])
+  desktop.windows.pop()
+  const clear = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect: unmet })
+  assert.deepEqual([clear.ok, clear.error?.code, clear.blocker, reads()], [false, 'no_effect', undefined, 6])
+  const plain = await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' }, expect: unmet })
+  assert.deepEqual([plain.ok, plain.error?.code, plain.error?.detail, reads()], [false, 'no_effect', undefined, 7])
 })
 
 test('foreground restoration is reported only on handback, including older act replies and VLA runs', async () => {
@@ -5432,6 +6312,43 @@ test('postconditions poll fresh AX state across one mutation, including a value 
   await session.close()
 })
 
+test('a postcondition on selected reads the word on the line, and asks about the element where the line has none', async () => {
+  const { session, desktop } = sessionFor()
+  // A helper that says the state an element is in: `selected` on the line of one that is, and selected or not on a
+  // read of one element. A table keeps its selection on the row, so the helper answers for a cell with its row's.
+  const lines = ['e4 AXRow "ledger.csv" press level=1 @0,40 400×20', 'e5 AXRow "tides.txt" press selected level=1 @0,60 400×20', 'e9 AXCell "voyage.log"', 'e10 AXCell "fares.pdf"']
+  desktop.tree = lines.join('\n')
+  let says: Record<string, boolean> = { e4: false, e5: true, e9: true, e10: false }
+  const asked: string[] = []
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    const result = await request(op, fields)
+    if (op !== 'ax_tree' || typeof fields?.ref !== 'string') return result
+    asked.push(fields.ref)
+    const line = lines.find(l => l.startsWith(`${fields.ref} `))!
+    return { ...result, text: line, refs: 1, element: { ref: fields.ref, role: line.split(' ')[1], label: line.split('"')[1], ...(fields.ref in says ? { selected: says[fields.ref] } : {}) } }
+  }
+  const check = async (exactName: string, role: string, selected: boolean) => {
+    const result = await session.act(alice, { window: MAIL, act: 'keys', keys: ['down'], expect: { ax: { exactName, role, selected }, waitMs: 0 } })
+    return [result.ok, result.verification?.outcome, result.verification?.checks?.selected]
+  }
+  // The word is on the line: nothing more is asked.
+  assert.deepEqual(await check('tides.txt', 'AXRow', true), [true, 'verified', 'verified'])
+  assert.deepEqual(await check('tides.txt', 'AXRow', false), [false, 'failed', 'failed'])
+  assert.deepEqual(asked, [])
+  // No word on the line: the element says whether it is selected, so a row that is not fails the check and passes its opposite.
+  assert.deepEqual(await check('ledger.csv', 'AXRow', false), [true, 'verified', 'verified'])
+  assert.deepEqual(await check('ledger.csv', 'AXRow', true), [false, 'failed', 'failed'])
+  assert.deepEqual(await check('voyage.log', 'AXCell', true), [true, 'verified', 'verified'], 'a cell in the selected row')
+  assert.deepEqual(await check('fares.pdf', 'AXCell', true), [false, 'failed', 'failed'])
+  assert.deepEqual(asked, ['e4', 'e4', 'e9', 'e10'])
+  // A helper that does not say leaves the check open, as it was.
+  says = {}
+  assert.deepEqual(await check('ledger.csv', 'AXRow', false), [false, 'inconclusive', 'inconclusive'])
+  assert.deepEqual(await check('voyage.log', 'AXCell', true), [false, 'inconclusive', 'inconclusive'])
+  await session.close()
+})
+
 test('window postconditions check same-owner openings, title transitions and closure using fresh lists', async () => {
   const { session, desktop } = sessionFor()
   desktop.onAct = () => {
@@ -5442,6 +6359,11 @@ test('window postconditions check same-owner openings, title transitions and clo
   const opened = await session.intent(alice, { window: MAIL, verb: 'click', target: { point: { x: 3, y: 5 } },
     expect: { window: { opened: true, closed: false, titleContains: 'New', titleChanged: true }, waitMs: 0 } })
   assert.deepEqual([opened.ok, opened.verification?.opened, opened.verification?.outcome], [true, [21], 'verified'])
+  // A title is matched as desktop_windows matches it: by its words, whatever their case.
+  desktop.onAct = () => ({ method_used: 'event', effect: 'changed' })
+  const titled = (titleContains: string) => session.act(alice, { window: MAIL, act: 'keys', keys: ['tab'], expect: { window: { titleContains }, waitMs: 0 } })
+  assert.deepEqual([(await titled('new TITLE')).verification?.outcome, (await titled('Old title')).verification?.outcome], ['verified', 'failed'])
+  assert.equal((await titled('new\u00a0  title')).verification?.outcome, 'verified', 'and any kind of space, or a run of them, as one')
   desktop.onAct = () => { desktop.windows.shift(); return { method_used: 'ax_menu' } }
   const closed = await session.act(alice, { window: MAIL, act: 'keys', keys: ['cmd+w'], expect: { window: { closed: true }, waitMs: 0 } })
   assert.deepEqual([closed.ok, closed.verification?.outcome], [true, 'verified'])
@@ -5480,6 +6402,23 @@ test('a checked pointer model miss cannot automatically replay the click via win
   const result = await session.intent(alice, { window: MAIL, verb: 'click', target: { point: { x: 10, y: 10 } }, hint: 'Click Save',
     expect: { ax: { role: 'button', exactName: 'Save', focused: true }, waitMs: 0 } })
   assert.deepEqual([result.ok, result.triedBackends, result.verification?.outcome, desktop.acts()], [false, ['vla'], 'failed', ['click:event']])
+  await session.close()
+})
+
+test('a name that is not one element was never sent, so its postcondition is not read and nothing waits for it', async () => {
+  const { session, desktop } = sessionFor()
+  desktop.tree = TIMETABLE
+  const expect = { ax: { exactName: 'Close all tabs', exists: false }, waitMs: 5000 }
+  for (const target of ['Close', { exactName: 'Close' }, { exactName: 'Clos' }]) {
+    const t0 = Date.now()
+    const result = await session.intent(alice, { window: MAIL, verb: 'click', target, expect })
+    assert.deepEqual([result.ok, result.error?.code, result.triedBackends, 'verification' in result, desktop.acts()], [false, 'not_found', ['ax'], false, []], JSON.stringify(target))
+    assert.equal(result.error?.retryable, undefined)
+    assert.ok(Date.now() - t0 < 2000, 'the wait budget of a postcondition is for an act that was sent')
+  }
+  // The same target, once it is one element, is checked as before: the exact name is also what expect looks for.
+  const one = await session.intent(alice, { window: MAIL, verb: 'click', target: { exactName: 'close' }, expect: { ax: { exists: true }, waitMs: 0 } })
+  assert.deepEqual([one.ok, one.verification?.outcome, one.verification?.ref, desktop.acts()], [true, 'verified', 'e12', ['press:ax']])
   await session.close()
 })
 
@@ -5934,6 +6873,181 @@ test('owner-linked panels require a fresh generation and cannot change identity 
   await session.release(alice, MAIL)
   await assert.rejects(resolve(0), refusal('not_held'))
   await session.close()
+})
+
+// A window of the app that owns MAIL, as an act in MAIL would open it.
+const opened = (window: number, title: string, width = 480, height = 320) => ({ window, pid: 1, bundle: 'com.apple.Mail', app: 'Mail', title, frame: { x: 40, y: 60, width, height }, onscreen: true })
+const without = (desktop: Desktop, window: number): void => { desktop.windows = desktop.windows.filter(w => w.window !== window) }
+
+test('a new window is bound when it stays: one that went is passed over, and one still growing is waited for', async () => {
+  // A menu on its way out is listed first and the sheet a moment later: the sheet is the window that stays.
+  const menu = sessionFor({ openSettleMs: 40 })
+  const afterMenu = await menu.session.watchOpened(alice, MAIL)
+  menu.desktop.windows.push(opened(70, ''))
+  setTimeout(() => { without(menu.desktop, 70); menu.desktop.windows.push(opened(71, 'Save')) }, 15)
+  const sheet = await afterMenu(500)
+  assert.deepEqual([sheet.window, menu.session.leases.holds(71, alice.id), menu.session.leases.get(70)], [71, true, undefined])
+  assert.deepEqual(menu.desktop.of('lease_set').map(l => l.window), [MAIL, 71], 'the window that went was never held')
+  await menu.session.close()
+
+  // A panel that is still growing when it is first listed is bound at the size it stops at, not refused as stale.
+  const growing = sessionFor({ openSettleMs: 40 })
+  const afterPress = await growing.session.watchOpened(alice, MAIL)
+  const panel = opened(72, 'Fares', 120, 40)
+  growing.desktop.windows.push(panel)
+  setTimeout(() => { panel.frame = { ...panel.frame, width: 440, height: 260 } }, 15)
+  const grown = await afterPress(500)
+  assert.deepEqual([grown.window, grown.frame.width, grown.frame.height], [72, 440, 260])
+  await growing.session.close()
+
+  // With no settle time the first window listed is the answer, as before.
+  const hasty = sessionFor({ openSettleMs: 0 })
+  const atOnce = await hasty.session.watchOpened(alice, MAIL)
+  hasty.desktop.windows.push(opened(70, ''))
+  const lists = hasty.desktop.of('windows').length
+  assert.equal((await atOnce(0)).window, 70)
+  assert.equal(hasty.desktop.of('windows').length, lists + 2, 'one list that finds the window and one once it is held')
+  await hasty.session.close()
+})
+
+test('new windows that do not stay, or are still changing when the wait ends, are a timeout that says which', async () => {
+  const { session, desktop } = sessionFor({ openSettleMs: 40 })
+  const resolve = await session.watchOpened(alice, MAIL)
+  // Nothing was listed at all: the refusal is the one it always was.
+  await assert.rejects(resolve(0), (error: ScreenRefusal) => {
+    assert.deepEqual([error.code, error.message, error.detail], ['timeout', 'No new window appeared for the owner.', { matches: 0, windows: [], waitedMs: error.detail?.waitedMs }])
+    return true
+  })
+  // A tooltip came and went and nothing followed it.
+  desktop.windows.push(opened(77, ''))
+  setTimeout(() => without(desktop, 77), 15)
+  await assert.rejects(resolve(150), (error: ScreenRefusal) => {
+    assert.deepEqual([error.code, error.message, error.detail?.gone, error.detail?.matches], ['timeout', 'No new window stayed for the owner: 77 showed and went.', [77], 0])
+    assert.ok(Number(error.detail?.waitedMs) >= 150)
+    return true
+  })
+  // A window that is a different size at every look has not settled: binding it would hand back a stale size.
+  const flux = opened(78, 'Export', 200, 100)
+  desktop.windows.push(flux)
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    if (op === 'windows') flux.frame = { ...flux.frame, height: flux.frame.height + 10 }
+    return request(op, fields)
+  }
+  await assert.rejects(resolve(0), (error: ScreenRefusal) => {
+    assert.equal(error.code, 'timeout')
+    assert.match(error.message, /^New windows were still changing when the wait ended: 78 "Export" 200×\d+\. Use a window number once they settle\.$/)
+    assert.deepEqual([error.detail?.settling, error.detail?.windows, (error.detail?.candidates as { title: string }[])[0]!.title], [true, [78], 'Export'])
+    return true
+  })
+  assert.deepEqual(desktop.of('lease_set').map(l => l.window), [MAIL], 'nothing that did not stay was held')
+  await session.close()
+})
+
+test('two new windows that stay are refused with their numbers, titles and sizes, and a bound window stays the answer', async () => {
+  const { session, desktop } = sessionFor({ openSettleMs: 40 })
+  const both = await session.watchOpened(alice, MAIL)
+  desktop.windows.push(opened(73, 'Routes', 230, 380), opened(74, '', 260, 400))
+  await assert.rejects(both(0), (error: ScreenRefusal) => {
+    assert.equal(error.code, 'stale_ref')
+    assert.equal(error.message, '2 new windows stayed where one was expected: 73 "Routes" 230×380, 74 (no title) 260×400. Use the number of the one you mean.')
+    assert.deepEqual([error.detail?.matches, error.detail?.windows, error.detail?.candidates], [2, [73, 74],
+      [{ window: 73, title: 'Routes', width: 230, height: 380 }, { window: 74, title: '', width: 260, height: 400 }]])
+    return true
+  })
+  assert.deepEqual([session.leases.get(73), session.leases.get(74)], [undefined, undefined])
+  // One of the two closes: the other is the one window that stays.
+  without(desktop, 74)
+  assert.equal((await both(0)).window, 73)
+  // A window that opens beside the bound one later (the menu of a pop-up in it) does not unbind it.
+  desktop.windows.push(opened(76, ''))
+  const looks = desktop.of('windows').length
+  const again = await both(0)
+  assert.deepEqual([again.window, session.leases.holds(73, alice.id), session.leases.get(76)], [73, true, undefined])
+  assert.equal(desktop.of('windows').length, looks + 2, 'a bound window is found and checked, not settled again')
+  // When the bound window closes, the refusal names it and what is new beside it.
+  without(desktop, 73)
+  await assert.rejects(both(0), (error: ScreenRefusal) => {
+    assert.deepEqual([error.code, error.message], ['no_window', 'The new window bound before (73) is gone. New since: 76 (no title) 480×320.'])
+    assert.deepEqual([error.detail?.window, error.detail?.candidates], [73, [{ window: 76, title: '', width: 480, height: 320 }]])
+    return true
+  })
+  without(desktop, 76)
+  await assert.rejects(both(0), (error: ScreenRefusal) => error.code === 'no_window' && error.message === 'The new window bound before (73) is gone.' && error.detail?.candidates === undefined)
+  await session.close()
+})
+
+test('a bound new window that has closed is said at once, not when the wait for a new window is over', async () => {
+  const { session, desktop } = sessionFor({ openSettleMs: 40 })
+  const resolve = await session.watchOpened(alice, MAIL)
+  desktop.windows.push(opened(73, 'Routes'))
+  assert.equal((await resolve(0)).window, 73)
+  without(desktop, 73)
+  const lists = desktop.of('windows').length
+  await assert.rejects(resolve(3_000), (error: ScreenRefusal) => {
+    assert.deepEqual([error.code, error.message, error.detail?.window], ['no_window', 'The new window bound before (73) is gone.', 73])
+    assert.ok(Number(error.detail?.waitedMs) < 1_500, `said after ${error.detail?.waitedMs} ms of the 3,000 a new window may take to show`)
+    return true
+  })
+  assert.equal(desktop.of('windows').length, lists + 1, 'one look: a window that was bound and is not listed has closed')
+  await session.close()
+})
+
+test('a refusal that lists new windows says the layer of one that is not an ordinary window, and so do the two that follow a choice', async () => {
+  // An untitled menu and an untitled sheet differ by more than their size: the menu is at the pop-up level.
+  const two = sessionFor({ openSettleMs: 40 })
+  const both = await two.session.watchOpened(alice, MAIL)
+  two.desktop.windows.push({ ...opened(73, '', 230, 380), layer: 101, system_chrome: true }, { ...opened(74, '', 260, 400), layer: 0 })
+  await assert.rejects(both(0), (error: ScreenRefusal) => {
+    assert.equal(error.message, '2 new windows stayed where one was expected: 73 (no title) 230×380 layer 101, 74 (no title) 260×400. Use the number of the one you mean.')
+    assert.deepEqual(error.detail?.candidates, [{ window: 73, title: '', width: 230, height: 380, layer: 101 }, { window: 74, title: '', width: 260, height: 400 }])
+    return true
+  })
+  assert.deepEqual((await two.session.windows(alice, { app: 'Mail' })).map(w => [w.window, w.layer]), [[MAIL, undefined], [73, 101], [74, undefined]], 'a listing says it too, and only when it is not 0')
+  await two.session.close()
+
+  // What the helper does as the one window that stayed is taken: `then` runs when its lease is asked for.
+  const taking = (then: (desktop: Desktop) => void) => {
+    const made = sessionFor({ openSettleMs: 40 })
+    const request = made.desktop.request.bind(made.desktop)
+    made.desktop.request = async (op, fields) => {
+      if (op === 'lease_set' && fields?.window === 75) then(made.desktop)
+      return request(op, fields)
+    }
+    return made
+  }
+  // A second window opens while the first is being taken: the refusal names both, as the one before a choice does.
+  const joined = taking(desktop => { if (!desktop.windows.some(w => w.window === 76)) desktop.windows.push({ ...opened(76, '', 180, 96), layer: 101 }) })
+  const one = await joined.session.watchOpened(alice, MAIL)
+  joined.desktop.windows.push(opened(75, 'Save'))
+  await assert.rejects(one(0), (error: ScreenRefusal) => {
+    assert.deepEqual([error.code, error.message], ['stale_ref', 'The set of new windows changed during acquisition: now 75 "Save" 480×320, 76 (no title) 180×96 layer 101.'])
+    assert.deepEqual(error.detail, { matches: 2, candidates: [{ window: 75, title: 'Save', width: 480, height: 320 }, { window: 76, title: '', width: 180, height: 96, layer: 101 }] })
+    return true
+  })
+  assert.equal(joined.session.leases.get(75), undefined, 'the window that was being taken is let go')
+  await joined.session.close()
+
+  // The window goes while it is being taken, and nothing is left to name.
+  const left = taking(desktop => without(desktop, 75))
+  const none = await left.session.watchOpened(alice, MAIL)
+  left.desktop.windows.push(opened(75, 'Save'))
+  await assert.rejects(none(0), (error: ScreenRefusal) => {
+    assert.deepEqual([error.code, error.message, error.detail], ['stale_ref', 'The set of new windows changed during acquisition.', { matches: 0 }])
+    return true
+  })
+  await left.session.close()
+
+  // The window changes size while it is being taken: the refusal says which window, and its size now.
+  const grew = taking(desktop => { desktop.windows.find(w => w.window === 75)!.frame = { x: 40, y: 60, width: 480, height: 360 } })
+  const sized = await grew.session.watchOpened(alice, MAIL)
+  grew.desktop.windows.push(opened(75, 'Save'))
+  await assert.rejects(sized(0), (error: ScreenRefusal) => {
+    assert.deepEqual([error.code, error.message], ['stale_generation', 'The newly opened window changed generation or size: now 75 "Save" 480×360.'])
+    assert.deepEqual(error.detail, { candidates: [{ window: 75, title: 'Save', width: 480, height: 360 }] })
+    return true
+  })
+  await grew.session.close()
 })
 
 test('CDP ROI fails before any model probe, page input or fallback, including attached native windows', async () => {

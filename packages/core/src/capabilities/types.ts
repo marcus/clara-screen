@@ -261,6 +261,27 @@ export interface ActResult {
   basis?: string[]
   /** What `choose` chose. */
   choice?: Choice
+  /** The act brought the target in front of a window that covered it. */
+  raised?: boolean
+  /** The window's title after the act, when the act changed it. */
+  windowTitle?: string
+  /** The press went to a table column header through accessibility. `sortDirection` is the header's after it. */
+  columnHeader?: boolean
+  sortDirection?: string
+  /** How a confirmed type submitted the field: `return` (the key) or `ax_confirm`. */
+  confirmed?: string
+  /** The way that delivered it when the first did not: `paste`, `event`, `events`, `selected_text` or `insert_text`. */
+  fallback?: string
+  /** The menu item pressed for it, such as `Edit > Paste`. Several are joined with `; `. */
+  menuItem?: string
+  /** One entry per key combination: the menu item pressed for it, or null where it went as key events. */
+  menuItems?: (string | null)[]
+  /** The menu item a single key combination was pressed through. */
+  matchedMenu?: string
+  /** The element a click by point was pressed on, as a short role and label. */
+  picked?: string
+  /** The text went in wrong at first and was put right through the selection. */
+  repaired?: boolean
   /** The backend's reply as it came. */
   raw: Record<string, unknown>
 }

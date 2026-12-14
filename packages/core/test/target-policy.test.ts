@@ -16,6 +16,8 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
     reads: [] as Record<string, unknown>[], acts: [] as Record<string, unknown>[], leases: [] as Record<string, unknown>[],
     emit: (_event: HelperEvent): void => {},
     tree: undefined as (() => string) | undefined,
+    /** Elements a read leaves outside the visible part of the window: the named target is then found only past it. */
+    outside: 0, trees: [] as Record<string, unknown>[],
   }
   const helper: HelperPort = {
     state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true } }),
@@ -24,7 +26,11 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
       const window = { window: 1, pid: 2, bundle, frame: { x: 0, y: 0, width: 100, height: 80 } }
       if (op === 'window_info') return { window }
       if (op === 'windows') return { windows: [window] }
-      if (op === 'ax_tree') return { window: 1, generation: 1, refs: 1, unique_ref: 'e1', text: state.tree?.() ?? 'e1 AXMenuItem "Send"' }
+      if (op === 'ax_tree') {
+        state.trees.push(fields)
+        if (state.outside && !fields.offscreen) return { window: 1, generation: 1, refs: 0, text: '', offscreen: state.outside }
+        return { window: 1, generation: 1, refs: 1, unique_ref: 'e1', text: state.tree?.() ?? `e1 AXMenuItem "Send"${state.outside ? ' offscreen' : ''}` }
+      }
       if (op === 'describe') {
         state.reads.push(fields)
         if (state.missing) return {}
@@ -44,6 +50,10 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
         return { acted: { role: 'menuItem', label: state.label } }
       }
       if (op === 'lease_set') state.leases.push(fields)
+      if (op === 'window_manage') {
+        state.acts.push(fields)
+        return { window: 1, action: fields.action, closed: fields.action === 'close', minimized: fields.action === 'minimize' }
+      }
       return {}
     },
   }
@@ -60,6 +70,26 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
   const audit = { record(entry: AuditEntry) { state.trail.push(entry) } }
   return Object.assign(state, { session: new DesktopSession({ registry: new CapabilityRegistry({ helper }), policy, audit, userActive: () => active }) })
 }
+
+test('an exact name is the same element to an act, an intent and the classifier, and several reach none of them', async () => {
+  const f = fixture('prompt')
+  const target = { exactName: 'Send' }
+  const act = await f.session.act(caller, { window: 1, act: 'press', target })
+  const intent = await f.session.intent(caller, { window: 1, verb: 'click', target })
+  assert.deepEqual([act.found, intent.ok, intent.backendUsed, intent.detail?.ref], [{ ref: 'e1', line: 'e1 AXMenuItem "Send"' }, true, 'ax', 'e1'])
+  assert.deepEqual(f.approvals.map(a => [a.facts?.act, a.facts?.ref, a.facts?.label]), [['press', 'e1', 'Send'], ['press', 'e1', 'Send']])
+  assert.deepEqual(f.acts.map(a => a.target), [{ ref: 'e1' }, { ref: 'e1' }])
+  // Two elements with the name: neither is described to the host, approved or pressed, by either way in.
+  const port = f.session.registry.helper!.port, read = port.request.bind(port)
+  port.request = async (op, fields) => op === 'ax_tree' ? { window: 1, generation: 1, refs: 2, text: 'e1 AXMenuItem "Send"\ne2 AXButton "Send"' } : read(op, fields)
+  const before = [f.reads.length, f.classified.length, f.approvals.length, f.acts.length]
+  await assert.rejects(f.session.act(caller, { window: 1, act: 'press', target }), { code: 'stale_ref', detail: { window: 1, matches: 2, truncated: false, candidates: ['e1 AXMenuItem "Send"', 'e2 AXButton "Send"'] } })
+  const several = await f.session.intent(caller, { window: 1, verb: 'click', target })
+  assert.deepEqual([several.ok, several.error?.code, several.error?.detail], [false, 'not_found', { matches: 2, truncated: false, candidates: ['e1 AXMenuItem "Send"', 'e2 AXButton "Send"'] }])
+  assert.deepEqual([f.reads.length, f.classified.length, f.approvals.length, f.acts.length], before)
+  assert.doesNotMatch(JSON.stringify(f.audit), /Send/)
+  await f.session.close()
+})
 
 test('Send by exact name in a batch exposes only facts to approval and pins delivery', async () => {
   const f = fixture('prompt')
@@ -161,6 +191,21 @@ test('choose shows the host the control and the option as the caller wrote it, a
   await Promise.all([f, intent, other].map(x => x.session.close()))
 })
 
+test('a named target found past the visible part is approved and acted on where it is: no scroll is added to what was asked', async () => {
+  const f = fixture('prompt')
+  f.outside = 4
+  const result = await f.session.act(caller, { window: 1, act: 'press', target: { exactName: 'Send' } })
+  assert.deepEqual(f.trees.map(t => t.offscreen ?? false), [false, true], 'one more read, past the visible part')
+  assert.deepEqual([result.offscreen, result.scrolledIntoView], [true, false])
+  assert.equal(f.approvals.length, 1, 'one approval, for the press')
+  assert.deepEqual(f.acts.map(a => a.act), ['press'])
+  // A check on that target reads where the act found it, so a press that was delivered is not called a failure.
+  const checked = await f.session.act(caller, { window: 1, act: 'press', target: { exactName: 'Send' }, expect: { ax: { exists: true }, waitMs: 0 } })
+  assert.deepEqual([checked.ok, checked.verification?.outcome, checked.scrolledIntoView], [true, 'verified', false])
+  assert.equal(f.trees.at(-1)!.offscreen, true)
+  await f.session.close()
+})
+
 test('menu denial is terminal across routes', async () => {
   const f = fixture('deny')
   const result = await f.session.intent(caller, { window: 1, verb: 'menu', path: ['Send'] })
@@ -227,6 +272,18 @@ test('hidden windows never reach describe', async () => {
   const f = fixture('allow', { bundles: { 'example.test': 'hidden' } })
   await assert.rejects(f.session.act(caller, press), { code: 'hidden_app' })
   assert.equal(f.reads.length, 0)
+  await f.session.close()
+})
+
+test('a guarded delivery states the same app rules as every other request', async () => {
+  const f = fixture('allow', { bundles: { 'com.example.*': 'hidden', 'com.example.Notes': 'look' } })
+  await f.session.act(caller, press)
+  assert.equal(f.reads.length, 2)
+  assert.equal(f.acts.length, 1)
+  for (const sent of [...f.reads, ...f.acts]) {
+    assert.deepEqual(sent.visible_bundles, ['com.example.Notes'])
+    assert.ok((sent.hidden_bundles as string[]).includes('com.example.*') && (sent.hidden_bundles as string[]).includes('com.1password.*'))
+  }
   await f.session.close()
 })
 
@@ -447,4 +504,29 @@ test('a classifier refusal or changed target prevents scoped Copy before any cli
     assert.equal(f.acts.length, 0)
     await f.session.close()
   }
+})
+
+test('a window close is refused under a classifier, and minimize and restore stay with window geometry', async () => {
+  for (const effect of ['allow', 'prompt', 'act.sensitive', 'deny'] as const) {
+    const f = fixture(effect)
+    // The helper presses the close button itself: it is never described, so nothing could be classified or pinned.
+    await assert.rejects(f.session.windowAction(caller, { window: 1, action: 'close' }),
+      { code: 'policy_denied', message: 'Target policy requires a native action with live facts' })
+    assert.deepEqual([f.acts, f.reads, f.classified, f.approvals, f.session.leases.all()], [[], [], [], [], []], effect)
+    // Nothing is pressed to minimize or restore a window.
+    assert.equal((await f.session.windowAction(caller, { window: 1, action: 'minimize' })).ok, true, effect)
+    assert.equal((await f.session.windowAction(caller, { window: 1, action: 'restore' })).ok, true, effect)
+    assert.deepEqual([f.acts.map(a => a.action), f.reads, f.classified], [['minimize', 'restore'], [], []], effect)
+    await f.session.close()
+  }
+  // A rule that denies outright answers first, as it does for an act.
+  const hidden = fixture('allow', { bundles: { 'example.test': 'hidden' } })
+  await assert.rejects(hidden.session.windowAction(caller, { window: 1, action: 'close' }), { code: 'hidden_app' })
+  const looking = fixture('allow', { bundles: { 'example.test': 'look' } })
+  await assert.rejects(looking.session.windowAction(caller, { window: 1, action: 'close' }), { code: 'look_only' })
+  // With no classifier a close is a background act under the bundle and profile policy.
+  const plain = fixture(undefined)
+  assert.equal((await plain.session.windowAction(caller, { window: 1, action: 'close' })).closed, true)
+  assert.deepEqual(plain.acts.map(a => a.action), ['close'])
+  for (const f of [hidden, looking, plain]) await f.session.close()
 })

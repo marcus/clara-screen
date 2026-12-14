@@ -24,6 +24,10 @@ public enum AXCode {
     default: return .failed("AXError \(code)")   // failure, cannotComplete, anything else: it may have happened
     }
   }
+
+  /// Whether a failed read left its question open: the app did not answer in time (cannotComplete), so what was
+  /// asked for may well be there. Any other error is an answer: the element is gone, or has no such attribute.
+  public static func unanswered(_ code: Int32) -> Bool { code == cannotComplete }
 }
 
 public extension AXOutcome {

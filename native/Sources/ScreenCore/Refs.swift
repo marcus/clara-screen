@@ -120,6 +120,7 @@ public final class RecordingSource<S: AXSource>: AXSource {
   public init(_ base: S) { self.base = base }
   public func info(_ e: S.Element) -> NodeInfo { let i = base.info(e); seen[e] = i; return i }
   public func children(_ e: S.Element) -> [S.Element] { base.children(e) }
+  public var unanswered: Int { base.unanswered }
   public func childCount(_ e: S.Element) -> Int? { base.childCount(e) }
   public func children(_ e: S.Element, from index: Int, maxCount: Int) -> [S.Element]? { base.children(e, from: index, maxCount: maxCount) }
   public func visibleRowPage(_ e: S.Element) -> AXRowPage<S.Element>? { base.visibleRowPage(e) }

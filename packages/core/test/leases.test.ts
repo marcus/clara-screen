@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { FOREGROUND_MAX_MS, LEASE_IDLE_MS, LEASE_MAX_MS, Leases } from '../src/leases.ts'
 import type { EndReason, Lease } from '../src/leases.ts'
-import { Shots, globalRegion, windowPoint } from '../src/shots.ts'
+import { Shots, globalRegion, shotRegion, windowPoint, windowRegion } from '../src/shots.ts'
 import type { Shot } from '../src/shots.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { Caller } from '../src/types.ts'
@@ -465,6 +465,54 @@ test('a shot of a page says so, through the file too, and its pixels are never r
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
+test('a rectangle in shot pixels becomes window points, through the shot\'s scale and the corner it starts at', () => {
+  const region = (x: number, y: number, width: number, height: number) => ({ shot: 's1', x, y, width, height })
+  assert.deepEqual(windowRegion(shot(), region(200, 100, 300, 80), win), { x: 100, y: 50, width: 150, height: 40 })
+  // The window moved since: a window shot is in the window's own points, so the rectangle is where it was.
+  assert.deepEqual(windowRegion(shot(), region(0, 0, 800, 600), { window: 7, frame: { ...win.frame, x: 900, y: 700 } }), { x: 0, y: 0, width: 400, height: 300 })
+  // A crop of a crop: the first one starts 50,30 into the window and is drawn at 3 pixels a point.
+  const crop = shot({ frame: { x: 150, y: 80, width: 200, height: 100 }, windowFrame: win.frame, scale: 3, size: { width: 600, height: 300 } })
+  assert.deepEqual(windowRegion(crop, region(30, 60, 150, 90), win), { x: 60, y: 50, width: 50, height: 30 })
+  // A picture scaled down, as a look of a wide window is: 0.8 pixels a point.
+  const wide = shot({ frame: { x: 0, y: 0, width: 1600, height: 1000 }, scale: 0.8, size: { width: 1280, height: 800 } })
+  assert.deepEqual(windowRegion(wide, region(640, 400, 320, 160), { window: 7, frame: wide.frame }), { x: 800, y: 500, width: 400, height: 200 })
+})
+
+test('a rectangle is held to the checks a point is, cut at the image\'s edge, and refused when none of it is in the image', () => {
+  const r = { shot: 's1', x: 10, y: 10, width: 100, height: 50 }
+  assert.throws(() => windowRegion(shot(), r, { window: 7, frame: { ...win.frame, width: 500 } }), refused('stale_shot'))
+  assert.throws(() => windowRegion(shot({ generation: 1 }), r, win, 0, 2), refused('stale_shot'))
+  assert.throws(() => windowRegion(shot(), r, win, 1_001), refused('stale_shot'))
+  assert.throws(() => windowRegion(shot(), r, { ...win, window: 8 }), refused('bad_point'))
+  // The helper cuts a crop at the window's edge. A rectangle that runs past the image is cut at the image the same way.
+  assert.deepEqual(windowRegion(shot(), { shot: 's1', x: 700, y: 500, width: 400, height: 400 }, win), { x: 350, y: 250, width: 50, height: 50 })
+  assert.deepEqual(windowRegion(shot(), { shot: 's1', x: -20, y: -10, width: 120, height: 110 }, win), { x: 0, y: 0, width: 50, height: 50 })
+  for (const [x, y, width, height] of [[800, 0, 10, 10], [0, 600, 10, 10], [-50, 0, 50, 10], [0, 0, 0, 10], [0, 0, 10, -5], [Number.NaN, 0, 10, 10], [0, 0, Number.POSITIVE_INFINITY, 10]] as const) {
+    assert.throws(() => windowRegion(shot(), { shot: 's1', x, y, width, height }, win), (e: unknown) => refused('bad_point')(e) && /shot s1 \(800x600\)/.test((e as Error).message), `${x},${y} ${width}x${height}`)
+  }
+  // A display shot goes through global points, and both corners must be in the window.
+  const display = shot({ kind: 'display', window: undefined, display: 1, frame: { x: 0, y: 0, width: 1000, height: 800 }, size: { width: 2000, height: 1600 } })
+  assert.deepEqual(windowRegion(display, { shot: 's1', x: 300, y: 200, width: 200, height: 100 }, win), { x: 50, y: 50, width: 100, height: 50 })
+  assert.throws(() => windowRegion(display, { shot: 's1', x: 10, y: 10, width: 400, height: 400 }, win), refused('bad_point'))
+})
+
 test('globalRegion converts a pixel rectangle to global points', () => {
   assert.deepEqual(globalRegion(shot(), { x: 20, y: 40, width: 100, height: 50 }), { x: 110, y: 70, width: 50, height: 25 })
+})
+
+test('a window rectangle maps back to whole pixels of a shot, the way a pixel rectangle maps to the window', () => {
+  assert.deepEqual(windowRegion(shot(), { shot: 's1', x: 20, y: 40, width: 100, height: 50 }, win), { x: 10, y: 20, width: 50, height: 25 })
+  assert.deepEqual(shotRegion(shot(), { x: 10, y: 20, width: 50, height: 25 }, win), { x: 20, y: 40, width: 100, height: 50 })
+  // A shot of part of the window starts that far into it, both ways.
+  const partial = shot({ frame: { x: 150, y: 80, width: 350, height: 270 }, windowFrame: win.frame, size: { width: 700, height: 540 } })
+  assert.deepEqual(windowRegion(partial, { shot: 's1', x: 0, y: 0, width: 700, height: 540 }, win), { x: 50, y: 30, width: 350, height: 270 })
+  assert.deepEqual(shotRegion(partial, { x: 60, y: 40, width: 30, height: 12 }, win), { x: 20, y: 20, width: 60, height: 24 })
+  // A display shot goes through global points.
+  const display = shot({ kind: 'display', window: undefined, display: 1, frame: { x: 0, y: 0, width: 1000, height: 800 }, size: { width: 2000, height: 1600 } })
+  assert.deepEqual(windowRegion(display, { shot: 's1', x: 300, y: 200, width: 100, height: 40 }, win), { x: 50, y: 50, width: 50, height: 20 })
+  assert.deepEqual(shotRegion(display, { x: 50, y: 50, width: 50, height: 20 }, win), { x: 300, y: 200, width: 100, height: 40 })
+  // In an image at half size each edge rounds on its own, and a sliver keeps one pixel.
+  const half = shot({ scale: 0.5, size: { width: 200, height: 150 } })
+  assert.deepEqual(shotRegion(half, { x: 201, y: 41, width: 39, height: 15 }, win), { x: 101, y: 21, width: 19, height: 7 })
+  assert.deepEqual(shotRegion(half, { x: 10, y: 10, width: 0.4, height: 0.4 }, win), { x: 5, y: 5, width: 1, height: 1 })
 })

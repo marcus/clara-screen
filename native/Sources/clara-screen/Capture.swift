@@ -65,8 +65,8 @@ enum Capture {
   }
 
   static func excluded(_ content: SCShareableContent) -> [SCRunningApplication] {
-    let hidden = hiddenApps.all
-    return content.applications.filter { $0.processID == selfPid || hidden.contains($0.bundleIdentifier) }
+    let hidden = hiddenApps.current
+    return content.applications.filter { $0.processID == selfPid || hidden.isHidden($0.bundleIdentifier) }
   }
 
   struct Shot {

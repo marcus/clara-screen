@@ -5,19 +5,34 @@ import ScreenCore
 
 let selfPid = getpid()
 
-/// Password managers and Apple Pay sheets stay hidden even if core forgets to say so.
-let builtinHidden: Set<String> = [
-  "com.1password.1password", "com.agilebits.onepassword7", "com.agilebits.onepassword-osx",
-  "com.apple.keychainaccess", "com.apple.Passwords", "com.apple.Passwords.MenuBarExtra",
-  "com.apple.PassbookUIService", "com.apple.PassKit.PaymentAuthorizationUIExtension", "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
-]
-
+/// The apps hidden from agents, as the request a thread is handling sees them: the built-in list (password managers,
+/// sign-in and payment sheets stay hidden whatever a client says) and the app rules that request states itself.
+/// HiddenRules reads them as core does. Nothing is kept: a request that states no rules is judged by the built-in
+/// list alone, so one client's rules never outlive its request and never decide for another client.
 final class HiddenApps {
-  private let lock = NSLock()
-  private var fromCore: Set<String> = []
-  func update(_ list: [String]?) { if let list { lock.withLock { fromCore = Set(list) } } }
-  func contains(_ bundle: String) -> Bool { !bundle.isEmpty && (builtinHidden.contains(bundle) || lock.withLock { fromCore.contains(bundle) }) }
-  var all: Set<String> { lock.withLock { fromCore.union(builtinHidden) } }
+  private static let key = "clara-screen.app-rules"
+  private let builtinOnly = HiddenRules()
+
+  /// Handles a request under the app rules it states, in two lists.
+  func judging<T>(_ r: Request, _ body: () throws -> T) rethrows -> T {
+    try with(HiddenRules(hidden: r.strings("hidden_bundles") ?? [], visible: r.strings("visible_bundles") ?? []), body)
+  }
+  /// Runs `body` with `rules` in force on this thread, then puts back what was in force before.
+  func with<T>(_ rules: HiddenRules, _ body: () throws -> T) rethrows -> T {
+    let values = Thread.current.threadDictionary, before = values[Self.key]
+    values[Self.key] = rules
+    defer { values[Self.key] = before }
+    return try body()
+  }
+  /// Work a request leaves running (a watch for an app that takes focus late) is still that request's: the returned
+  /// closure runs it under the rules in force here, on whatever thread it is called.
+  func carrying(_ work: @escaping () -> Void) -> () -> Void {
+    let rules = current
+    return { [self] in with(rules, work) }
+  }
+  /// The rules in force on this thread: a request's while it is handled, the built-in list otherwise.
+  var current: HiddenRules { Thread.current.threadDictionary[Self.key] as? HiddenRules ?? builtinOnly }
+  func contains(_ bundle: String) -> Bool { current.isHidden(bundle) }
 }
 let hiddenApps = HiddenApps()
 
@@ -211,7 +226,7 @@ enum Windows {
     guard isAppWindow(r, displays: displays, bundle: reads.bundle) else {
       guard systemChrome, isSystemChrome(r, displays: displays, bundle: reads.bundle) else { return nil }
       return WindowInfo(id: r.id, pid: r.pid, bundle: reads.bundle(r.pid), app: r.app, title: r.title, frame: r.frame,
-                        onscreen: r.onscreen, minimized: false, systemChrome: true)
+                        onscreen: r.onscreen, minimized: false, systemChrome: true, layer: r.layer)
     }
     // An on-screen window is neither minimized nor a zombie, so it costs no accessibility read at all. An off-screen
     // one is found once (through sheets too, unlike a listing), and both answers come from that element.
@@ -222,7 +237,7 @@ enum Windows {
       if isZombie(r, minimized: minimized, activeSpace: reads.activeSpace, hasAXWindow: { ax != nil }) { return nil }
     }
     return WindowInfo(id: r.id, pid: r.pid, bundle: reads.bundle(r.pid), app: r.app, title: r.title, frame: r.frame,
-                      onscreen: r.onscreen, minimized: minimized)
+                      onscreen: r.onscreen, minimized: minimized, layer: r.layer)
   }
 
   /// Whether window `id` is the one in front, from on-screen windows alone: the same answer a listing gives it,
@@ -401,7 +416,7 @@ enum Windows {
         if ax.answered, isZombie(r, minimized: minimized, activeSpace: reads.activeSpace, hasAXWindow: { ax.has(r.id) }) { continue }
       }
       let w = WindowInfo(id: r.id, pid: r.pid, bundle: b, app: r.app, title: r.title, frame: r.frame,
-                         onscreen: r.onscreen, minimized: minimized, systemChrome: chrome)
+                         onscreen: r.onscreen, minimized: minimized, systemChrome: chrome, layer: r.layer)
       out.append((order[r.id] ?? Int.max, w.listing(display: displays.display(for: r.frame)?.id, front: r.id == front, heldBy: leased(r.id),
                                                                 panelFor: reads.panelHost(r.pid))))
     }

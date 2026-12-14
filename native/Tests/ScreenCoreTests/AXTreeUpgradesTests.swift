@@ -547,7 +547,7 @@ final class PagedCollectionTests: XCTestCase {
     XCTAssertEqual(res.omitted, 5000 - 28)
     XCTAssertTrue(res.omittedAtLeast, "unread rows may hold more than one element each")
     XCTAssertTrue(res.text.contains("… 4972 more rows not read; scroll or read with ref table"))
-    XCTAssertTrue(res.text.contains("at least 4972 more elements not listed"))
+    XCTAssertTrue(res.text.contains("… at least 4972 more elements out of view; scroll, or read with offscreen"))
   }
 
   func testSkeletonOnLargeTablePagesInsteadOfReadingAllRows() {

@@ -569,7 +569,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     // value. What reason each carries is not this test's business.
     mac.attrResults["AXValue"] = .unsupported("AXError -25205")
     mac.values["lamp"] = "0"
-    XCTAssertEqual(error { try self.verb("lamp", "check") }?.detail, "the checkBox refused the value and has no press")
+    XCTAssertEqual(error { try self.verb("lamp", "check") }?.detail, "the checkBox refused the value and has no press; nothing was done. Click it instead")
     mac.attrResults = [:]; mac.ignoredAttrs = ["AXValue"]
     XCTAssertEqual(error { try self.verb("lamp", "check") }?.detail, "the checkBox ignored the value and has no press")
   }

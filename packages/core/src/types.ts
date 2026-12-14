@@ -113,6 +113,8 @@ export interface Size { width: number; height: number }
 export interface Point { x: number; y: number }
 /** A point in the pixels of a screenshot, named by the shot's id. */
 export interface ShotPoint { shot: string; x: number; y: number }
+/** A rectangle in the pixels of a screenshot, named by the shot's id. */
+export interface ShotRegion { shot: string; x: number; y: number; width: number; height: number }
 
 /** A JavaScript dialog a page is waiting on (alert, confirm, prompt, or the question asked before leaving a page). */
 export interface PageDialog {
@@ -140,6 +142,11 @@ export interface WindowInfo {
   /** The window is part of macOS itself (menu bar extras, the Dock, Control Center). Listed unless `systemChrome` is switched off. */
   systemChrome?: boolean
   /**
+   * The window-server layer, when the helper says one that is not an ordinary window's 0: 3 is a floating panel, 8 a
+   * modal panel or an alert, 101 a pop-up menu. A sheet is at 0. It tells two windows with no title apart.
+   */
+  layer?: number
+  /**
    * For an Open or Save panel, which AppKit runs in its own service and lists under that service's name: the name of
    * the app it is shown for (`TextEdit`).
    */
@@ -164,7 +171,7 @@ export interface DisplayInfo { display: number; frame: Frame; scale: number; mai
 export interface Caller {
   id: string
   name: string
-  /** Overlay cursor colour. */
+  /** Overlay cursor colour as `#rrggbb`. The helper draws anything else in pink: see hexColour and callerColour. */
   colour?: string
   /** Free-form tier a host assigns (for example a model family); policy can bind a profile to it. */
   trustTier?: string
@@ -175,12 +182,22 @@ export interface Caller {
 export interface AuditEntry {
   at: number
   event: string
+  /** Who asked, without the cursor colour: see auditCaller. */
   caller?: Caller
   actionClass?: string
   bundle?: string
   effect?: string
   reason?: string
   detail?: Record<string, unknown>
+}
+
+/**
+ * A caller as an audit entry names it. The id says who asked and the tier says why policy decided as it did. The
+ * colour is how their cursor is drawn: it is the helper's to know, and would only repeat itself on every line.
+ */
+export function auditCaller(caller: Caller): Caller {
+  const { colour: _colour, ...who } = caller
+  return who
 }
 
 export interface AuditSink { record(entry: AuditEntry): void | Promise<void> }

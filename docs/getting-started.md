@@ -49,6 +49,8 @@ Open a blank document in TextEdit. Check the local backends and ask for just tha
 "$cli" --profile readonly windows --app TextEdit
 ```
 
+Commands print JSON. At a terminal it is indented. Piped or captured, which is how an agent reads it, it is one line. `--pretty` and `--compact` choose either form anywhere.
+
 Replace `123` with a number from `windows[].window`. The first command below returns text with element refs. The second writes a screenshot and returns its path and shot ID.
 
 ```sh
@@ -94,7 +96,7 @@ make install
 ## Troubleshooting
 
 - **Helper unavailable.** Confirm the app is open in the logged-in GUI session. Check for a custom `CLARA_SCREEN_SOCKET` or a competing helper.
-- **No windows or no controls.** Check grants, unminimize the window and run `policy show`. Inspect a different app to distinguish missing AX support from a connection problem.
+- **No windows or no controls.** Check grants, restore a minimized window with `window <id> --action restore` and run `policy show`. Inspect a different app to distinguish missing AX support from a connection problem.
 - **Input refused.** Check for a hidden or look-only app, a lease held by another client, recent user input or a stopped helper. Respect a refusal. Let a person resolve any system prompt.
 - **`unavailable` with a reason.** An error that carries `detail.reason`, such as `disabled`, `secure_field` or `not_settable`, comes from a running helper that refused one act: the control is disabled, a password field or read-only. The message says so, with the reason in front unless its sentence already has the word. Read the window again and choose another target or act. The helper needs no attention.
 - **Stop input.** Press **Control + Option + Command + Period** with the helper’s event tap active. Disconnect the client before re-arming the helper. See [Security](../SECURITY.md) for revoking access.

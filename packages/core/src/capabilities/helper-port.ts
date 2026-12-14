@@ -386,6 +386,30 @@ export interface CaptureReply {
   rect?: Frame
   raw: HelperReply
 }
+export interface HelperReadTextOptions {
+  window: number
+  /** Only this part of the window, in window points from its top left. */
+  rect?: Frame
+  /** Languages to expect besides the Latin and Cyrillic a read takes anyway, most likely first, as the recognizer names them (`ja-JP`). */
+  languages?: string[]
+  /** Calling agent identity, used by the helper to refresh active cursor liveness on reads. */
+  agent?: { id: string; name: string; colour?: string }
+}
+/** One line of recognized text: what it says and its box in window points from the window's top left. */
+export type TextRow = [text: string, x: number, y: number, width: number, height: number]
+export interface HelperReadTextReply {
+  window: number
+  /** The part of the window that was read, in window points. */
+  rect: Frame
+  /** Pixels per point of the picture the text was read from. */
+  scale: number
+  /** In reading order: rows from the top, and from the left within a row. */
+  lines: TextRow[]
+  /** How many rows the helper sent that were not a text and the four numbers of its box. They are left out of `lines`. */
+  dropped: number
+  generation?: number
+  raw: HelperReply
+}
 export interface AxTreeOptions {
   window: number
   menubar?: boolean
@@ -394,6 +418,24 @@ export interface AxTreeOptions {
   exactName?: string
   ref?: string
   skeleton?: boolean
+  /**
+   * More of every label and value than the listing width, from the bytes the listing leaves under `maxBytes`: the
+   * same elements are listed. Refused for a helper whose hello lacks `capabilities.ax_full_text`.
+   */
+  full?: boolean
+  /**
+   * On a `query` read, follow a text the line cut with the part of it around the match (`match="…"`). For a read an
+   * agent makes to look at the lines. Never set by a lookup that takes a name from them: unasked, the helper lists
+   * each text from its start, as it always has. A helper from before it lists the same lines without the part.
+   */
+  excerpt?: boolean
+  /**
+   * Read past the visible part of the window: what is below the fold of a page or scrolled out of a table is listed
+   * too, each such line marked `offscreen`, within `maxBytes`. Refused for a helper whose hello lacks `capabilities.ax_offscreen`.
+   */
+  offscreen?: boolean
+  /** `web`: only what is inside the web page of a browser window, not its toolbar and tabs. Refused for a helper whose hello lacks `capabilities.ax_web_scope`. */
+  in?: 'web'
   inline?: boolean
   fresh?: boolean
   maxBytes?: number
@@ -401,7 +443,14 @@ export interface AxTreeOptions {
   /** Calling agent identity, used by the helper to refresh active cursor liveness on reads. */
   agent?: { id: string; name: string; colour?: string }
 }
-export interface AxTreeReply { text: string; refs: number; generation?: number; truncated: boolean; uniqueRef?: string; window: number; raw: HelperReply }
+export interface AxTreeReply {
+  text: string; refs: number; generation?: number; truncated: boolean; uniqueRef?: string; window: number
+  /** Labels and values the text shows only in part, when the helper counts them. */
+  clipped?: number
+  /** Elements and rows outside the visible part of the window that the read did not go into, when there are any and the helper counts them. A floor: each may hold more. */
+  offscreen?: number
+  raw: HelperReply
+}
 export interface LeaseSetOptions {
   lease: string
   agent: Pick<Caller, 'id' | 'name' | 'colour'>
@@ -450,6 +499,7 @@ export function windowFromHelper(raw: HelperReply): WindowInfo & { heldBy?: stri
     ...(typeof (raw.onscreen ?? raw.onScreen) === 'boolean' ? { onScreen: Boolean(raw.onscreen ?? raw.onScreen) } : {}),
     ...(typeof raw.generation === 'number' ? { generation: raw.generation } : {}),
     ...(typeof raw.system_chrome === 'boolean' ? { systemChrome: raw.system_chrome } : {}),
+    ...(typeof raw.layer === 'number' && raw.layer !== 0 ? { layer: raw.layer } : {}),
     ...(typeof raw.front === 'boolean' ? { front: raw.front } : {}),
     ...(typeof raw.held_by === 'string' ? { heldBy: raw.held_by } : {}),
     ...(typeof raw.panel_for === 'string' && raw.panel_for ? { panelFor: raw.panel_for } : {}),
@@ -462,17 +512,21 @@ export interface HelperClientOptions {
 }
 
 /**
- * Names and types for the helper's ops. `hiddenBundles` rides on every request so capture can exclude those apps.
+ * Names and types for the helper's ops. `hiddenBundles` rides on every request so capture can exclude those apps,
+ * and `visibleBundles` with it: the app rules that keep an app visible inside a hidden family. The helper judges a
+ * request by the two lists it carries and keeps neither for the next one. Its built-in list is a floor: an app on
+ * it is hidden whatever these say.
  * `systemChrome` is on unless someone switches it off, and only then does a request say so (`system_chrome: false`).
  */
 export class HelperClient {
   readonly port: HelperPort
   hiddenBundles: string[] = []
+  visibleBundles: string[] = []
   systemChrome: boolean
   constructor(port: HelperPort, options: HelperClientOptions = {}) { this.port = port; this.systemChrome = options.systemChrome !== false }
 
   request(op: string, fields: Record<string, unknown> = {}, timeoutMs?: number): Promise<HelperReply> {
-    const extra = { ...(this.hiddenBundles.length ? { hidden_bundles: this.hiddenBundles } : {}), ...(this.systemChrome === false ? { system_chrome: false } : {}) }
+    const extra = { ...(this.hiddenBundles.length ? { hidden_bundles: this.hiddenBundles } : {}), ...(this.visibleBundles.length ? { visible_bundles: this.visibleBundles } : {}), ...(this.systemChrome === false ? { system_chrome: false } : {}) }
     return this.port.request(op, Object.keys(extra).length ? { ...fields, ...extra } : fields, timeoutMs)
   }
 
@@ -538,11 +592,50 @@ export class HelperClient {
     }
   }
 
+  /**
+   * The text drawn in a window, recognized on the Mac from a picture the helper takes and keeps in memory. A helper
+   * from before the op refuses with `bad_request: unknown op`.
+   */
+  async readText(options: HelperReadTextOptions): Promise<HelperReadTextReply> {
+    const agent = options.agent ? { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' } : undefined
+    const reply = await this.request('read_text', defined({ window: options.window, rect: options.rect, languages: options.languages, agent }))
+    const lines: TextRow[] = []
+    let dropped = 0
+    for (const row of Array.isArray(reply.lines) ? reply.lines : []) {
+      // A row that is not a text and the four numbers of its box is dropped, never guessed at, and counted so the
+      // caller hears of it. What the helper sends after the box (the recognizer's confidence) is not passed on: it is
+      // 1 for nearly every line, right or wrong.
+      if (Array.isArray(row) && row.length >= 5 && typeof row[0] === 'string' && row.slice(1, 5).every(n => typeof n === 'number' && Number.isFinite(n))) lines.push(row.slice(0, 5) as TextRow)
+      else dropped++
+    }
+    return {
+      window: Number(reply.window ?? options.window), rect: frameOf(reply.rect), scale: Number(reply.scale ?? 1), lines, dropped,
+      ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
+      raw: reply,
+    }
+  }
+
   async axTree(options: AxTreeOptions): Promise<AxTreeReply> {
     const agent = options.agent ? { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' } : undefined
+    // A helper reads only the fields it knows. One from before a field would answer as if it had not been sent, and
+    // its reply would pass for what was asked: cut lines for whole ones, the visible part for all of it, the window for its page.
+    const asked: [unknown, string, string, string][] = [
+      [options.full, 'ax_full_text', 'full', 'would cut long labels and values all the same. Read one element by ref for its whole text'],
+      [options.offscreen, 'ax_offscreen', 'offscreen', 'would read only the visible part of the window all the same. Scroll and read again'],
+      [options.in, 'ax_web_scope', 'in', 'would read the whole window all the same. Read the web area by its ref'],
+    ]
+    for (const [value, capability, name, why] of asked) {
+      if (!value) continue
+      const hello = await this.hello()
+      if (hello.capabilities?.[capability] === true) continue
+      throw new ScreenRefusal('unavailable', `the running Clara Screen helper${hello.helper_version ? ` (${hello.helper_version})` : ''} is older than ${name} and ${why}, or update the app`, {
+        retryable: false, detail: { reason: `${name}_unsupported`, ...(hello.helper_version ? { helperVersion: hello.helper_version } : {}) },
+      })
+    }
     const reply = await this.request('ax_tree', defined({
       window: options.window, menubar: options.menubar, query: options.query, role: options.role, exact_name: options.exactName, ref: options.ref,
-      skeleton: options.skeleton, inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth, agent,
+      skeleton: options.skeleton, full: options.full, excerpt: options.excerpt || undefined, offscreen: options.offscreen, in: options.in,
+      inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth, agent,
     }))
     // A menu bar can have unread hosts even when every row returned by the other hosts fit.
     const truncated = Boolean(reply.truncated) || Number(reply.status_hosts_skipped) > 0
@@ -550,6 +643,8 @@ export class HelperClient {
       text: String(reply.text ?? ''), refs: Number(reply.refs ?? 0), truncated, window: Number(reply.window ?? options.window),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       ...(typeof reply.unique_ref === 'string' && !truncated ? { uniqueRef: reply.unique_ref } : {}),
+      ...(typeof reply.clipped === 'number' ? { clipped: reply.clipped } : {}),
+      ...(typeof reply.offscreen === 'number' && reply.offscreen > 0 ? { offscreen: reply.offscreen } : {}),
       raw: reply,
     }
   }
@@ -564,6 +659,11 @@ export class HelperClient {
     const tried = triedOf(reply.tried)
     const basis = Array.isArray(reply.basis) && reply.basis.length && reply.basis.every((b: unknown) => typeof b === 'string') ? reply.basis as string[] : undefined
     const choice = choiceOf(reply)
+
+    const items: unknown = reply.menu_items
+    const menuItems = Array.isArray(items) && items.length && items.every(m => m === null || typeof m === 'string') ? items as (string | null)[] : undefined
+    // Every key the helper is known to put on an act reply has a field of the same name in camelCase. A caller that
+    // drops `raw` then loses nothing the helper said, and a surface can leave out of `raw` what a field says already.
     return {
       ...(typeof reply.restoration === 'string' ? { restoration: reply.restoration } : {}),
       ...(reply.clipboard_changed === true ? { clipboardChanged: true } : {}),
@@ -591,6 +691,17 @@ export class HelperClient {
       ...(tried ? { tried } : {}),
       ...(basis ? { basis } : {}),
       ...(choice ? { choice } : {}),
+      ...(reply.raised === true ? { raised: true } : {}),
+      ...(typeof reply.window_title === 'string' ? { windowTitle: reply.window_title } : {}),
+      ...(reply.column_header === true ? { columnHeader: true } : {}),
+      ...(typeof reply.sort_direction === 'string' ? { sortDirection: reply.sort_direction } : {}),
+      ...(typeof reply.confirmed === 'string' ? { confirmed: reply.confirmed } : {}),
+      ...(typeof reply.fallback === 'string' ? { fallback: reply.fallback } : {}),
+      ...(typeof reply.menu_item === 'string' ? { menuItem: reply.menu_item } : {}),
+      ...(menuItems ? { menuItems } : {}),
+      ...(typeof reply.matched_menu === 'string' ? { matchedMenu: reply.matched_menu } : {}),
+      ...(typeof reply.picked === 'string' ? { picked: reply.picked } : {}),
+      ...(reply.repaired === true ? { repaired: true } : {}),
       raw: reply,
     }
   }
