@@ -197,6 +197,16 @@ public struct Blocker: Equatable {
     return blockers.first(where: \.modal) ?? blockers.first { $0.window.id == keyWindow }
   }
 
+  /// The dialog of the app that stands in front of a window, among the windows in front of it, front to back: the
+  /// frontmost modal one. It takes all the app's input, so a command of the app's menu bar meant for the window
+  /// behind it is the dialog's until it is answered, with the app in front or not. A window that merely has the
+  /// keyboard is not one, and system chrome is nobody's dialog. Whoever finds that a menu command would not act on
+  /// its window asks here whether a dialog is why: the press of one (checkKeyWindowForMenu), and a read of the menu
+  /// bar, which names the dialog (dialogHoldingMenuCommands).
+  public static func dialog(_ inFront: [Blocker]) -> Blocker? {
+    inFront.first { $0.modal && !$0.window.systemChrome }
+  }
+
   /// A short phrase for a reply's detail: `window 57729 "New version" (Bambu Studio)`.
   public var phrase: String {
     "window \(window.id)\(window.title.isEmpty ? "" : " \"\(AXTree.clean(window.title, 60))\"") (\(window.app))"

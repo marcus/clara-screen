@@ -1523,7 +1523,7 @@ public final class Runner<P: Platform> {
     }
     guard leases.foregroundLease == nil else { return left("another foreground hold began, so the key window was left to it") }
     guard leases.switchInput(since: k.at, front: k.pid, target: k.pid) == .none else {
-      return left("the user clicked or typed in the app during the hold, so the key window was left as it is")
+      return left("the user clicked, pressed a shortcut or swiped during the hold, so the key window was left as it is")
     }
     guard let over = platform.window(k.over), !over.minimized else {
       return left("the window that had the keyboard (window \(k.over)) is closed or minimized, so it was not raised")
@@ -1540,8 +1540,10 @@ public final class Runner<P: Platform> {
   @discardableResult
   public func foregroundEnded(_ l: Lease) -> Bool? { foregroundHandback(l).restored }
 
-  /// `foregroundEnded` with its words: whether the front is as it was, and, where the hand-back stopped at the app's
-  /// key window, why. The lease_clear reply carries both.
+  /// `foregroundEnded` with its words: whether the front is as it was, and why wherever it is not. The app that was
+  /// in front is left behind when the user chose where to be (another app, a click in the one the hold brought
+  /// forward), which is no failure of the hand-back, and the note tells that from one that was tried and did not
+  /// work. Where the app is back, the note is the key window's (keyWindowBack). The lease_clear reply carries both.
   public func foregroundHandback(_ l: Lease) -> ForegroundHandback {
     // Before anything else: a dropped or expired lease never leaves a button held down.
     if l.foreground { releasePointer(forLease: l.id) }
@@ -1549,19 +1551,25 @@ public final class Runner<P: Platform> {
     guard h.took || h.keyBack != nil || h.approved else { return ForegroundHandback() }
     defer { platform.notifyForegroundDone(agent: h.agent, reason: h.reason) }
     guard h.took || h.keyBack != nil else { return ForegroundHandback() }
-    guard !platform.isLocked() else { return ForegroundHandback(restored: false) }
+    func left(_ why: String) -> ForegroundHandback { ForegroundHandback(restored: false, note: why) }
+    guard !platform.isLocked() else { return left("the screen is locked, so nothing was brought back to the front") }
     func keyBack() -> ForegroundHandback { h.keyBack.map(keyWindowBack) ?? ForegroundHandback(restored: true) }
     guard h.took else { return keyBack() }
-    guard let back = h.back, let brought = h.brought else { return ForegroundHandback(restored: false) }
-    let front = platform.focusedPid()
-    if front == back { return keyBack() }
-    if front == brought, leases.foregroundLease == nil,
-       leases.switchInput(since: h.tookAt ?? .distantPast, front: back, target: brought) == .none {
-      _ = platform.activate(pid: back)
-      platform.pause(0.15)
-      return platform.focusedPid() == back ? keyBack() : ForegroundHandback(restored: false)
+    guard let back = h.back, let brought = h.brought else {
+      return left("the app that was in front when the hold began is not known, so none was brought back")
     }
-    return ForegroundHandback(restored: false)
+    guard let front = platform.focusedPid() else { return left("no app says it is in front, so the one that was there was not brought back") }
+    if front == back { return keyBack() }
+    guard front == brought else { return left("another app is in front now, so it was left there") }
+    guard leases.foregroundLease == nil else { return left("another foreground hold began, so the front was left to it") }
+    switch leases.switchInput(since: h.tookAt ?? .distantPast, front: back, target: brought) {
+    case .none: break
+    case .intoTarget: return left("the user clicked in the app during the hold, so it was left in front")
+    case .could, .pending: return left("the user clicked, pressed a shortcut or swiped during the hold, so the app in front was left there")
+    }
+    _ = platform.activate(pid: back)
+    platform.pause(0.15)
+    return platform.focusedPid() == back ? keyBack() : left("the app that was in front was asked forward again and did not come")
   }
 
   // MARK: live pointer (pointer_step, pointer_release)
@@ -3250,21 +3258,40 @@ public final class Runner<P: Platform> {
   /// Nothing was sent either way, and the two differ in what comes next. With the window in front the command goes
   /// through, so `key_window` keeps the flag of a refusal that sent nothing. A modal window has the keyboard in front
   /// as well: that refusal is not retryable, names its own reason (`blocked`, with the window in `blocked_by`), and
-  /// whoever chooses a route by it has none to try.
+  /// whoever chooses a route by it has none to try. It is the answer whether or not the app says which window is
+  /// key: a dialog in front of the window stays in front of it when the window is brought forward.
   private func checkKeyWindowForMenu(_ w: WindowInfo) throws {
     let way = "within one foreground hold, bring this window forward (act focus, method foreground) and press again"
-    guard let k = platform.focusedWindow(pid: w.pid) else {
-      if platform.focusedPid() == w.pid, w.onscreen, !w.minimized, platform.frontmostWindow(pid: w.pid) == w.id { return }
+    let key = platform.focusedWindow(pid: w.pid)
+    guard !menuCommandsActOn(w, key: key) else { return }
+    if let b = Blocker.dialog(platform.blockers(w)) {
+      let holds = key == nil ? "is a dialog in front of window \(w.id)" : "is in front of window \(w.id) and has its keyboard"
+      throw ScreenError(.needsForeground, "\(b.phrase) \(holds); act in window \(b.window.id) instead",
+                        retryable: false, extra: ["reason": "blocked", "blocked_by": b.json])
+    }
+    guard key != nil else {
       throw ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so a menu command could act on another window; \(way)",
                         extra: ["reason": "key_window"])
     }
-    guard k != w.id, !platform.ownsFocusedWindow(w) else { return }
-    if let b = platform.blockers(w).first(where: { $0.modal && !$0.window.systemChrome }) {
-      throw ScreenError(.needsForeground, "\(b.phrase) is in front of window \(w.id) and has its keyboard; act in window \(b.window.id) instead",
-                        retryable: false, extra: ["reason": "blocked", "blocked_by": b.json])
-    }
     throw ScreenError(.needsForeground, "\(w.app)'s key window is another window, so a menu command would act there; \(way)",
                       extra: ["reason": "key_window"])
+  }
+
+  /// Whether a command of the app's menu bar acts on `w`: it is the app's key window, or, for an app that does not
+  /// say which window is key, the frontmost window of the front app.
+  private func menuCommandsActOn(_ w: WindowInfo, key: UInt32?) -> Bool {
+    if let key { return key == w.id || platform.ownsFocusedWindow(w) }
+    return platform.focusedPid() == w.pid && w.onscreen && !w.minimized && platform.frontmostWindow(pid: w.pid) == w.id
+  }
+
+  /// The dialog of the app for which a command of the menu bar meant for `w` is held back as things stand: the one
+  /// checkKeyWindowForMenu refuses a press for with the reason `blocked`. Nil while the command would act on `w`, and
+  /// while all that is missing is `w` in front (`key_window`). A read of the menu bar says it, because a dialog
+  /// usually disables the commands too: a caller that finds its command disabled then knows that the window in front
+  /// would change nothing, and where to act instead.
+  public func dialogHoldingMenuCommands(_ w: WindowInfo) -> Blocker? {
+    guard !w.systemChrome, !menuCommandsActOn(w, key: platform.focusedWindow(pid: w.pid)) else { return nil }
+    return Blocker.dialog(platform.blockers(w))
   }
 
   /// The menu items a menu item hangs from, outermost first: the menu bar item, then the item of each submenu on the

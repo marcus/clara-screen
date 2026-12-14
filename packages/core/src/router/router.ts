@@ -239,6 +239,8 @@ function possiblyDelivered(outcome: Outcome): boolean {
   // there. Never one that names input it sent on the way (a click for the keyboard, typed characters, pressed keys):
   // what that did is the caller's to read first.
   if (outcome.detail?.helper && VALUE_GOES_ON.has(String(outcome.detail.reason)) && !sentInput(outcome.detail)) return false
+  // A dialog of the app has the keyboard, and the helper held the act back for it: nothing was sent.
+  if (outcome.detail?.helper && outcome.detail.reason === 'blocked' && !sentInput(outcome.detail)) return false
   // choose names the refusals after which no option was sent and another route may still choose.
   if (outcome.detail?.helper && CHOOSE_GOES_ON.has(String(outcome.detail.reason))) return false
   if (outcome.detail?.helper && (outcome.retryable === true || certainRefusal(outcome.detail, outcome.message))) return false
@@ -1221,14 +1223,18 @@ export class IntentRouter {
     // command may have run, so the intent ends there, and no other route walks the path to press it a second time.
     const unconfirmed = (thrown: unknown): Outcome | undefined => thrown instanceof ScreenRefusal && thrown.detail?.reason === 'delivery_unknown'
       ? { ok: false, code: thrown.code, message: thrown.message, terminal: true, retryable: false, detail: thrown.detail } : undefined
-    // A dialog of the app has the keyboard, and the helper held the command back for it: reason `blocked`, with the
-    // dialog in blockedBy. A helper up to 0.2.0 names the dialog and no reason. The dialog has the keyboard with the
-    // app in front as well, so the intent ends as it does when a window in front took an input (`blocked`), and the
-    // app is not brought forward for a press that would be held back again. Nothing was pressed, and the detail says so.
+    // A dialog of the app has the keyboard, and the command was held back for it: reason `blocked`, with the dialog
+    // in blockedBy. The helper says so of the press, and the walk of a path that stops at an item the dialog has
+    // disabled. A helper up to 0.2.0 names the dialog and no reason, and says that nothing left it (`retryable`): a
+    // refusal that names a window after input went out is not this one. The dialog has the keyboard with the app in
+    // front as well, so the intent ends as it does when a window in front took an input (`blocked`), and the app is
+    // not brought forward for a press that would be held back again. Nothing was pressed, and the detail says so.
     const held = (thrown: unknown): Outcome | undefined => {
-      if (!(thrown instanceof ScreenRefusal) || thrown.code !== 'needs_foreground' || thrown.detail?.helper !== true) return undefined
-      const { reason, blockedBy } = thrown.detail
-      if (reason !== 'blocked' && !(reason === undefined && blockedBy)) return undefined
+      if (!(thrown instanceof ScreenRefusal) || thrown.code !== 'needs_foreground' || !thrown.detail) return undefined
+      const { reason, blockedBy, helper } = thrown.detail
+      const named = reason === 'blocked' && !sentInput(thrown.detail)
+      const before = helper === true && reason === undefined && blockedBy !== undefined && thrown.retryable === true
+      if (!named && !before) return undefined
       return { ok: false, code: 'blocked', message: thrown.message, terminal: true, retryable: false, detail: { ...thrown.detail, reason: 'blocked', pressed: false } }
     }
     // Set once the menus were read and a name was not in them. A mistyped name is no reason to take the foreground.
@@ -1270,8 +1276,12 @@ export class IntentRouter {
         // it is in front. So the window comes forward, the accessibility walk runs again, and focus goes back.
         run: async () => {
           // Asked for by name, this route is the first to read the path. What is refused wherever the app stands (a
-          // nameless item, the Apple menu, a path that ends at a menu) is refused here, before the window comes forward.
-          if (!walked) await r.ax!.checkMenuPath(window, path)
+          // nameless item, the Apple menu, a path that ends at a menu, an item a dialog of the app has disabled) is
+          // refused here, before the window comes forward.
+          if (!walked) {
+            try { await r.ax!.checkMenuPath(window, path) }
+            catch (thrown) { const ended = held(thrown); if (ended) return ended; throw thrown }
+          }
           // A helper that owns handback restores once, after the entire hold. An extra focus act here
           // would dismiss menus between steps and could override a user switch.
           const handback = (ctx.foregroundLease || ctx.guarded) && r.helper?.port.state().hello?.capabilities?.foreground_restore === true

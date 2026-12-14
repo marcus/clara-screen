@@ -351,6 +351,56 @@ final class ForegroundHandoffTests: XCTestCase {
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") })
   }
 
+  func testAnAppLeftInFrontAtTheEndOfAHoldSaysWhy() throws {
+    /// One hold that brought Target forward over the user's app, then `change`, then the lease ends. A false alone
+    /// would read as a hand-back that failed. Most of these are the user's own choice, which is left alone.
+    func ended(_ what: String, front: Int32, why: String, tried: Bool = false, after change: () -> Void) throws {
+      setUp()
+      try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+      _ = try runner.setForegroundLease(fg())
+      _ = try foregroundClick()
+      XCTAssertEqual(mac.front, 200, what)
+      change()
+      mac.log = []
+      let reply = runner.foregroundHandback(try XCTUnwrap(leases.clear("F")))
+      XCTAssertEqual(reply, ForegroundHandback(restored: false, note: why), what)
+      XCTAssertEqual(mac.front, front, what)
+      XCTAssertEqual(mac.log.contains { $0.hasPrefix("activate") }, tried, "\(what): \(mac.log)")
+      XCTAssertEqual(mac.doneNotes.count, 1, "\(what): the user is still told the agent is done")
+    }
+    let later = t.addingTimeInterval(1)
+    let userActed = "the user clicked, pressed a shortcut or swiped during the hold, so the app in front was left there"
+    try ended("the user went to a third app", front: 300, why: "another app is in front now, so it was left there") { mac.front = 300 }
+    try ended("a click in the app the hold brought forward", front: 200, why: "the user clicked in the app during the hold, so it was left in front") {
+      leases.noteSwitchInput(now: later, click: true)
+      leases.placeSwitchInput(at: later, pid: 200)
+    }
+    try ended("a shortcut, which can switch apps", front: 200, why: userActed) { leases.noteSwitchInput(now: later) }
+    try ended("a click that is not placed in an app yet", front: 200, why: userActed) { leases.noteSwitchInput(now: later, click: true) }
+    try ended("the screen locked", front: 200, why: "the screen is locked, so nothing was brought back to the front") { mac.locked = true }
+    try ended("no app says it is in front", front: 200, why: "no app says it is in front, so the one that was there was not brought back") { mac.frontUnread = true }
+    // A hand-back that was tried and did not work says that, in other words than one that was left alone.
+    try ended("the user's app does not come forward", front: 200, why: "the app that was in front was asked forward again and did not come", tried: true) {
+      mac.activateWorks = false
+    }
+    // The next hold is in before this one's hand-back runs: the front is its to keep.
+    setUp()
+    _ = try runner.setForegroundLease(fg())
+    _ = try foregroundClick()
+    let first = try XCTUnwrap(leases.clear("F"))
+    try leases.set(fg("F2"))
+    XCTAssertEqual(runner.foregroundHandback(first), ForegroundHandback(restored: false, note: "another foreground hold began, so the front was left to it"))
+    XCTAssertEqual(mac.front, 200)
+    // And the reply to the hold's end carries the words beside the answer.
+    setUp()
+    _ = try runner.setForegroundLease(fg())
+    _ = try foregroundClick()
+    mac.front = 300
+    let wire = runner.foregroundHandback(try XCTUnwrap(leases.clear("F"))).json
+    XCTAssertEqual(wire["focus_restored"] as? Bool, false)
+    XCTAssertEqual(wire["focus_note"] as? String, "another app is in front now, so it was left there")
+  }
+
   func testAForegroundActThatWasAlreadyInFrontTakesNothingToGiveBack() throws {
     try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
     mac.front = 200
@@ -417,7 +467,7 @@ final class ForegroundHandoffTests: XCTestCase {
       XCTAssertEqual(mac.doneNotes.count, 1, "\(what): the user is still told the agent is done")
     }
     let later = t.addingTimeInterval(1)
-    let userActed = "the user clicked or typed in the app during the hold, so the key window was left as it is"
+    let userActed = "the user clicked, pressed a shortcut or swiped during the hold, so the key window was left as it is"
     try ended("a click in the app", expect: false, key: 7, why: userActed) {
       leases.noteSwitchInput(now: later, click: true)
       leases.placeSwitchInput(at: later, pid: 200)
@@ -432,8 +482,8 @@ final class ForegroundHandoffTests: XCTestCase {
               why: "the window that had the keyboard (window 8) is closed or minimized, so it was not raised") { mac.windows[8] = nil }
     try ended("the app stopped saying which window is key", expect: false, key: nil,
               why: "the app no longer says which window has the keyboard, so none was raised") { mac.keyWindow = nil }
-    // The hand-back did not get as far as the key window: there is nothing to say about it.
-    try ended("the screen locked", expect: false, key: 7) { mac.locked = true }
+    // The hand-back did not get as far as the key window, and says what stopped it.
+    try ended("the screen locked", expect: false, key: 7, why: "the screen is locked, so nothing was brought back to the front") { mac.locked = true }
     // The command closed the agent's window and the app made the user's document key by itself.
     try ended("the document is the key window already", expect: true, key: 8) { mac.windows[7] = nil; mac.keyWindow = 8 }
   }

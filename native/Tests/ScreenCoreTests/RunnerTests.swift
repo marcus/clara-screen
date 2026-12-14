@@ -2387,7 +2387,55 @@ final class AuditActionTests: XCTestCase {
     XCTAssertEqual(blocked?.extra["reason"] as? String, "blocked")
     XCTAssertEqual(blocked?.retryable, false, "the dialog has the keyboard in front too")
     XCTAssertTrue(blocked?.detail.contains("act in window 9 instead") == true, blocked?.detail ?? "no refusal")
+    // An app that does not say which window is key gets the same answer. The dialog stays in front of the window when
+    // the window is brought forward, so that is no way on, and the refusal does not name it as one.
+    mac.keyWindow = nil
+    let unsaid = error { try self.act(.press, self.ref("close")) }
+    XCTAssertEqual(unsaid?.code, .needsForeground)
+    XCTAssertEqual(unsaid?.extra["reason"] as? String, "blocked")
+    XCTAssertEqual((unsaid?.extra["blocked_by"] as? JSON)?["window"] as? Int, 9)
+    XCTAssertEqual(unsaid?.retryable, false)
+    XCTAssertEqual(unsaid?.detail, "window 9 \"Save changes?\" (Target) is a dialog in front of window 7; act in window 9 instead")
+    // With no dialog in front of it, such an app is told how to go on, as before.
+    mac.blockerList = [Blocker(window: other, modal: false)]
+    let plain = error { try self.act(.press, self.ref("close")) }
+    XCTAssertEqual(plain?.extra["reason"] as? String, "key_window")
+    XCTAssertEqual(plain?.retryable, true)
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
+  }
+
+  func testAReadOfTheMenuBarNamesTheDialogThatAPressWouldBeHeldBackFor() throws {
+    menuBar()
+    let target = try XCTUnwrap(mac.windows[7])
+    let other = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Harbour notes", frame: CGRect(x: 140, y: 140, width: 600, height: 400))
+    let dialog = WindowInfo(id: 9, pid: 200, bundle: "com.example.target", app: "Target", title: "Save changes?", frame: CGRect(x: 200, y: 200, width: 300, height: 160))
+    mac.windows[8] = other
+    mac.windows[9] = dialog
+    // The window has the keyboard, so a command acts on it, whatever stands in front of it.
+    mac.blockerList = [Blocker(window: dialog, modal: true)]
+    XCTAssertNil(runner.dialogHoldingMenuCommands(target), "a window at the modal level that does not have the keyboard holds no command back")
+    _ = error { try self.act(.press, self.ref("close")) }
+    XCTAssertTrue(mac.log.contains("perform close AXPress"), "and the press is not held back")
+    // Another document has the keyboard: the window in front is all that is missing, and no dialog is named.
+    mac.keyWindow = 8
+    mac.blockerList = [Blocker(window: other, modal: false)]
+    XCTAssertNil(runner.dialogHoldingMenuCommands(target))
+    // A dialog of the app has it: the read names the window a press is refused for.
+    mac.keyWindow = 9
+    mac.blockerList = [Blocker(window: dialog, modal: true), Blocker(window: other, modal: false)]
+    XCTAssertEqual(runner.dialogHoldingMenuCommands(target), Blocker(window: dialog, modal: true))
+    XCTAssertEqual((error { try self.act(.press, self.ref("close")) }?.extra["blocked_by"] as? JSON)?["window"] as? Int, 9)
+    // The same for an app that does not say which window is key, unless the window is the frontmost one of the app
+    // in front: there a command acts on it.
+    mac.keyWindow = nil
+    XCTAssertEqual(runner.dialogHoldingMenuCommands(target)?.window.id, 9)
+    mac.front = 200
+    mac.frontToBack = [7, 9, 8]
+    XCTAssertNil(runner.dialogHoldingMenuCommands(target))
+    // The menu bar's own window is no app's: nothing is asked of it.
+    mac.keyWindow = 9
+    let bar = WindowInfo(id: 30, pid: 439, bundle: "", app: "Window Server", title: "Menubar", frame: CGRect(x: 0, y: 0, width: 3008, height: 30), systemChrome: true)
+    XCTAssertNil(runner.dialogHoldingMenuCommands(bar))
   }
 
   func testTheKeyWindowCheckIsForCommandsOfTheMenuBarOnly() throws {
