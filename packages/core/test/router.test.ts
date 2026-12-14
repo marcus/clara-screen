@@ -417,22 +417,27 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   }
 
   // Pinned to accessibility there is no other route, so the answer is the miss: in words, with lengths, never the text.
-  // Nothing went out but the write, so the same call is safe to send again, and the reason is not the one for a
-  // field that changed.
+  // The same call would be ignored again, so it is not retryable: the reason says what happened, which is not what
+  // happened to a field that changed, and the message names what works.
   const pinned = wire(setup(), 'Ferry Aurora', ignoresWrites)
   const missed = await pinned.router.setField(MAIL, 'Subject', 'Ferry Borealis', { strategy: 'ax' })
-  assert.deepEqual([missed.ok, missed.error?.code, missed.error?.retryable, missed.triedBackends, pinned.desktop.acts()], [false, 'no_effect', true, ['ax'], ['set_value:ax']])
+  assert.deepEqual([missed.ok, missed.error?.code, missed.error?.retryable, missed.triedBackends, pinned.desktop.acts()], [false, 'no_effect', false, ['ax'], ['set_value:ax']])
   assert.deepEqual(missed.error?.detail, { reason: 'write_ignored', effect: 'no_effect', methodUsed: 'ax', ref: 'e5', expectedLength: 14, actualLength: 12 })
   assert.match(missed.error!.message, /^The field ignored the write: /)
   assert.ok(!/Borealis|Aurora/.test(JSON.stringify(missed)))
+  // On an empty field what works is a route that types, and the pin is what keeps the intent from it.
+  const bare = wire(setup(), '', ignoresWrites)
+  const unfilled = await bare.router.setField(MAIL, 'Subject', 'Ada Harbour', { strategy: 'ax' })
+  assert.deepEqual([unfilled.ok, unfilled.error?.code, unfilled.error?.retryable, unfilled.error?.detail?.reason, bare.desktop.acts(), bare.field.value], [false, 'no_effect', false, 'write_ignored', ['set_value:ax'], ''])
+  assert.match(unfilled.error!.message, / Another route can type it: send this set_field without strategy ax\.$/)
 
   // Typing lands at the caret, beside what a field holds. So a field that holds text after a write it ignored is not
   // typed into by any route: both texts would be in it. The intent ends at the miss, as it does pinned to
   // accessibility, the typing routes are not attempted, and the message names what does replace a field's text.
   const mixed = wire(setup(), 'Ferry Aurora', ignoresWrites)
   const wrong = await mixed.router.setField(MAIL, 'Subject', 'Ferry Borealis')
-  assert.deepEqual([wrong.ok, wrong.error?.code, wrong.error?.detail, wrong.triedBackends, mixed.desktop.acts(), mixed.field.value],
-    [false, 'no_effect', missed.error?.detail, ['ax'], ['set_value:auto'], 'Ferry Aurora'])
+  assert.deepEqual([wrong.ok, wrong.error?.code, wrong.error?.retryable, wrong.error?.detail, wrong.triedBackends, mixed.desktop.acts(), mixed.field.value],
+    [false, 'no_effect', false, missed.error?.detail, ['ax'], ['set_value:auto'], 'Ferry Aurora'])
   assert.deepEqual(wrong.skipped.slice(-2), ['window_event', 'foreground'].map(backend => ({ backend, reason: `the field holds text, and ${backend} types at the caret, which would add to it` })))
   assert.match(wrong.error!.message, /^The field ignored the write: .* Nothing was typed, because typing adds to the text a field holds\. .* bring this window forward \(act focus with method foreground\) and send this set_field again\.$/)
   // Pinned to accessibility the helper's repairs are off, so the same call again would not replace it either.
@@ -470,11 +475,12 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   assert.deepEqual([stopped.ok, stopped.error?.code, stopped.error?.retryable, stopped.error?.detail, stopped.triedBackends, edited.desktop.acts(), edited.field.value],
     [false, 'unavailable', false, { reason: 'value_mismatch', methodUsed: 'ax', ref: 'e5', expectedLength: 11, actualLength: 5 }, ['ax', 'window_event'], ['set_value:auto'], 'Ada H'])
   assert.match(stopped.error!.message, /^The text was written, and the field changed without holding it \(5 characters now, 11 sent\)\. /)
-  // The field cannot be read by then: empty is not known, so nothing is typed. The write was ignored and that is all.
+  // The field cannot be read by then: empty is not known, so nothing is typed. A read can work the next time, so
+  // this one is safe to send again as it is, and its reason is its own.
   const unread = by(() => { throw new ScreenRefusal('stale_ref', 'e5 is no longer in the window; read it again') })
   const left = await unread.router.setField(MAIL, 'Subject', 'Ada Harbour')
-  assert.deepEqual([left.ok, left.error?.code, left.error?.retryable, left.error?.detail?.reason, left.triedBackends, unread.desktop.acts(), unread.field.value],
-    [false, 'no_effect', true, 'write_ignored', ['ax', 'window_event'], ['set_value:auto'], ''])
+  assert.deepEqual([left.ok, left.error?.code, left.error?.retryable, left.error?.detail, left.triedBackends, unread.desktop.acts(), unread.field.value],
+    [false, 'unavailable', true, { reason: 'value_unknown', methodUsed: 'ax', ref: 'e5' }, ['ax', 'window_event'], ['set_value:auto'], ''])
   assert.match(left.error!.message, / could not be read again before typing, so nothing was typed\. /)
 
   // With submit the helper reads the field itself and refuses to submit one that did not take the text. The same
@@ -541,7 +547,7 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
     [false, 'unavailable', false, { reason: 'value_mismatch', methodUsed: 'event', ref: 'e5', expectedLength: 10, actualLength: 14 }, '(555) 123-4567'])
   assert.match(formatted.error!.message, /^Keys were sent for the text, and the field changed without holding it \(14 characters now, 10 sent\)\. /)
   const again = await masked.router.setField(MAIL, 'Subject', '5551234567')
-  assert.deepEqual([again.ok, again.error?.detail?.reason, masked.desktop.acts(), masked.field.value], [false, 'write_ignored', ['set_value:auto', 'type:event', 'set_value:auto'], '(555) 123-4567'])
+  assert.deepEqual([again.ok, again.error?.detail?.reason, again.error?.retryable, masked.desktop.acts(), masked.field.value], [false, 'write_ignored', false, ['set_value:auto', 'type:event', 'set_value:auto'], '(555) 123-4567'])
 
   // The helper's repair can paste: it stages the text on the pasteboard and puts back what was there. A refusal the
   // router builds from that act keeps what the act said about the pasteboard, as the act's own result would.

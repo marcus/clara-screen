@@ -508,11 +508,19 @@ export class IntentRouter {
     /** How far what the field holds is from the text. Lengths only, never the text. */
     const lengths = (value: string) => ({ expectedLength: plain(text).length, actualLength: plain(value).length })
     /**
-     * The write changed nothing, nothing was sent after it, and the field does not hold the text. The same call is
-     * safe to send again. This is not `value_mismatch`, which is a field that changed.
+     * The write changed nothing, nothing was sent after it, and the field does not hold the text. The same call
+     * would be ignored again, so it is not retryable: another route goes on from it, and the message names what
+     * works. This is not `value_mismatch`, which is a field that changed.
      */
-    const unwritten = (how: string, ref: string, value: string, message: string, terminal = false): Outcome => (
-      { ok: false, code: 'no_effect', message, retryable: true, ...(terminal ? { terminal } : {}), detail: { reason: 'write_ignored', effect: 'no_effect', methodUsed: how, ref, ...lengths(value) } })
+    const unwritten = (how: string, ref: string, value: string, message: string): Outcome => (
+      { ok: false, code: 'no_effect', message, retryable: false, detail: { reason: 'write_ignored', effect: 'no_effect', methodUsed: how, ref, ...lengths(value) } })
+    /**
+     * The field read empty after the write it ignored and cannot be read now, so nothing is typed: empty is not
+     * known any more. Nothing was sent since the write, and a read can work the next time, so the same call is safe
+     * to send again.
+     */
+    const unread = (ref: string): Outcome => ({ ok: false, code: 'unavailable', terminal: true, retryable: true, detail: { reason: 'value_unknown', methodUsed: 'ax', ref },
+      message: 'The field ignored the write and could not be read again before typing, so nothing was typed. Read the window, then send this set_field again.' })
     /**
      * What the field holds, when it can be read: the text, or something else. An app that shows a write late gets
      * a moment before something else is believed, since typing on top of a write that did land would double the
@@ -589,7 +597,7 @@ export class IntentRouter {
           const now = await r.ax?.fieldValue(window, target.ref)
           // The write showed after all, so there is nothing to type. With submit that is not the whole intent.
           if (now !== undefined && plain(now) === plain(text)) return intent.submit ? unsubmitted(target.ref) : ok({ ref: target.ref, effect: 'changed' })
-          if (now === undefined) return unwritten('ax', target.ref, ignored, 'The field ignored the write and could not be read again before typing, so nothing was typed. Read the window, then send this set_field again.', true)
+          if (now === undefined) return unread(target.ref)
           // The write showed late and in another form, or somebody else is in the field. Nothing is typed.
           if (now !== '') return spent('ax', target.ref, ignored, now)
         }
@@ -631,10 +639,12 @@ export class IntentRouter {
             if (typed) return spent(wrote.methodUsed, ref, seen.value, seen.value)
             ignored = seen.value
             // An empty field can be typed into by the next route. One that holds text cannot: the keys would add to
-            // it. The typing routes stand aside then, and this miss says what does replace a field's text.
+            // it. The typing routes stand aside then, and this miss says what does replace a field's text. Either
+            // way it names what works, since the same call would only be ignored again.
+            const unpinned = intent.strategy === 'ax' ? ' without strategy ax' : ''
             return unwritten(wrote.methodUsed, ref, seen.value, seen.value === ''
-              ? 'The field ignored the write: its value did not change and is not the text that was sent. Another route can type it.'
-              : `The field ignored the write: its value did not change and is not the text that was sent. Nothing was typed, because typing adds to the text a field holds. The helper replaces a field's text only in its app's key window, so bring this window forward (act focus with method foreground) and send this set_field again${intent.strategy === 'ax' ? ' without strategy ax' : ''}.`)
+              ? `The field ignored the write: its value did not change and is not the text that was sent. Another route can type it${unpinned ? `: send this set_field${unpinned}` : ''}.`
+              : `The field ignored the write: its value did not change and is not the text that was sent. Nothing was typed, because typing adds to the text a field holds. The helper replaces a field's text only in its app's key window, so bring this window forward (act focus with method foreground) and send this set_field again${unpinned}.`)
           })
           if (!intent.submit) return write
           // With submit the helper reads the field itself and refuses to submit one that did not take the text. That
