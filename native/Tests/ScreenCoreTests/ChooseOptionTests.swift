@@ -17,6 +17,7 @@ final class FakeDropdown: OptionDriver {
   var needsFront = false                // its list is a menu: left closed, and the flow is told why
   var holdsBack: ScreenError?           // a way of opening it was left out, and the flow is told why; the others go on
   var unlisted: ScreenError?            // why nothing was listed for the text: the field held it already
+  var listedNothing: ScreenError?       // the text went into the field in this call, and nothing was listed for it
   var choosingSetsValue = true
   var staysListed = false               // a press leaves the list as it was
   var staysOpen = false                 // nothing closes it again
@@ -227,6 +228,30 @@ final class ChooseOptionTests: XCTestCase {
     XCTAssertEqual(held?.extra["reason"] as? String, "takes_front")
     XCTAssertEqual(held?.retryable, false)
     XCTAssertTrue(held?.detail.hasSuffix("Nothing was chosen.") == true, held?.detail ?? "")
+  }
+
+  func testTextThatWentIntoTheFieldAndListedNothingIsTheAnswerBeforeWhatWasHeldBack() {
+    // The driver says that the text went into the control's field and that nothing was listed for it. That ends
+    // the choice, also where a way of opening was left for a call with the window in front: there the same text
+    // would go into the same field.
+    let why = ScreenError(.failed, "the text went into the field, and the control listed nothing for it", retryable: false, extra: ["reason": "nothing_listed"])
+    let front = ScreenError(.needsForeground, "the focus was not written.", extra: ["reason": "takes_front"])
+    let shut = FakeDropdown(options: ["Standard", "Night boat"]); shut.searchable = true
+    shut.holdsBack = front; shut.listedNothing = why
+    let e = refusal { try OptionFlow.run(shut, want: "Owner", waitMs: 0) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "nothing_listed")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(shut.log, ["open", "filter:Owner", "close"])
+
+    // Nothing was typed into a control that takes no text: what was held back is the answer, as before.
+    let button = FakeDropdown(options: ["Standard", "Night boat"]); button.cannotOpen = true
+    button.holdsBack = front; button.listedNothing = why
+    XCTAssertEqual(refusal { try OptionFlow.run(button, want: "Owner", waitMs: 0) }?.extra["reason"] as? String, "takes_front")
+
+    // A list that was read is the answer whatever the driver says of the text.
+    let listed = FakeDropdown(options: ["Standard", "Night boat"]); listed.listedNothing = why
+    XCTAssertEqual(refusal { try OptionFlow.run(listed, want: "Owner", waitMs: 0) }?.extra["reason"] as? String, "option_not_found")
   }
 
   func testAFieldThatHeldTheTextAlreadyIsRefusedAsThatWhereNothingWasListed() {

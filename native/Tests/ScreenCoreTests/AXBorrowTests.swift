@@ -1478,7 +1478,7 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.log = []; mac.posted = []
     let echo = error { try self.choose("combo", "Suite") { $0.method = .foreground } }
     XCTAssertEqual(typed(), "Suite")
-    XCTAssertEqual(echo?.extra["reason"] as? String, "options_unread")
+    XCTAssertEqual(echo?.extra["reason"] as? String, "nothing_listed", "the keys are in the field, and it listed nothing for them")
     XCTAssertEqual(echo?.extra["value_after"] as? String, "Suite", "the text could not be taken out again, and the refusal says so")
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform status") }, "\(mac.log)")
 
@@ -1532,7 +1532,7 @@ final class AXBorrowRunnerTests: XCTestCase {
       heard?(ev)
     }
     let e = error { try self.choose("combo", "Inside") }
-    XCTAssertEqual(e?.extra["reason"] as? String, "options_unread")
+    XCTAssertEqual(e?.extra["reason"] as? String, "nothing_listed")
     XCTAssertEqual((mac.glanced["page"] ?? 0) - (atKeys ?? 0), 6, "after the typed text")
     // Before it: one glance to find the page and one look before anything is sent, one look after the press, and
     // four after the focus, while the flow waits 600 ms for a list.
@@ -1732,6 +1732,60 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(front["chosen"] as? String, "Inside cabin")
     XCTAssertEqual(typed(), "Inside")
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("set ") }, "\(mac.log)")
+  }
+
+  func testTextThatWentIntoTheFieldAndListedNothingEndsTheChoice() throws {
+    // The text went into the field of a WebKit page as its value, behind, and the page listed nothing for it. That
+    // is the answer, and it ends the choice. The keyboard focus that was held back would put the same text into
+    // the same field with the window in front, so the refusal is not the one that sends the call there. It still
+    // names that call, for a list that comes up only with the window in front.
+    comboPage(["Inside cabin", "Suite"], listAfter: nil)
+    let e = error { try self.choose("combo", "Hammock") }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "nothing_listed")
+    XCTAssertEqual(e?.extra["read"] as? Int, 0)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["value_after"] as? String, "Hammock")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("set ") }, ["set combo Hammock"])
+    XCTAssertFalse(mac.log.contains("focus combo"), "\(mac.log)")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(e?.detail, "no option matches \"Hammock\": the text went into the field, and the comboBox listed nothing for it. "
+                     + "Most likely it offers nothing for this text: read the window, or send another text. If its list comes up only with the window in front, send choose again with method foreground. "
+                     + "The control now shows \"Hammock\".")
+
+    // A list that came up with no row in it is the same answer.
+    comboPage(["Inside cabin", "Suite"])
+    mac.log = []; mac.posted = []
+    let empty = error { try self.choose("combo", "Hammock") }
+    XCTAssertEqual(empty?.extra["reason"] as? String, "nothing_listed")
+    XCTAssertNil(empty?.extra["closed"])
+
+    // The field holds that text from a call before. Written as a value it is typed again, which the page hears as
+    // well: the answer is the same, and not that the field has to be emptied first.
+    comboPage(["Inside cabin", "Suite"], holds: "Hammock", listAfter: nil)
+    mac.log = []; mac.posted = []
+    let again = error { try self.choose("combo", "Hammock") }
+    XCTAssertEqual(again?.extra["reason"] as? String, "nothing_listed")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("set ") }, ["set combo Hammock"])
+    XCTAssertTrue(again?.detail.hasSuffix("send choose again with method foreground. Nothing was chosen.") == true, again?.detail ?? "")
+
+    // A field of a Chromium page takes the keys behind. They are in the field and nothing is listed for them.
+    comboPage(["Inside cabin", "Suite"], listAfter: nil, chromium: true)
+    mac.focused = "combo"; mac.log = []; mac.posted = []
+    let keys = error { try self.choose("combo", "Hammock") }
+    XCTAssertEqual(keys?.extra["reason"] as? String, "nothing_listed")
+    XCTAssertEqual(typed(), "Hammock")
+    XCTAssertEqual(keys?.extra["value_after"] as? String, "Hammock")
+
+    // With the window in front there is no other call to name: the refusal says how to go on from the window.
+    comboPage(["Inside cabin", "Suite"], listAfter: nil)
+    mac.log = []; mac.posted = []
+    try inFront()
+    let front = error { try self.choose("combo", "Hammock") { $0.method = .foreground } }
+    XCTAssertEqual(front?.extra["reason"] as? String, "nothing_listed")
+    XCTAssertEqual(typed(), "Hammock")
+    XCTAssertEqual(front?.detail, "no option matches \"Hammock\": the text was typed into the field with the window in front, and the comboBox listed nothing for it. "
+                     + "Open the control with a press or a click, read the window, and press the option by its ref. The control now shows \"Hammock\".")
   }
 
   func testAListThePageTookAwayIsNotCalledOpenBecauseItStillAnswers() throws {
@@ -2447,16 +2501,17 @@ final class AXBorrowRunnerTests: XCTestCase {
       mac.parents["list.0"] = "list"
       mac.linked["combo"] = ["list"]
     }
-    // No list came up for the text either. What the combo box offers was never read: that is the answer, and
-    // not "no such option".
+    // No list came up for the text either, and the text was in the field. What the combo box offers was never
+    // read, so the answer is not "no such option": it is that nothing was listed for this text, with the call that
+    // has the window in front for a list that comes up only there.
     let e = error { try self.choose("combo", "Hammock") }
-    XCTAssertEqual(e?.extra["reason"] as? String, "options_unread")
+    XCTAssertEqual(e?.extra["reason"] as? String, "nothing_listed")
     XCTAssertEqual(e?.extra["read"] as? Int, 0)
     XCTAssertEqual(e?.retryable, false, "the combo box was pressed and typed into")
     XCTAssertEqual(performed("combo"), 1)
     XCTAssertNil(e?.extra["opened"])
-    XCTAssertEqual(e?.detail, "no option matches \"Hammock\": the control listed no options, so what it offers could not be read. "
-                     + "Open the control with a press or a click, read the window, and press the option by its ref. Nothing was chosen.")
+    XCTAssertEqual(e?.detail, "no option matches \"Hammock\": the text went into the field, and the comboBox listed nothing for it. "
+                     + "Most likely it offers nothing for this text: read the window, or send another text. If its list comes up only with the window in front, send choose again with method foreground. Nothing was chosen.")
     XCTAssertEqual(mac.values["combo"], "", "the text that found nothing is taken out again")
 
     var picked = false
@@ -2748,7 +2803,8 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.onFocus = { [unowned self] e in mac.focused = e }
     e = error { try self.choose("combo", "Suite") }
     XCTAssertEqual(typed(), "Suite")
-    XCTAssertEqual(e?.extra["reason"] as? String, "options_unread", "and still no list came up for it")
+    XCTAssertEqual(mac.values["combo"], "", "this field does not show the keys")
+    XCTAssertEqual(e?.extra["reason"] as? String, "options_unread", "no list came up, and the text is not seen in the field: the options were not read")
     // A password field holds the keyboard: nothing is typed, and the refusal says why.
     mac.posted = []
     mac.focusedSecure = { true }

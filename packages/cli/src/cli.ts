@@ -125,6 +125,8 @@ Commands
          nothing was sent). A text that fits no option is not_found with error.detail.options; one that fits
          several, or only part of a name where the name is needed in full, is not_found with candidates.
          A list that could not be read in full is not a miss: error.detail.reason is options_unread.
+         A text that went into the control's field and listed nothing ends as nothing_listed: the
+         foreground route is not taken to type the same text again.
          Text in a page that merely holds the words is never taken for an option.
          What the call opened is closed again, or closed: false says that a list may still be open.
          A list that only opens as a menu takes the keyboard of the whole desktop, so the background route

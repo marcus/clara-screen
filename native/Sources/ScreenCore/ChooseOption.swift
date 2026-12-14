@@ -96,6 +96,11 @@ public protocol OptionDriver: AnyObject {
   var heldBack: ScreenError? { get }
   /// Why nothing was listed for the text although the field holds it. Said where no option could be read at all.
   var unlisted: ScreenError? { get }
+  /// The refusal for a text that went into the control's field in this call, in a way the field's app hears as
+  /// typing, and for which the control listed nothing. nil where the text did not go in or is no longer there.
+  /// It ends the choice before `heldBack` is looked at: with the window in front the same text would go into the
+  /// same field.
+  var listedNothing: ScreenError? { get }
   /// Types into the control's own text field, as a combo box's filter: by a write the field's app enters as typing
   /// where there is one, else by keys. Never into a closed list: keys there move through its options. How it was
   /// typed, or nil when nothing here takes typing.
@@ -120,6 +125,7 @@ public extension OptionDriver {
   var complete: Bool { true }
   var truncated: Bool { !complete }
   var unlisted: ScreenError? { nil }
+  var listedNothing: ScreenError? { nil }
   func isDisabled(_ index: Int) -> Bool { false }
 }
 
@@ -302,6 +308,10 @@ public enum OptionFlow {
       typed = how
       found = look(waitMs)
     }
+    // The text went into the control's field and the control listed nothing for it: that is the answer, and the
+    // choice ends here. What was held back for a call with the window in front would put the same text into the
+    // same field there.
+    if found.hit == .none, found.options.isEmpty, typed != nil, let why = d.listedNothing { throw leaving(why) }
     // The list could not be looked at from here: that, not "no such option", is the answer. Not where a list was
     // read after all: then what it offers is the answer.
     if found.hit == .none, found.options.isEmpty, let why = d.heldBack { throw leaving(why) }
@@ -505,6 +515,18 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   private var typedInto: (field: P.Element, old: String)?
   /// Why nothing was listed for the text: the field held it before this call wrote it there.
   private(set) var unlisted: ScreenError?
+  /// The field this call put its text into in a way the field's app hears as typing, and that text.
+  private var heard: (field: P.Element, text: String)?
+  /// The text is in that field still and nothing was listed for it. With the window in front the same text would
+  /// be typed into the same field, so the refusal names that call only for a list that comes up nowhere else.
+  var listedNothing: ScreenError? {
+    guard let heard, Runner<P>.sameText(platform.value(heard.field) ?? "", heard.text) else { return nil }
+    let lists = "the \(AXTree.shortRole(role)) listed nothing for it"
+    let why = foreground
+      ? "the text was typed into the field with the window in front, and \(lists). Open the control with a press or a click, read the window, and press the option by its ref"
+      : "the text went into the field, and \(lists). Most likely it offers nothing for this text: read the window, or send another text. If its list comes up only with the window in front, send choose again with method foreground"
+    return ScreenError(.failed, "no option matches \"\(OptionFlow.short(heard.text))\": \(why)", retryable: false, extra: ["reason": "nothing_listed", "read": 0])
+  }
   private var page: P.Element?
   /// The lists that were showing in the page before this call opened the control, and what each read as (its role,
   /// its name and where it starts). nil until the page was looked over to its end.
@@ -1004,13 +1026,17 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     let held = Runner<P>.sameText(before, text)
     stirred = true; typedFilter = true
     let holdsText = { Runner<P>.sameText(self.platform.value(field) ?? "", text) }
-    /// The text is in the field by a write that took no key. Where the field held it before, what the field reads
-    /// cannot tell that the write did anything, so the refusal for a field that then lists nothing is made ready.
-    func written() -> String {
-      if held {
+    /// The text is in the field by a write that took no key. A write that the field's app enters as typing was
+    /// heard whatever the field held. After any other write to a field that held the text before, what the field
+    /// reads cannot tell that the write did anything, so the refusal for a field that then lists nothing is made
+    /// ready.
+    func written(asTyping: Bool) -> String {
+      if held, !asTyping {
         unlisted = ScreenError(.failed, "the field already held \"\(OptionFlow.short(text))\" and listed no options for it, and none came up when the same text was written again. "
                                  + "Empty the field first (set_field with no text), then choose again",
                                retryable: false, extra: ["reason": "unsupported_action"])
+      } else {
+        heard = (field, text)
       }
       stirredPage()
       return "typed"
@@ -1025,14 +1051,14 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       try hooks.refuseDenied(entered)
       if case .unsupported = entered {} else {
         left(); typedInto = (field, before)
-        if settle(300, holdsText) { return written() }
+        if settle(300, holdsText) { return written(asTyping: true) }
       }
     }
     // The field's whole text is replaced through its selection where the field allows it: no key window is needed.
     try hooks.willSend()
     let replaced = platform.replaceTextViaSelection(field, text)
     if case .unsupported = replaced {} else { left(); typedInto = (field, before) }
-    if replaced == .ok, settle(300, holdsText) { return written() }
+    if replaced == .ok, settle(300, holdsText) { return written(asTyping: false) }
     // Keys, where they reach this window, and only into a field that is empty. What a field holds is replaced,
     // never added to, and nothing here selects it all: an app's Select All shortcut may be another command.
     guard (platform.value(field) ?? "").isEmpty else {
@@ -1058,6 +1084,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     sentEvents = true
     typedInto = (field, before)   // before the keys: text that stopped halfway is taken out again too
     try hooks.type(text)
+    heard = (field, text)
     stirredPage()
     return "typed"
   }

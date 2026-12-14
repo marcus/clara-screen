@@ -2105,6 +2105,7 @@ test('choose sends an option once: the foreground route follows only a refusal t
   const ends: [code: string, message: string, reason: string][] = [
     ['unavailable', 'option "Upper deck" takes no press, no selection and no click here. Read the control and act on the option by its ref. Nothing was sent.', 'unsupported_action'],
     ['unavailable', 'the field holds text that could not be replaced, so nothing was typed into it.', 'unsupported_action'],
+    ['unavailable', 'no option matches "Upper deck": the text went into the field, and the comboBox listed nothing for it. Most likely it offers nothing for this text: read the window, or send another text. If its list comes up only with the window in front, send choose again with method foreground. Nothing was chosen.', 'nothing_listed'],
     ['unavailable', 'option "Upper deck" is disabled: it cannot be chosen until the control enables it. Nothing was sent.', 'disabled'],
     ['unavailable', 'keyboard focus is in a password field, so typing stopped; nothing more was typed. Nothing was chosen.', 'secure_field'],
     ['unavailable', 'keyboard focus left window 7 during input, so no more keys were sent. Nothing was chosen.', 'focus_changed'],
