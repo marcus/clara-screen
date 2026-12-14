@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer } from 'node:net'
 import type { AddressInfo, Server, Socket } from 'node:net'
@@ -13,6 +13,8 @@ import {
 } from '../src/capabilities/index.ts'
 import type { CaptureRect, VlaObs, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
 import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
+import { identifyBrowser, localProbe } from '../src/capabilities/cdp-browser.ts'
+import type { BrowserProbe } from '../src/capabilities/cdp-browser.ts'
 import { DesktopSession, IntentRouter } from '../src/router/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { WindowInfo } from '../src/types.ts'
@@ -1053,6 +1055,216 @@ test('the registry surfaces a blocker from the lock state, the window list, or a
   const window = headless.attachCdp(page(socket))
   assert.deepEqual([(await headless.detectBlocker(window))?.kind, (await headless.detectBlocker(window))?.window], ['verification_gate', -1])
   assert.equal(await headless.detectBlocker(), undefined)
+})
+
+// Which browser serves a page
+
+const HARBOR = '/Applications/Harbor Browser.app'
+/** A machine that is not there: who listens on which port, where each process runs from, and which apps have which id. */
+const machine = (asked: string[] = []): BrowserProbe => ({
+  listeners: async port => { asked.push(`listeners ${port}`); return ({ 9222: [4242], 9333: [77], 9444: [50], 9555: [61, 4242] } as Record<number, number[]>)[port] ?? [] },
+  executable: async pid => ({
+    4242: `${HARBOR}/Contents/MacOS/Harbor Browser`,
+    61: `${HARBOR}/Contents/Frameworks/Harbor Framework.framework/Helpers/Harbor Helper.app/Contents/MacOS/Harbor Helper`,
+    77: '/Applications/Tunnel.app/Contents/MacOS/tunnel-helper',
+    50: '/opt/tools/headless-shell',
+  } as Record<number, string>)[pid],
+  bundleId: async app => { asked.push(`bundleId ${app}`); return ({ [HARBOR]: 'com.example.harbor', '/Applications/Tunnel.app': 'com.example.tunnel' } as Record<string, string>)[app] },
+})
+const says = (pid?: number) => async () => pid
+
+test('the browser behind a local DevTools endpoint is the app whose process listens there, once the browser says that process is its own', async () => {
+  const endpoint = (host: string, port: number) => `ws://${host}:${port}/devtools/page/A`
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(4242), machine()), { bundle: 'com.example.harbor' })
+  assert.deepEqual(await identifyBrowser(endpoint('localhost', 9222), says(4242), machine()), { bundle: 'com.example.harbor' })
+  assert.deepEqual(await identifyBrowser(endpoint('[::1]', 9222), says(4242), machine()), { bundle: 'com.example.harbor' })
+  // A process inside the app is the app: the outermost bundle, not the helper's own.
+  const asked: string[] = []
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9555), says(61), machine(asked)), { bundle: 'com.example.harbor' })
+  assert.deepEqual(asked, ['listeners 9555', `bundleId ${HARBOR}`])
+
+  // A port forward listens, and the browser is some other process: its app is no more than a suspect.
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9333), says(12), machine()), { listener: 'com.example.tunnel', reason: 'the process that listens on the port is not the browser' })
+  // A browser that will not say is not taken on trust either.
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(undefined), machine()), { listener: 'com.example.harbor', reason: 'the browser did not say which process it is' })
+  // A browser that is a bare binary has no bundle id to go by, and a forward that is one leaves no suspect.
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9444), says(50), machine()), { reason: 'the browser is not an app with a bundle id' })
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9444), says(12), machine()), { reason: 'the process that listens on the port is not the browser' })
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9666), says(4242), machine()), { reason: 'no process of this user listens on the port' })
+
+  // Another machine: nothing here can say who serves it, so nothing is asked, the browser included.
+  let browserAsked = 0
+  asked.length = 0
+  for (const remote of ['ws://build-box.example:9222/devtools/page/A', 'ws://192.0.2.7:9222/devtools/page/A', 'wss://127.0.0.1.example/devtools/page/A']) {
+    assert.deepEqual(await identifyBrowser(remote, async () => { browserAsked += 1; return 4242 }, machine(asked)), { reason: 'the endpoint is on another machine' })
+  }
+  assert.deepEqual([asked, browserAsked], [[], 0])
+  assert.deepEqual(await identifyBrowser('not a url', says(4242), machine()), { reason: 'the endpoint is not a URL' })
+  // What cannot be read is a reason, never an exception and never an identity.
+  const broken = { ...machine(), listeners: async () => { throw new Error('lsof is missing') } }
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(4242), broken), { reason: 'the listening process could not be read: lsof is missing' })
+})
+
+test('this machine says who listens on a port, where that process runs from, and which app a bundle is', { skip: process.platform === 'darwin' ? false : 'reads macOS process and bundle metadata' }, async () => {
+  const server = createHttpServer((_req, res) => { res.statusCode = 404; res.end() })
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+  const port = (server.address() as AddressInfo).port
+  const dir = mkdtempSync(join(tmpdir(), 'clara-cdp-app-'))
+  const app = join(dir, 'Ferry Timetable.app')
+  try {
+    assert.deepEqual(await localProbe.listeners(port), [process.pid])
+    assert.equal(realpathSync((await localProbe.executable(process.pid))!), realpathSync(process.execPath))
+    mkdirSync(join(app, 'Contents'), { recursive: true })
+    writeFileSync(join(app, 'Contents/Info.plist'), '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.ferry</string></dict></plist>\n')
+    assert.equal(await localProbe.bundleId(app), 'com.example.ferry')
+    assert.equal(await localProbe.bundleId(join(dir, 'Missing.app')), undefined)
+    assert.equal(await localProbe.executable(0x7ffffff0), undefined)
+    // The whole chain on a real listener: this test process, which says it is the browser and is no app.
+    assert.deepEqual(await identifyBrowser(`ws://127.0.0.1:${port}/devtools/page/A`, async () => process.pid), { reason: 'the browser is not an app with a bundle id' })
+  } finally {
+    await new Promise(r => server.close(r))
+    rmSync(dir, { recursive: true, force: true })
+  }
+  assert.deepEqual(await localProbe.listeners(port), [], 'nothing listens once it is closed')
+})
+
+test('a page backend asks once who serves it, of the browser target on its own host, and a bundle id from the host needs no asking', async () => {
+  const version: { status: number; body: unknown } = { status: 200, body: { Browser: 'Harbor/1.0', webSocketDebuggerUrl: 'ws://elsewhere.example:1/devtools/browser/B' } }
+  const server = createHttpServer((req, res) => {
+    res.statusCode = req.url === '/json/version' ? version.status : 404
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify(version.body))
+  })
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+  const wsUrl = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/devtools/page/A`
+  const local = { ...machine(), listeners: async () => [4242] }
+  const opened: string[] = []
+  const sockets: FakeSocket[] = []
+  let closed = 0
+  const backend = (processInfo: unknown) => new CdpBackend({
+    wsUrl, identify: (endpoint, browserPid) => identifyBrowser(endpoint, browserPid, local),
+    webSocket: url => {
+      opened.push(url)
+      const socket = new FakeSocket()
+      socket.respond = m => m.method === 'SystemInfo.getProcessInfo' ? { processInfo } : {}
+      const close = socket.close.bind(socket)
+      socket.close = () => { closed += 1; close() }
+      sockets.push(socket)
+      return socket
+    },
+  })
+  try {
+    const cdp = backend([{ type: 'renderer', id: 7 }, { type: 'browser', id: 4242 }])
+    assert.deepEqual([await cdp.browser(), await cdp.browser()], [{ bundle: 'com.example.harbor' }, { bundle: 'com.example.harbor' }])
+    // Its path, on the host we were given: the reply does not choose where this connects. The page is not asked.
+    assert.deepEqual(opened, [wsUrl.replace('/page/A', '/browser/B')])
+    assert.deepEqual([sockets[0]!.sent.map(m => m.method), closed, cdp.connected], [['SystemInfo.getProcessInfo'], 1, false])
+    assert.deepEqual((await cdp.health()).detail, { wsUrl, bundle: 'com.example.harbor' })
+
+    // The browser is another process, it names none, or it has no browser target: nobody is taken on trust.
+    assert.deepEqual(await backend([{ type: 'browser', id: 12 }]).browser(), { listener: 'com.example.harbor', reason: 'the process that listens on the port is not the browser' })
+    assert.deepEqual(await backend([{ type: 'renderer', id: 4242 }]).browser(), { listener: 'com.example.harbor', reason: 'the browser did not say which process it is' })
+    version.body = { Browser: 'Harbor/1.0' }
+    assert.deepEqual(await backend([{ type: 'browser', id: 4242 }]).browser(), { listener: 'com.example.harbor', reason: 'the browser did not say which process it is' })
+    version.status = 404
+    version.body = { webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/B' }
+    const silent = backend([{ type: 'browser', id: 4242 }])
+    assert.deepEqual((await silent.health()).detail, { wsUrl, unidentified: 'the browser did not say which process it is' })
+  } finally { await new Promise(r => server.close(r)) }
+
+  const never = async () => { throw new Error('never asked') }
+  assert.deepEqual(await page(new FakeSocket(), { bundle: 'com.example.ferry', identify: never }).browser(), { bundle: 'com.example.ferry' })
+  assert.deepEqual(await page(new FakeSocket(), { identify: never }).browser(), { reason: 'never asked' })
+  // `ws://page/1` is not this machine, so the page of every other test here goes unidentified without a single probe.
+  assert.deepEqual((await page(new FakeSocket()).health()).detail, { wsUrl: 'ws://page/1', unidentified: 'the endpoint is on another machine' })
+})
+
+test('a page is listed under the bundle id of the browser that serves it, with none when that is unknown, and policy can keep it unread', async () => {
+  const socket = new FakeSocket()
+  socket.respond = m => m.method === 'Runtime.evaluate' ? { result: { value: m.params.expression.includes('document.title, location.href') ? ['Timetable', 'https://ferry.example/'] : [1280, 800, 1] } } : {}
+  const registry = new CapabilityRegistry()
+  registry.attachCdp(page(socket, { identify: async () => ({ bundle: 'com.example.harbor' }) }))
+  registry.attachCdp(page(new FakeSocket(), { title: 'Elsewhere', identify: async () => ({ listener: 'com.example.tunnel', reason: 'the process that listens on the port is not the browser' }) }))
+  const windows = await registry.virtualWindows()
+  assert.deepEqual(windows[0], { window: -1, frame: { x: 0, y: 0, width: 1280, height: 800 }, bundle: 'com.example.harbor', app: 'CDP page', title: 'Timetable', onScreen: true })
+  assert.deepEqual([windows[1]!.window, 'bundle' in windows[1]!, windows[1]!.title], [-2, false, 'Elsewhere'], 'a suspect is not an identity')
+
+  // Policy names the bundle each page goes by, and a page it hides is listed without being asked for anything.
+  socket.sent = []
+  const governed = await registry.virtualWindows(browser => browser.bundle ? { bundle: browser.bundle, unread: true } : { bundle: browser.listener ?? 'org.chromium.Chromium' })
+  assert.deepEqual(governed[0], { window: -1, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle: 'com.example.harbor', app: 'CDP page', onScreen: true })
+  assert.deepEqual(socket.sent, [])
+  assert.deepEqual([governed[1]!.bundle, governed[1]!.title], ['com.example.tunnel', 'Elsewhere'])
+})
+
+/** A headless Chrome of our own on a free port, with a profile that is removed with it. */
+async function headlessChrome(): Promise<{ port: number; stop(): Promise<void> }> {
+  const profile = mkdtempSync(join(tmpdir(), 'clara-cdp-browser-'))
+  const proc = spawn(installedChrome()!, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] })
+  const stop = async (): Promise<void> => {
+    const gone = new Promise<void>(r => proc.once('exit', () => r()))
+    proc.kill('SIGTERM')
+    await Promise.race([gone, new Promise<void>(r => setTimeout(() => { proc.kill('SIGKILL'); r() }, 3000))])
+    rmSync(profile, { recursive: true, force: true, maxRetries: 3 })
+  }
+  try {
+    const port = await new Promise<number>((resolve, reject) => {
+      let stderr = ''
+      const timer = setTimeout(() => reject(new Error(`Chrome did not start: ${stderr}`)), 20_000)
+      proc.stderr.on('data', chunk => {
+        stderr += String(chunk)
+        const match = stderr.match(/DevTools listening on ws:\/\/[^:]+:(\d+)\//)
+        if (match) { clearTimeout(timer); resolve(Number(match[1])) }
+      })
+      proc.once('exit', code => { clearTimeout(timer); reject(new Error(`Chrome exited (${code}): ${stderr}`)) })
+    })
+    return { port, stop }
+  } catch (error) { await stop(); throw error }
+}
+
+test('a real headless Chrome is known by the app it runs from, and a look rule on that app keeps every act and raw DevTools call from its page', { skip: installedChrome() ? false : 'no Chrome on this machine' }, async () => {
+  const chrome = await headlessChrome()
+  let cdp: CdpBackend | undefined
+  try {
+    cdp = await CdpBackend.discover(`http://127.0.0.1:${chrome.port}`)
+    const tab = cdp
+    const until = async (expression: string, wanted: unknown): Promise<unknown> => {
+      let value: unknown
+      for (let i = 0; i < 100 && (value = await tab.evaluate(expression)) !== wanted; i += 1) await new Promise(r => setTimeout(r, 50))
+      return value
+    }
+    const app = /^(.+?\.app)\/Contents\//.exec(installedChrome()!)?.[1]
+    const expected = app ? await localProbe.bundleId(app) : undefined
+    const found = await cdp.browser()
+    // Nobody told it: the port's listener is the process we started, the browser says so too, and that process runs from the app.
+    if (expected) assert.deepEqual(found, { bundle: expected })
+    else assert.equal(found.bundle, undefined, 'a Chrome that is not an app has no bundle id to go by')
+    const bundle = found.bundle ?? 'org.chromium.Chromium'
+
+    await cdp.send('Page.navigate', { url: `data:text/html;base64,${Buffer.from('<!doctype html><title>Ferry timetable</title><button id="book" onclick="document.title=\'Booked\'">Book the 9:40</button>').toString('base64')}` })
+    assert.equal(await until('document.title', 'Ferry timetable'), 'Ferry timetable')
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(cdp)
+    const agent = { id: 'agent-a', name: 'Agent A' }
+
+    const strict = new DesktopSession({ registry, policy: { bundles: { [bundle]: 'look' } } })
+    assert.deepEqual((await strict.windows(agent)).map(w => [w.window, w.bundle, w.title]), [[window, bundle, 'Ferry timetable']])
+    assert.match((await strict.ax(agent, { window })).text, /Book the 9:40/)
+    await assert.rejects(strict.cdp(agent, { window, method: 'Runtime.evaluate', params: { expression: 'document.title = "Changed"' } }), refusal('look_only'))
+    await assert.rejects(strict.act(agent, { act: 'click', window, target: { point: { x: 20, y: 20 } } }), refusal('look_only'))
+    assert.equal((await strict.intent(agent, { verb: 'click', window, target: { selector: '#book' } })).error?.code, 'look_only')
+    assert.equal(await cdp.evaluate('document.title'), 'Ferry timetable', 'nothing reached the page')
+
+    // With no rule on it the same page is driven as before.
+    const open = new DesktopSession({ registry })
+    const click = await open.intent(agent, { verb: 'click', window, target: { selector: '#book' } })
+    assert.deepEqual([click.ok, click.backendUsed], [true, 'cdp'])
+    assert.equal(await until('document.title', 'Booked'), 'Booked')
+    assert.deepEqual(await open.cdp(agent, { window, method: 'Runtime.evaluate', params: { expression: 'document.title = "Changed"', returnByValue: true } }), { result: { type: 'string', value: 'Changed' } })
+  } finally {
+    cdp?.close()
+    await chrome.stop()
+  }
 })
 
 // System chrome, the foreground handoff, and a person saying no

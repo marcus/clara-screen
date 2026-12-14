@@ -14,6 +14,7 @@ import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarg
 import type { SessionOptions } from '../src/router/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { ApprovalRequest, AuditEntry, Caller } from '../src/types.ts'
+import type { BrowserIdentity } from '../src/capabilities/cdp-browser.ts'
 
 const refusal = (code: string) => (error: unknown) => error instanceof ScreenRefusal && error.code === code
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -681,6 +682,157 @@ test('sensitive apps, look-only apps and profile bindings are honoured per call'
   const small: Caller = { id: 'agent-c', name: 'Agent C', trustTier: 'small-model' }
   await assert.rejects(session.act(small, { act: 'click', window: SETTINGS, target: { ref: 'e3' }, sensitive: true }), refusal('approval_denied'))
   assert.equal(desktop.of('act').length, 3)
+})
+
+// A page with no native window answers to the rules of the browser that serves it
+
+const HARBOR = 'com.example.harbor'
+
+/** A page with no native window, served by `browser`, in a session under `config`. `reads` is everything asked of the page. */
+function unboundPage(config: PolicyConfig, browser: BrowserIdentity = { bundle: HARBOR }, options: Partial<SessionOptions> = {}) {
+  const { cdp, log } = fakePage()
+  const reads: string[] = []
+  for (const name of ['viewport', 'pageInfo', 'screenshot', 'evaluate', 'blocker'] as const) {
+    const real = (cdp[name] as unknown as (...args: unknown[]) => Promise<unknown>).bind(cdp)
+    Object.assign(cdp, { [name]: (...args: unknown[]) => { reads.push(name); return real(...args) } })
+  }
+  // Nobody gave this page a bundle id: who serves it is what was found out about its endpoint.
+  Object.assign(cdp, { browser: async () => browser })
+  const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
+  const window = registry.attachCdp(cdp)
+  return { session: new DesktopSession({ registry, policy: config, ...options }), cdp, window, log, reads }
+}
+
+/** What each tool that reaches a page answers: `ok`, or the code it was refused with. */
+async function pageTools(session: DesktopSession, window: number, dir: string): Promise<Record<string, string>> {
+  const code = (call: Promise<unknown>): Promise<string> => call.then(() => 'ok', error => error instanceof ScreenRefusal ? error.code : `threw ${String(error)}`)
+  const intent = await session.intent(alice, { verb: 'click', window, target: { selector: '#save' } })
+  return {
+    intent: intent.ok ? 'ok' : intent.error?.code ?? 'failed',
+    act: await code(session.act(alice, { act: 'click', window, target: { point: { x: 5, y: 5 } } })),
+    ax: await code(session.ax(alice, { window })),
+    look: await code(session.look(alice, { window, out: join(dir, 'page.jpg') })),
+    cdp: await code(session.cdp(alice, { window, method: 'Runtime.evaluate', params: { expression: 'document.title' } })),
+  }
+}
+
+test('a page with no native window answers to the rule on the browser that serves it, through every tool that reaches the page', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cs-shots-'))
+  const all = (answer: string) => ({ intent: answer, act: answer, ax: answer, look: answer, cdp: answer })
+  const sent = ['locate #save', 'click 100,50', 'click 5,5', 'send Runtime.evaluate']
+  try {
+    // No rule, and drive: everything works, as it always did.
+    for (const config of [{}, { bundles: { [HARBOR]: 'drive' } }] as PolicyConfig[]) {
+      const open = unboundPage(config)
+      assert.deepEqual((await open.session.windows(alice)).map(w => [w.window, w.bundle, w.title]), [[-1, HARBOR, 'Board']])
+      assert.deepEqual(await pageTools(open.session, open.window, dir), all('ok'))
+      assert.deepEqual(open.log, sent)
+    }
+
+    // look: the page can be seen and read, and nothing is sent to it. A raw DevTools call is input, whatever its method.
+    const look = unboundPage({ bundles: { [HARBOR]: 'look' } })
+    assert.deepEqual((await look.session.windows(alice)).map(w => [w.window, w.bundle]), [[-1, HARBOR]])
+    assert.deepEqual(await pageTools(look.session, look.window, dir), { intent: 'look_only', act: 'look_only', ax: 'ok', look: 'ok', cdp: 'look_only' })
+    assert.deepEqual(look.log, [])
+    await assert.rejects(look.session.cdp(alice, { window: look.window, method: 'Page.captureScreenshot' }), (e: unknown) => refusal('look_only')(e) && (e as ScreenRefusal).detail?.matchedRule === `bundle:${HARBOR}:look`)
+
+    // hidden: not listed, every tool refused, and the page is never asked for anything, its title and blocker included.
+    const hidden = unboundPage({ bundles: { [HARBOR]: 'hidden' } })
+    Object.assign(hidden.cdp, { blocker: async () => { hidden.reads.push('blocker'); return { kind: 'verification_gate', message: 'Board wants a person', surface: 'headless-cdp', detectedBy: 'page_text', title: 'Board' } } })
+    assert.deepEqual(await hidden.session.windows(alice), [])
+    assert.deepEqual(await pageTools(hidden.session, hidden.window, dir), all('hidden_app'))
+    const refused = await hidden.session.intent(alice, { verb: 'click', window: hidden.window, target: { selector: '#save' } })
+    assert.deepEqual([refused.error?.code, refused.blocker], ['hidden_app', undefined])
+    assert.equal(await hidden.session.blocker(hidden.window), undefined)
+    assert.deepEqual([hidden.reads, hidden.log], [[], []])
+
+    // prompt: seen freely, driven only with a yes. With nobody to ask, that is a no.
+    const nobody = unboundPage({ bundles: { [HARBOR]: 'prompt' } })
+    assert.deepEqual(await pageTools(nobody.session, nobody.window, dir), { intent: 'approval_unavailable', act: 'approval_unavailable', ax: 'ok', look: 'ok', cdp: 'approval_unavailable' })
+    assert.deepEqual(nobody.log, [])
+    const asked: ApprovalRequest[] = []
+    const approved = unboundPage({ bundles: { [HARBOR]: 'prompt' } }, { bundle: HARBOR }, { approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } } })
+    assert.deepEqual(await pageTools(approved.session, approved.window, dir), all('ok'))
+    assert.deepEqual(approved.log, sent)
+    assert.deepEqual(asked.map(r => [r.actionClass, r.bundle]), [['act.background', HARBOR], ['act.background', HARBOR], ['act.background', HARBOR]])
+
+    // A rule on some other browser is not this page's rule.
+    const other = unboundPage({ bundles: { 'com.google.Chrome': 'hidden', 'com.microsoft.edgemac': 'look' } })
+    assert.deepEqual(await pageTools(other.session, other.window, dir), all('ok'))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('a page whose browser cannot be named is held to the strictest rule a Chromium-family browser has, and to nothing new when there is none', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cs-shots-'))
+  const remote: BrowserIdentity = { reason: 'the endpoint is on another machine' }
+  const all = (answer: string) => ({ intent: answer, act: answer, ax: answer, look: answer, cdp: answer })
+  const acts = (answer: string) => ({ intent: answer, act: answer, ax: 'ok', look: 'ok', cdp: answer })
+  const listed = async (page: ReturnType<typeof unboundPage>) => (await page.session.windows(alice)).map(w => w.bundle)
+  try {
+    // A default policy behaves exactly as before: the generic Chromium id, which nothing restricts.
+    const before = unboundPage({}, remote)
+    assert.deepEqual(await listed(before), ['org.chromium.Chromium'])
+    assert.deepEqual(await pageTools(before.session, before.window, dir), all('ok'))
+    // Rules on apps that are not browsers do not reach it, and a browser left on drive relaxes nothing.
+    const unrelated = unboundPage({ bundles: { 'com.apple.Mail': 'hidden', 'com.google.Chrome': 'drive' } }, remote)
+    assert.deepEqual(await listed(unrelated), ['org.chromium.Chromium'])
+    assert.deepEqual(await pageTools(unrelated.session, unrelated.window, dir), all('ok'))
+
+    // One browser is driven and another is look-only: an unknown one may be the look-only one.
+    const mixed = unboundPage({ bundles: { 'com.google.Chrome': 'drive', 'com.microsoft.edgemac': 'look' } }, remote)
+    assert.deepEqual(await listed(mixed), ['com.microsoft.edgemac'])
+    assert.deepEqual(await pageTools(mixed.session, mixed.window, dir), acts('look_only'))
+    assert.deepEqual(mixed.log, [])
+    // prompt is stricter than drive, look than prompt, hidden than all of them.
+    const prompting = unboundPage({ bundles: { 'com.google.Chrome': 'prompt', 'com.brave.Browser': 'drive' } }, remote)
+    assert.deepEqual(await pageTools(prompting.session, prompting.window, dir), acts('approval_unavailable'))
+    const hidden = unboundPage({ bundles: { 'com.google.Chrome': 'look', 'com.brave.Browser.nightly': 'hidden', 'com.microsoft.edgemac': 'prompt' } }, remote)
+    assert.deepEqual(await listed(hidden), [])
+    assert.deepEqual(await pageTools(hidden.session, hidden.window, dir), all('hidden_app'))
+    assert.deepEqual([hidden.reads, hidden.log], [[], []])
+    // The generic id can carry a rule of its own.
+    const generic = unboundPage({ bundles: { 'org.chromium.Chromium': 'look' } }, remote)
+    assert.deepEqual(await pageTools(generic.session, generic.window, dir), acts('look_only'))
+
+    // An app that listens on the port without being known as the browser counts against the page, never for it.
+    const tunnel: BrowserIdentity = { listener: 'com.example.tunnel', reason: 'the process that listens on the port is not the browser' }
+    const forwarded = unboundPage({ bundles: { 'com.example.tunnel': 'look' } }, tunnel)
+    assert.deepEqual(await listed(forwarded), ['com.example.tunnel'])
+    assert.deepEqual(await pageTools(forwarded.session, forwarded.window, dir), acts('look_only'))
+    const stillStrict = unboundPage({ bundles: { 'com.example.tunnel': 'drive', 'com.google.Chrome': 'look' } }, tunnel)
+    assert.deepEqual(await pageTools(stillStrict.session, stillStrict.window, dir), acts('look_only'))
+    const vault = unboundPage({}, { listener: 'com.1password.1password', reason: 'the browser did not say which process it is' })
+    assert.deepEqual(await pageTools(vault.session, vault.window, dir), all('hidden_app'))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('a page bound to a native window keeps that window\'s rules, whichever browser serves it', async () => {
+  const served = () => Object.assign(fakePage().cdp, { browser: async () => ({ bundle: HARBOR }) })
+  const strict = sessionFor({ page: served(), config: { bundles: { 'com.apple.Mail': 'look' } } })
+  await assert.rejects(strict.session.cdp(alice, { window: MAIL, method: 'Page.reload' }), refusal('look_only'))
+  await assert.rejects(strict.session.act(alice, { act: 'click', window: MAIL, method: 'cdp', target: { point: { x: 5, y: 5 } } }), refusal('look_only'))
+  const open = sessionFor({ page: served() })
+  assert.deepEqual(await open.session.cdp(alice, { window: MAIL, method: 'Page.reload' }), { ok: true })
+  assert.deepEqual((await open.session.windows(alice)).filter(w => w.window === MAIL).map(w => w.bundle), ['com.apple.Mail'])
+})
+
+test('a page is not one of the windows its browser shows, so open and quit still go by native windows', async () => {
+  const app = { running: true }
+  const { desktop, registry, session } = sessionFor({
+    openSettleMs: 0,
+    launcher: {
+      bundleOf: async () => HARBOR, launch: async () => {}, isRunning: async () => app.running,
+      quit: async () => { setTimeout(() => { app.running = false; desktop.windows = desktop.windows.filter(w => w.window !== 90) }, 20) },
+    },
+  })
+  desktop.windows.push({ window: 90, pid: 9, bundle: HARBOR, app: 'Harbor Browser', title: 'Timetable', frame: { x: 0, y: 0, width: 600, height: 400 }, onscreen: true })
+  const page = registry.attachCdp(Object.assign(fakePage().cdp, { browser: async () => ({ bundle: HARBOR }) }))
+  assert.deepEqual((await session.windows(alice)).filter(w => w.bundle === HARBOR).map(w => w.window), [90, page])
+  assert.deepEqual((await session.open(alice, { app: 'Harbor Browser' })).windows.map(w => w.window), [90])
+  // The page stays attached when the browser has gone, and is not what quit waits for.
+  const done = await session.quit(alice, { app: 'Harbor Browser', timeoutMs: 2_000 })
+  assert.deepEqual([done.quit, done.running, done.windows, done.timedOut], [true, false, [], undefined])
+  assert.deepEqual((await session.windows(alice)).filter(w => w.bundle === HARBOR).map(w => w.window), [page])
 })
 
 test('System Settings opens and is driven under the default profile with nobody to ask; password managers stay hidden and marked acts still prompt', async () => {

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  ACTION_CLASSES, BUILTIN_PROFILES, HIDDEN_DEFAULTS, POLICY_CONFIG_VERSION, PolicyEngine,
-  parsePolicyConfig, refusalFor, serializePolicyConfig,
+  ACTION_CLASSES, BUILTIN_PROFILES, CHROMIUM_BUNDLES, HIDDEN_DEFAULTS, POLICY_CONFIG_VERSION, PolicyEngine, UNIDENTIFIED_BROWSER,
+  isChromiumBundle, parsePolicyConfig, refusalFor, serializePolicyConfig,
 } from '../src/policy/index.ts'
 import type { ActionClass, Effect, PolicyConfig, RiskProfile } from '../src/policy/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
@@ -391,4 +391,32 @@ test('concurrent defers idleOnlyForeground to the helper handoff prompt when for
   assert.equal(concurrent.evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true }).code, 'user_active')
   assert.equal(withProfile('readonly').evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true, foregroundHandoff: true }).code, 'policy_denied')
   assert.equal(withProfile('supervised').evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true, foregroundHandoff: true }).effect, 'prompt')
+})
+
+// Pages served over DevTools with no native window
+
+test('a page goes by its browser\'s bundle id, and an unknown browser by whichever candidate the policy is strictest about', () => {
+  const engine = (bundles: PolicyConfig['bundles'] = {}) => new PolicyEngine({ bundles })
+  const unknown: { bundle?: string; listener?: string; reason?: string } = { reason: 'the endpoint is on another machine' }
+  // A known browser is itself, whatever else the policy says.
+  assert.equal(engine({ 'com.google.Chrome': 'hidden' }).pageBundle({ bundle: 'com.example.harbor' }), 'com.example.harbor')
+  // Nothing stricter than drive: the generic Chromium id, which has no rule, as before.
+  assert.equal(engine().pageBundle(unknown), UNIDENTIFIED_BROWSER)
+  assert.equal(engine({ 'com.google.Chrome': 'drive', 'com.apple.Mail': 'hidden' }).pageBundle(unknown), 'org.chromium.Chromium')
+  assert.equal(engine().access(engine().pageBundle(unknown)), 'drive')
+  // drive < prompt < look < hidden, among the Chromium family only, in any letter case, channel builds included.
+  assert.equal(engine({ 'com.google.Chrome': 'drive', 'com.microsoft.edgemac': 'prompt' }).pageBundle(unknown), 'com.microsoft.edgemac')
+  assert.equal(engine({ 'com.microsoft.edgemac': 'prompt', 'COM.GOOGLE.CHROME': 'look' }).pageBundle(unknown), 'com.google.Chrome')
+  assert.equal(engine({ 'COM.GOOGLE.CHROME': 'look' }).access('com.google.Chrome'), 'look')
+  assert.equal(engine({ 'com.google.Chrome': 'look', 'com.google.Chrome.canary': 'hidden', 'com.vivaldi.Vivaldi': 'prompt' }).pageBundle(unknown), 'com.google.Chrome.canary')
+  assert.equal(engine({ 'org.chromium.Chromium': 'look', 'com.brave.Browser': 'look' }).pageBundle(unknown), 'org.chromium.Chromium')
+  // An app that listens on the port without being known as the browser is one more candidate: against the page, never for it.
+  assert.equal(engine({ 'com.example.tunnel': 'look' }).pageBundle({ listener: 'com.example.tunnel' }), 'com.example.tunnel')
+  assert.equal(engine({ 'com.example.tunnel': 'drive', 'com.google.Chrome': 'look' }).pageBundle({ listener: 'com.example.tunnel' }), 'com.google.Chrome')
+  assert.equal(engine().pageBundle({ listener: 'com.example.tunnel' }), 'org.chromium.Chromium')
+  assert.equal(engine().pageBundle({ listener: 'com.1password.1password' }), 'com.1password.1password', 'hidden by default')
+
+  assert.deepEqual(['com.google.Chrome', 'com.google.chrome.for.testing', 'com.microsoft.edgemac.Beta', 'org.chromium.Chromium', 'company.thebrowser.Browser'].map(isChromiumBundle), [true, true, true, true, true])
+  assert.deepEqual(['com.apple.Safari', 'org.mozilla.firefox', 'com.google.Chromecast', 'com.example.harbor', ''].map(isChromiumBundle), [false, false, false, false, false])
+  assert.ok(CHROMIUM_BUNDLES.includes(UNIDENTIFIED_BROWSER))
 })

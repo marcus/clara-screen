@@ -5,6 +5,8 @@
  */
 import { ScreenRefusal } from '../types.ts'
 import type { Frame, Point } from '../types.ts'
+import { identifyBrowser } from './cdp-browser.ts'
+import type { BrowserIdentity } from './cdp-browser.ts'
 import { blockerFromPageText, clamp } from './types.ts'
 import type { BackendHealth, BlockerInfo, CapabilityBackend, CaptureRect, MouseButton, MouseState, SurfaceTarget, VlaSurface } from './types.ts'
 
@@ -21,8 +23,10 @@ export interface CdpOptions {
   /** The page's own WebSocket URL (`ws://host:port/devtools/page/<id>`). */
   wsUrl: string
   surface?: SurfaceTarget
-  /** The bundle id policy sees for this target. */
+  /** The bundle id policy sees for this target. Leave it out and the browser that serves the endpoint is identified instead. */
   bundle?: string
+  /** For tests: how the browser is identified, instead of asking this machine (see identifyBrowser). */
+  identify?: (wsUrl: string, browserPid: () => Promise<number | undefined>) => Promise<BrowserIdentity>
   title?: string
   webSocket?: WebSocketFactory
   timeoutMs?: number
@@ -130,9 +134,12 @@ const CROP_JPEG = `(async (b64, x, y, w, h, quality) => {
 export class CdpBackend implements CapabilityBackend {
   readonly id = 'cdp' as const
   readonly surface: SurfaceTarget
-  readonly bundle: string
+  /** The bundle id the host gave for this target, if it gave one. browser() is what policy goes by. */
+  readonly bundle?: string
   readonly wsUrl: string
   title: string
+  private identify: NonNullable<CdpOptions['identify']>
+  private identity?: Promise<BrowserIdentity>
   private socket?: WebSocketLike
   private opening?: Promise<void>
   private next = 0
@@ -145,7 +152,8 @@ export class CdpBackend implements CapabilityBackend {
   constructor(options: CdpOptions) {
     this.wsUrl = options.wsUrl
     this.surface = options.surface ?? 'headless-cdp'
-    this.bundle = options.bundle ?? 'org.chromium.Chromium'
+    if (options.bundle) this.bundle = options.bundle
+    this.identify = options.identify ?? identifyBrowser
     this.title = options.title ?? ''
     this.factory = options.webSocket ?? defaultFactory
     this.timeoutMs = options.timeoutMs ?? 10_000
@@ -210,11 +218,40 @@ export class CdpBackend implements CapabilityBackend {
     })
   }
 
+  /**
+   * Which app serves this page, for policy: the bundle id the host gave, else what identifyBrowser() finds on this
+   * machine. Asked once, and never of the page itself.
+   */
+  browser(): Promise<BrowserIdentity> {
+    return this.identity ??= (async (): Promise<BrowserIdentity> => {
+      if (this.bundle) return { bundle: this.bundle }
+      try { return await this.identify(this.wsUrl, () => this.browserPid()) } catch (error) { return { reason: error instanceof Error ? error.message : String(error) } }
+    })()
+  }
+
+  /** The browser's own process id, from the browser target next to this page. Undefined when it will not say. */
+  private async browserPid(): Promise<number | undefined> {
+    try {
+      const at = new URL(this.wsUrl)
+      const response = await fetch(`${at.protocol === 'wss:' ? 'https:' : 'http:'}//${at.host}/json/version`, { signal: AbortSignal.timeout(2_000) })
+      const version = response.ok ? await response.json() as { webSocketDebuggerUrl?: string } : undefined
+      if (!version?.webSocketDebuggerUrl) return undefined
+      // Its path on our own host: a reply never chooses where this connects.
+      const browser = new CdpBackend({ wsUrl: `${at.protocol}//${at.host}${new URL(version.webSocketDebuggerUrl).pathname}`, webSocket: this.factory, timeoutMs: 2_000, connectTimeoutMs: 2_000 })
+      try {
+        const reply = await browser.send<{ processInfo?: { type?: string; id?: number }[] }>('SystemInfo.getProcessInfo')
+        const pid = reply.processInfo?.find(p => p.type === 'browser')?.id
+        return Number.isInteger(pid) ? pid : undefined
+      } finally { browser.close() }
+    } catch { return undefined }
+  }
+
   async health(): Promise<BackendHealth> {
     const base = { id: this.id, surface: this.surface, checkedAt: Date.now() }
     try {
       await this.connect()
-      return { ...base, available: true, detail: { wsUrl: this.wsUrl, bundle: this.bundle } }
+      const browser = await this.browser()
+      return { ...base, available: true, detail: { wsUrl: this.wsUrl, ...(browser.bundle ? { bundle: browser.bundle } : { unidentified: browser.reason ?? 'unknown' }) } }
     } catch (error) {
       return { ...base, available: false, reason: this.lastError ?? (error instanceof Error ? error.message : String(error)), detail: { wsUrl: this.wsUrl } }
     }

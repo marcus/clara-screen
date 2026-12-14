@@ -24,6 +24,8 @@ export interface RegistryOptions {
 }
 
 export type HealthReport = Record<BackendId, BackendHealth>
+/** What policy says of a page from the browser that serves it: the bundle id it goes by, and whether it may be read. */
+export type PageGovernor = (browser: import('./cdp-browser.ts').BrowserIdentity) => { bundle?: string; unread?: boolean }
 
 export class CapabilityRegistry {
   readonly surface: SurfaceTarget
@@ -62,18 +64,25 @@ export class CapabilityRegistry {
   cdpFor(window: number): CdpBackend | undefined { return this.pages.get(window) }
   cdpWindows(): number[] { return [...this.pages.keys()] }
 
-  /** Pages with no real window, as windows: number below zero, the page title, the browser's bundle id. */
-  async virtualWindows(): Promise<WindowInfo[]> {
+  /**
+   * Pages with no real window, as windows: number below zero, the page title, and the bundle id of the browser that
+   * serves the page when that is known. `govern` lets policy say which bundle id a page goes by instead, and keep
+   * a page it hides unread: listed with no size and no title.
+   */
+  async virtualWindows(govern: PageGovernor = browser => ({ ...(browser.bundle ? { bundle: browser.bundle } : {}) })): Promise<WindowInfo[]> {
     const out: WindowInfo[] = []
     for (const [window, cdp] of this.pages) {
       if (window >= 0) continue
+      const { bundle, unread } = govern(await cdp.browser())
       let width = 0, height = 0
-      try {
-        const [view, info] = await Promise.all([cdp.viewport(), cdp.pageInfo()])
-        width = view.width; height = view.height
-        if (info.title) cdp.title = info.title
-      } catch { /* an unreachable page is still listed, with no size */ }
-      out.push({ window, frame: { x: 0, y: 0, width, height }, bundle: cdp.bundle, app: 'CDP page', title: cdp.title, onScreen: true })
+      if (!unread) {
+        try {
+          const [view, info] = await Promise.all([cdp.viewport(), cdp.pageInfo()])
+          width = view.width; height = view.height
+          if (info.title) cdp.title = info.title
+        } catch { /* an unreachable page is still listed, with no size */ }
+      }
+      out.push({ window, frame: { x: 0, y: 0, width, height }, ...(bundle ? { bundle } : {}), app: 'CDP page', ...(unread ? {} : { title: cdp.title }), onScreen: true })
     }
     return out
   }

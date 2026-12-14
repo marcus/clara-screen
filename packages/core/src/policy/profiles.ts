@@ -23,6 +23,22 @@ export const BUILTIN_PROFILES: Readonly<Record<BuiltinProfileName, RiskProfile>>
   unattended: profile('unattended', 'Everything not blocked by an app rule is allowed. For dedicated hosts and eval VMs.', 'allow', 'allow', 'allow'),
 })
 
+/**
+ * Chromium-family browsers by bundle id; their beta, dev and canary builds add a suffix. A page served over
+ * DevTools by a browser nobody can name is held to the strictest rule the policy has for any of these.
+ */
+export const CHROMIUM_BUNDLES: readonly string[] = Object.freeze([
+  'org.chromium.Chromium', 'com.google.Chrome', 'com.microsoft.edgemac', 'com.brave.Browser', 'com.vivaldi.Vivaldi',
+  'com.operasoftware.Opera', 'com.operasoftware.OperaGX', 'company.thebrowser.Browser',
+])
+/** What such a page goes by when no rule is stricter: the id every page had before browsers were identified. */
+export const UNIDENTIFIED_BROWSER = 'org.chromium.Chromium'
+
+export const isChromiumBundle = (bundle: string): boolean => {
+  const id = bundle.toLowerCase()
+  return CHROMIUM_BUNDLES.some(known => id === known.toLowerCase() || id.startsWith(`${known.toLowerCase()}.`))
+}
+
 /** Hidden unless the user says otherwise: a screenshot of one puts secrets into a model provider's logs. */
 export const HIDDEN_DEFAULTS: Readonly<Record<string, string>> = Object.freeze({
   'com.1password.1password': '1Password',

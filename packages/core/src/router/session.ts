@@ -476,9 +476,26 @@ export class DesktopSession {
 
   // Windows
 
+  /**
+   * Pages with no native window, each under the bundle id whose rules govern it: the browser that serves it, or
+   * what policy holds an unknown browser to. A page policy hides is listed unread.
+   */
+  private pageWindows(): Promise<WindowInfo[]> {
+    return this.registry.virtualWindows(browser => {
+      const bundle = this.policy.pageBundle(browser)
+      return { bundle, unread: this.policy.access(bundle) === 'hidden' }
+    })
+  }
+
+  /** The window to ask about a blocker: none when it is a page policy hides, which nothing may read. */
+  private async unhidden(window?: number): Promise<number | undefined> {
+    const page = window !== undefined && window < 0 ? this.registry.cdpFor(window) : undefined
+    return page && this.policy.access(this.policy.pageBundle(await page.browser())) === 'hidden' ? undefined : window
+  }
+
   private async listWindows(options?: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: Caller }): Promise<WindowInfo[]> {
     const helper = this.registry.helper
-    const pages = await this.registry.virtualWindows()
+    const pages = await this.pageWindows()
     let real: WindowInfo[] = []
     if (helper) {
       // A host with pages still lists them when the helper is away.
@@ -522,12 +539,13 @@ export class DesktopSession {
   /**
    * The windows an app shows: its own that are not minimized, and the Open and Save panels macOS runs for it in
    * another process. Those are listed under the panel service's bundle id and name; the helper says whose each one
-   * is (`panelFor`). A listing without it falls back to the window's app name.
+   * is (`panelFor`). A listing without it falls back to the window's app name. A page attached over DevTools is not
+   * one of them, whichever app serves it: it stays listed after the app has gone.
    */
   private async appWindows(bundle: string, app: string): Promise<WindowInfo[]> {
     const key = bundle.toLowerCase(), name = appNameOf(app).toLowerCase()
     return (await this.listWindows({ ownerBundle: bundle })).filter(w => {
-      if (w.minimized) return false
+      if (w.minimized || w.window < 0) return false
       const owner = w.bundle?.toLowerCase()
       return owner === key || (owner === PANEL_SERVICE_BUNDLE && (w.panelFor ?? w.app)?.toLowerCase() === name)
     })
@@ -874,7 +892,7 @@ export class DesktopSession {
 
   /** What the OS has put in the way right now, if anything. Never throws. */
   private async blockerNow(window?: number): Promise<BlockerInfo | undefined> {
-    try { return await this.registry.detectBlocker(window) } catch { return undefined }
+    try { return await this.registry.detectBlocker(await this.unhidden(window)) } catch { return undefined }
   }
 
   /** A refusal with the blocker on the desktop named in its detail, so a failed act says what a person must clear. */
@@ -999,7 +1017,7 @@ export class DesktopSession {
   // Postconditions use fresh observations under the caller's policy. Never infer absence from a cached,
   // incomplete or failed read, or from a helper failure hidden by a still-connected CDP page.
   private async ownerWindows(info: WindowInfo): Promise<WindowInfo[]> {
-    if (info.window < 0) return this.registry.virtualWindows()
+    if (info.window < 0) return this.pageWindows()
     const reply = await this.requireHelper().request('windows', info.bundle ? { owner_bundle: info.bundle } : {})
     if (!Array.isArray(reply.windows)) throw new ScreenRefusal('unavailable', 'Missing window list')
     return reply.windows.map(windowFromHelper).filter((w: WindowInfo) =>
@@ -1498,6 +1516,6 @@ export class DesktopSession {
     }
   }
 
-  /** A blocker on the desktop or on one window's page, if there is one. */
-  blocker(window?: number): Promise<BlockerInfo | undefined> { return this.registry.detectBlocker(window) }
+  /** A blocker on the desktop or on one window's page, if there is one. A page policy hides is not asked. */
+  async blocker(window?: number): Promise<BlockerInfo | undefined> { return this.registry.detectBlocker(await this.unhidden(window)) }
 }

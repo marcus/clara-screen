@@ -21,5 +21,7 @@ export type {
   VlaRunOptions, VlaRunResult, VlaServerConfig, VlaSession, VlaSignal, VlaStep, VlaStepStatus, VlaTransport, VlaView, VlaViewRefused, VlaViewSet, VlaWarmup,
 } from './vla-backend.ts'
 export { VLA_CLOSE_REFUSED, VLA_PACKAGE_VERSION, VLA_PROTOCOL_VERSION, VlaBackend, VlaClosed, VlaStepPlayer, connectVlaWebSocket, decodeVla, encodeVla, pressesTwice, validateVla } from './vla-backend.ts'
-export type { HealthReport, RegistryOptions } from './registry.ts'
+export type { HealthReport, PageGovernor, RegistryOptions } from './registry.ts'
 export { CapabilityRegistry } from './registry.ts'
+export type { BrowserIdentity, BrowserProbe } from './cdp-browser.ts'
+export { identifyBrowser, localProbe } from './cdp-browser.ts'
