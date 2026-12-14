@@ -15,7 +15,7 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 
 **Read a refusal** by `error.detail.reason` first, then by `error.retryable`. A running helper gives the reason with `unavailable` when it refuses one act, and the message names the way that works:
 
-- `disabled`, `not_settable`, `unsupported_action`, `secure_field`, `covered` or `focus_refused`: nothing was sent, and the same call would be refused again, whatever `retryable` says. Change it as the message says. A code that names what to change, such as `bad_request` or `stale_ref`, is read the same way.
+- `disabled`, `not_settable`, `unsupported_action`, `secure_field`, `covered` or `focus_refused`: nothing was sent, and the same call would be refused again, whatever `retryable` says. Change it as the message says. A code that names what to change, such as `bad_request` or `stale_ref`, is read the same way. So is `selection_unconfirmed`, where nothing was typed and a Select All may have gone.
 - `delivery_unknown`, `value_mismatch`, `focus_changed` or `wrong_field`, or a count in `typedChars` or `combosSent`: input was sent. Read the window before sending anything again.
 - `no_effect`, `still_closed`, `write_ignored`, or `focus_elsewhere` with `focusClick: true`: input was sent and changed nothing. Take the other way the message names.
 - Otherwise `retryable: true` means that nothing was sent: send the call again, and with `needs_foreground` send it with `method: "foreground"`. `retryable: false` with no reason means that input may have arrived: read the window first.
@@ -86,20 +86,23 @@ If a background action reports `targetAlreadyFront`, the app was already in fron
 
 - Name the field: `desktop_act` with `act: "type"` and its ref. No key is sent while the app names another element as its keyboard focus, or does not answer where its focus is.
 - `focusConfirmed: false` means the keys went although the app did not name the field: it says it has no focused element, or names only the page or window the field is in. Read the field before relying on it.
-- `focusClick: true` means the field was clicked once to bring the keyboard to it. The caret is then put at the end of what the field holds. `caretAtEnd: false` means it could not be, so the text went in where the click landed.
+- `focusClick: true` means the field was clicked once to bring the keyboard to it. The caret is then put at the end of what the field holds. `caretAtEnd: false` means it could not be, or what the field holds could not be read, so the text went in where the click landed.
 - `reason: "focus_elsewhere"` means an address bar, another input or another window of the app kept the keyboard and nothing was typed. With `retryable: true` nothing was sent: retry with `method: "foreground"`. With `focusClick: true` a click went and changed nothing: read the window first. From `method: "foreground"` the same call gets the same answer, and so it does after `reason: "focus_refused"` (the field refused focus and could not be clicked). Use `method: "ax"`, which inserts through accessibility, or `set_value`, which replaces the value. Neither needs keyboard focus.
 - `reason: "focus_unknown"` means the app did not answer where its keyboard is. With `retryable: true` nothing was sent: send the call again. With `typedChars` or `combosSent` the input stopped midway and the keyboard may not have moved: read the window, then send the rest.
 - A `type` with no target goes to whatever holds the window's keyboard focus. Use it only when you know what that is.
 - Do not send anything again after `reason: "delivery_unknown"` (keys or a paste went out and the field reads as before, or with `focusClick: true` a click went and the app then did not say where its keyboard is), `"value_mismatch"` (the field changed and what was typed does not account for the change) or `"focus_changed"` (another window took the keyboard; `typedChars` says how far it got). Read the window first. A mismatch carries lengths, never the text: `actualLength`, and `expectedLength`, which is an upper bound (what the field held plus what was typed) whenever `typedLength` is there too.
-- A terminal or a code editor can keep typed text out of its accessibility value, so `effect: "no_effect"` or `"unknown"` after typing there proves nothing. Check with `desktop_look`.
+- A terminal or a code editor can keep typed text out of its accessibility value, so typing there answers `effect: "unknown"`, which proves nothing either way. Check with `desktop_look` or `desktop_read_text`. With `confirm` nothing is submitted on keys that do not show (`reason: "delivery_unknown"`): check, then send Return with `act: "keys"`.
 
 ## Set a field's value
 
 - `desktop_act` with `act: "set_value"` and a ref replaces what the field holds. The answer comes from reading that field afterwards: ok means it holds the value, or that its value cannot be read (a password field).
 - `method: "auto"` writes through accessibility and repairs a field that ignores the write. `method: "event"` selects the field's text and types over it, and never uses the pasteboard.
-- `reason: "write_ignored"`: the control reads as before and nothing else was sent. Try the method or action the message names.
+- `reason: "write_ignored"`: the control reads as before and nothing else was sent. The same call would be ignored again (`retryable: false`): use the method or action the message names.
 - `reason: "wrong_field"`: in a web page the value went into the field named in `landedIn`. Put that field right before sending anything else.
-- `reason: "selection_unconfirmed"`: nothing was typed, because the field could not be shown to have the keyboard. Click it and send the value again.
+- `reason: "selection_unconfirmed"`: nothing was typed, because Select All could not be shown to have selected this field. Do what the message says: click the field and send the value again, read the window first when a Select All went, or use the control's own actions.
+- `reason: "delivery_unknown"` with `fallback: "paste"`: Edit > Paste was pressed and the field does not show the text. No key was sent after it. Read the window, and only if the text is nowhere, send the value again with `method: "event"`, which never pastes. When the message says that Select All was pressed first, what the field held may still be selected, and the next key would replace it.
+- `reason: "secure_field"`: a password field has the page's focus, where a written value would go. Click the field you mean first.
+- A terminal or a code editor that keeps typed text out of its accessibility value gets `reason: "delivery_unknown"` from a `set_value` by keys, where a `type` answers ok with `effect: "unknown"`. Both mean that what the keys did is not known: `set_value` says ok only for a value it can read back. Check with `desktop_read_text` before sending anything again.
 - `reason: "value_mismatch"`: the field changed and holds something else (a slider kept to its steps, a field rewrote the text). Read it before sending more.
 
 ## Hold focus for dependent steps
