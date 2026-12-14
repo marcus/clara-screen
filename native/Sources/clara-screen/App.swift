@@ -82,7 +82,7 @@ final class Helper {
     // lease_set. A window number alone does not identify the calling agent.
     switch r.op {
     case "ax", "ax_tree", "look", "capture", "window_frame", "window_info", "windows",
-         "lease_set", "lease_renew", "stream_start", "stream_frame", "pointer_step", "act":
+         "lease_set", "lease_renew", "stream_start", "stream_frame", "pointer_step", "act", "clipboard":
       if let id = Agent.parse(r.raw["agent"])?.id {
         overlay.touch(agent: id)
       } else if let lease = r.string("lease"), let owner = leases.all.first(where: { $0.id == lease }) {
@@ -122,7 +122,16 @@ final class Helper {
       let a = try ActRequest.parse(r)
       invalidate(a.window)
       defer { invalidate(a.window) }
-      return try runner.act(a)
+      return try Clipboard().trackingChanges { try runner.act(a) }
+    case "clipboard":
+      guard leases.armed else { throw ScreenError(.stopped, "screen control is stopped") }
+      guard !Session.shared.locked else { throw ScreenError(.locked, "the screen is locked or asleep") }
+      return try Clipboard().handle(r) { act in
+        invalidate(act.window)
+        defer { invalidate(act.window) }
+        let reply = try runner.act(act)
+        if reply["blocked_by"] != nil { throw ScreenError(.failed, "Copy intercepted") }
+      }
     case "pointer_step":
       return try runner.pointerStep(lease: r.string("lease"), window: try r.require(r.windowID("window"), "window"),
                                     x: try r.require(r.double("x"), "numeric x"), y: try r.require(r.double("y"), "numeric y"),
@@ -176,7 +185,7 @@ final class Helper {
             "bundle": Bundle.main.bundleIdentifier ?? "", "grants": ["ax": grants.ax, "screen": grants.screen],
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
-                             "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "pointer_step": true, "foreground_restore": true,
+                             "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
                              "watch_launch": true]]
   }
 

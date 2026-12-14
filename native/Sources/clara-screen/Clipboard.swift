@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import ScreenCore
 
 /// All operations are synchronous. Only Content.text can carry clipboard text.
 /// The caller owns action policy and delivery, including any Runner error details.
@@ -209,5 +210,58 @@ struct Clipboard {
       }
     }
     return PasteboardSynchronize(handle).contains(.clientIsOwner) ? .restored : .skippedChanged
+  }
+}
+
+extension Clipboard {
+  /// Count movement includes transient writes even if the original bytes are back.
+  func trackingChanges(_ body: () throws -> JSON) throws -> JSON {
+    let before = board.changeCount
+    do {
+      var result = try body()
+      if board.changeCount != before { result["clipboard_changed"] = true }
+      return result
+    } catch var error as ScreenError {
+      if board.changeCount != before { error.extra["clipboard_changed"] = true }
+      throw error
+    }
+  }
+
+  func handle(_ request: Request, send: (ActRequest) throws -> Void) throws -> JSON {
+    let types = try request.flag("include_types", default: false)
+    var deliveryError: ErrorCode?
+    return try trackingChanges {
+      do {
+        let content: Content
+        switch request.string("action") {
+        case "read":
+          content = try read(includeTypes: types).get()
+        case "write":
+          try write(request.require(request.string("text"), "text")).get()
+          return ["restoration": Restoration.notRequested.rawValue]
+        case "copy":
+          var act = ActRequest(op: .keys, window: try request.require(request.windowID("window"), "window"))
+          act.lease = try request.require(request.string("lease"), "lease")
+          act.systemChrome = false
+          act.keys = [try Keys.parseCombo("cmd+c")]
+          content = try copy(includeTypes: types) {
+            do { try send(act) } catch let error as ScreenError {
+              deliveryError = error.code
+              throw error
+            }
+          }.get()
+        default: throw ScreenError(.badRequest, "clipboard needs read, write or copy")
+        }
+        var reply: JSON = ["restoration": content.restoration.rawValue]
+        reply["text"] = content.text
+        reply["types"] = content.types
+        return reply
+      } catch let failure as Failure {
+        let code: ErrorCode = deliveryError ?? (failure.code == .timeout ? .timeout :
+          failure.code == .accessDenied ? .noGrant : .failed)
+        throw ScreenError(code, "Clipboard operation failed", retryable: false,
+                          extra: ["clipboard_code": failure.code.rawValue, "restoration": failure.restoration.rawValue])
+      }
+    }
   }
 }

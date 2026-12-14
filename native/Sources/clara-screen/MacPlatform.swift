@@ -390,4 +390,7 @@ final class MacPlatform: Platform {
 
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String? { AX.triggerMenuShortcut(pid: pid, combo: combo) }
   func pasteText(_ text: String, pid: Int32) -> String? { AX.pasteText(text, pid: pid) }
+  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void) -> String? {
+    AX.pasteText(text, pid: pid, restoration: restoration)
+  }
 }

@@ -1,7 +1,7 @@
 /** The built-in risk profiles and the apps hidden unless the user opens them. */
 import type { ActionClass, BundleAccess, Effect, RiskProfile } from './types.ts'
 
-export const ACTION_CLASSES: readonly ActionClass[] = ['observe.metadata', 'observe.ax', 'observe.pixels', 'act.background', 'act.foreground', 'act.sensitive']
+export const ACTION_CLASSES: readonly ActionClass[] = ['observe.metadata', 'observe.ax', 'observe.pixels', 'act.background', 'act.foreground', 'act.sensitive', 'clipboard']
 export const EFFECTS: readonly Effect[] = ['allow', 'prompt', 'deny']
 export const BUNDLE_ACCESS: readonly BundleAccess[] = ['drive', 'look', 'hidden', 'prompt']
 
@@ -12,7 +12,7 @@ export const DEFAULT_PROFILE: BuiltinProfileName = 'concurrent'
 
 const profile = (name: BuiltinProfileName, description: string, background: Effect, foreground: Effect, sensitive: Effect, idleOnlyForeground = false): RiskProfile => Object.freeze({
   name, description,
-  effects: Object.freeze({ 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': background, 'act.foreground': foreground, 'act.sensitive': sensitive }),
+  effects: Object.freeze({ 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': background, 'act.foreground': foreground, 'act.sensitive': sensitive, clipboard: sensitive }),
   ...(idleOnlyForeground ? { idleOnlyForeground } : {}),
 })
 

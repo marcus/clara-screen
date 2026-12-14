@@ -25,6 +25,7 @@ Commands
   launch-at-login [status|on|off]       check or change the installed menu app’s login setting
   health [--force]                      which backends work, blockers, leases, pointer model endpoints
   policy show|profiles|check            policy for this caller; check takes --class, --bundle, --user-active|--user-idle
+  clipboard read [--types] | write --text TEXT | copy --window N [--types]
   windows [--app Numbers] [--on-screen-only]   filter by app name or bundle id. Skip off-screen windows for a faster list
   window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]
                                         move or resize in the background with global points (negative x allowed)
@@ -111,7 +112,7 @@ Options
   --compact               one-line JSON
 `
 
-const BOOLEAN = new Set(['json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
+const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
 const REPEATED = new Set(['vla-url', 'harness'])
 
 class UsageError extends Error {}
@@ -212,6 +213,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         width: number(flags, 'width'), height: number(flags, 'height'),
         display: display === 'main' || display === 'secondary' ? display : number(flags, 'display') }) }
     }
+    case 'clipboard': return { name: 'desktop_clipboard', args: defined({ action: sub, window, text: text(flags, 'text'), includeTypes: flags.types }) }
     case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), onScreenOnly: flags['on-screen-only'] }) }
     case 'policy': {
       const action = sub ?? 'show'

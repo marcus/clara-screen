@@ -100,7 +100,7 @@ export function clickEvidence(result: ActResult, button?: string, systemChrome?:
 export function unchangedHeader(result: ActResult): ScreenRefusal | undefined {
   if (result.raw.column_header !== true || result.effect !== 'no_effect' || result.blockedBy) return undefined
   return new ScreenRefusal('no_effect', 'The column header press showed no sort change. Inspect the table before trying a foreground click.',
-    { retryable: false, detail: { methodUsed: result.methodUsed, effect: result.effect, columnHeader: true } })
+    { retryable: false, detail: { methodUsed: result.methodUsed, ...(result.clipboardChanged ? { clipboardChanged: true } : {}), effect: result.effect, columnHeader: true } })
 }
 
 export type CheckedRoute = RouteContext & { verify?: () => Promise<Verification>; systemChrome?: boolean }
@@ -265,11 +265,13 @@ export class IntentRouter {
 
   /** An act's reply as an outcome: input another window took did not reach its target. */
   private acted(result: ActResult, extra: Record<string, unknown> = {}): Outcome {
-    if (result.blockedBy) return fail('blocked', `a window in front took the input${result.blockedBy.title ? `: ${result.blockedBy.title}` : ''}`, { terminal: true, detail: { blockedBy: result.blockedBy } })
+    if (result.blockedBy) return fail('blocked', `a window in front took the input${result.blockedBy.title ? `: ${result.blockedBy.title}` : ''}`, { terminal: true, detail: { blockedBy: result.blockedBy, ...(result.clipboardChanged ? { clipboardChanged: true } : {}) } })
     const missed = unchangedHeader(result)
     if (missed) return { ok: false, ...missed.toJSON(), terminal: true }
     return ok({
       methodUsed: result.methodUsed,
+      ...(result.restoration ? { restoration: result.restoration } : {}),
+      ...(result.clipboardChanged ? { clipboardChanged: true } : {}),
       ...(result.acted ? { acted: result.acted } : {}),
       ...(result.tookFocus !== undefined ? { tookFocus: result.tookFocus } : {}),
       ...(result.targetAlreadyFront ? { targetAlreadyFront: true } : {}),

@@ -17,8 +17,8 @@ const badConfig = (error: unknown) => error instanceof ScreenRefusal && error.co
 
 // Profiles
 
-test('there are six action classes and every built-in profile covers them all', () => {
-  assert.deepEqual([...ACTION_CLASSES], ['observe.metadata', 'observe.ax', 'observe.pixels', 'act.background', 'act.foreground', 'act.sensitive'])
+test('there are seven action classes and every built-in profile covers them all', () => {
+  assert.deepEqual([...ACTION_CLASSES], ['observe.metadata', 'observe.ax', 'observe.pixels', 'act.background', 'act.foreground', 'act.sensitive', 'clipboard'])
   assert.deepEqual(Object.keys(BUILTIN_PROFILES), ['readonly', 'supervised', 'concurrent', 'unattended'])
   for (const [name, profile] of Object.entries(BUILTIN_PROFILES)) {
     assert.equal(profile.name, name)
@@ -27,10 +27,10 @@ test('there are six action classes and every built-in profile covers them all', 
 })
 
 test('the built-in profiles have the documented effects', () => {
-  assert.deepEqual(effects(withProfile('readonly')), ['allow', 'allow', 'allow', 'deny', 'deny', 'deny'])
-  assert.deepEqual(effects(withProfile('supervised')), ['allow', 'allow', 'allow', 'allow', 'prompt', 'prompt'])
-  assert.deepEqual(effects(withProfile('concurrent')), ['allow', 'allow', 'allow', 'allow', 'allow', 'prompt'])
-  assert.deepEqual(effects(withProfile('unattended')), ['allow', 'allow', 'allow', 'allow', 'allow', 'allow'])
+  assert.deepEqual(effects(withProfile('readonly')), ['allow', 'allow', 'allow', 'deny', 'deny', 'deny', 'deny'])
+  assert.deepEqual(effects(withProfile('supervised')), ['allow', 'allow', 'allow', 'allow', 'prompt', 'prompt', 'prompt'])
+  assert.deepEqual(effects(withProfile('concurrent')), ['allow', 'allow', 'allow', 'allow', 'allow', 'prompt', 'prompt'])
+  assert.deepEqual(effects(withProfile('unattended')), ['allow', 'allow', 'allow', 'allow', 'allow', 'allow', 'allow'])
   assert.equal(BUILTIN_PROFILES.concurrent.idleOnlyForeground, true)
   for (const name of ['readonly', 'supervised', 'unattended'] as const) assert.equal(BUILTIN_PROFILES[name].idleOnlyForeground, undefined)
 })
@@ -83,7 +83,7 @@ test('password managers and payment sheets are hidden by default, under every pr
   for (const label of ['1Password', 'Keychain Access', 'Passwords', 'Apple Pay sheet', 'App Store payment sheet', 'Wallet']) assert.ok(labels.includes(label), label)
   for (const profile of Object.keys(BUILTIN_PROFILES)) for (const bundle of Object.keys(HIDDEN_DEFAULTS)) {
     const engine = withProfile(profile)
-    assert.deepEqual(effects(engine, agent, { bundle, userActive: false }), Array(6).fill('deny'), `${profile} ${bundle}`)
+    assert.deepEqual(effects(engine, agent, { bundle, userActive: false }), Array(7).fill('deny'), `${profile} ${bundle}`)
     assert.equal(engine.evaluate({ caller: agent, actionClass: 'observe.metadata', bundle }).code, 'hidden_app')
   }
   const d = new PolicyEngine().evaluate({ caller: agent, actionClass: 'observe.pixels', bundle: 'com.1password.1password' })
@@ -99,13 +99,13 @@ test('bundle ids match case-insensitively', () => {
 test('a user rule overrides a hidden default', () => {
   const engine = withProfile('unattended', { bundles: { 'com.apple.passwords': 'drive' } })
   assert.equal(engine.access('com.apple.Passwords'), 'drive')
-  assert.deepEqual(effects(engine, agent, { bundle: 'com.apple.Passwords' }), Array(6).fill('allow'))
+  assert.deepEqual(effects(engine, agent, { bundle: 'com.apple.Passwords' }), Array(7).fill('allow'))
   assert.ok(!engine.hiddenBundles().includes('com.apple.Passwords'))
 })
 
 test('look allows observation and denies every act class', () => {
   const engine = withProfile('unattended', { bundles: { [MAIL]: 'look' } })
-  assert.deepEqual(effects(engine), ['allow', 'allow', 'allow', 'deny', 'deny', 'deny'])
+  assert.deepEqual(effects(engine), ['allow', 'allow', 'allow', 'deny', 'deny', 'deny', 'deny'])
   const d = engine.evaluate({ caller: agent, actionClass: 'act.background', bundle: MAIL })
   assert.equal(d.code, 'look_only')
   assert.equal(d.matchedRule, `bundle:${MAIL}:look`)
@@ -113,27 +113,27 @@ test('look allows observation and denies every act class', () => {
 
 test('hidden set by the user denies everything', () => {
   const engine = withProfile('unattended', { bundles: { [MAIL]: 'hidden' } })
-  assert.deepEqual(effects(engine), Array(6).fill('deny'))
+  assert.deepEqual(effects(engine), Array(7).fill('deny'))
   assert.equal(engine.evaluate({ caller: agent, actionClass: 'observe.ax', bundle: MAIL }).matchedRule, `bundle:${MAIL}:hidden`)
 })
 
 test('prompt turns allowed acts into approvals but never loosens a profile', () => {
   const rule = { bundles: { [MAIL]: 'prompt' } } as const
-  assert.deepEqual(effects(withProfile('unattended', rule)), ['allow', 'allow', 'allow', 'prompt', 'prompt', 'prompt'])
+  assert.deepEqual(effects(withProfile('unattended', rule)), ['allow', 'allow', 'allow', 'prompt', 'prompt', 'prompt', 'prompt'])
   assert.equal(withProfile('unattended', rule).evaluate({ caller: agent, actionClass: 'act.background', bundle: MAIL }).matchedRule, `bundle:${MAIL}:prompt`)
-  assert.deepEqual(effects(withProfile('readonly', rule)), ['allow', 'allow', 'allow', 'deny', 'deny', 'deny'])
+  assert.deepEqual(effects(withProfile('readonly', rule)), ['allow', 'allow', 'allow', 'deny', 'deny', 'deny', 'deny'])
   // The idle-only rule still refuses before anyone is asked.
   assert.equal(withProfile('concurrent', rule).evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true }).code, 'user_active')
 })
 
 test('drive leaves the profile in charge', () => {
-  assert.deepEqual(effects(withProfile('supervised', { bundles: { [MAIL]: 'drive' } })), ['allow', 'allow', 'allow', 'allow', 'prompt', 'prompt'])
+  assert.deepEqual(effects(withProfile('supervised', { bundles: { [MAIL]: 'drive' } })), ['allow', 'allow', 'allow', 'allow', 'prompt', 'prompt', 'prompt'])
 })
 
 test('without a bundle id, observation follows the profile and acting is look-only', () => {
   const engine = withProfile('unattended')
   assert.equal(engine.access(undefined), 'look')
-  assert.deepEqual(effects(engine, agent, {}), ['allow', 'allow', 'allow', 'deny', 'deny', 'deny'])
+  assert.deepEqual(effects(engine, agent, {}), ['allow', 'allow', 'allow', 'deny', 'deny', 'deny', 'allow'])
   const d = engine.evaluate({ caller: agent, actionClass: 'act.background' })
   assert.equal(d.code, 'look_only')
   assert.equal(d.matchedRule, 'bundle:unidentified:look')
@@ -176,7 +176,7 @@ const careful: RiskProfile = {
 test('custom profiles can be the default or bound, including an idle-only one', () => {
   const idle: RiskProfile = { name: 'idle', effects: { ...BUILTIN_PROFILES.unattended.effects }, idleOnlyForeground: true }
   const engine = new PolicyEngine({ defaultProfile: 'careful', profiles: { careful, idle }, callers: { night: 'idle' } })
-  assert.deepEqual(effects(engine), ['allow', 'allow', 'prompt', 'prompt', 'deny', 'deny'])
+  assert.deepEqual(effects(engine), ['allow', 'allow', 'prompt', 'prompt', 'deny', 'deny', 'deny'])
   assert.equal(engine.evaluate({ caller: agent, actionClass: 'observe.pixels', bundle: MAIL }).matchedRule, 'profile:careful:observe.pixels')
   const night: Caller = { id: 'night', name: 'Night' }
   assert.equal(engine.evaluate({ caller: night, actionClass: 'act.foreground', bundle: MAIL, userActive: true }).code, 'user_active')

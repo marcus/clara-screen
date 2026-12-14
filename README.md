@@ -92,6 +92,8 @@ The [Swift helper](native/README.md) handles capture and input. The [TypeScript 
 
 The first command can fall back to the foreground. The second requests Accessibility directly. Some apps activate themselves or ignore background events. Read the window again to verify the result.
 
+[Clipboard commands](docs/clipboard.md) read or replace text and copy a selection from a leased window. They require separate clipboard permission.
+
 Ordinary control needs no model server. You can attach Chrome DevTools Protocol for browser targets or [configure Dexter](docs/vla-dexter.md) for visual gestures. The [Dexter server](https://github.com/Steelman-Labs/dexter) receives frames and instructions, so choose a trusted endpoint.
 
 ## Development

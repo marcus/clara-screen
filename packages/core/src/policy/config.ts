@@ -44,6 +44,7 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     const effects = {} as Record<ActionClass, Effect>
     for (const c of ACTION_CLASSES) {
       const effect = isObject(value.effects) ? value.effects[c] : undefined
+      if (c === 'clipboard' && effect === undefined) continue // Pre-clipboard profiles deny implicitly.
       if (EFFECTS.includes(effect as Effect)) effects[c] = effect as Effect
       else { effects[c] = 'deny'; warnings.push(`profile ${name}: ${c} has no valid effect, so it is denied`) }
     }

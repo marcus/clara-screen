@@ -151,6 +151,8 @@ export type ActEffect = 'changed' | 'no_effect' | 'unknown'
 export const ACT_EFFECTS: readonly ActEffect[] = ['changed', 'no_effect', 'unknown']
 
 export interface ActResult {
+  clipboardChanged?: boolean
+  restoration?: string
   methodUsed: string
   generation?: number
   tookFocus?: boolean

@@ -151,6 +151,18 @@ async function poll<T>(ms: number, read: () => Promise<T>, done: (result: T) => 
 }
 
 export type PointInput = ActTarget | ShotPoint
+export type ClipboardRequest =
+  | { action: 'read'; includeTypes?: boolean }
+  | { action: 'write'; text: string }
+  | { action: 'copy'; window: number; includeTypes?: boolean }
+
+export interface ClipboardResult {
+  restoration: 'notRequested' | 'restored'
+  text?: string
+  types?: string[]
+  clipboardChanged?: boolean
+}
+
 export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method'> {
   /** A named target must resolve to one live AX ref in a fresh, complete read. */
   target?: PointInput | { exactName: string; role?: string }
@@ -514,6 +526,62 @@ export class DesktopSession {
     const windows = await this.listWindows({ ...(app ? { app: options.app!.trim() } : {}), ...(options.onScreenOnly ? { onScreenOnly: true } : {}), agent: caller })
     return windows.filter(w => this.policy.access(w.bundle) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w)
       && (!options.onScreenOnly || (w.onScreen !== false && !w.minimized)))
+  }
+
+  async clipboard(caller: Caller, request: ClipboardRequest): Promise<ClipboardResult> {
+    const invalid = () => new ScreenRefusal('bad_request', 'Clipboard needs read, write with text, or copy with a native window. Only read and copy accept includeTypes.')
+    if (!isObject(request)) throw invalid()
+    const { action } = request
+    const allowed = action === 'write' ? ['action', 'text'] : action === 'copy' ? ['action', 'window', 'includeTypes'] : ['action', 'includeTypes']
+    if (Object.keys(request).some(key => !allowed.includes(key))) throw invalid()
+    const fields: Record<string, unknown> = { action }
+    let window: number | undefined
+    if (action === 'write') {
+      if (typeof request.text !== 'string') throw invalid()
+      fields.text = request.text
+    } else if (action === 'read' || action === 'copy') {
+      if (request.includeTypes !== undefined && typeof request.includeTypes !== 'boolean') throw invalid()
+      if (request.includeTypes) fields.include_types = true
+      if (action === 'copy') {
+        window = request.window
+        if (!Number.isInteger(window) || window < 1 || window > 0xffffffff) throw invalid()
+      }
+    } else throw invalid()
+
+    const description = window ? 'Copy selection from window ' + window : action + ' clipboard'
+    await this.authorize(caller, 'clipboard', undefined, description)
+    if (window) {
+      const info = await this.windowInfo(window)
+      await this.authorize(caller, this.actClass(info, false), info, description)
+      fields.window = window
+      fields.lease = (await this.lease(caller, window)).id
+    }
+    const audit = { actionClass: 'clipboard' as const, detail: { action, window } }
+    try {
+      const reply = await this.requireHelper().request('clipboard', fields)
+      const restoration = window ? 'restored' : 'notRequested'
+      if (reply.restoration !== restoration) throw new ScreenRefusal('unavailable', 'Missing clipboard receipt')
+      const result: ClipboardResult = { restoration }
+      if (action !== 'write' && typeof reply.text === 'string') result.text = reply.text
+      if (fields.include_types && Array.isArray(reply.types) && reply.types.every((s: unknown) => typeof s === 'string')) result.types = reply.types
+      if (reply.clipboard_changed === true) result.clipboardChanged = true
+      if (window) this.leases.touch(window)
+      this.record('screen.clipboard', caller, { ...audit, effect: restoration })
+      return result
+    } catch (error) {
+      // A lost reply can follow delivery. Never replay or expose helper diagnostics.
+      const refusal = error instanceof ScreenRefusal ? error : undefined
+      const detail: Record<string, unknown> = {}
+      const status = refusal?.detail?.restoration
+      const code = refusal?.detail?.clipboardCode
+      if (typeof status === 'string' && ['unchanged', 'restored', 'skippedChanged', 'failed', 'notRequested'].includes(status)) detail.restoration = status
+      if (typeof code === 'string' && ['busy', 'accessDenied', 'unreadable', 'tooLarge', 'changed', 'sendFailed', 'timeout', 'writeFailed', 'restoreFailed'].includes(code)) detail.clipboardCode = code
+      if (refusal?.detail?.clipboardChanged === true) detail.clipboardChanged = true
+      this.record('screen.clipboard', caller, { ...audit, effect: 'refused' })
+      throw new ScreenRefusal(refusal?.code ?? 'unavailable', 'Clipboard operation failed', { retryable: false, detail })
+    } finally {
+      if (window) this.windowCache.delete(window)
+    }
   }
 
   /** Move or resize a native window in global points, without raising it. Readback decides success. */

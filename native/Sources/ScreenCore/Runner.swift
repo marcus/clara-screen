@@ -176,6 +176,7 @@ public protocol Platform: AnyObject {
   func menuEquivalent(pid: Int32, combo: Keys.Combo) -> (path: String, disabled: Bool)?
   /// Copies `text` to the pasteboard, presses Edit > Paste, and restores the prior pasteboard. Never called for secure fields.
   func pasteText(_ text: String, pid: Int32) -> String?
+  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void) -> String?
   /// Replaces a text field's whole value without a key window: selects all of it through AXSelectedTextRange, reads
   /// the selection back, then writes AXSelectedText. Follows vercel-labs/agent-desktop (Apache-2.0), cell_editor.rs.
   func replaceTextViaSelection(_ e: Element, _ s: String) -> AXOutcome
@@ -269,6 +270,9 @@ public extension Platform {
   func frontmostWindow(pid: Int32) -> UInt32? { nil }
   func finishCursor(agent: Agent, interrupted: Bool) {}
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool { focusedWindow(pid: w.pid) == w.id }
+  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void) -> String? {
+    pasteText(text, pid: pid)
+  }
   func isFocusedSecure(pid: Int32) -> Bool { false }
   func isInsideWebArea(_ e: Element) -> Bool { false }
   func replaceTextViaSelection(_ e: Element, _ s: String) -> AXOutcome { .unsupported("no selection write") }
@@ -288,6 +292,7 @@ public extension Platform {
 /// can say whether the same call is safe to send again from what was delivered, never from its error code.
 final class Delivery {
   var left = false
+  var restoration: String?
   var combosSent = 0
   var typed = 0   // characters whose key went down
 }
@@ -427,7 +432,12 @@ public final class Runner<P: Platform> {
   /// and progress counts for partial text or key sequences.
   public func act(_ a: ActRequest) throws -> JSON {
     let d = Delivery()
-    do { return try run(a, d) } catch var e as ScreenError {
+    do {
+      var reply = try run(a, d)
+      if let status = d.restoration { reply["restoration"] = status }
+      return reply
+    } catch var e as ScreenError {
+      if let status = d.restoration { e.extra["restoration"] = status }
       // Even a final confirm can lose focus after typing. A foreground retry would replay the prefix.
       if e.code == .needsForeground && (d.typed > 0 || d.combosSent > 0) {
         var extra = e.extra
@@ -698,7 +708,7 @@ public final class Runner<P: Platform> {
             var attemptedPaste = false
             if !movesFocus, (try? checkKeyWindow(w)) != nil {
               try checkCancelled(start, a, false)
-              if let path = platform.pasteText(text, pid: w.pid) {
+              if let path = platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 }) {
                 attemptedPaste = true
                 methodUsed = "ax_menu"; extra["fallback"] = "paste"; extra["menu_item"] = path
                 if waitForText(element!, text) {
@@ -934,7 +944,7 @@ public final class Runner<P: Platform> {
             after = platform.value(element)
           }
           if unchanged(), a.method == .auto, !attemptedTypePaste,
-             (try? checkKeyWindow(w)) != nil, let path = platform.pasteText(text, pid: w.pid) {
+             (try? checkKeyWindow(w)) != nil, let path = platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 }) {
             methodUsed = "ax_menu"; extra["fallback"] = "paste"; extra["menu_item"] = path
             after = platform.value(element)
           }
@@ -1712,7 +1722,7 @@ public final class Runner<P: Platform> {
     if !foreground { try checkKeyWindow(w) }
     try checkCancelled(start, a, foreground)
     if focusedNow { platform.pause(0.05) }   // let WebKit re-validate Edit > Paste after taking focus
-    guard let path = platform.pasteText(text, pid: w.pid) else { return (true, false, nil, nil) }
+    guard let path = platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 }) else { return (true, false, nil, nil) }
     d.left = true
     if let before = target.before {
       if waitForChange(target.element, from: before) != nil {

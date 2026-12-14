@@ -1,3 +1,4 @@
+import ScreenCore
 import AppKit
 import ApplicationServices
 import XCTest
@@ -201,6 +202,92 @@ final class ClipboardTests: XCTestCase {
       XCTAssertEqual(failure.restoration, .unchanged)
       XCTAssertFalse(String(describing: failure).contains("sensitive"))
       try clipboard.write("available").get()
+    }
+  }
+}
+
+extension ClipboardTests {
+  func testCopyWireSendsOnlyOneFixedShortcutAndRestores() throws {
+    try withBoard { board in
+      seed(board)
+      let clipboard = Clipboard(on: board)
+      var sends = 0
+      let result = try clipboard.handle(Request(["action": "copy", "window": 8, "lease": "test", "include_types": true])) { act in
+        sends += 1
+        XCTAssertEqual(act.window, 8)
+        XCTAssertEqual(act.lease, "test")
+        XCTAssertEqual(act.keys, [try Keys.parseCombo("cmd+c")])
+        XCTAssertEqual(act.method, .auto)
+        board.clearContents()
+        XCTAssertTrue(board.setString("selection", forType: .string))
+      }
+      XCTAssertEqual(sends, 1)
+      XCTAssertEqual(result["text"] as? String, "selection")
+      XCTAssertEqual(result["restoration"] as? String, "restored")
+      XCTAssertNotNil(result["types"])
+      try checkSeed(board)
+    }
+  }
+
+  func testWireFailureHidesTextAndReportsChange() throws {
+    try withBoard { board in
+      let clipboard = Clipboard(on: board)
+      let request = Request(["action": "copy", "window": 8, "lease": "test"])
+      XCTAssertThrowsError(try clipboard.handle(request) { _ in
+        board.clearContents()
+        throw ScreenError(.failed, "private selection")
+      }) { error in
+        let failure = error as? ScreenError
+        XCTAssertEqual(failure?.retryable, false)
+        XCTAssertEqual(failure?.extra["restoration"] as? String, "skippedChanged")
+        XCTAssertEqual(failure?.extra["clipboard_changed"] as? Bool, true)
+        XCTAssertFalse(String(describing: error).contains("private selection"))
+      }
+    }
+  }
+
+  func testActChangeIncludesRestoredPasteAndFailures() throws {
+    try withBoard { board in
+      let clipboard = Clipboard(on: board)
+      let result = try clipboard.trackingChanges {
+        _ = try clipboard.paste("fixture") { "Paste" }.get()
+        return [:]
+      }
+      XCTAssertEqual(result["clipboard_changed"] as? Bool, true)
+      XCTAssertThrowsError(try clipboard.trackingChanges {
+        board.clearContents()
+        throw ScreenError(.failed)
+      }) { XCTAssertEqual(($0 as? ScreenError)?.extra["clipboard_changed"] as? Bool, true) }
+    }
+  }
+
+  func testPasteFallbackReportsRestorationEvenWhenMenuStaysDisabled() {
+    withBoard { board in
+      var status: String?
+      let path = AX.pasteText("temporary", on: board, restoration: { status = $0 }) {
+        board.clearContents()
+        board.setString("newer", forType: .string)
+        return nil
+      }
+      XCTAssertNil(path)
+      XCTAssertEqual(status, "skippedChanged")
+      XCTAssertEqual(board.string(forType: .string), "newer")
+    }
+  }
+
+  func testReadWriteWireUsesOnlyTextAndRequestedTypes() throws {
+    try withBoard { board in
+      let clipboard = Clipboard(on: board)
+      let write = try clipboard.handle(Request(["action": "write", "text": "sample"])) { _ in XCTFail() }
+      XCTAssertEqual(write["restoration"] as? String, "notRequested")
+      XCTAssertNil(write["text"])
+      let read = try clipboard.handle(Request(["action": "read"])) { _ in XCTFail() }
+      XCTAssertEqual(read["text"] as? String, "sample")
+      XCTAssertNil(read["types"])
+      XCTAssertNil(read["clipboard_changed"])
+      let typed = try clipboard.handle(Request(["action": "read", "include_types": true])) { _ in XCTFail() }
+      XCTAssertTrue((typed["types"] as? [String])?.contains(NSPasteboard.PasteboardType.string.rawValue) == true)
+      XCTAssertThrowsError(try clipboard.handle(Request(["action": "copy", "window": 8])) { _ in XCTFail() })
     }
   }
 }
