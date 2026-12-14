@@ -211,7 +211,7 @@ enum Windows {
     guard isAppWindow(r, displays: displays, bundle: reads.bundle) else {
       guard systemChrome, isSystemChrome(r, displays: displays, bundle: reads.bundle) else { return nil }
       return WindowInfo(id: r.id, pid: r.pid, bundle: reads.bundle(r.pid), app: r.app, title: r.title, frame: r.frame,
-                        onscreen: r.onscreen, minimized: false, systemChrome: true)
+                        onscreen: r.onscreen, minimized: false, systemChrome: true, layer: r.layer)
     }
     // An on-screen window is neither minimized nor a zombie, so it costs no accessibility read at all. An off-screen
     // one is found once (through sheets too, unlike a listing), and both answers come from that element.
@@ -222,7 +222,7 @@ enum Windows {
       if isZombie(r, minimized: minimized, activeSpace: reads.activeSpace, hasAXWindow: { ax != nil }) { return nil }
     }
     return WindowInfo(id: r.id, pid: r.pid, bundle: reads.bundle(r.pid), app: r.app, title: r.title, frame: r.frame,
-                      onscreen: r.onscreen, minimized: minimized)
+                      onscreen: r.onscreen, minimized: minimized, layer: r.layer)
   }
 
   /// Whether window `id` is the one in front, from on-screen windows alone: the same answer a listing gives it,
@@ -388,7 +388,7 @@ enum Windows {
         if ax.answered, isZombie(r, minimized: minimized, activeSpace: reads.activeSpace, hasAXWindow: { ax.has(r.id) }) { continue }
       }
       let w = WindowInfo(id: r.id, pid: r.pid, bundle: b, app: r.app, title: r.title, frame: r.frame,
-                         onscreen: r.onscreen, minimized: minimized, systemChrome: chrome)
+                         onscreen: r.onscreen, minimized: minimized, systemChrome: chrome, layer: r.layer)
       out.append((order[r.id] ?? Int.max, w.listing(display: displays.display(for: r.frame)?.id, front: r.id == front, heldBy: leased(r.id),
                                                                 panelFor: reads.panelHost(r.pid))))
     }

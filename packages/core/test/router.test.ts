@@ -2071,6 +2071,63 @@ test('two new windows that stay are refused with their numbers, titles and sizes
   await session.close()
 })
 
+test('a refusal that lists new windows says the layer of one that is not an ordinary window, and so do the two that follow a choice', async () => {
+  // An untitled menu and an untitled sheet differ by more than their size: the menu is at the pop-up level.
+  const two = sessionFor({ openSettleMs: 40 })
+  const both = await two.session.watchOpened(alice, MAIL)
+  two.desktop.windows.push({ ...opened(73, '', 230, 380), layer: 101, system_chrome: true }, { ...opened(74, '', 260, 400), layer: 0 })
+  await assert.rejects(both(0), (error: ScreenRefusal) => {
+    assert.equal(error.message, '2 new windows stayed where one was expected: 73 (no title) 230×380 layer 101, 74 (no title) 260×400. Use the number of the one you mean.')
+    assert.deepEqual(error.detail?.candidates, [{ window: 73, title: '', width: 230, height: 380, layer: 101 }, { window: 74, title: '', width: 260, height: 400 }])
+    return true
+  })
+  assert.deepEqual((await two.session.windows(alice, { app: 'Mail' })).map(w => [w.window, w.layer]), [[MAIL, undefined], [73, 101], [74, undefined]], 'a listing says it too, and only when it is not 0')
+  await two.session.close()
+
+  // What the helper does as the one window that stayed is taken: `then` runs when its lease is asked for.
+  const taking = (then: (desktop: Desktop) => void) => {
+    const made = sessionFor({ openSettleMs: 40 })
+    const request = made.desktop.request.bind(made.desktop)
+    made.desktop.request = async (op, fields) => {
+      if (op === 'lease_set' && fields?.window === 75) then(made.desktop)
+      return request(op, fields)
+    }
+    return made
+  }
+  // A second window opens while the first is being taken: the refusal names both, as the one before a choice does.
+  const joined = taking(desktop => { if (!desktop.windows.some(w => w.window === 76)) desktop.windows.push({ ...opened(76, '', 180, 96), layer: 101 }) })
+  const one = await joined.session.watchOpened(alice, MAIL)
+  joined.desktop.windows.push(opened(75, 'Save'))
+  await assert.rejects(one(0), (error: ScreenRefusal) => {
+    assert.deepEqual([error.code, error.message], ['stale_ref', 'The set of new windows changed during acquisition: now 75 "Save" 480×320, 76 (no title) 180×96 layer 101.'])
+    assert.deepEqual(error.detail, { matches: 2, candidates: [{ window: 75, title: 'Save', width: 480, height: 320 }, { window: 76, title: '', width: 180, height: 96, layer: 101 }] })
+    return true
+  })
+  assert.equal(joined.session.leases.get(75), undefined, 'the window that was being taken is let go')
+  await joined.session.close()
+
+  // The window goes while it is being taken, and nothing is left to name.
+  const left = taking(desktop => without(desktop, 75))
+  const none = await left.session.watchOpened(alice, MAIL)
+  left.desktop.windows.push(opened(75, 'Save'))
+  await assert.rejects(none(0), (error: ScreenRefusal) => {
+    assert.deepEqual([error.code, error.message, error.detail], ['stale_ref', 'The set of new windows changed during acquisition.', { matches: 0 }])
+    return true
+  })
+  await left.session.close()
+
+  // The window changes size while it is being taken: the refusal says which window, and its size now.
+  const grew = taking(desktop => { desktop.windows.find(w => w.window === 75)!.frame = { x: 40, y: 60, width: 480, height: 360 } })
+  const sized = await grew.session.watchOpened(alice, MAIL)
+  grew.desktop.windows.push(opened(75, 'Save'))
+  await assert.rejects(sized(0), (error: ScreenRefusal) => {
+    assert.deepEqual([error.code, error.message], ['stale_generation', 'The newly opened window changed generation or size: now 75 "Save" 480×360.'])
+    assert.deepEqual(error.detail, { candidates: [{ window: 75, title: 'Save', width: 480, height: 360 }] })
+    return true
+  })
+  await grew.session.close()
+})
+
 test('CDP ROI fails before any model probe, page input or fallback, including attached native windows', async () => {
   const roi = { x: 2, y: 3, width: 80, height: 60 }
   const { model, vla } = pointerModel()

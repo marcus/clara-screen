@@ -332,6 +332,7 @@ export function windowFromHelper(raw: HelperReply): WindowInfo & { heldBy?: stri
     ...(typeof (raw.onscreen ?? raw.onScreen) === 'boolean' ? { onScreen: Boolean(raw.onscreen ?? raw.onScreen) } : {}),
     ...(typeof raw.generation === 'number' ? { generation: raw.generation } : {}),
     ...(typeof raw.system_chrome === 'boolean' ? { systemChrome: raw.system_chrome } : {}),
+    ...(typeof raw.layer === 'number' && raw.layer !== 0 ? { layer: raw.layer } : {}),
     ...(typeof raw.front === 'boolean' ? { front: raw.front } : {}),
     ...(typeof raw.held_by === 'string' ? { heldBy: raw.held_by } : {}),
     ...(typeof raw.panel_for === 'string' && raw.panel_for ? { panelFor: raw.panel_for } : {}),

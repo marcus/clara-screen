@@ -216,11 +216,15 @@ async function windowsThatStay(read: () => Promise<WindowInfo[]>, waitMs: number
   }
 }
 
-/** Windows as a refusal lists them for a caller to choose from: the number, the title and the size. */
-const candidatesOf = (windows: WindowInfo[]): { window: number; title: string; width: number; height: number }[] =>
-  windows.map(w => ({ window: w.window, title: w.title ?? '', width: w.frame.width, height: w.frame.height }))
+/**
+ * Windows as a refusal lists them for a caller to choose from: the number, the title and the size, and the layer
+ * of one that is not an ordinary window (a pop-up menu is at 101, a sheet at 0), which is what tells two with no
+ * title apart.
+ */
+const candidatesOf = (windows: WindowInfo[]): { window: number; title: string; width: number; height: number; layer?: number }[] =>
+  windows.map(w => ({ window: w.window, title: w.title ?? '', width: w.frame.width, height: w.frame.height, ...(w.layer ? { layer: w.layer } : {}) }))
 const namedWindows = (windows: WindowInfo[]): string => candidatesOf(windows).map(w =>
-  `${w.window} ${w.title ? JSON.stringify(w.title.length > 40 ? w.title.slice(0, 40) + '…' : w.title) : '(no title)'} ${w.width}×${w.height}`).join(', ')
+  `${w.window} ${w.title ? JSON.stringify(w.title.length > 40 ? w.title.slice(0, 40) + '…' : w.title) : '(no title)'} ${w.width}×${w.height}${w.layer ? ` layer ${w.layer}` : ''}`).join(', ')
 
 export type PointInput = ActTarget | ShotPoint
 export type ClipboardRequest =
@@ -1109,7 +1113,7 @@ export class DesktopSession {
     const check = (expected: WindowInfo, actual: WindowInfo) => {
       if (actual.window !== expected.window || !sameOwner(expected, actual)) throw new ScreenRefusal('no_window', 'The newly opened window changed owner or was replaced.')
       if (changed(expected.generation, actual.generation) || expected.frame.width !== actual.frame.width || expected.frame.height !== actual.frame.height) {
-        throw new ScreenRefusal('stale_generation', 'The newly opened window changed generation or size.')
+        throw new ScreenRefusal('stale_generation', `The newly opened window changed generation or size: now ${namedWindows([actual])}.`, { detail: { candidates: candidatesOf([actual]) } })
       }
       if ('heldBy' in actual && actual.heldBy && actual.heldBy !== caller.id) throw new ScreenRefusal('busy', 'Another caller holds the newly opened window.')
     }
@@ -1143,7 +1147,8 @@ export class DesktopSession {
         const again = await candidates()
         const same = again.find(w => w.window === child.window)
         // Before it is bound the window has to be the only new one still; afterwards another may open beside it.
-        if (!same || (!bound && again.length !== 1)) throw new ScreenRefusal('stale_ref', 'The set of new windows changed during acquisition.', { detail: { matches: again.length } })
+        if (!same || (!bound && again.length !== 1)) throw new ScreenRefusal('stale_ref', `The set of new windows changed during acquisition${again.length ? `: now ${namedWindows(again)}` : ''}.`,
+          { detail: { matches: again.length, ...(again.length ? { candidates: candidatesOf(again) } : {}) } })
         check(child, same)
         const live = await this.helperWindow(child.window) ?? same
         check(child, live)
