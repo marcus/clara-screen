@@ -176,9 +176,13 @@ function point(value: unknown): { x: number; y: number } | undefined {
 /** A target in the shape it was given. A name is on-screen text: cut short, and `true` where it is not kept. */
 function targetOf(target: unknown, guarded: boolean): Record<string, unknown> | undefined {
   if (!isObject(target)) return undefined
-  if ('exactName' in target) {
-    const name = guarded ? undefined : shortLabel(target.exactName), role = guarded ? undefined : shortLabel(target.role)
-    return { exactName: name ?? true, ...(role ? { role } : {}) }
+  // An exact name, or the words of an intent's target: the key the caller wrote, and a role alone where that is the
+  // aim. Words or a role beside a ref, a point or a shot are not the aim, as the session reads the target.
+  const aimed = 'ref' in target || 'point' in target || 'shot' in target
+  const by = 'exactName' in target ? 'exactName' : aimed ? undefined : ['name', 'text'].find(key => key in target)
+  if (by || (!aimed && 'role' in target)) {
+    const name = guarded || !by ? undefined : shortLabel(target[by]), role = guarded ? undefined : shortLabel(target.role)
+    return { ...(by ? { [by]: name ?? true } : {}), ...(role ? { role } : by ? {} : { role: true }), ...(target.in === 'web' ? { in: 'web' } : {}) }
   }
   if (typeof target.ref === 'string') return { ref: clip(target.ref) }
   if (typeof target.shot === 'string') return { shot: clip(target.shot), ...point(target) }
@@ -345,6 +349,8 @@ function quotable(request: SessionActRequest): string[] {
 const OWN_WORDS: ReadonlyMap<string, true | readonly RegExp[]> = new Map<string, true | readonly RegExp[]>([
   ['bad_request', [
     /^an AX target needs an exactName and optional role$/,
+    /^an AX target by name needs a name or a text, a role, or both, and takes in: "web"$/,
+    /^a target by name is looked up in the accessibility tree of a window, and an act on a page over DevTools /,
     /^a target is \{ref\}, \{point: \{x, y\}\} or \{shot, x, y\}$/,
     /^waitMs must be an integer from 0 to 30000$/,
     /^expect(?: |\.ax needs )/,

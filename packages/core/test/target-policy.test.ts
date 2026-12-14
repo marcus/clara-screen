@@ -115,9 +115,10 @@ test('an exact name is the same element to an act, an intent and the classifier,
   const port = f.session.registry.helper!.port, read = port.request.bind(port)
   port.request = async (op, fields) => op === 'ax_tree' ? { window: 1, generation: 1, refs: 2, text: 'e1 AXMenuItem "Send"\ne2 AXButton "Send"' } : read(op, fields)
   const before = [f.reads.length, f.classified.length, f.approvals.length, f.acts.length]
-  await assert.rejects(f.session.act(caller, { window: 1, act: 'press', target }), { code: 'stale_ref', detail: { window: 1, matches: 2, truncated: false, candidates: ['e1 AXMenuItem "Send"', 'e2 AXButton "Send"'] } })
+  // The two differ in the code alone: the reason, the count and the lines are the same, and neither may be sent again as it is.
+  await assert.rejects(f.session.act(caller, { window: 1, act: 'press', target }), { code: 'stale_ref', retryable: false, detail: { window: 1, reason: 'target_ambiguous', matches: 2, truncated: false, candidates: ['e1 AXMenuItem "Send"', 'e2 AXButton "Send"'] } })
   const several = await f.session.intent(caller, { window: 1, verb: 'click', target })
-  assert.deepEqual([several.ok, several.error?.code, several.error?.detail], [false, 'not_found', { matches: 2, truncated: false, candidates: ['e1 AXMenuItem "Send"', 'e2 AXButton "Send"'] }])
+  assert.deepEqual([several.ok, several.error?.code, several.error?.retryable, several.error?.detail], [false, 'not_found', false, { reason: 'target_ambiguous', matches: 2, truncated: false, candidates: ['e1 AXMenuItem "Send"', 'e2 AXButton "Send"'] }])
   assert.deepEqual([f.reads.length, f.classified.length, f.approvals.length, f.acts.length], before)
   // The name is resolved inside the route here, after its gate. It was never sent all the same, so a check that
   // was asked for is not made: a refusal that sent nothing has no effect to look for.
@@ -169,17 +170,38 @@ test('an act line names its target in an ordinary session and holds no screen te
   // An exact name is a label too: one that reads like a path is recorded as `true`.
   await open.session.act(caller, { window: 1, act: 'press', target: { exactName: '~/Desktop/Tax Return 2025.pdf', role: 'AXMenuItem' } })
   assert.deepEqual(lines(open).at(-1)?.target, { exactName: true, role: 'AXMenuItem' })
+  // The words of an intent's target are kept under the key the caller wrote them in, by the same rule.
+  await open.session.act(caller, { window: 1, act: 'press', target: { name: 'send', role: 'AXMenuItem' } })
+  await open.session.act(caller, { window: 1, act: 'press', target: { role: 'AXMenuItem' } })
+  open.tree = () => 'e1 AXMenuItem "~/Desktop/Tax Return 2025.pdf"'
+  await open.session.act(caller, { window: 1, act: 'press', target: { text: '~/Desktop/Tax Return 2025.pdf' } })
+  assert.deepEqual(lines(open).slice(-3).map(line => line?.target), [{ name: 'send', role: 'AXMenuItem' }, { role: 'AXMenuItem' }, { text: true }])
+  // Beside a ref the words are not the aim: the act went to the ref, and the line says the ref.
+  await open.session.act(caller, { window: 1, act: 'press', target: { ref: 'e1', name: 'send', role: 'AXMenuItem' } as never })
+  assert.deepEqual(lines(open).at(-1)?.target, { ref: 'e1' })
+  // Where a name was looked for is on the line beside it, for either kind of name.
+  open.tree = undefined
+  const port = open.session.registry.helper!.port
+  port.state = () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true, capabilities: { ax_offscreen: true, act_no_paste: true, ax_web_scope: true } } })
+  await open.session.act(caller, { window: 1, act: 'press', target: { name: 'send', in: 'web' } })
+  await open.session.act(caller, { window: 1, act: 'press', target: { exactName: 'Send', in: 'web' } })
+  assert.deepEqual(lines(open).slice(-2).map(line => line?.target), [{ name: 'send', in: 'web' }, { exactName: 'Send', in: 'web' }])
+  assert.deepEqual(open.trees.slice(-2).map(read => read.in), ['web', 'web'])
   await open.session.close()
 
   // With a classifier the facts stay out of the trail, and so does everything else that names what is on screen.
   const f = fixture('allow')
   await f.session.act(caller, byName)
+  await f.session.act(caller, { window: 1, act: 'press', target: { name: 'send', role: 'AXMenuItem' } })
+  await f.session.act(caller, { window: 1, act: 'press', target: { role: 'AXMenuItem' } })
   await f.session.act(caller, { window: 1, act: 'set_value', target: { ref: 'e1' }, text: 'sample\n' })
   await f.session.act(caller, { window: 1, act: 'click', target: { point: { x: 5, y: 6 } } })
   await f.session.act(caller, { window: 1, act: 'keys', keys: ['command+s', 's'] })
-  assert.equal(f.classified.length, 4)
+  assert.equal(f.classified.length, 6)
   assert.deepEqual(lines(f), [
     { window: 1, act: 'press', methodUsed: 'auto', target: { exactName: true } },
+    { window: 1, act: 'press', methodUsed: 'auto', target: { name: true } },
+    { window: 1, act: 'press', methodUsed: 'auto', target: { role: true } },
     { window: 1, act: 'set_value', methodUsed: 'auto', target: { ref: 'e1' }, textLength: 7 },
     { window: 1, act: 'click', methodUsed: 'auto', target: { point: { x: 5, y: 6 } } },
     { window: 1, act: 'keys', methodUsed: 'auto', keys: ['cmd+s', 'char'] },
