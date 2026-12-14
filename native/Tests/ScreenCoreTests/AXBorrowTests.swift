@@ -176,8 +176,12 @@ final class AXBorrowTreeTests: XCTestCase {
           return XCTFail("\(c): the write is not sent, and that is certain")
         }
         XCTAssertFalse(r.isNotSettable("AXValue"), "\(c) says nothing about the attribute")
+        // An app that was busy or failed the call may answer the next time. Any other error is its standing answer.
+        XCTAssertEqual(r.isSettableUnknown("AXValue"), c == AXCode.failure || c == AXCode.cannotComplete, "\(c)")
+        XCTAssertFalse(r.isSettableUnknown("AXSelected"), "\(c): asked about another attribute")
       }
     }
+    XCTAssertFalse(AXOutcome.notSettable("AXValue").isSettableUnknown("AXValue"), "a no is an answer")
   }
 
   func testValueCoercion() {
@@ -355,9 +359,39 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertFalse(AXOutcome.notSettable("AXSelected").isNotSettable("AXValue"))
   }
 
-  /// macOS did not answer whether the value can be written: nothing is said about the field and nothing is promised.
+  /// The app did not answer whether the value can be written: nothing is known about the field and nothing was sent,
+  /// so the same call may be sent again.
+  func testAValueThatWasNotAskedAboutMayBeSentAgain() {
+    mac.insertResult = .unsupported("AXError -25205")
+    for code in [AXCode.cannotComplete, AXCode.failure] {
+      let why = "macOS did not say whether AXValue is settable: AXError \(code)"
+      let unasked = AXOutcome.unwritable(code, settable: false, "AXValue")!
+      mac.setResult = unasked
+      mac.attrResults["AXValue"] = unasked
+      for (what, written, e) in [("set_value", "the value", error { try self.act(.setValue, "field") { $0.text = "private words" } }),
+                                 ("type", "the text", error { try self.act(.type, "field") { $0.text = "private words"; $0.method = .ax } }),
+                                 ("clear", "the value", error { try self.verb("field", "clear") })] {
+        XCTAssertEqual(e?.code, .failed, what)
+        XCTAssertEqual(e?.extra["reason"] as? String, "settable_unknown", what)
+        XCTAssertEqual(e?.retryable, true, "\(what): nothing was sent, and the app may answer the next time")
+        XCTAssertEqual(e?.detail, "\(written) was not written (\(why)); nothing was sent", what)
+      }
+    }
+    XCTAssertEqual(mac.values["field"], "abc", "the field keeps its text")
+    XCTAssertTrue(mac.posted.isEmpty, "no keys went in its place")
+    // A box with no press that could not be asked about is not called one that does not take the verb.
+    mac.nodes["lamp"] = NodeInfo(role: "AXCheckBox", label: "Lit", value: "0", actions: [], frame: mac.nodes["box"]!.frame)
+    mac.values["lamp"] = "0"
+    let lamp = error { try self.verb("lamp", "check") }
+    XCTAssertEqual(lamp?.extra["reason"] as? String, "settable_unknown")
+    XCTAssertEqual(lamp?.retryable, true)
+    XCTAssertEqual(lamp?.detail, "the checkBox was not written (macOS did not say whether AXValue is settable: AXError -25200) and has no press; nothing was done")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
+  }
+
+  /// Any other failed question says nothing about the field either, and is not one to send again.
   func testAValueThatCouldNotBeAskedAboutIsNotCalledReadOnly() {
-    for (code, why) in [(AXCode.cannotComplete, "macOS did not say whether AXValue is settable: AXError -25204"),
+    for (code, why) in [(AXCode.notImplemented, "macOS did not say whether AXValue is settable: AXError -25208"),
                         (AXCode.invalidUIElement, "the element is gone"), (AXCode.attributeUnsupported, "the element has no AXValue")] {
       let unasked = AXOutcome.unwritable(code, settable: false, "AXValue")!
       mac.setResult = unasked

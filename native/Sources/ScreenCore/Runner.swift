@@ -2162,6 +2162,10 @@ public final class Runner<P: Platform> {
     case .unsupported(let why) where r.isNotSettable("AXValue"):
       throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written. Send key events instead: type or keys",
                         retryable: false, extra: ["reason": "not_settable"])
+    // Not asked: the app did not answer whether the attribute can be written. Nothing is known about it and nothing
+    // was sent, and the app may answer the next time, so this one may be sent again.
+    case .unsupported(let why) where r.isSettableUnknown("AXValue"):
+      throw ScreenError(.failed, "\(what) was not written (\(why)); nothing was sent", retryable: true, extra: ["reason": "settable_unknown"])
     case .unsupported(let why): throw ScreenError(.failed, "the element refused \(what) (\(why))")
     case .failed(let why):
       throw ScreenError(.failed, "writing \(what) failed (\(why)); it may have happened, so read the element before retrying", extra: ["reason": "delivery_unknown"])
@@ -2646,6 +2650,11 @@ public final class Runner<P: Platform> {
       if r?.isNotSettable("AXValue") == true, !info.actions.contains("AXPress"), !reached() {
         throw unsupported("the \(role) refused the value (AXValue is not settable) and has no press; nothing was done. Click it instead")
       }
+      // Where the app did not answer the question, nothing is known about the box, and the same call may be sent again.
+      if case .unsupported(let why)? = r, r?.isSettableUnknown("AXValue") == true, !info.actions.contains("AXPress"), !reached() {
+        throw ScreenError(.failed, "the \(role) was not written (\(why)) and has no press; nothing was done",
+                          retryable: true, extra: ["reason": "settable_unknown"])
+      }
       // One request, one activation: a press follows a write only where the value read back says the write did
       // nothing. Where no value reads, nothing says so, and what was sent is all that is sent: a press after a write
       // that landed would flip the box back. The answer is then unknown, with the reason.
@@ -2767,7 +2776,8 @@ public final class Runner<P: Platform> {
       if !info.secure, before?.value == "" { return (.noEffect, ["already": true]) }
       d.left = true
       let r = platform.setAttribute(e, "AXValue", .string(""))
-      if r.isNotSettable("AXValue") { try write(r, "the value") }   // a read-only value says so, with its reason
+      // A value that is read-only, or one the app did not answer for, says so with its reason.
+      if r.isNotSettable("AXValue") || r.isSettableUnknown("AXValue") { try write(r, "the value") }
       if info.secure { try write(r, "the value"); return (.unknown, [:]) }   // never read back
       let emptied = { self.platform.state(e)?.value == "" }
       guard try settle(r, emptied) else {
