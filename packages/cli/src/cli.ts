@@ -63,8 +63,9 @@ Commands
                                         without --activate the browser is not asked to come forward. a new window can bring a
                                         Chromium-family browser forward all the same, so it waits for five idle seconds
                                         (user_active), and unexpectedActivation says when it happened. while an agent holds the
-                                        foreground that browser is asked for no window either (busy, reason foreground_held):
-                                        again once the foreground is free, or with --activate under this caller's own hold.
+                                        foreground a new window waits the same way (busy, reason foreground_held; the Safari
+                                        family while that browser is in front): again once the foreground is free, or with
+                                        --activate under this caller's own hold.
                                         frontRestored: false: the new window is in front of the browser's others, as in a
                                         browser that is behind
                                         occluded: the window is wholly covered, and a Chromium-family browser then has no page
