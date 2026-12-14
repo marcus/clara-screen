@@ -146,6 +146,16 @@ test('pushed events reach listeners and keep the hello current', async () => {
     await port.request('ping')
     assert.equal(events.length, 3)
     assert.equal(port.state().hello?.locked, false)
+    // A stop and a re-arm after the hello: the event backends ask the hello whether input can go at all.
+    const backend = new EventBackend(new HelperClient(port))
+    socket!.write(JSON.stringify({ event: 'grants', ax: true, screen: true }) + '\n' + JSON.stringify({ event: 'stop_key', reason: 'key' }) + '\n')
+    await port.request('ping')
+    assert.equal(port.state().hello?.armed, false)
+    assert.deepEqual([(await backend.health()).available, (await backend.health()).reason], [false, 'stopped'])
+    socket!.write(JSON.stringify({ event: 'armed', armed: true }) + '\n')
+    await port.request('ping')
+    assert.equal(port.state().hello?.armed, true)
+    assert.equal((await backend.health()).available, true)
   } finally { port.close(); await helper.close() }
 })
 

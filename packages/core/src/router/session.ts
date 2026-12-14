@@ -366,6 +366,10 @@ export class DesktopSession {
   private sensitive: Set<string>
   /** Callers inside `withForegroundHold`: how deep, and whether the hold took the foreground lease and so gives it back. */
   private foregroundHolds = new Map<string, ForegroundHold>()
+  /** Callers the person stopped (Stop on an agent's pill). They get no input until the helper is re-armed. */
+  private stoppedCallers = new Set<string>()
+  /** Callers with cancelled calls still running, and how many. They get no input until those calls have ended. */
+  private halted = new Map<string, number>()
 
   constructor(options: SessionOptions) {
     this.options = options
@@ -392,6 +396,10 @@ export class DesktopSession {
       this.unsubscribe = helper.port.onEvent(event => {
         if (event.event === 'user_input') this.lastUserInput = this.now()
         if (event.event === 'window_changed' && typeof event.window === 'number') this.windowCache.delete(event.window)
+        // The person's stop. The helper has dropped these leases. Kept here, they would be announced again.
+        if (event.event === 'agent_stop' && typeof event.agent === 'string') { this.stoppedCallers.add(event.agent); this.leases.endCaller(event.agent, 'stopped') }
+        if (event.event === 'stop_key') this.leases.endAll('stopped')
+        if (event.event === 'armed' && event.armed !== false) this.stoppedCallers.clear()
       })
     }
   }
@@ -770,8 +778,17 @@ export class DesktopSession {
 
   /** The caller's lease on a window, waiting behind whoever holds it. Input calls take it themselves. */
   async lease(caller: Caller, window: LeaseKey, timeoutMs = this.options.leaseTimeoutMs ?? 10_000, reason?: string): Promise<Lease> {
+    // Every input takes a lease first, so a stopped caller is refused here whichever way the input would have gone.
+    if (this.stoppedCallers.has(caller.id)) {
+      throw new ScreenRefusal('stopped', `The user stopped ${caller.name}. It sends no input until the user re-arms screen control or this client is restarted`, { retryable: false, detail: { reason: 'agent_stopped' } })
+    }
+    if (this.halted.has(caller.id)) throw new ScreenRefusal('stopped', 'A call this client cancelled is still ending. Try again when it has', { retryable: true, detail: { reason: 'cancelled' } })
     const previous = this.leases.get(window)
     const lease = await this.leases.acquire(window, caller, timeoutMs)
+    // The holder is about to use its lease, so it is not idle, and a window's term starts again while nobody waits
+    // for it. A sweep on a tick then never ends a lease under the input it was taken for. The foreground keeps its cap.
+    this.leases.touch(window)
+    if (lease === previous && window !== 'foreground' && !this.leases.waiting(window).length) this.leases.renew(window, caller.id)
     try { await this.announce(lease, reason) } catch (error) {
       if (previous !== lease && this.leases.get(window) === lease) this.leases.release(window, caller.id)
       throw error
@@ -785,6 +802,23 @@ export class DesktopSession {
   }
   /** Gives back everything a caller holds: its session ended. */
   end(caller: Caller): void { this.leases.endCaller(caller.id) }
+  /**
+   * For a host whose client cancelled a call that is still running. Gives back everything the caller holds, which
+   * also ends an act in flight, and refuses it input until the returned function is called, so the steps the call
+   * had left send nothing. Call it when the call has ended: the caller's next act takes its lease as usual.
+   */
+  halt(caller: Caller): () => void {
+    this.halted.set(caller.id, (this.halted.get(caller.id) ?? 0) + 1)
+    this.end(caller)
+    let ended = false
+    return () => {
+      if (ended) return
+      ended = true
+      const left = (this.halted.get(caller.id) ?? 1) - 1
+      if (left > 0) this.halted.set(caller.id, left)
+      else this.halted.delete(caller.id)
+    }
+  }
   /** Ends idle and expired leases. Call on a tick. */
   sweep(): void { this.leases.sweep(); this.shots.prune(this.now()) }
 

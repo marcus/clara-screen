@@ -55,6 +55,8 @@ The session acquires a window lease for input. Different windows can have differ
 
 Interacting with a held window can pause or cancel input. Re-read state after `user_active`. Respect `user_denied`. Press **Control + Option + Command + Period** to stop input when the event tap is active. Disconnect clients before re-arming. Locked screens and system prompts may require a person.
 
+**Stop** on an agent’s pill stops that one agent. A client that is running, such as an MCP server, then refuses that agent’s input as `stopped` until you re-arm or restart the client. Each CLI call is a new process and does not remember the stop. When an MCP client cancels a call, the server gives back the windows the caller holds and runs none of the call’s remaining steps. The MCP server ends a window lease after a minute without input.
+
 ## Audit and approval hooks
 
 Pass `--audit` or `CLARA_SCREEN_AUDIT` to append JSON lines to a private file. Create its parent directory and restrict access first. Audit entries may include caller names, bundles, target descriptions and decisions. Logging is best effort. A failed write does not stop an action.

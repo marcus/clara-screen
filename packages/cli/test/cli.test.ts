@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { Readable, Writable } from 'node:stream'
+import { PassThrough, Readable, Writable } from 'node:stream'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -900,6 +900,114 @@ test('malformed and unknown requests get JSON-RPC errors', async () => {
   const batch = JSON.parse((await server.handleLine(JSON.stringify([{ jsonrpc: '2.0', id: 1, method: 'ping' }, { jsonrpc: '2.0', method: 'notifications/initialized' }, { jsonrpc: '2.0', id: 2, method: 'tools/list' }])))!)
   assert.deepEqual(batch.map((r: { id: number }) => r.id), [1, 2])
   assert.equal(await server.handleLine(JSON.stringify([{ jsonrpc: '2.0', method: 'notifications/initialized' }])), undefined)
+})
+
+/** A helper that pushes events, as the real one does when the person stops an agent or re-arms. */
+class EventfulHelper extends ScriptedHelper {
+  private listeners = new Set<(e: HelperEvent) => void>()
+  override onEvent(listener: (e: HelperEvent) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
+  emit(event: HelperEvent): void { for (const l of this.listeners) l(event) }
+}
+
+test('an agent the person stopped is told so by every input tool until the helper is re-armed', async () => {
+  const helper = new EventfulHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const server = new McpServer(rt)
+  const type = { act: 'type', window: 11, text: 'hello' }
+  await callTool(rt, 'desktop_act', type)
+  // Stop on the agent's pill: the helper drops its leases and tells every client.
+  helper.emit({ event: 'agent_stop', agent: 'tester', leases: helper.of('lease_set').map(l => l.lease) })
+  const stopped = { code: 'stopped', message: 'The user stopped tester. It sends no input until the user re-arms screen control or this client is restarted', retryable: false, detail: { reason: 'agent_stopped' } }
+  for (const [name, args] of [['desktop_act', type], ['desktop_lease', { action: 'hold', window: 11 }], ['desktop_window', { window: 11, x: 5 }]] as const) {
+    const reply = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+    assert.deepEqual(reply!.result, { content: [{ type: 'text', text: JSON.stringify({ error: stopped }) }], structuredContent: { error: stopped }, isError: true }, name)
+  }
+  const intent = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' }) as { ok: boolean; error: unknown }
+  assert.deepEqual([intent.ok, intent.error, toolFailed('desktop_intent', intent)], [false, stopped, true])
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: type }, { tool: 'desktop_act', args: type }] }) as { failedAt: number; results: { ok: boolean; error: unknown }[] }
+  assert.deepEqual([batch.failedAt, batch.results.map(r => [r.ok, r.error]), toolFailed('desktop_batch', batch)], [0, [[false, stopped]], true])
+  const call = toolCall(['act', 'type'], { window: '11', text: 'hello' })
+  await assert.rejects(callTool(rt, call.name, call.args), refusedAs('stopped'))
+  assert.deepEqual([helper.of('act').length, await callTool(rt, 'desktop_lease')], [1, { leases: [] }], 'nothing more was sent and nothing is held')
+  // Looking is not input.
+  assert.match((await callTool(rt, 'desktop_ax', { window: 11 }) as { text: string }).text, /AXWindow/)
+  helper.emit({ event: 'armed', armed: true })
+  await callTool(rt, 'desktop_act', type)
+  assert.equal(helper.of('act').length, 2)
+  await rt.session.close()
+})
+
+test('notifications/cancelled ends a running call: its windows are free at once, the steps it had left do not run, it gets no reply, and the next call goes ahead', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const server = new McpServer(rt)
+  // The first act stays in the helper until the test lets it come home.
+  let reached!: () => void, release!: () => void
+  const inFlight = new Promise<void>(resolve => { reached = resolve }), held = new Promise<void>(resolve => { release = resolve })
+  const request = helper.request.bind(helper)
+  let first = true
+  helper.request = async (op, fields) => {
+    const reply = await request(op, fields)
+    if (op === 'act' && first) { first = false; reached(); await held }
+    return reply
+  }
+  const type = (text: string) => ({ tool: 'desktop_act', args: { act: 'type', window: 11, text } })
+  const steps = [type('one'), { tool: 'desktop_ax', args: { window: 11 } }, type('two'), type('three')]
+  const batch = server.handle({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'desktop_batch', arguments: { continueOnError: true, steps } } })
+  await inFlight
+  assert.deepEqual((await callTool(rt, 'desktop_lease') as { leases: { key: number }[] }).leases.map(l => l.key), [11])
+  assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7, reason: 'the turn was stopped' } }), undefined)
+  // The window is given back before the act in flight has come home, which is what ends that act in the helper.
+  assert.deepEqual([await callTool(rt, 'desktop_lease'), helper.of('lease_clear').length], [{ leases: [] }, 1])
+  // Another call that arrives while the cancelled one is still ending sends nothing either, and may be tried again.
+  await assert.rejects(callTool(rt, 'desktop_act', type('early').args), (e: unknown) => refusedAs('stopped')(e) && (e as ScreenRefusal).retryable === true)
+  const reads = helper.of('ax_tree').length
+  release()
+  assert.equal(await batch, undefined, 'a cancelled request gets no reply')
+  assert.deepEqual([helper.of('act').map(a => a.text), helper.of('ax_tree').length], [['one'], reads])
+  // The next call takes the lease again without a word.
+  const next = await server.handle({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'desktop_act', arguments: type('four').args } })
+  assert.equal((next!.result as { isError: boolean }).isError, false)
+  assert.deepEqual(helper.of('act').map(a => a.text), ['one', 'four'])
+  // A request that has ended, one that never was, and a notification with no id change nothing.
+  for (const params of [{ requestId: 7 }, { requestId: 8 }, { requestId: 'none' }, {}]) assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params }), undefined)
+  assert.deepEqual((await callTool(rt, 'desktop_lease') as { leases: { key: number }[] }).leases.map(l => l.key), [11])
+  // The helper ends an act whose window was given back, so a cancelled act comes home as a refusal. No reply for that
+  // either, and the caller goes on afterwards.
+  let failing!: () => void, fail!: () => void
+  const failingInFlight = new Promise<void>(resolve => { failing = resolve }), failNow = new Promise<void>(resolve => { fail = resolve })
+  helper.request = async (op, fields) => {
+    if (op !== 'act') return request(op, fields)
+    failing()
+    await failNow
+    throw new ScreenRefusal('not_leased', 'window 11 is not leased to this caller')
+  }
+  const act = server.handle({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'desktop_act', arguments: type('five').args } })
+  await failingInFlight
+  await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9 } })
+  fail()
+  assert.equal(await act, undefined, 'a cancelled request that failed gets no reply')
+  helper.request = request
+  await callTool(rt, 'desktop_act', type('six').args)
+  assert.deepEqual(helper.of('act').map(a => a.text), ['one', 'four', 'six'])
+  await rt.session.close()
+})
+
+test('serveStdio sweeps leases and shots on a tick, survives a tick that fails, and stops ticking when stdin closes', async () => {
+  const { rt } = await runtime()
+  let swept = 0
+  const sweep = rt.session.sweep.bind(rt.session)
+  rt.session.sweep = () => { swept += 1; if (swept === 2) throw new Error('a sweep that failed'); sweep() }
+  const input = new PassThrough(), output = new PassThrough()
+  output.resume()
+  const serving = serveStdio(rt, input, output, { sweepMs: 5 })
+  for (const deadline = Date.now() + 5_000; swept < 4 && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 5))
+  assert.ok(swept >= 4, `swept ${swept} times`)
+  input.end()
+  await serving
+  const ticks = swept
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(swept, ticks, 'no tick after the server has ended')
 })
 
 test('serveStdio serializes backpressured writes and waits for their callbacks after EOF', async () => {

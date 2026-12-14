@@ -877,6 +877,118 @@ test('the real pointer is one for everybody: foreground acts on different window
   assert.deepEqual(desktop.acts(), ['drag:foreground', 'drag:foreground'])
 })
 
+test('a stop by the person holds: the agent they stopped sends nothing until the helper is re-armed, and no ended lease is announced again', async () => {
+  const clock = { now: 1_000_000 }
+  const { desktop, session } = sessionFor({ now: () => clock.now })
+  // The helper's side: a stop drops leases there, input under a dropped lease is refused, and no lease is given while stopped.
+  const live = new Map<string, string>()
+  let armed = true
+  desktop.onLease = f => {
+    if (!armed) throw new ScreenRefusal('stopped', 'Screen control is stopped. The user can re-arm it')
+    live.set(f.lease, f.agent.id)
+    return {}
+  }
+  desktop.onAct = f => {
+    if (!live.has(f.lease)) throw new ScreenRefusal('not_leased', `window ${f.window} is not leased to this caller`)
+    return { method_used: f.method ?? 'auto' }
+  }
+  const press = (window: number) => ({ act: 'press' as const, window, target: { ref: 'e3' } })
+  const stoppedFor = (name: string) => (e: unknown): boolean => refusal('stopped')(e) && (e as ScreenRefusal).retryable === false && (e as ScreenRefusal).message.includes(name)
+
+  await session.act(alice, press(MAIL))
+  await session.act(bob, press(NOTES))
+  // The person presses Stop on Agent A's pill: the helper drops her leases and tells every client.
+  const gone = [...live].filter(([, agent]) => agent === alice.id).map(([lease]) => lease)
+  for (const lease of gone) live.delete(lease)
+  desktop.emit({ event: 'agent_stop', agent: alice.id, leases: gone })
+  assert.deepEqual(session.leases.all().map(l => l.caller.id), [bob.id], 'her lease ended here as well')
+  const sent = (): number[] => [desktop.of('lease_set').length, desktop.of('act').length]
+  const before = sent()
+  // At once, past the 40 s after which the old lease used to be announced again, and an hour on.
+  for (const later of [0, 41_000, 3_600_000]) {
+    clock.now += later
+    await assert.rejects(session.act(alice, press(MAIL)), stoppedFor('Agent A'))
+  }
+  await assert.rejects(session.lease(alice, SETTINGS), stoppedFor('Agent A'))
+  const viaIntent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([viaIntent.ok, viaIntent.error?.code, viaIntent.error?.retryable, viaIntent.triedBackends], [false, 'stopped', false, []])
+  assert.deepEqual(sent(), before, 'nothing was announced or sent for her')
+  // Nobody else was stopped, and the window she had is free for them.
+  assert.equal((await session.act(bob, press(NOTES))).methodUsed, 'auto')
+  assert.equal((await session.act(bob, press(MAIL))).methodUsed, 'auto')
+  session.release(bob, MAIL)
+
+  // The helper is re-armed: she goes on, under a new lease.
+  desktop.emit({ event: 'armed', armed: true })
+  assert.equal((await session.act(alice, press(MAIL))).methodUsed, 'auto')
+  assert.equal(gone.includes(desktop.of('act').at(-1)!.lease), false)
+
+  // The stop key ends everything. Nothing is held here either, so after the re-arm the next act takes a new lease
+  // at once instead of sending input under one the helper dropped.
+  armed = false
+  live.clear()
+  desktop.emit({ event: 'stop_key', reason: 'key' })
+  assert.deepEqual(session.leases.all(), [])
+  await assert.rejects(session.act(bob, press(NOTES)), refusal('stopped'))
+  assert.deepEqual(session.leases.all(), [])
+  armed = true
+  desktop.emit({ event: 'armed', armed: true })
+  assert.equal((await session.act(bob, press(NOTES))).methodUsed, 'auto')
+  assert.equal((await session.act(alice, press(MAIL))).methodUsed, 'auto')
+  await session.close()
+})
+
+test('a caller whose call was cancelled gives its windows back at once and sends nothing more until that call has ended', async () => {
+  const { desktop, session } = sessionFor()
+  const press = (window: number) => ({ act: 'press' as const, window, target: { ref: 'e3' } })
+  const ending = (e: unknown): boolean => refusal('stopped')(e) && (e as ScreenRefusal).retryable === true && (e as ScreenRefusal).detail?.reason === 'cancelled'
+  await session.act(alice, press(MAIL))
+  await session.lease(alice, NOTES)
+  // Her client cancelled a call that is still running (a batch between two steps, an intent between two routes).
+  const ended = session.halt(alice)
+  assert.deepEqual([session.leases.all(), desktop.of('lease_clear').length], [[], 2])
+  await assert.rejects(session.act(alice, press(MAIL)), ending)
+  const viaIntent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([viaIntent.ok, viaIntent.error?.code, viaIntent.triedBackends], [false, 'stopped', []])
+  assert.equal(desktop.of('act').length, 1)
+  // The windows are free for others meanwhile.
+  assert.equal((await session.act(bob, press(MAIL))).methodUsed, 'auto')
+  session.release(bob, MAIL)
+  // Two cancelled calls: she waits for both to end, and each ends once.
+  const other = session.halt(alice)
+  ended(); ended()
+  await assert.rejects(session.act(alice, press(MAIL)), ending)
+  other()
+  // Her next call takes the lease again without a word.
+  assert.equal((await session.act(alice, press(MAIL))).methodUsed, 'auto')
+  await session.close()
+})
+
+test('a sweep ends a lease left idle for a minute and tells the helper, and never one that is in use', async () => {
+  const clock = { now: 1_000_000 }
+  const { desktop, session } = sessionFor({ now: () => clock.now })
+  const press = (window: number) => ({ act: 'press' as const, window, target: { ref: 'e3' } })
+  await session.act(alice, press(MAIL))
+  await session.lease(alice, NOTES)
+  // A minute with no input in Notes: the tick ends that lease, here and in the helper.
+  for (let t = 0; t < 60_000; t += 20_000) { clock.now += 20_000; session.sweep(); if (t < 40_000) await session.act(alice, press(MAIL)) }
+  assert.deepEqual(session.leases.all().map(l => l.key), [MAIL])
+  assert.deepEqual(desktop.of('lease_clear').map(c => c.lease), [desktop.of('lease_set').find(l => l.window === NOTES)!.lease])
+
+  // In steady use for longer than a lease's ten minutes, with nobody waiting for the window: it is not taken away.
+  const mine = session.leases.get(MAIL)
+  for (let t = 0; t < 11 * 60_000; t += 30_000) { clock.now += 30_000; session.sweep(); await session.act(alice, press(MAIL)) }
+  assert.equal(session.leases.get(MAIL), mine)
+
+  // An act that starts late in the idle minute and takes a while is input in progress, not idleness.
+  clock.now += 59_000
+  desktop.onAct = f => { clock.now += 5_000; session.sweep(); return { method_used: f.method ?? 'auto' } }
+  assert.equal((await session.act(alice, press(MAIL))).methodUsed, 'auto')
+  assert.equal(session.leases.get(MAIL), mine)
+  assert.equal(desktop.of('lease_clear').length, 1)
+  await session.close()
+})
+
 test('concurrent agents share one pointer model through the queue while each drives its own window', async () => {
   const { model, vla } = pointerModel({ delayMs: 3 })
   const { desktop, session } = sessionFor({ vla })
