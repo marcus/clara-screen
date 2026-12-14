@@ -4,13 +4,13 @@
  * server exposes (`call <tool>` reaches any of them directly). Exit status: 0 done, 1 refused or failed (the JSON
  * says why), 2 the command line itself was wrong.
  */
-import { BACKEND_IDS, ScreenRefusal, VlaBackend, hexColour, strayKeys } from '../../core/src/index.ts'
+import { BACKEND_IDS, ScreenRefusal, VlaBackend, strayKeys } from '../../core/src/index.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HARNESSES, installSkill } from './install-skill.ts'
-import { ACTION_AS_KEY, OptionError, RUNTIME_OPTIONS, TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
+import { ACTION_AS_KEY, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, intentTargetOf, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -220,10 +220,10 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
 
 class UsageError extends Error {}
 
-interface Parsed { positional: string[]; flags: Record<string, string | boolean> }
+interface Parsed { runtimeArgs: string[]; positional: string[]; flags: Record<string, string | boolean> }
 
 function parse(argv: readonly string[]): Parsed {
-  const positional: string[] = [], flags: Record<string, string | boolean> = {}
+  const runtimeArgs: string[] = [], positional: string[] = [], flags: Record<string, string | boolean> = {}
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
     if (!arg.startsWith('--') || arg === '--') { positional.push(arg); continue }
@@ -240,9 +240,11 @@ function parse(argv: readonly string[]): Parsed {
     const value = eq > 0 ? arg.slice(eq + 1) : argv[++i]
     // Last on the line, a misspelt switch has no value to take: say it is not one of the command's, as anywhere else.
     if (value === undefined) throw new UsageError(strayOption(positional[0] ?? '', { [name]: true }) ?? `--${name} needs a value`)
+    // Keep repeated options, but never reparse a literal such as --query "--colour=red" as an option.
+    if (SERVER_OPTIONS.includes(name)) runtimeArgs.push(`--${name}=${value}`)
     flags[name] = REPEATED.has(name) && typeof flags[name] === 'string' ? `${flags[name]},${value}` : value
   }
-  return { positional, flags }
+  return { runtimeArgs, positional, flags }
 }
 
 /**
@@ -472,8 +474,10 @@ export async function main(argv: readonly string[], out: (line: string) => void 
   if (flags.help || !command || command === 'help') { (command || flags.help ? out : err)(USAGE); return command || flags.help ? 0 : 2 }
   const stray = strayOption(command, flags) ?? strayWords(command, positional.slice(1), flags)
   const wrong = stray ?? (typeof flags.compact === 'boolean' && flags.compact === flags.pretty ? 'choose --compact or --pretty'
-    : [text(flags, 'colour'), text(flags, 'color')].some(value => value !== undefined && !hexColour(value)) ? '--colour takes a hex colour such as #2f6fd0' : undefined)
+    : undefined)
   if (wrong) { err(`clara-screen: ${wrong}`); err('Run clara-screen help for the commands.'); return 2 }
+  let options
+  try { options = runtimeOptionsFromArgv(parsed.runtimeArgs) } catch (error) { err(`clara-screen: ${(error as Error).message}`); return 2 }
   if (command === 'setup' || command === 'launch-at-login') {
     const executable = 'Clara Screen.app/Contents/MacOS/clara-screen'
     const native = [locations.system, locations.user].map(dir => join(dir, executable)).find(existsSync)
@@ -500,7 +504,6 @@ export async function main(argv: readonly string[], out: (line: string) => void 
       print(report)
       return report.ok ? 0 : 1
     }
-    const options = runtimeOptionsFromArgv(argv)
     if (command === 'vla-check') {
       const urls = options.vlaUrls ?? (process.env.CLARA_SCREEN_VLA_URLS ?? '').split(',').map(s => s.trim()).filter(Boolean)
       const { report, available } = await vlaCheck(urls)

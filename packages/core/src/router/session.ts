@@ -418,6 +418,7 @@ export interface AxResult {
   neverSeen?: true
 }
 export interface WindowsFilter {
+  systemChrome?: boolean
   /** Part of an app's name or bundle id, or of the app an Open or Save panel belongs to. */
   app?: string
   /** Part of a window's title. Case and accents are not told apart, as for `app`. */
@@ -895,7 +896,7 @@ export class DesktopSession {
 
   /** The listing behind `windows`, with nobody asked. `whole`: a list the helper could not give is refused, not left to the pages alone. */
   private async matchingWindows(caller: Caller, options: WindowsFilter, whole = false): Promise<WindowInfo[]> {
-    const chrome = this.systemChrome
+    const chrome = this.systemChrome && options.systemChrome !== false
     // Case- and accent-insensitive like the helper's filter, so this second pass never drops a window it kept.
     const app = options.app?.trim() ? fold(options.app.trim()) : undefined
     const title = titleFilter(options)

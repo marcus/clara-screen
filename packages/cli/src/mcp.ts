@@ -1024,7 +1024,7 @@ function actNeeds(args: Args): void {
   const needs = (met: boolean, message: string): void => { if (!met) throw bad(message) }
   switch (kind) {
     case 'press': case 'click': needs(has('target'), `${kind} needs target`); break
-    case 'scroll': needs(has('target'), 'scroll needs target'); needs(!!args.dx || !!args.dy, 'scroll needs dx or dy'); break
+    case 'scroll': needs(!!args.dx || !!args.dy, 'scroll needs dx or dy'); break
     case 'focus': needs(has('target') || args.method === 'foreground', 'focus needs target, or method foreground to bring the window forward'); break
     case 'action': needs(has('target') && has('name'), 'action needs target {ref} and name'); break
     case 'set_value': needs(has('target') && has('text'), 'set_value needs target and text'); break
@@ -1053,7 +1053,7 @@ function intentNeeds({ verb, hint, text, path, targetText, ...intent }: Args): v
 }
 
 /** The keys whose values a parser of their own reads, and says more about than a type can. */
-const PARSED = ['expect', 'steps', 'target', 'from', 'to', 'container', 'crop', 'roi']
+const PARSED = ['expect', 'steps', 'target', 'from', 'to', 'container', 'crop', 'roi', 'settleMs']
 
 /**
  * Refuses a value that is not what its key takes, and a key that this kind of call does not read, before anything

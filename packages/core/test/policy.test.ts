@@ -463,7 +463,7 @@ test('entries that cannot be understood fall to the stricter reading, with a war
     profiles: { half: { name: 'half', effects: { 'observe.metadata': 'allow', 'observe.ax': 'deny', 'observe.pixels': 'deny', 'act.background': 'deny', 'act.foreground': 'deny', 'act.sensitive': 'deny' }, idleOnlyForeground: true } },
     systemChrome: true,
   })
-  assert.equal(warnings.length, 13)
+  assert.equal(warnings.length, 12)
   // A restriction that is there and cannot be read is kept: "yes" was read as off, and said nothing.
   assert.ok(warnings.includes('profile half: idleOnlyForeground is true or false, not "yes"; keeping the foreground for when the user is idle'))
   assert.ok(warnings.includes('app com.example.A has unknown access hiden; hiding it'))

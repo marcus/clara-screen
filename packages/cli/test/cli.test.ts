@@ -406,7 +406,7 @@ test('command lines become the same tool calls MCP makes', () => {
   assert.deepEqual([runtimeOptionsFromArgv(['windows', '--colour', '#36c']), runtimeOptionsFromArgv(['--color=2F6FD0', 'windows'])], [{ colour: '#36c' }, { colour: '2F6FD0' }])
   // A colour that cannot be read is refused where the command line is read, so the server's own entry refuses it too.
   for (const argv of [['--colour', 'teal'], ['--color=teal'], ['--caller', 'tester', '--colour', '#12345'], ['--colour=']]) {
-    assert.throws(() => runtimeOptionsFromArgv(argv), (e: unknown) => e instanceof OptionError && e.message === '--colour takes a hex colour such as #2f6fd0', argv.join(' '))
+    assert.throws(() => runtimeOptionsFromArgv(argv), (e: unknown) => e instanceof OptionError && e.message === (argv[0] === '--colour=' ? '--colour needs a value' : '--colour takes a hex colour such as #2f6fd0'), argv.join(' '))
   }
   assert.deepEqual(runtimeOptionsFromArgv(['type', '--text', '--colour', 'teal']), {}, 'a literal value is not an option')
 })
@@ -439,6 +439,8 @@ test('a caller has a cursor colour: the one given, else one fixed by its id', as
     assert.equal((await sent({ colour: 'rgb(1,2,3)' })).agent.colour, callerColour('tester'))
   } finally { withEnv(Object.fromEntries(Object.entries(saved).filter((pair): pair is [string, string] => pair[1] !== undefined))) }
   // On the command line it is a mistake like any other: nothing runs.
+  assert.equal((await run('version', '--colour=')).code, 2)
+  assert.equal((await run(...OFF, 'windows', '--app', '--colour=teal')).code, 1, 'a literal app filter is not a colour option')
   const wrong = await run(...OFF, 'policy', 'show', '--colour', 'teal')
   assert.deepEqual([wrong.code, wrong.out, wrong.err.split('\n')[0]], [2, '', 'clara-screen: --colour takes a hex colour such as #2f6fd0'])
   assert.equal((await run(...OFF, 'policy', 'show', '--color', '36c')).code, 0)
@@ -2842,6 +2844,9 @@ test('windows --lines says each window on a line with what it is picked by, and 
   const spanning = await callTool(rt, 'desktop_windows', { lines: true, app: 'ferry' }) as { lines: string[] }
   assert.deepEqual(spanning.lines.map(line => / display (\d+)/.exec(line)?.[1]), ['2', '1', '1'])
 
+  const waited = await callTool(rt, 'desktop_windows', { systemChrome: false, lines: true, titleContains: 'Menubar', gone: true, waitMs: 0 }) as { lines: string[], gone: boolean, neverSeen: boolean }
+  assert.deepEqual(waited.lines, [])
+  assert.ok(waited.gone && waited.neverSeen)
   const apps = await callTool(rt, 'desktop_windows', { systemChrome: false }) as { windows: { window: number }[] }
   assert.deepEqual(apps.windows.map(w => w.window), [4800, 4801, 4802, 11, 12])
   assert.deepEqual((await callTool(rt, 'desktop_windows', { systemChrome: false, lines: true, onScreenOnly: true }) as { lines: string[] }).lines.map(line => line.split(' ')[0]), ['4800', '4802', '11', '12'])
@@ -4380,7 +4385,7 @@ test('a batch checks the keys of every step before step one: a typo in a later s
   assert.match(aimless.message, /^steps\[2\]: desktop_act does not take ref \(did you mean target\?\)\. It takes expect, act, /)
   assert.deepEqual([aimless.detail?.unknown, aimless.detail?.suggestions], [['ref'], { ref: 'target' }])
   // A reading that lost its filter would have been every window.
-  assert.match((await said(type('Harbour'), { tool: 'desktop_windows', args: { apps: 'Timetable' } })).message, /^steps\[1\]: desktop_windows does not take apps \(did you mean app\?\)\. It takes app, titleContains, onScreenOnly, waitMs, gone$/)
+  assert.match((await said(type('Harbour'), { tool: 'desktop_windows', args: { apps: 'Timetable' } })).message, /^steps\[1\]: desktop_windows does not take apps \(did you mean app\?\)\. It takes app, titleContains, onScreenOnly, waitMs, gone, lines, systemChrome$/)
   // Keys inside a target or a region, and the step's own.
   assert.match((await said(type('Harbour'), { tool: 'desktop_act', args: { act: 'press', window: 11, target: { exactName: 'Save', rol: 'button' } } })).message, /^steps\[1\]: target does not take rol \(did you mean role\?\)/)
   assert.match((await said(type('Harbour'), { tool: 'desktop_act', args: { act: 'drag', window: 11, target: 'e3', path: [{ point: { x: 1, y: 2, z: 3 } }] } })).message, /^steps\[1\]: path\[0\]\.point does not take z\. It takes x, y$/)
@@ -4429,7 +4434,7 @@ test('a batch checks the keys of every step before step one: a typo in a later s
  */
 const KINDS: Record<string, { by: string; always: string[]; base: Record<string, unknown>; value: Record<string, unknown>; idle: Record<string, unknown[]>; calls: Record<string, Record<string, unknown>[]> }> = {
   desktop_act: {
-    by: 'act', always: ['act', 'window', 'method', 'expect', 'sensitive', 'generation'], base: { window: 11, sensitive: false, generation: 1 },
+    by: 'act', always: ['act', 'window', 'method', 'expect', 'sensitive', 'generation', 'settleMs'], base: { window: 11, sensitive: false, generation: 1, settleMs: 100 },
     value: { target: 'ref:e3', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'right', count: 2, mods: ['shift'], text: 'Harbour', keys: ['return'], name: 'AXShowMenu', dx: 2, dy: 3, unit: 'pixel', confirm: true },
     idle: { path: [[]], button: ['left'], count: [1], mods: [[]], text: [''], keys: [[], ''], name: [''], dx: [0], dy: [0], unit: ['line'], confirm: [false] },
     calls: {
@@ -4590,7 +4595,7 @@ test('the reported case is refused on every surface: a name beside a type is not
   const refused = await refusal(callTool(rt, 'desktop_act', args))
   assert.deepEqual(refused.toJSON(), {
     code: 'bad_request',
-    message: 'act type does not take name (action takes it, as its action; to aim by name give target "name:Port"). It takes expect, window, target, method, text, confirm, sensitive, generation',
+    message: 'act type does not take name (action takes it, as its action; to aim by name give target "name:Port"). It takes expect, window, target, method, text, confirm, sensitive, generation, settleMs',
     detail: { unknown: ['name'], suggestions: {} },
   })
   const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: args } })
@@ -4602,7 +4607,7 @@ test('the reported case is refused on every surface: a name beside a type is not
   assert.deepEqual([helper.calls, rt.session.leases.all()], [[], []])
   // Which kinds read the key is said, several at once are named, and a word of the other tool is pointed at its own.
   const said = async (tool: string, call: Record<string, unknown>) => { const e = await refusal(callTool(rt, tool, { window: 11, ...call })); assert.equal(e.code, 'bad_request'); return e }
-  assert.match((await said('desktop_act', { act: 'click', target: 'point:4,5', to: 'point:40,50', dy: 3 })).message, /^act click does not take to \(drag takes it\), dy \(scroll takes it\)\. It takes expect, window, target, method, button, count, mods, sensitive, generation$/)
+  assert.match((await said('desktop_act', { act: 'click', target: 'point:4,5', to: 'point:40,50', dy: 3 })).message, /^act click does not take to \(drag takes it\), dy \(scroll takes it\)\. It takes expect, window, target, method, button, count, mods, sensitive, generation, settleMs$/)
   assert.match((await said('desktop_act', { act: 'scroll', target: 'point:4,5', dy: 3, mods: ['shift'] })).message, /^act scroll does not take mods \(press, click, drag, keys take it\)\./)
   assert.match((await said('desktop_act', { act: 'press', target: 'ref:e3', name: 'Save' })).message, /^act press does not take name \(action takes it, as its action; to aim by name give target "name:Save"\)\./)
   assert.match((await said('desktop_intent', { verb: 'click', target: 'Search', text: 'ferry' })).message, /^verb click does not take text \(set_field takes it\)\. It takes roi, trace, noProgress, expect, window, target, strategy, hint, button, count, timeoutMs$/)
@@ -4614,7 +4619,7 @@ test('the reported case is refused on every surface: a name beside a type is not
   assert.deepEqual([helper.calls, rt.session.leases.all()], [[], []])
   // A refusal stays short. A long name is not said back, and the key that names the kind is not listed: the call has it.
   const long = await said('desktop_act', { act: 'drag', target: 'point:4,5', to: 'point:40,50', name: 'The crossing that leaves the island at seven' })
-  assert.equal(long.message, 'act drag does not take name (action takes it, as its action; to aim by name give target "name:..."). It takes expect, window, target, to, path, method, button, mods, sensitive, generation')
+  assert.equal(long.message, 'act drag does not take name (action takes it, as its action; to aim by name give target "name:..."). It takes expect, window, target, to, path, method, button, mods, sensitive, generation, settleMs')
   for (const call of [{ act: 'drag', target: 'point:4,5', to: 'point:40,50', name: 'AXShowMenu' }, { act: 'type', text: 'Harbour', name: 'The crossing that leaves the island at seven' }]) assert.ok(Buffer.byteLength((await said('desktop_act', call)).message) <= 200)
   assert.ok(Buffer.byteLength((await said('desktop_intent', { verb: 'scroll_until', targetText: 'Sailing 9', target: 'Timetable' })).message) <= 200)
   // A key given as null or left undefined is not given, as everywhere else.
@@ -4688,7 +4693,7 @@ test('what a kind needs is asked before the desktop is: no lease is taken for a 
   const needs: [tool: string, call: Record<string, unknown>, message: string][] = [
     ['desktop_act', { act: 'press' }, 'press needs target'],
     ['desktop_act', { act: 'click', button: 'right' }, 'click needs target'],
-    ['desktop_act', { act: 'scroll', dy: 3 }, 'scroll needs target'],
+    ['desktop_act', { act: 'scroll' }, 'scroll needs dx or dy'],
     ['desktop_act', { act: 'scroll', target: 'point:4,5' }, 'scroll needs dx or dy'],
     ['desktop_act', { act: 'scroll', target: 'point:4,5', dx: 0, dy: 0 }, 'scroll needs dx or dy'],
     ['desktop_act', { act: 'focus' }, 'focus needs target, or method foreground to bring the window forward'],
