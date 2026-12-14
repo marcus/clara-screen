@@ -236,9 +236,10 @@ function elementOf(acted: unknown, typing: boolean, text?: string): { role?: str
  * stops before the write when the page's focus is on a password field (Runner.swift), so what arrives is a title or
  * a caption. Any other role, and a secure mark, are held to the same rules all the same.
  *
- * Nothing else of a refusal's detail reaches a line. A detail can hold what a window or a page said: the message of
- * a dialog, the text a prompt came filled with, the lines of other elements with the same name. A refusal that
- * names another element adds its field here.
+ * No words of anything else in a refusal's detail reach a line. A detail can hold what a window or a page said: the
+ * message of a dialog, the text a prompt came filled with, the lines of other elements with the same name. The
+ * session reads two marks from it beside this, each a yes or a no: that the act clicked for focus, and that the
+ * focus was not confirmed (focusAudit in session.ts). A refusal that names another element adds its field here.
  */
 function namedInRefusal(refused: unknown, typed: string | undefined): { landedIn?: object } {
   if (!(refused instanceof ScreenRefusal) || !isObject(refused.detail)) return {}
