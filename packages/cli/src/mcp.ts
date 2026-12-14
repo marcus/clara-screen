@@ -263,7 +263,7 @@ export const TOOLS: readonly ToolDef[] = [
     name: 'desktop_ax',
     description: 'Read a window as text with element refs. A line says the state the app reports: selected, checked (a menu item), expanded or collapsed, level=N (an outline row), running (a Dock item). A line cuts a long label or value, and clipped counts those: read one by ref (element has its label and value whole, line breaks and quotes kept), or pass full to fit as much of each as maxBytes leaves (no element is dropped; a text still cut is followed by its size, valueBytes=N). Only the visible part of the window is read, and offscreen counts what lies outside it (a page below the fold, rows scrolled away): offscreen: true reads and searches there too, each such line marked offscreen, within maxBytes. in: "web" keeps a read to the page in a browser window, without its toolbar and tabs. ' + MENUBAR + ' If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. CDP pages support query for waits.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, full: { type: 'boolean' }, offscreen: { type: 'boolean' }, in: { type: 'string', enum: ['web'] }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' },
-      gone: { type: 'boolean', description: 'With waitMs: wait until a fresh, complete read of what is in view has no match, or the window closes. neverSeen: no look matched. omitted: rows out of view, not read.' } } },
+      gone: { type: 'boolean', description: 'With waitMs: wait until a fresh, complete read of what is in view has no match, or the window closes. neverSeen: no look matched. offscreen, omitted: elements and rows out of view that were not read, so what went may only have moved there.' } } },
   },
   {
     name: 'desktop_act',
@@ -297,13 +297,13 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
+    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default. One that says already passes when it says focused too (the field had the keyboard), and stops when it says selected: nothing read says where the keys would go. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures, except after a step whose input went out and is not known to have done what was asked (delivery_unknown, wrong_field, or inconclusive). ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['steps'],
       properties: {
         steps: { type: 'array', minItems: 1, items: STEP },
         holdForeground: { type: 'boolean', description: 'Focus the first native target before step one and hold through reads and input. Keys and type on that target default to foreground. Hand back once at the end unless already held.' },
-        expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean', description: 'A step whose delivery is unknown (detail.reason delivery_unknown) still ends the batch: read the window first.' },
+        expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean', description: 'A step whose input went out and is not known to have done what was asked still ends the batch: delivery unknown (detail.reason delivery_unknown), a value that went into another field (detail.reason wrong_field), or a check that could not be made (code inconclusive). Read the window first.' },
       },
     },
   },
@@ -391,9 +391,14 @@ function oneWindowChange(args: Args, at = ''): void {
   } else if (beside.length) throw bad(`${at}action is given alone, without ${beside.join(', ')}: move or resize the window in a call of its own`)
 }
 const isMutation = (tool: string) => tool === 'desktop_act' || tool === 'desktop_intent'
-/** A step whose reply was lost: a tool throws it as a refusal, an intent returns it in its result. */
-const deliveryUnknown = (entry: BatchStepResult): boolean =>
-  [entry.error, isObject(entry.result) ? entry.result.error : undefined].some(e => isObject(e) && isObject(e.detail) && e.detail.reason === 'delivery_unknown')
+/**
+ * A step that failed after its input went out, so that the window may not be the one the steps after it were
+ * planned for: its reply was lost (`delivery_unknown`), its value went into another field than the one named
+ * (`wrong_field`), or the check that was to tell could not be made (`inconclusive`: an expect, or the look after a
+ * submit). A tool throws it as a refusal, an act or an intent returns it in its result.
+ */
+const inputWent = (entry: BatchStepResult): boolean =>
+  [entry.error, isObject(entry.result) ? entry.result.error : undefined].some(e => isObject(e) && (e.code === 'inconclusive' || (isObject(e.detail) && (e.detail.reason === 'delivery_unknown' || e.detail.reason === 'wrong_field'))))
 const isOpened = (window: unknown) => window === '$new' || window === '$opened'
 
 function intentArgs(input: Args, prefix = ''): Args {
@@ -401,12 +406,6 @@ function intentArgs(input: Args, prefix = ''): Args {
   if (input.verb !== undefined && input.verb !== input.intent) throw bad(prefix + 'conflicting verb and intent')
   return { ...input, verb: input.intent }
 }
-
-/**
- * A press that changed nothing because nothing needed changing: `already` on an act result, `detail.already` on an
- * intent's. The tab was the selected one, the field had the keyboard: what the next keys need is there.
- */
-const nothingToDo = (result: unknown): boolean => isObject(result) && (result.already === true || (isObject(result.detail) && result.detail.already === true))
 
 /**
  * Tool calls in order on one runtime. The session keeps the caller's window lease from one step to the next, so the
@@ -480,13 +479,18 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   }
   // A read or a step in another window does not remove the dependency. The next input in this window decides.
   const keyboardNext = new Set<number | '$new'>()
-  // The steps whose requirement is this rule's, not the caller's. One that had nothing to do has met it.
-  const implied = new Set<object>()
+  // The clicks and presses that keys naming no target follow in their window. One of them that had nothing to do
+  // meets its requirement, this rule's or the caller's, only when what it found is the keyboard where those keys
+  // go (effectMissed).
+  const beforeKeys = new Set<object>()
   for (const call of calls.toReversed()) {
     if (call.tool !== 'desktop_act' && call.tool !== 'desktop_intent') continue
     const window = isOpened(call.args.window) ? '$new' : Number(call.args.window)
     const action = call.tool === 'desktop_act' ? call.args.act : call.args.verb
-    if (keyboardNext.has(window) && (action === 'click' || action === 'press') && !call.args.expect && call.requireEffect === undefined) { call.requireEffect = true; implied.add(call) }
+    if (keyboardNext.has(window) && (action === 'click' || action === 'press')) {
+      beforeKeys.add(call)
+      if (!call.args.expect && call.requireEffect === undefined) call.requireEffect = true
+    }
     if ((action === 'type' || action === 'keys') && call.args.target === undefined) keyboardNext.add(window)
     else keyboardNext.delete(window)
   }
@@ -543,14 +547,13 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         }
         entry = { tool: call.tool, ...(resolved !== undefined ? { window: resolved } : {}), ok: !toolFailed(call.tool, result), ms: Date.now() - t0, result }
         if (i === lastAct && args.expect !== undefined && isObject(result)) verification = result.verification as Verification
-        if (implied.has(call) && nothingToDo(result)) call.requireEffect = undefined
         if (entry.ok && isMutation(call.tool)) {
           const verified = isObject(result) && isObject(result.verification) && result.verification.outcome === 'verified'
           const intercepted = call.tool === 'desktop_act' && isObject(result) && result.blockedBy
           const state = stateRead(call.tool, call.args, result)
           const missed = intercepted
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
-            : call.requireEffect ? effectMissed(i, result, call.requireEffect, state) : undefined
+            : call.requireEffect ? effectMissed(i, result, call.requireEffect, state, beforeKeys.has(call)) : undefined
           if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
           else if (!verified && (state ? !state.reached : effectOf(result) !== 'changed' && !saidAlready(result))) unverified.push(i)
           if (entry.ok && args.compact === true && call.tool === 'desktop_act' && isObject(result)) {
@@ -572,9 +575,10 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         entry.error = { ...failure, message: `This batch held the foreground for its limit of ${Math.round(Number(failure.detail.heldMs) / 1000)} s, which ended it at steps[${i}], and the foreground has been given back. Split the batch: look at what steps[${i}] left, then run it and the steps after it in another`, detail: { ...failure.detail, step: i } }
       }
       results.push(entry)
-      // continueOnError is for a step that did nothing. One whose reply was lost may have run, and the steps after it
-      // were planned for a window it may have changed, so the batch ends there. The step's error says what to read.
-      if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true || deliveryUnknown(entry)) break }
+      // continueOnError is for a step that did nothing. One whose reply was lost may have run, and one whose check
+      // could not be made, or whose value went into another field, did run: the steps after it were planned for a
+      // window it may have changed, so the batch ends there. The step's error says what to read.
+      if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true || inputWent(entry)) break }
     }
   }, restored => { ({ focusRestored, focusNote } = runtime.session.handback(runtime.caller, restored)) }, focusWindow).catch(error => {
     if (!(error instanceof InitialFocusRefusal)) throw error
@@ -646,6 +650,8 @@ export function effectOf(result: unknown): string | undefined {
  * `already` on an act result, `detail.already` on an intent's.
  */
 const saidAlready = (result: unknown): boolean => isObject(result) && (result.already === true || (isObject(result.detail) && result.detail.already === true))
+/** What such a step read was a text field that has the keyboard: `focused` beside `already`. Keys that name no target go there. */
+const hasKeyboard = (result: unknown): boolean => isObject(result) && (result.focused === true || (isObject(result.detail) && result.detail.focused === true))
 /** The state each state verb is for, under the name its reply reads it back by. `clear` reads none back. */
 const VERB_STATE: Record<string, readonly [field: string, want: boolean]> = {
   check: ['checked', true], uncheck: ['checked', false], expand: ['expanded', true], collapse: ['expanded', false],
@@ -661,7 +667,11 @@ function stateRead(tool: string, args: Args, result: unknown): StateRead | undef
   const got = result[field]
   return typeof got === 'boolean' ? { verb, field, got, reached: got === want } : undefined
 }
-function effectMissed(step: number, result: unknown, required: true | 'changed', state?: StateRead): ScreenRefusal | undefined {
+/**
+ * Why a step that was delivered does not meet its requirement, or nothing when it does. `keysNext`: the step is a
+ * click or a press, and keys that name no target follow it in its window.
+ */
+function effectMissed(step: number, result: unknown, required: true | 'changed', state?: StateRead, keysNext = false): ScreenRefusal | undefined {
   const effect = effectOf(result) ?? 'unknown'
   const incidental = isObject(result) && (result.incidentalChange || (isObject(result.detail) && result.detail.incidentalChange))
   if (incidental) return new ScreenRefusal('no_effect', `steps[${step}] changed the title or chrome. Verify the target before continuing.`,
@@ -672,19 +682,25 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
   if (state?.reached) return undefined
   const other = state?.reached === false
   if (!other) {
-    // Nothing needed doing, and the helper read the state to know it: that is not a miss.
-    if (saidAlready(result)) return undefined
+    // Nothing needed doing, and the helper read the state to know it: that is not a miss. Before keys that name no
+    // target it is one all the same, unless what was read is that the field has the keyboard: a tab that was
+    // selected already says nothing of where the keys will go.
+    if (saidAlready(result) && (!keysNext || hasKeyboard(result))) return undefined
     if (effect === 'changed' || (effect !== 'no_effect' && required !== 'changed')) return undefined
   }
   const r = result as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown }
   const how = typeof r.methodUsed === 'string' ? r.methodUsed : typeof r.backendUsed === 'string' ? r.backendUsed : undefined
+  const blind = !other && keysNext && saidAlready(result)
   const message = other
     ? `steps[${step}] ran ${state.verb} and read back ${state.field}: ${state.got}. It did not reach the state it is for: look before sending it again.`
+    : blind
+    ? `steps[${step}] changed nothing because its target was already selected, and the keys after it name no target: nothing that was read says where the keyboard is, so they were not sent. Give those keys a target, or set requireEffect false on this step to send them as they are.`
     : effect === 'no_effect'
     ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing visible. Check the target before retrying with ${typeof r.backendUsed === 'string' ? 'strategy' : 'method'} foreground. Set requireEffect false for an already selected target.`
     : `steps[${step}] was delivered${how ? ` by ${how}` : ''} and nothing shows whether it changed anything, which requireEffect "changed" does not accept; look to check, or use requireEffect true to let it pass`
-  // A state verb that read back the other state was sent and seen not to do it: not the same call again.
-  return new ScreenRefusal('no_effect', message, { retryable: !other, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(other ? { [state.field]: state.got } : {}), ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
+  // A state verb that read back the other state was sent and seen not to do it: not the same call again. Nor is a
+  // press that found its target selected before keys with no target: the same batch would stop at the same step.
+  return new ScreenRefusal('no_effect', message, { retryable: !other && !blind, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(other ? { [state.field]: state.got } : {}), ...(blind ? { already: true } : {}), ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
 }
 
 /**

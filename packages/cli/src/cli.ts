@@ -88,7 +88,8 @@ Commands
                                         --gone waits for no match instead: only a fresh, complete read of what is in view
                                         with none counts, or the window closing. neverSeen in the answer: no look found a
                                         match, in the second the wait gives one to show (less with a shorter --wait-ms).
-                                        omitted: rows scrolled out of view that were not read
+                                        offscreen and omitted beside gone: elements outside the view, and rows scrolled out of
+                                        it, that were not read. What went may only have moved there
                                         A timeout says what is still there
                                         --max-bytes is the budget for the text (512 to 65536)
                                         a line says the state the app reports, after disabled and focused: selected,
@@ -177,6 +178,10 @@ Commands
          verifies closed and an ax check with exists false, and nothing else.
          intent set_field --submit with no --expect looks for a sign that the submit was taken: detail.submitted
          with detail.sign, or error inconclusive (submit_not_seen) when nothing shows. --expect replaces that look.
+         the signs: window_closed (its owner no longer lists it), title_changed (since the confirm went out, from a
+         helper that says that title), field_gone (a fresh, whole read has no field of that role and name),
+         value_changed (the field is empty), focus_left (after Return, with the owner not at work in the window).
+         a field that only holds other text, or a ref the helper dropped when the window changed size, is no sign
          already on a press or a write that reported no_effect: the tab was selected, the field had the keyboard
          or held the text. Nothing needed doing.
          A single auto command shortcut reports matchedMenu or needs_foreground for a disabled item.
@@ -194,11 +199,14 @@ Commands
                                         and focusRestored reports handback. A null means the helper did not report it
                                         several tool calls on one connection and one lease; --steps @file.json reads a file
                                         click or press before untargeted keys/type in that window stops on no_effect by default
-                                        unless the step says already: it had nothing to do, and the keys go where they should
+                                        unless the step says already and focused: the field had the keyboard, where those keys go.
+                                        already and selected still stops: a tab that was selected says nothing of where they go
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too
                                         a state verb goes by the state it read back instead: the one it names passes both (already: true,
                                         or visible: true after scroll_to, which always asks), the other (checked: false after check) fails both
+                                        --continue-on-error runs the steps after a failed one, except after input that went out and is not
+                                        known to have done what was asked: delivery_unknown, wrong_field, or error inconclusive
                                         ok covers delivery and checks. unverified lists steps without observed changes
                                         a gone wait that never saw what it waited for is listed there too
                                         tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}

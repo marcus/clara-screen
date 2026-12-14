@@ -3123,38 +3123,110 @@ test('batch guards the next keyboard input in that window through reads, reports
   rt.session.close()
 })
 
-test('batch goes on past a press that had nothing to do, and stops honestly at a check it could not make', async () => {
+test('batch goes on past a press that found the keyboard where the next keys need it, stops at one that only found its tab selected, and stops honestly at a check it could not make', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
-  const call = async (...steps: object[]) => (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_batch', arguments: { steps } } }))!.result as { isError: boolean; structuredContent: any }
-  // The tab is the one already showing: pressing it changes nothing, and that is right.
-  let tab: Record<string, unknown> = { role: 'AXRadioButton', value: '1' }
+  const call = async (steps: object[], extra: object = {}) => (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_batch', arguments: { steps, ...extra } } }))!.result as { isError: boolean; structuredContent: any }
+  // What a read of the pressed element answers.
+  let element: Record<string, unknown> = { role: 'AXTextField', value: 'Harbour', focused: true }
   let listed: Record<string, unknown> = {}
   helper.tree = f => f.ref && f.max_depth === 1
-    ? { text: '', refs: 1, truncated: false, window: f.window, generation: 1, element: { ref: f.ref, ...tab } }
+    ? { text: '', refs: 1, truncated: false, window: f.window, generation: 1, element: { ref: f.ref, ...element } }
     : { text: 'e3 AXRadioButton "Timetable" press', refs: 1, truncated: false, window: f.window, generation: 1, ...listed }
   helper.act = f => ({ method_used: f.act === 'press' ? 'ax' : 'event', effect: f.act === 'press' ? 'no_effect' : 'unknown' })
   const press = { tool: 'desktop_act', args: { window: 11, act: 'press', target: 'ref:e3', method: 'ax' } }
+  const click = { tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'ref:e3', strategy: 'ax' } }
   const keys = { tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['cmd+comma'] } }
-  const selected = await call(press, keys)
-  assert.deepEqual([selected.isError, selected.structuredContent.ok, selected.structuredContent.completed], [false, true, 2])
-  assert.deepEqual([selected.structuredContent.results[0].result.effect, selected.structuredContent.results[0].result.already, selected.structuredContent.results[0].result.selected], ['no_effect', true, true])
+  const keysSent = () => helper.of('act').filter(a => a.act === 'keys').length
+
+  // The field is the one that has the keyboard: pressing it changes nothing, and the keys after it go to it.
+  const focused = await call([press, keys])
+  assert.deepEqual([focused.isError, focused.structuredContent.ok, focused.structuredContent.completed, focused.structuredContent.unverified], [false, true, 2, [1]])
+  assert.deepEqual([focused.structuredContent.results[0].result.effect, focused.structuredContent.results[0].result.already, focused.structuredContent.results[0].result.focused], ['no_effect', true, true])
   // The same through an intent.
-  const routed = await call({ tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'ref:e3', strategy: 'ax' } }, keys)
-  assert.deepEqual([routed.isError, routed.structuredContent.completed, routed.structuredContent.results[0].result.detail.already], [false, 2, true])
+  const routed = await call([click, keys])
+  assert.deepEqual([routed.isError, routed.structuredContent.completed, routed.structuredContent.results[0].result.detail.already, routed.structuredContent.results[0].result.detail.focused], [false, 2, true, true])
+  assert.equal(keysSent(), 2)
+
+  // The tab is the one already showing. That says which tab is selected and nothing of where the keyboard is, so
+  // keys that name no target are not sent after it. The same batch would stop at the same step again.
+  element = { role: 'AXRadioButton', value: '1' }
+  for (const [first, said] of [[press, (r: any) => [r.already, r.selected]], [click, (r: any) => [r.detail.already, r.detail.selected]]] as const) {
+    for (const required of [{}, { requireEffect: true }, { requireEffect: 'changed' }]) {
+      const selected = await call([{ ...first, ...required }, keys])
+      const step = selected.structuredContent.results[0]
+      assert.deepEqual([selected.isError, selected.structuredContent.failedAt, selected.structuredContent.results.length, step.error?.code, step.error?.retryable, step.error?.detail?.already, step.error?.detail?.effect, said(step.result)],
+        [true, 0, 1, 'no_effect', false, true, 'no_effect', [true, true]], JSON.stringify(required))
+      assert.equal(step.error.message, 'steps[0] changed nothing because its target was already selected, and the keys after it name no target: nothing that was read says where the keyboard is, so they were not sent. Give those keys a target, or set requireEffect false on this step to send them as they are.')
+    }
+  }
+  assert.equal(keysSent(), 2, 'no keys went after the selected tab')
+  // Keys that name their target need nothing of the press, and a step that asks for no effect is taken at its word.
+  const aimed = await call([press, { tool: 'desktop_act', args: { window: 11, act: 'type', text: '2.5', target: 'ref:e5' } }])
+  const waived = await call([{ ...press, requireEffect: false }, keys])
+  assert.deepEqual([aimed.isError, aimed.structuredContent.completed, waived.isError, waived.structuredContent.completed, keysSent()], [false, 2, false, 2, 3])
+  // With nothing after it that needs the keyboard, a press that had nothing to do meets a requirement, as before.
+  const last = await call([{ ...press, requireEffect: true }])
+  assert.deepEqual([last.isError, last.structuredContent.completed, last.structuredContent.unverified], [false, 1, undefined])
   // A tab that is not showing after the press did not take it: the keys would go somewhere else.
-  tab = { role: 'AXRadioButton', value: '0' }
-  const missed = await call(press, keys)
-  assert.deepEqual([missed.isError, missed.structuredContent.failedAt, missed.structuredContent.results.length, missed.structuredContent.results[0].error.code], [true, 0, 1, 'no_effect'])
+  element = { role: 'AXRadioButton', value: '0' }
+  const missed = await call([press, keys])
+  assert.deepEqual([missed.isError, missed.structuredContent.failedAt, missed.structuredContent.results.length, missed.structuredContent.results[0].error.code, missed.structuredContent.results[0].error.retryable, missed.structuredContent.results[0].error.detail.already],
+    [true, 0, 1, 'no_effect', true, undefined])
 
   // A check that could not be made stops the batch, and the step says what is known: delivered, not checked, why.
   listed = { refs: 0, text: '', omitted: 9 }
   helper.act = () => ({ method_used: 'ax', effect: 'changed' })
-  const unchecked = await call({ ...press, expect: { ax: { exactName: 'Draft', exists: false }, waitMs: 0 } }, keys)
-  const step = unchecked.structuredContent.results[0]
-  assert.deepEqual([unchecked.isError, unchecked.structuredContent.failedAt, unchecked.structuredContent.stopped, step.ok, step.result.error.code, step.result.verification.reason, step.result.effect],
-    [true, 0, true, false, 'inconclusive', 'omitted', 'changed'])
-  assert.equal(helper.of('act').filter(a => a.act === 'keys').length, 2, 'the keys after the unchecked step were not sent')
+  const unsure = { ...press, expect: { ax: { exactName: 'Draft', exists: false }, waitMs: 0 } }
+  // A batch that was told to go on ends there too: the press went out, and the keys were planned for what it left.
+  for (const extra of [{}, { continueOnError: true }]) {
+    const unchecked = await call([unsure, keys], extra)
+    const step = unchecked.structuredContent.results[0]
+    assert.deepEqual([unchecked.isError, unchecked.structuredContent.failedAt, unchecked.structuredContent.stopped, unchecked.structuredContent.results.length, step.ok, step.result.error.code, step.result.verification.reason, step.result.effect],
+      [true, 0, true, 1, false, 'inconclusive', 'omitted', 'changed'], JSON.stringify(extra))
+  }
+  assert.equal(keysSent(), 3, 'the keys after the unchecked step were not sent')
+  rt.session.close()
+})
+
+test('a batch told to go on still ends at a step whose input went out and is not known to have done what was asked', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  type Batch = { ok: boolean; completed: number; failedAt: number; stopped?: boolean; results: { ok: boolean; error?: any; result?: any }[] }
+  const batch = (...steps: object[]) => callTool(rt, 'desktop_batch', { steps, continueOnError: true }) as Promise<Batch>
+  const write = (ref: string) => ({ tool: 'desktop_act', args: { act: 'set_value', window: 11, target: { ref }, text: 'Aft cabin' } })
+  const field = (ref: string, extra: object = {}) => ({ tool: 'desktop_intent', args: { verb: 'set_field', window: 11, target: { ref }, text: 'Aft cabin', strategy: 'ax', ...extra } })
+  const sent = () => helper.of('act').map(a => a.target.ref)
+
+  // The value went into another field of the page than the one named, which has lost what it held. The write after
+  // it was planned for a page that is not as it was: it is not sent, though the batch was told to go on.
+  const elsewhere = { error: 'failed', retryable: false, reason: 'wrong_field', landed_in: { role: 'textField', label: 'Search' },
+    detail: 'the value went into textField "Search", which has the page\'s focus, and not into textField "Cabin note": textField "Search" holds it now in place of what it had. Put textField "Search" right, then click textField "Cabin note" and send the value again' }
+  helper.act = f => { if (f.target?.ref === 'e5') throw refusalFromHelper(elsewhere); return { method_used: 'ax', effect: 'changed' } }
+  const astray = await batch(write('e5'), write('e3'))
+  assert.deepEqual([astray.ok, astray.failedAt, astray.stopped, astray.results.length, astray.results[0]!.error.code, astray.results[0]!.error.retryable, astray.results[0]!.error.detail.reason],
+    [false, 0, true, 1, 'unavailable', false, 'wrong_field'])
+  assert.deepEqual(sent(), ['e5'], 'the write after it was not sent')
+  // An intent carries the refusal in its result: the batch ends there as well.
+  helper.calls = []
+  const routed = await batch(field('e5'), field('e3'))
+  assert.deepEqual([routed.ok, routed.failedAt, routed.stopped, routed.results.length, routed.results[0]!.result.error.retryable, routed.results[0]!.result.error.detail.reason], [false, 0, true, 1, false, 'wrong_field'])
+  assert.deepEqual(sent(), ['e5'])
+
+  // A submit that was sent and showed no sign is not known to have been taken, or to have been ignored. The field
+  // lists its confirm action, so a submit pinned to strategy ax is sent.
+  helper.calls = []
+  helper.tree = f => ({ text: '', refs: 1, truncated: false, window: f.window, generation: 1, element: { ref: f.ref, role: 'AXTextField', value: 'Aft cabin', focused: true, actions: ['confirm'] } })
+  helper.act = f => ({ method_used: 'ax', effect: 'unknown', ...(f.confirm ? { confirmed: 'ax_confirm' } : {}) })
+  const unseen = await batch(field('e5', { submit: true }), field('e3'))
+  assert.deepEqual([unseen.ok, unseen.failedAt, unseen.stopped, unseen.results.length, unseen.results[0]!.result.error.code, unseen.results[0]!.result.error.detail.reason], [false, 0, true, 1, 'inconclusive', 'submit_not_seen'])
+  assert.deepEqual(sent(), ['e5'])
+
+  // A step that was refused before anything went out still lets the batch go on.
+  helper.calls = []
+  helper.act = f => { if (f.target?.ref === 'e5') throw refusalFromHelper({ error: 'failed', retryable: false, reason: 'not_settable', detail: 'textField "Cabin note" is read-only; send key events with type or keys' }); return { method_used: 'ax', effect: 'changed' } }
+  const onward = await batch(write('e5'), write('e3'))
+  assert.deepEqual([onward.ok, onward.failedAt, onward.stopped, onward.results.map(r => r.ok), sent()], [false, 0, undefined, [false, true], ['e5', 'e3']])
   rt.session.close()
 })
 
@@ -3318,8 +3390,14 @@ test('an AX gone wait holds only on a fresh, complete read with no match, and a 
   const below = await callTool(rt, wait.name, { ...wait.args, waitMs: 0 }) as any
   assert.deepEqual([below.gone, below.omitted, below.truncated], [true, 40, false])
   assert.equal(((await callTool(rt, 'desktop_ax', { window: 11, query: 'Saving' })) as any).omitted, 40, 'a plain read says so too')
+  // So is what lies outside the visible part of the window, where the helper counts it: an element that a page
+  // scrolled away is gone from the read, and the answer says how much the read did not search.
+  helper.tree = () => ({ text: '… at least 150 elements out of view not searched; scroll, or search with offscreen\n', refs: 0, cached: false, offscreen: 150 })
+  const away = await callTool(rt, wait.name, { ...wait.args, waitMs: 0 }) as any
+  assert.deepEqual([away.gone, away.offscreen, 'omitted' in away], [true, 150, false])
   helper.tree = () => none
-  assert.equal('omitted' in ((await callTool(rt, wait.name, { ...wait.args, waitMs: 0 })) as object), false, 'nothing left out, nothing said')
+  const bare = await callTool(rt, wait.name, { ...wait.args, waitMs: 0 }) as object
+  assert.deepEqual(['omitted' in bare, 'offscreen' in bare], [false, false], 'nothing left out, nothing said')
   // Time up with the element there: the refusal carries the lines, so no second read is needed to see what stayed.
   helper.tree = () => ({ text: 'e7 AXStaticText "Saving..."\ne9 AXStaticText "Saving a copy"', refs: 2, cached: false })
   await assert.rejects(callTool(rt, wait.name, { ...wait.args, waitMs: 0 }), (e: any) => {

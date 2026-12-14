@@ -758,6 +758,7 @@ export class HelperClient {
       ...(reply.column_header === true ? { columnHeader: true } : {}),
       ...(typeof reply.sort_direction === 'string' ? { sortDirection: reply.sort_direction } : {}),
       ...(typeof reply.confirmed === 'string' ? { confirmed: reply.confirmed } : {}),
+      ...(typeof reply.title_at_confirm === 'string' ? { titleAtConfirm: reply.title_at_confirm } : {}),
       ...(typeof reply.fallback === 'string' ? { fallback: reply.fallback } : {}),
       ...(typeof reply.menu_item === 'string' ? { menuItem: reply.menu_item } : {}),
       ...(menuItems ? { menuItems } : {}),

@@ -62,15 +62,16 @@ export const AX_CONTAINER_ROLES: ReadonlySet<string> = new Set([
 ])
 
 /**
- * Whether a field holds a text, as the helper decides it before it confirms a write: line ends alike, and a
- * stepper's number as a number. `element` is the one a read by ref answers with. Undefined when it does not give
- * its value: a secure field, or a value too long to come whole.
+ * Whether a field holds a text, as the helper decides it before it confirms a write: line ends alike, an accented
+ * letter the same letter however it is composed (an app may store `é` as `e` and an accent), and a stepper's number
+ * as a number. `element` is the one a read by ref answers with. Undefined when it does not give its value: a secure
+ * field, or a value too long to come whole.
  */
 export function fieldHolds(element: Record<string, unknown>, text: string): boolean | undefined {
   const value = element.value
   if (element.secure || typeof value !== 'string' || element.valueTruncated === true) return undefined
-  const lines = (s: string): string => s.replace(/\r\n?/g, '\n')
-  if (lines(value) === lines(text)) return true
+  const plain = (s: string): string => s.normalize('NFC').replace(/\r\n?/g, '\n')
+  if (plain(value) === plain(text)) return true
   const a = value.trim(), b = text.trim()
   return element.role === 'AXIncrementor' && a !== '' && b !== '' && Number(a) === Number(b)
 }
@@ -624,11 +625,42 @@ export class AxBackend implements CapabilityBackend {
   }
 
   /**
+   * Where an element is now that a read by its ref no longer finds, by what was known of it: its role and its whole
+   * label. The helper drops a window's refs when the window changes size, so a ref it refuses says nothing about
+   * the element. This is one fresh read of the window for that role and label and, when it found none and left
+   * elements outside the visible part, one more past it. `ref`: exactly one element is that, under this ref now.
+   * `gone`: a whole read found none, from a helper that says what a read left out of view. Nothing when the reads
+   * do not settle it: several such elements, or a read that fell short (cut at its size limit, out of time, from a
+   * cache, of another window, with rows it did not list).
+   */
+  async again(window: number, role: string, label: string): Promise<{ ref: string } | { gone: true } | undefined> {
+    const like = normaliseRole(role)
+    const read = async (offscreen: boolean): Promise<{ refs: string[]; outside: boolean } | undefined> => {
+      const reply = await this.helper.axTree({ window, role, ...(label ? { exactName: label } : {}), fresh: true, maxBytes: 65536, ...(offscreen ? { offscreen: true } : {}) })
+      if (reply.window !== window || reply.truncated || reply.raw.cached || reply.raw.timed_out || Number(reply.raw.omitted) > 0 || !Number.isInteger(reply.raw.refs)) return undefined
+      const nodes = parseAxText(reply.text)
+      if (nodes.length < reply.refs) return undefined
+      // By name the helper keeps the elements whose whole label it is. A read for a role alone lists every element
+      // of that role, and the ones with no label are picked out here.
+      return { refs: nodes.filter(n => normaliseRole(n.role) === like && (label !== '' || n.label === '')).map(n => n.ref), outside: Boolean(reply.offscreen) }
+    }
+    let seen = await read(false)
+    if (seen && !seen.refs.length && seen.outside) seen = await read(true)
+    if (!seen || seen.refs.length > 1) return undefined
+    if (seen.refs.length) return { ref: seen.refs[0]! }
+    return !seen.outside && this.helper.port.state().hello?.capabilities?.ax_offscreen === true ? { gone: true } : undefined
+  }
+
+  /**
    * Why an act on an element that changed nothing may have had nothing to do, read off the element now. Without
-   * `text`, for a press: it is the chosen one of its kind (`selected`: a radio button or a tab whose value is 1), or
-   * it is a text field that has the keyboard (`focused`). With `text`, for a write: it holds that text (an empty
-   * answer). Undefined for anything else, and when the element cannot be read: a checkbox or a switch is toggled by
-   * a press, and a button that has the keyboard still does its work when pressed.
+   * `text`, for a press: it is the chosen one of its kind (`selected`: a radio button or a tab), or it is a text
+   * field that has the keyboard (`focused`). With `text`, for a write: it holds that text (an empty answer).
+   * Undefined for anything else, and when the element cannot be read: a checkbox or a switch is toggled by a press,
+   * and a button that has the keyboard still does its work when pressed.
+   *
+   * Chosen is read as the helper's `select` reads it: what the app answers for AXSelected and, where it answers
+   * nothing, the element's value. Where the app gives both and they differ (a value of 1 on a tab it calls not
+   * selected), neither is believed and nothing is said.
    */
   async alreadySo(window: number, ref: string, text?: string): Promise<{ selected?: true; focused?: true } | undefined> {
     const reply = await this.helper.axTree({ window, ref, fresh: true, maxDepth: 1, maxBytes: 4096 })
@@ -636,7 +668,12 @@ export class AxBackend implements CapabilityBackend {
     if (reply.raw.cached || reply.raw.timed_out || reply.window !== window || !element || typeof element !== 'object' || element.ref !== ref) return undefined
     const role = normaliseRole(String(element.role ?? ''))
     if (text !== undefined) return fieldHolds(element, text) ? {} : undefined
-    if ((role === 'radiobutton' || role === 'tab') && ['1', 'true', 1, true].includes(element.value)) return { selected: true }
+    if (role === 'radiobutton' || role === 'tab') {
+      const { value, selected } = element
+      const byValue = ['1', 'true', 1, true].includes(value) ? true : ['0', 'false', 0, false].includes(value) ? false : undefined
+      const said = typeof selected === 'boolean' ? selected : undefined
+      return (said ?? byValue) === true && (byValue ?? said) === true ? { selected: true } : undefined
+    }
     if (['textfield', 'textarea', 'searchfield', 'combobox', 'securetextfield'].includes(role) && element.focused === true) return { focused: true }
     return undefined
   }

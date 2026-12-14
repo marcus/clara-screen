@@ -773,19 +773,19 @@ test('the rules that keep an app visible ride with the hidden ones, each list on
 test('what the helper says of how an act went has a field of its own, and a value of the wrong kind has none', async () => {
   const said = {
     method_used: 'ax_menu', raised: true, window_title: 'Timetable (edited)', column_header: true, sort_direction: 'ascending', confirmed: 'return',
-    fallback: 'paste', focus_click: true, menu_item: 'Edit > Copy; Edit > Paste', menu_items: ['Edit > Copy', null, 'Edit > Paste'],
+    title_at_confirm: 'Timetable', fallback: 'paste', focus_click: true, menu_item: 'Edit > Copy; Edit > Paste', menu_items: ['Edit > Copy', null, 'Edit > Paste'],
     matched_menu: 'Edit > Paste', picked: 'button "Save"', repaired: true, visible: false,
   }
   const act = (reply: HelperReply) => new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {})).act({ act: 'type', window: 11, lease: 'L1', text: 'Harbour 07:40' })
   const { raw, ...fields } = await act(said)
   assert.deepEqual(fields, {
     methodUsed: 'ax_menu', raised: true, windowTitle: 'Timetable (edited)', columnHeader: true, sortDirection: 'ascending', confirmed: 'return',
-    fallback: 'paste', focusClick: true, menuItem: 'Edit > Copy; Edit > Paste', menuItems: ['Edit > Copy', null, 'Edit > Paste'],
+    titleAtConfirm: 'Timetable', fallback: 'paste', focusClick: true, menuItem: 'Edit > Copy; Edit > Paste', menuItems: ['Edit > Copy', null, 'Edit > Paste'],
     matchedMenu: 'Edit > Paste', picked: 'button "Save"', repaired: true, visible: false,
   })
   assert.deepEqual(raw, said, 'raw is still the whole reply')
   // Only raw carries these: a field never holds a value its type does not allow.
-  const odd = await act({ method_used: 'ax', raised: 'yes', window_title: 7, fallback: null, menu_items: ['Edit > Copy', 3], repaired: false, visible: 'no' })
+  const odd = await act({ method_used: 'ax', raised: 'yes', window_title: 7, title_at_confirm: 7, fallback: null, menu_items: ['Edit > Copy', 3], repaired: false, visible: 'no' })
   assert.deepEqual(Object.keys(odd), ['methodUsed', 'raw'])
   assert.equal(odd.raw.raised, 'yes')
 })
