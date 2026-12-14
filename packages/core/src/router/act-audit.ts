@@ -191,13 +191,29 @@ export function actAudit(request: SessionActRequest, guarded: boolean, result?: 
   } catch { return base }
 }
 
+/** What the caller wrote that a refusal may quote back: the refs and shot ids of its targets, and an action's name. */
+function quotable(request: SessionActRequest): string[] {
+  const { target, to, path, name } = request as { target?: unknown; to?: unknown; path?: unknown; name?: unknown }
+  const given = [target, to, ...(Array.isArray(path) ? path : [])].flatMap(t => isObject(t) ? [t.ref, t.shot] : [])
+  return [...given, name].filter((text): text is string => typeof text === 'string' && [...text].length > AUDIT_LABEL_LIMIT)
+}
+
 /**
- * Why an act was refused, as an ordinary session's trail keeps it: the refusal's own message. The one exception is
- * a `keys` act refused as a bad request. There the keys could not be read, the message quotes them as they were
- * written (`unknown key "…" in "…"`), and keys can spell text, so the line keeps the code. The caller still gets
- * the message whole.
+ * Why an act was refused, as an ordinary session's trail keeps it: the refusal's own message, with two changes.
+ *
+ * - A refusal names the ref, the shot id or the action it was given (`e9 is no longer in the window`), and a caller
+ *   can write any length there. The line keeps as much of each as its detail keeps of a ref.
+ * - A `keys` act refused as a bad request could not have its keys read, the message quotes them as they were
+ *   written (`unknown key "…" in "…"`), and keys can spell text. That line keeps the code.
+ *
+ * The caller still gets the message whole.
  */
 export function actRefusal(request: SessionActRequest, error: unknown): string {
   if (request.act === 'keys' && error instanceof ScreenRefusal && error.code === 'bad_request') return error.code
-  return error instanceof Error ? error.message : String(error)
+  let reason = error instanceof Error ? error.message : String(error)
+  try {
+    // Longest first, so one that starts with another is cut as itself.
+    for (const given of quotable(request).sort((a, b) => b.length - a.length)) reason = reason.split(given).join(clip(given))
+  } catch { /* the message as it is */ }
+  return reason
 }

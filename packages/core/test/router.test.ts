@@ -1069,6 +1069,33 @@ test('what an act typed stays out of its own line, and a later act on text that 
   assert.deepEqual(named(), { role: 'staticText', label: 'You typed: sesame42' })
 })
 
+test('a refused act keeps as much of the caller\'s ref, shot id or action name in its reason as a line keeps of a label', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const long = (start: string) => start + '9'.repeat(300), cut = (text: string) => `${text.slice(0, 64)}…`
+  const ref = long('e'), shot = long('shot-'), name = long('press')
+  // The helper quotes the ref it was sent, and the caller is told in full.
+  desktop.onAct = () => { throw new ScreenRefusal('stale_ref', `${ref} is not in window ${MAIL}'s current tree; read it again`) }
+  await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref } }), (e: unknown) => e instanceof ScreenRefusal && e.message.startsWith(`${ref} is not`))
+  assert.deepEqual([audit.at(-1)?.reason, audit.at(-1)?.detail], [`${cut(ref)} is not in window ${MAIL}'s current tree; read it again`, { window: MAIL, act: 'press', target: { ref: cut(ref) } }])
+  // The same for the end of a drag.
+  desktop.onAct = () => { throw new ScreenRefusal('stale_ref', `${ref} is no longer in the window; read it again`) }
+  await assert.rejects(session.act(alice, { act: 'drag', window: MAIL, target: { point: { x: 1, y: 2 } }, to: { ref } }), refusal('stale_ref'))
+  assert.equal(audit.at(-1)?.reason, `${cut(ref)} is no longer in the window; read it again`)
+  // A shot id no look gave out is quoted by the session itself.
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { shot, x: 1, y: 2 } }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'no_shot' && e.message.includes(shot))
+  assert.match(audit.at(-1)?.reason ?? '', new RegExp(`^no shot ${cut(shot)}; `))
+  assert.deepEqual(audit.at(-1)?.detail, { window: MAIL, act: 'click', target: { shot: cut(shot), x: 1, y: 2 } })
+  // An action is named by the caller too.
+  desktop.onAct = () => { throw new ScreenRefusal('bad_request', `no action "${name}"; it has: press, showMenu`) }
+  await assert.rejects(session.act(alice, { act: 'action', window: MAIL, target: { ref: 'e3' }, name }), refusal('bad_request'))
+  assert.equal(audit.at(-1)?.reason, `no action "${cut(name)}"; it has: press, showMenu`)
+  // A ref of ordinary length is quoted as it is.
+  desktop.onAct = () => { throw new ScreenRefusal('stale_ref', 'e9 is no longer in the window; read it again') }
+  await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e9' } }), refusal('stale_ref'))
+  assert.equal(audit.at(-1)?.reason, 'e9 is no longer in the window; read it again')
+  assert.ok(audit.every(e => JSON.stringify(e).length < 600), 'no line grows with what the caller sent')
+})
+
 test('an act line leaves out a label that reads like an address or a path, and keeps ordinary ones', async () => {
   const { desktop, session, audit } = sessionFor()
   const recorded = async (label: string) => {
