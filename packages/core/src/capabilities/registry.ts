@@ -114,10 +114,13 @@ export class CapabilityRegistry {
           const [view, info] = await Promise.all([cdp.viewport(), cdp.pageInfo()])
           width = view.width; height = view.height
           if (info.title) cdp.title = info.title
-        } catch { /* an unreachable page is still listed, with no size */ }
+        } catch {
+          // An unreachable page is still listed, with no size. One that waits on a dialog keeps the size it last gave.
+          if (cdp.dialog) { width = cdp.lastViewport?.width ?? 0; height = cdp.lastViewport?.height ?? 0 }
+        }
       }
       const held = bundle && !browser.bundle ? { detail: { heldAs: bundle, unidentified: browser.reason ?? 'unknown', ...(browser.undecided ? { undecided: true as const } : {}), ...(browser.unasked ? { unasked: true as const } : {}) } } : {}
-      out.push({ window, frame: { x: 0, y: 0, width, height }, ...(bundle ? { bundle } : {}), app: 'CDP page', ...(unread ? {} : { title: cdp.title }), onScreen: true, ...held })
+      out.push({ window, frame: { x: 0, y: 0, width, height }, ...(bundle ? { bundle } : {}), app: 'CDP page', ...(unread ? {} : { title: cdp.title, ...(cdp.dialog ? { dialog: cdp.dialog } : {}) }), onScreen: true, ...held })
     }
     return out
   }

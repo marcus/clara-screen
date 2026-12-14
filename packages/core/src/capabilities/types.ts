@@ -116,8 +116,9 @@ export function blockerFromError(error: unknown, surface: SurfaceTarget = 'local
 
 // Acts
 
-export type ActKind = 'press' | 'action' | 'click' | 'drag' | 'scroll' | 'type' | 'keys' | 'set_value' | 'focus'
-export const ACT_KINDS: readonly ActKind[] = ['press', 'action', 'click', 'drag', 'scroll', 'type', 'keys', 'set_value', 'focus']
+/** `dialog` answers a JavaScript dialog on a page attached over DevTools; the rest are the helper's acts. */
+export type ActKind = 'press' | 'action' | 'click' | 'drag' | 'scroll' | 'type' | 'keys' | 'set_value' | 'focus' | 'dialog'
+export const ACT_KINDS: readonly ActKind[] = ['press', 'action', 'click', 'drag', 'scroll', 'type', 'keys', 'set_value', 'focus', 'dialog']
 /** How the helper delivers an act: its own choice, accessibility, window-targeted events, or the real pointer. */
 export type ActMethod = 'auto' | 'ax' | 'event' | 'foreground'
 export const ACT_METHODS: readonly ActMethod[] = ['auto', 'ax', 'event', 'foreground']
@@ -140,7 +141,7 @@ export interface ActRequest {
   mods?: string[]
   text?: string
   keys?: string[]
-  /** For `action`: a named accessibility action such as `menu`, `scroll_to`, `expand`. */
+  /** For `action`: a named accessibility action such as `menu`, `scroll_to`, `expand`. For `dialog`: `accept` or `dismiss`. */
   name?: string
   dx?: number
   dy?: number

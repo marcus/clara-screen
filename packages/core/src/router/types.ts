@@ -2,7 +2,7 @@
 import type { PageFrame } from '../capabilities/cdp-backend.ts'
 import type { BlockerInfo, MouseButton } from '../capabilities/types.ts'
 import type { VlaRunOptions, VlaRunResult } from '../capabilities/vla-backend.ts'
-import type { Frame, Point, ScreenErrorCode, ShotPoint } from '../types.ts'
+import type { Frame, PageDialog, Point, ScreenErrorCode, ShotPoint } from '../types.ts'
 
 /** `auto` picks the route; the others pin it to one family, for recovery and for benchmarking. */
 export type Strategy = 'auto' | 'ax' | 'cdp' | 'vla' | 'event' | 'foreground'
@@ -102,6 +102,8 @@ export interface IntentResult {
    * prompt that is up while a press went through is still worth stopping for.
    */
   blocker?: BlockerInfo
+  /** The JavaScript dialog the window's page is waiting on now, whether this intent raised it or was refused because of it. */
+  dialog?: PageDialog
   /** Why it failed: the last attempt's refusal, or why there was nothing to attempt. */
   error?: RouteError
   detail?: RouteDetail

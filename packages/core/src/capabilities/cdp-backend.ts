@@ -4,7 +4,7 @@
  * content. One CdpBackend is one page target; attach as many as there are pages to drive in parallel.
  */
 import { ScreenRefusal } from '../types.ts'
-import type { Frame, Point } from '../types.ts'
+import type { Frame, PageDialog, Point } from '../types.ts'
 import type { AxSurface } from './ax-backend.ts'
 import { identifyBrowser, localProbe, machineProbe } from './cdp-browser.ts'
 import { keyEvents, parseKeys, typingSteps } from './cdp-keys.ts'
@@ -36,6 +36,8 @@ export interface CdpOptions {
   webSocket?: WebSocketFactory
   timeoutMs?: number
   connectTimeoutMs?: number
+  /** How long the page may leave its first call unanswered before it is taken to be held, by a dialog from before this connection or a script that never yields. */
+  stallMs?: number
 }
 export interface CdpQuery { selector?: string; text?: string; name?: string; role?: string; point?: Point }
 export interface CdpLocated { x: number; y: number; frame: Frame; tag?: string; text?: string }
@@ -80,7 +82,29 @@ export function pagePoint(frame: PageFrame | undefined, p: Point, window: number
   return { x: Math.round(x / frame.zoom * 100) / 100, y: Math.round(y / frame.zoom * 100) / 100 }
 }
 
-interface Pending { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
+interface Pending { resolve(value: any): void; reject(error: Error): void; timer?: ReturnType<typeof setTimeout>; own?: boolean }
+
+/**
+ * What a call gets when the page is waiting on a JavaScript dialog. `raised` marks the call that was under way when
+ * the dialog opened: what it sent was delivered, and the dialog is what came of it.
+ */
+function dialogOpen(dialog: PageDialog, raised: boolean): ScreenRefusal {
+  const said = dialog.message ? `: "${dialog.message.length > 200 ? `${dialog.message.slice(0, 200)}…` : dialog.message}"` : ''
+  return new ScreenRefusal('dialog_open', `the page is showing a JavaScript ${dialog.type}${said}. Nothing else reaches the page until it is answered: act dialog with name accept or dismiss${dialog.type === 'prompt' ? ', and text to fill it in' : ''}`, {
+    detail: { dialog, ...(raised ? { raised: true } : {}) },
+  })
+}
+
+/** True for the refusal of the call that raised a dialog (see dialogOpen). */
+export const raisedDialog = (error: unknown): boolean => error instanceof ScreenRefusal && error.code === 'dialog_open' && error.detail?.raised === true
+
+/** Methods the browser answers itself, so they work while a page's own thread is held: by a dialog, or by a script. */
+const BROWSER_SIDE = /^(Target|Browser|SystemInfo)\.|^Page\.(handleJavaScriptDialog|reload|navigate|close|getNavigationHistory)$/
+
+/** The browser's own DevTools target, as against a page's. */
+const BROWSER_TARGET = /\/devtools\/browser\//
+
+const pause = (ms: number): Promise<void> => new Promise(resolve => { const timer = setTimeout(resolve, ms); (timer as { unref?: () => void }).unref?.() })
 
 /** How long a browser lookup that could not tell, or could not ask the browser, stands before a call makes it again. */
 const ASK_AGAIN_MS = 3_000
@@ -258,7 +282,16 @@ export class CdpBackend implements CapabilityBackend {
   private factory: WebSocketFactory
   private timeoutMs: number
   private connectTimeoutMs: number
+  private stallMs: number
   private lastError?: string
+  private openDialog?: PageDialog
+  private dialogClosed: (() => void)[] = []
+  /** Settles when the page has answered Page.enable: until then nothing says its own thread is running. */
+  private answering?: Promise<void>
+  private answers = false
+  private askedAt = 0
+  private stalled = false
+  private lastView?: { width: number; height: number; scale: number }
 
   constructor(options: CdpOptions) {
     this.wsUrl = options.wsUrl
@@ -269,6 +302,7 @@ export class CdpBackend implements CapabilityBackend {
     this.factory = options.webSocket ?? defaultFactory
     this.timeoutMs = options.timeoutMs ?? 10_000
     this.connectTimeoutMs = options.connectTimeoutMs ?? 3_000
+    this.stallMs = options.stallMs ?? Math.min(1_500, this.timeoutMs)
   }
 
   /** The first page target the browser at `httpUrl` lists, or the one whose url or title contains `match`. */
@@ -295,24 +329,72 @@ export class CdpBackend implements CapabilityBackend {
       }
       const timer = setTimeout(() => { try { socket?.close() } catch { /* already gone */ } failed('connect timed out') }, this.connectTimeoutMs)
       try { socket = this.factory(this.wsUrl) } catch (error) { failed(error instanceof Error ? error.message : String(error)); return }
-      socket.addEventListener('open', () => { clearTimeout(timer); this.socket = socket; this.opening = undefined; this.lastError = undefined; resolve() })
+      socket.addEventListener('open', () => {
+        clearTimeout(timer); this.socket = socket; this.opening = undefined; this.lastError = undefined
+        // The browser's own target has no page to watch, and nothing holds it.
+        this.answers = BROWSER_TARGET.test(this.wsUrl); this.answering = undefined; this.stalled = false
+        resolve()
+      })
       socket.addEventListener('error', event => { if (this.socket !== socket) failed(String(event?.message ?? 'socket error')) })
       socket.addEventListener('close', () => {
         if (this.socket !== socket) { failed('closed'); return }
         this.socket = undefined
         this.lastError = 'closed'
+        this.openDialog = undefined
         for (const p of [...this.pending.values()]) p.reject(new ScreenRefusal('unavailable', 'the DevTools connection closed', { retryable: true }))
       })
       socket.addEventListener('message', event => this.receive(event?.data))
     })
   }
 
-  /** Closes the connection, and ends a browser lookup that is still running: nothing is left behind a host that has finished. */
-  close(): void { this.lookupStop?.abort(); const s = this.socket; this.socket = undefined; try { s?.close() } catch { /* already gone */ } }
+  /**
+   * Closes the connection. A dialog that is still open is dismissed first, as Cancel would: only this connection
+   * could have answered it, and left behind it would hold the page for everyone who came after.
+   */
+  close(): void {
+    this.lookupStop?.abort()
+    const s = this.socket
+    if (s && this.openDialog) { try { s.send(JSON.stringify({ id: ++this.next, method: 'Page.handleJavaScriptDialog', params: { accept: false } })) } catch { /* already gone */ } }
+    this.socket = undefined
+    this.openDialog = undefined
+    try { s?.close() } catch { /* already gone */ }
+  }
+
+  /**
+   * Turns the page's events on, before the first call on a connection: a dialog can be answered only by a
+   * connection that was watching when it opened. The reply also says the page's own thread is running. A page
+   * held by a dialog from before this connection never sends it.
+   */
+  private watch(socket: WebSocketLike): void {
+    const id = ++this.next
+    this.askedAt = Date.now()
+    this.answering = new Promise<void>(resolve => {
+      const done = () => { this.pending.delete(id); if (this.socket === socket) this.answers = true; resolve() }
+      this.pending.set(id, { resolve: done, reject: done, own: true })
+    })
+    socket.send(JSON.stringify({ id, method: 'Page.enable', params: {} }))
+  }
+
+  /** The JavaScript dialog the page is waiting on, if this connection saw one open. */
+  get dialog(): PageDialog | undefined { return this.openDialog }
+
+  private event(method: string, params: Record<string, any>): void {
+    if (method === 'Page.javascriptDialogOpening') {
+      const type = ['alert', 'confirm', 'prompt', 'beforeunload'].includes(params.type) ? params.type as PageDialog['type'] : 'alert'
+      const dialog: PageDialog = { type, message: String(params.message ?? ''), ...(type === 'prompt' ? { defaultPrompt: String(params.defaultPrompt ?? '') } : {}) }
+      this.openDialog = dialog
+      // The page answers nothing more until the dialog is answered, so what was waiting on it ends here.
+      for (const p of [...this.pending.values()]) if (!p.own) p.reject(dialogOpen(dialog, true))
+    } else if (method === 'Page.javascriptDialogClosed') {
+      this.openDialog = undefined
+      for (const done of this.dialogClosed.splice(0)) done()
+    }
+  }
 
   private receive(data: unknown): void {
     let message: any
     try { message = JSON.parse(typeof data === 'string' ? data : Buffer.from(data as ArrayBuffer).toString('utf8')) } catch { return }
+    if (typeof message?.method === 'string' && message.id === undefined) { this.event(message.method, message.params ?? {}); return }
     const pending = typeof message?.id === 'number' ? this.pending.get(message.id) : undefined
     if (!pending) return
     if (message.error) pending.reject(new ScreenRefusal('bad_request', `CDP ${message.error.message ?? JSON.stringify(message.error)}`, { detail: { cdp: message.error } }))
@@ -325,14 +407,39 @@ export class CdpBackend implements CapabilityBackend {
    */
   async send<T = any>(method: string, params: Record<string, unknown> = {}, reply = true): Promise<T> {
     await this.connect()
-    const socket = this.socket!
-    if (!reply) { socket.send(JSON.stringify({ id: ++this.next, method, params })); return undefined as T }
+    if (method !== 'Page.handleJavaScriptDialog') {
+      if (this.openDialog) throw dialogOpen(this.openDialog, false)
+      if (!this.answers) {
+        if (!this.answering && this.socket) this.watch(this.socket)
+        if (!BROWSER_SIDE.test(method)) await this.awake()
+      }
+    }
+    if (!this.socket) throw new ScreenRefusal('unavailable', 'the DevTools connection closed', { retryable: true })
+    const socket = this.socket
     const id = ++this.next
     return new Promise<T>((resolve, reject) => {
       const settle = () => { this.pending.delete(id); clearTimeout(timer) }
       const timer = setTimeout(() => { settle(); reject(new ScreenRefusal('timeout', `CDP ${method} did not answer within ${Math.round(this.timeoutMs / 1000)} s`, { retryable: true })) }, this.timeoutMs)
-      this.pending.set(id, { resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer })
+      // The answer to one dialog is not ended by the next one opening: the browser replies to it whatever the page does.
+      this.pending.set(id, { resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer, ...(method === 'Page.handleJavaScriptDialog' ? { own: true } : {}) })
       socket.send(JSON.stringify({ id, method, params }))
+    })
+  }
+
+  /**
+   * Waits, briefly, for a page that has answered nothing on this connection to show that its own thread is running.
+   * Once that wait has run out, the next call asks the page again, with little patience: a page that was held may
+   * have been let go since, and one that is free answers at once.
+   */
+  private async awake(): Promise<void> {
+    const patience = this.stalled ? Math.min(this.stallMs, 250) : this.stallMs
+    await Promise.race([this.answering, pause(this.askedAt + patience - Date.now())])
+    if (this.openDialog) throw dialogOpen(this.openDialog, false)
+    if (this.answers || !this.socket) return
+    this.stalled = true
+    this.answering = undefined
+    throw new ScreenRefusal('timeout', 'the page is not answering DevTools. It may be busy for a moment, so try again. If it stays so, a dialog that was open before this connection or a script that never yields is holding it: DevTools can answer only a dialog it saw open, so answer that one in the browser window, or reload the page (cdp Page.reload)', {
+      retryable: true, detail: { reason: 'page_not_answering' },
     })
   }
 
@@ -418,7 +525,7 @@ export class CdpBackend implements CapabilityBackend {
       await this.connect()
       const browser = await this.browser()
       const identity = browser.bundle ? { bundle: browser.bundle } : { unidentified: browser.reason ?? 'unknown', ...(browser.undecided ? { undecided: true } : {}), ...(browser.unasked ? { unasked: true } : {}) }
-      return { ...base, available: true, detail: { wsUrl: this.wsUrl, ...identity } }
+      return { ...base, available: true, detail: { wsUrl: this.wsUrl, ...identity, ...(this.openDialog ? { dialog: this.openDialog } : {}) } }
     } catch (error) {
       return { ...base, available: false, reason: this.lastError ?? (error instanceof Error ? error.message : String(error)), detail: { wsUrl: this.wsUrl } }
     }
@@ -450,8 +557,11 @@ export class CdpBackend implements CapabilityBackend {
   /** The viewport in CSS pixels and the device pixels per CSS pixel. */
   async viewport(): Promise<{ width: number; height: number; scale: number }> {
     const v = await this.evaluate<[number, number, number]>('[innerWidth, innerHeight, devicePixelRatio]')
-    return { width: Number(v?.[0] ?? 0), height: Number(v?.[1] ?? 0), scale: Number(v?.[2] ?? 1) || 1 }
+    return this.lastView = { width: Number(v?.[0] ?? 0), height: Number(v?.[1] ?? 0), scale: Number(v?.[2] ?? 1) || 1 }
   }
+
+  /** What viewport() last answered, for when the page cannot be asked: while it waits on a dialog. */
+  get lastViewport(): { width: number; height: number; scale: number } | undefined { return this.lastView }
 
   async pageInfo(): Promise<{ title: string; url: string }> {
     const v = await this.evaluate<[string, string]>('[document.title, location.href]')
@@ -496,6 +606,14 @@ export class CdpBackend implements CapabilityBackend {
 
   // Actuation
 
+  /**
+   * Input ends where a dialog opens. The page took what was sent, a dialog is what came of it, and the rest of the
+   * act would wait on the dialog for good. The caller reads `dialog` to see it.
+   */
+  private async input(run: () => Promise<unknown>): Promise<void> {
+    try { await run() } catch (error) { if (!raisedDialog(error)) throw error }
+  }
+
   mouse(type: 'mouseMoved' | 'mousePressed' | 'mouseReleased' | 'mouseWheel', x: number, y: number, extra: Record<string, unknown> = {}): Promise<unknown> {
     return this.send('Input.dispatchMouseEvent', { type, x, y, ...extra })
   }
@@ -504,30 +622,34 @@ export class CdpBackend implements CapabilityBackend {
   async click(x: number, y: number, options: { button?: MouseButton; count?: number; modifiers?: number } = {}): Promise<void> {
     const button = options.button ?? 'left', buttons = button === 'left' ? 1 : 2, count = options.count ?? 1
     const held = options.modifiers ? { modifiers: options.modifiers } : {}
-    await this.mouse('mouseMoved', x, y, { buttons: 0, ...held })
-    for (let n = 1; n <= count; n++) {
-      await this.mouse('mousePressed', x, y, { button, buttons, clickCount: n, ...held })
-      await this.mouse('mouseReleased', x, y, { button, buttons: 0, clickCount: n, ...held })
-    }
+    await this.input(async () => {
+      await this.mouse('mouseMoved', x, y, { buttons: 0, ...held })
+      for (let n = 1; n <= count; n++) {
+        await this.mouse('mousePressed', x, y, { button, buttons, clickCount: n, ...held })
+        await this.mouse('mouseReleased', x, y, { button, buttons: 0, clickCount: n, ...held })
+      }
+    })
   }
 
   /** Press at `from`, move through `steps` points, release at `to`. Works in the background, sliders included. */
   async drag(from: Point, to: Point, options: { steps?: number; holdMs?: number; modifiers?: number } = {}): Promise<void> {
     const steps = Math.max(2, options.steps ?? 12)
     const held = options.modifiers ? { modifiers: options.modifiers } : {}
-    await this.mouse('mouseMoved', from.x, from.y, { buttons: 0, ...held })
-    await this.mouse('mousePressed', from.x, from.y, { button: 'left', buttons: 1, clickCount: 1, ...held })
-    for (let i = 1; i <= steps; i++) {
-      await this.mouse('mouseMoved', from.x + (to.x - from.x) * i / steps, from.y + (to.y - from.y) * i / steps, { button: 'left', buttons: 1, ...held })
-    }
-    if (options.holdMs) await new Promise(r => setTimeout(r, options.holdMs))
-    await this.mouse('mouseReleased', to.x, to.y, { button: 'left', buttons: 0, clickCount: 1, ...held })
+    await this.input(async () => {
+      await this.mouse('mouseMoved', from.x, from.y, { buttons: 0, ...held })
+      await this.mouse('mousePressed', from.x, from.y, { button: 'left', buttons: 1, clickCount: 1, ...held })
+      for (let i = 1; i <= steps; i++) {
+        await this.mouse('mouseMoved', from.x + (to.x - from.x) * i / steps, from.y + (to.y - from.y) * i / steps, { button: 'left', buttons: 1, ...held })
+      }
+      if (options.holdMs) await new Promise(r => setTimeout(r, options.holdMs))
+      await this.mouse('mouseReleased', to.x, to.y, { button: 'left', buttons: 0, clickCount: 1, ...held })
+    })
   }
 
   /** Positive deltaY scrolls the content up, showing what is further down. */
-  wheel(x: number, y: number, deltaX: number, deltaY: number, modifiers = 0): Promise<unknown> { return this.mouse('mouseWheel', x, y, { deltaX, deltaY, ...(modifiers ? { modifiers } : {}) }) }
+  wheel(x: number, y: number, deltaX: number, deltaY: number, modifiers = 0): Promise<void> { return this.input(() => this.mouse('mouseWheel', x, y, { deltaX, deltaY, ...(modifiers ? { modifiers } : {}) })) }
 
-  insertText(text: string): Promise<unknown> { return this.send('Input.insertText', { text }) }
+  insertText(text: string): Promise<void> { return this.input(() => this.send('Input.insertText', { text })) }
 
   /**
    * The events of one key press, in order: its modifiers down, the key down and up, its modifiers up. A key that
@@ -551,6 +673,7 @@ export class CdpBackend implements CapabilityBackend {
       const down = events.slice(0, written).filter(e => e.type !== 'keyUp')
       const owed = events.slice(written).filter(e => e.type === 'keyUp' && down.some(k => k.key === e.key && k.code === e.code))
       try { for (const up of owed) await this.send('Input.dispatchKeyEvent', { ...up }, false) } catch { /* the page is gone, and its keys with it */ }
+      if (raisedDialog(error)) return
       throw partWay(error, d, 'Input.dispatchKeyEvent')
     }
   }
@@ -567,7 +690,7 @@ export class CdpBackend implements CapabilityBackend {
    */
   async keys(sequence: string | readonly string[]): Promise<void> {
     const d: Delivery = { left: false, sent: 0, counts: 'combosSent' }
-    for (const combo of parseKeys(sequence)) await this.press(keyEvents(combo), d)
+    for (const combo of parseKeys(sequence)) { await this.press(keyEvents(combo), d); if (this.dialog) return }
   }
 
   /**
@@ -578,12 +701,33 @@ export class CdpBackend implements CapabilityBackend {
   async type(text: string, options: { confirm?: boolean } = {}): Promise<void> {
     const d: Delivery = { left: false, sent: 0, counts: 'typedChars' }
     for (const step of typingSteps(text)) {
-      if ('events' in step) { await this.press(step.events, d); continue }
+      if ('events' in step) { await this.press(step.events, d); if (this.dialog) return; continue }
       const wrote = (): void => { d.left = true; d.sent += Array.from(step.insert).length }
       try { await this.insertText(step.insert) } catch (error) { if (mayHaveArrived(error)) wrote(); throw partWay(error, d, 'Input.insertText') }
+      if (this.dialog) return
       wrote()
     }
     if (options.confirm) await this.press(CONFIRM, d, 0)
+  }
+
+  /**
+   * Answers the dialog the page is waiting on: accept is its OK, dismiss its Cancel (for the question asked before
+   * leaving a page: leave, or stay). `text` is what a prompt returns when accepted; without it the prompt returns
+   * what it held, as when a person presses OK. Resolves with the dialog once the page has gone on from it, and
+   * `dialog` then says whether the page opened another.
+   */
+  async answerDialog(accept: boolean, text?: string): Promise<PageDialog> {
+    await this.connect()
+    const dialog = this.openDialog
+    if (!dialog) throw new ScreenRefusal('bad_request', 'this page is not showing a JavaScript dialog that this connection saw open. A dialog can be answered only over the connection that was attached when it opened, and one left open when a connection closes is dismissed')
+    const closed = new Promise<void>(resolve => { this.dialogClosed.push(resolve) })
+    const promptText = dialog.type === 'prompt' && accept ? text ?? dialog.defaultPrompt : undefined
+    await this.send('Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) })
+    await Promise.race([closed, pause(1_000)])
+    if (this.openDialog === dialog) this.openDialog = undefined
+    // The page goes on from where it stopped. It answers again once it has, or opens its next dialog first.
+    if (!this.openDialog) await Promise.race([this.send('Runtime.evaluate', { expression: '0' }).catch(() => undefined), pause(1_000)])
+    return dialog
   }
 
   /** Focuses an element and selects what it holds, so inserted text replaces it. False when there is no such element. */
@@ -591,6 +735,7 @@ export class CdpBackend implements CapabilityBackend {
     const at = await this.locate(query)
     if (!at) return false
     await this.click(at.x, at.y)
+    if (this.openDialog) return true
     await this.evaluate('(() => { const e = document.activeElement; if (e && typeof e.select === "function") e.select(); else if (e && e.isContentEditable) document.execCommand("selectAll"); return true })()')
     return true
   }

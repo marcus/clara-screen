@@ -16,6 +16,7 @@ import { promisify } from 'node:util'
 import { CapabilityRegistry, DesktopSession } from '../../core/src/index.ts'
 import type { Runtime } from '../src/mcp.ts'
 import { rmSync } from 'node:fs'
+import { headlessChrome, needsChrome } from '../../core/test/headless-chrome.ts'
 import { pointerModel } from '../../core/test/pointer-model.ts'
 import { CdpBackend, refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
@@ -2930,4 +2931,40 @@ test('the options a command lists are the ones it reads, and each reaches its to
     call(new Proxy(Object.fromEntries(takes.map(option => [option, VALUE[option] ?? true])), { get: (flags, name) => { read.add(String(name)); return Reflect.get(flags, name) } }))
     assert.deepEqual([...read].filter(name => !takes.includes(name) && name !== 'window' && name !== 'expect'), [], command)
   }
+})
+
+test('a dialog act goes from the command line as it is written, and act names it among its kinds', async () => {
+  assert.deepEqual(toolCall(['act', 'dialog'], { window: '-1', name: 'accept', text: 'Bo Reed' }), { name: 'desktop_act', args: { act: 'dialog', window: -1, name: 'accept', text: 'Bo Reed' } })
+  const none = await run(...OFF, 'act', '--window', '-1')
+  assert.deepEqual([none.code, /set_value, focus or dialog$/m.test(none.err)], [2, true])
+  assert.deepEqual((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.act as { enum: string[] }).enum.at(-1), 'dialog')
+})
+
+test('a single command says the dialog it raised went with it; a batch that acts and answers accepts', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    await chrome.open(`<!doctype html><title>Ferry booking</title>
+      <button id="cancel" style="position: absolute; left: 20px; top: 20px; width: 200px; height: 30px">Cancel booking</button>
+      <script>const said = []; window.__said = () => said; document.getElementById('cancel').onclick = () => said.push('confirm ' + confirm('Cancel the booking?'))</script>`)
+    const page = [...OFF, '--cdp-url', `http://127.0.0.1:${chrome.port}`, '--compact']
+    const said = async () => (await run(...page, 'cdp', '--window', '-1', '--method', 'Runtime.evaluate', '--params', '{"expression":"window.__said().join()"}')).json.result.result.value
+    const dialog = { type: 'confirm', message: 'Cancel the booking?' }
+
+    const click = await run(...page, 'act', 'click', '--window', '-1', '--target', 'point:120,35')
+    assert.deepEqual([click.code, click.json.dialog, click.json.dismissedOnExit], [0, dialog, [{ window: -1, ...dialog }]])
+    // The page was told Cancel as the command ended, so the next command finds it free and has nothing to answer.
+    assert.equal(await said(), 'confirm false')
+    const late = await run(...page, 'act', 'dialog', '--window', '-1', '--name', 'accept')
+    assert.deepEqual([late.code, late.json.error.code, /one left open when a connection closes is dismissed$/.test(late.json.error.message)], [1, 'bad_request', true])
+
+    const steps = JSON.stringify([{ tool: 'desktop_act', args: { act: 'click', window: -1, target: 'point:120,35' } }, { tool: 'desktop_act', args: { act: 'dialog', window: -1, name: 'accept' } }])
+    const batch = await run(...page, 'batch', '--steps', steps)
+    assert.deepEqual([batch.code, batch.json.ok, batch.json.dismissedOnExit, batch.json.results.map((r: any) => r.result.dialog?.type ?? r.result.answered?.accepted)], [0, true, undefined, ['confirm', true]])
+    assert.equal(await said(), 'confirm false,confirm true')
+
+    // A raw call that raises one has no reply to print: it prints the dialog.
+    const raw = await run(...page, 'cdp', '--window', '-1', '--method', 'Runtime.evaluate', '--params', '{"expression":"alert(\'Sailing 9:40 is full\')"}')
+    assert.deepEqual([raw.code, raw.json], [0, { dialog: { type: 'alert', message: 'Sailing 9:40 is full' }, dismissedOnExit: [{ window: -1, type: 'alert', message: 'Sailing 9:40 is full' }] }])
+    assert.equal(await said(), 'confirm false,confirm true')
+  } finally { await chrome.stop() }
 })

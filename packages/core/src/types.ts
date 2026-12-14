@@ -17,6 +17,8 @@ export type ScreenErrorCode =
   | 'user_denied'
   // lookups and input
   | 'no_window' | 'no_shot' | 'bad_point' | 'bad_request' | 'bad_config'
+  // a page is waiting on a JavaScript dialog: answer it (act dialog), then go on
+  | 'dialog_open'
   // a batch step that had to change something was delivered and changed nothing: look again, or retry in the foreground
   | 'no_effect'
   // infrastructure
@@ -110,6 +112,14 @@ export interface Point { x: number; y: number }
 /** A point in the pixels of a screenshot, named by the shot's id. */
 export interface ShotPoint { shot: string; x: number; y: number }
 
+/** A JavaScript dialog a page is waiting on (alert, confirm, prompt, or the question asked before leaving a page). */
+export interface PageDialog {
+  type: 'alert' | 'confirm' | 'prompt' | 'beforeunload'
+  message: string
+  /** What a prompt holds before anything is typed into it. */
+  defaultPrompt?: string
+}
+
 export interface WindowInfo {
   window: number
   frame: Frame
@@ -142,6 +152,8 @@ export interface WindowInfo {
    * is asked again, and its own rule takes over once it has told.
    */
   detail?: { heldAs: string; unidentified: string; undecided?: true; unasked?: true }
+  /** For a page attached over DevTools: the JavaScript dialog it is waiting on. Nothing else reaches the page until it is answered. */
+  dialog?: PageDialog
 }
 
 export interface DisplayInfo { display: number; frame: Frame; scale: number; main?: boolean }

@@ -13,7 +13,7 @@ import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
-import { CdpVlaSurface, pagePoint, sentPartWay } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, pagePoint, raisedDialog, sentPartWay } from '../capabilities/cdp-backend.ts'
 import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
 import type { PageFrame } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
@@ -31,7 +31,7 @@ import type { ActionClass, PolicyConfig, TargetFacts } from '../policy/index.ts'
 import { Shots, windowPoint } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal } from '../types.ts'
-import type { ApprovalHandler, AuditSink, Caller, Frame, Point, ShotPoint, WindowInfo } from '../types.ts'
+import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, ShotPoint, WindowInfo } from '../types.ts'
 import { actAudit, actRefusal } from './act-audit.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, describeIntent, unchangedHeader } from './router.ts'
 import type { CheckedRoute } from './router.ts'
@@ -185,6 +185,10 @@ export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' |
 export interface SessionActResult extends ActResult {
   /** Advice, not a refusal: the act was sent as asked. Set when a bare point may have been read off a picture whose pixels are not window points. */
   hint?: string
+  /** The JavaScript dialog a page is waiting on after this act. Answer it with a `dialog` act before anything else on that page. */
+  dialog?: PageDialog
+  /** For a `dialog` act: the dialog that was answered, and how. */
+  answered?: PageDialog & { accepted: boolean }
   matchedMenu?: string
   incidentalChange?: true
   verification?: Verification
@@ -862,6 +866,8 @@ export class DesktopSession {
     const windows = await this.listWindows({ ...(app ? { app: options.app!.trim() } : {}), ...(options.onScreenOnly ? { onScreenOnly: true } : {}), agent: caller })
     return windows.filter(w => this.policy.access(w.bundle, w.detail !== undefined) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w)
       && (!options.onScreenOnly || (w.onScreen !== false && !w.minimized)))
+      // A page attached to a real window says here, as a page of its own does, that it waits on a dialog.
+      .map(w => { const dialog = w.window >= 0 ? this.registry.cdpFor(w.window)?.dialog : undefined; return dialog ? { ...w, dialog } : w })
   }
 
   async clipboard(caller: Caller, request: ClipboardRequest): Promise<ClipboardResult> {
@@ -1773,9 +1779,13 @@ export class DesktopSession {
     // window meanwhile makes them stale.
     const aims = [target, to, ...(path ?? [])].filter((t): t is PointInput => isObject(t) && ('shot' in t || 'point' in t))
     const stillGood = (): void => { for (const aim of aims) this.target(aim, info, caller) }
+    if (request.act === 'dialog') {
+      if (request.name !== 'accept' && request.name !== 'dismiss') throw new ScreenRefusal('bad_request', 'a dialog act needs name accept or dismiss, and takes text for a prompt')
+      if (method && method !== 'cdp') throw new ScreenRefusal('bad_request', `a dialog act goes to the page over DevTools: it takes no method but cdp, and ${method} was given`)
+    }
     if (guarded) {
       this.preflight(caller, info, foreground, sensitive)
-      if (method === 'cdp' || info.window < 0) this.unsupportedTarget()
+      if (method === 'cdp' || info.window < 0 || request.act === 'dialog') this.unsupportedTarget()
       await this.authorize(caller, 'observe.ax', info)
     } else {
       // A picture that went stale, or a point that is a pixel of one, is refused before a person is asked to approve the click.
@@ -1787,6 +1797,10 @@ export class DesktopSession {
           throw error
         }
       })
+    }
+    // Said after the rules have had their say: whether a window has a page is something about the window.
+    if (request.act === 'dialog' && !this.registry.cdpFor(request.window)) {
+      throw new ScreenRefusal('bad_request', `a dialog act answers a JavaScript dialog on a page attached over DevTools, and window ${request.window} has no page attached. In a native window a dialog is a window or sheet of its own: press its button`)
     }
     const lease = await this.lease(caller, request.window)
     let leave: LeaveForeground | undefined
@@ -1828,7 +1842,7 @@ export class DesktopSession {
       // A scroll, or an accessibility action that scrolls (scroll_to brings an element into view), moves what the window's pictures show.
       const scrolls = request.act === 'scroll' || (request.act === 'action' && /scroll/i.test(rest.name ?? ''))
       try {
-        result = method === 'cdp' || (page && request.window < 0)
+        result = method === 'cdp' || (page && request.window < 0) || request.act === 'dialog'
           ? await this.actOnPage(caller, info, { ...rest, ...points })
           : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}) })
       } catch (error) {
@@ -1907,9 +1921,11 @@ export class DesktopSession {
       if (!request.target) return send()
       const p = await point(request.target, 'target')
       await page.click(p.x, p.y)
-      try { await send() } catch (error) { throw sentPartWay(error) }
+      if (!page.dialog) try { await send() } catch (error) { throw sentPartWay(error) }
     }
+    let answered: SessionActResult['answered']
     switch (request.act) {
+      case 'dialog': answered = { ...await page.answerDialog(request.name === 'accept', request.text), accepted: request.name === 'accept' }; break
       case 'click': case 'press': { const p = await point(request.target, 'target'); await page.click(p.x, p.y, { ...(request.button ? { button: request.button } : {}), ...(request.count ? { count: request.count } : {}), ...modifiers }); break }
       case 'drag': { const from = await point(request.target, 'target'), to = await point(request.path?.at(-1) ?? request.to, 'to'); await page.drag(from, to, modifiers); break }
       case 'scroll': { const p = await point(request.target, 'target'), k = request.unit === 'pixel' ? 1 : 40; await page.wheel(p.x, p.y, (request.dx ?? 0) * k, (request.dy ?? 0) * k, held); break }
@@ -1923,10 +1939,16 @@ export class DesktopSession {
       }
       default: throw new ScreenRefusal('bad_request', `${request.act} has no page form; use cdp for anything else`)
     }
-    return { methodUsed: 'cdp', raw: {} }
+    // A dialog the act raised is still open: the page took the act, and now waits on the answer.
+    const dialog = page.dialog
+    return { methodUsed: 'cdp', raw: {}, ...(answered ? { answered } : {}), ...(dialog ? { dialog } : {}) }
   }
 
-  /** Any DevTools method on the page attached to a window. Counted as an act: it can do anything a page can. */
+  /**
+   * Any DevTools method on the page attached to a window. Counted as an act: it can do anything a page can.
+   * A call that raises a JavaScript dialog has no reply until the dialog is answered, so it resolves with nothing
+   * and the page's window lists the dialog (`windows`).
+   */
   async cdp(caller: Caller, request: { window: number; method: string; params?: Record<string, unknown> }): Promise<unknown> {
     const info = await this.windowInfo(request.window)
     if (this.policy.requiresFacts) this.unsupportedTarget()
@@ -1935,7 +1957,10 @@ export class DesktopSession {
     const actionClass = this.actClass(info, false)
     await this.authorize(caller, actionClass, info, `${request.method} in ${info.title ?? 'a page'}`)
     await this.lease(caller, request.window)
-    const result = await page.send(request.method, request.params ?? {})
+    const result = await page.send(request.method, request.params ?? {}).catch(error => {
+      if (raisedDialog(error) && page.dialog) return undefined
+      throw error
+    })
     this.leases.touch(request.window)
     this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: request.method } })
     return result
@@ -2090,6 +2115,8 @@ export class DesktopSession {
     const aims = intent as { target?: unknown; from?: unknown; to?: unknown; container?: unknown }
     const hint = result.ok ? this.pointHint(caller, info, [aims.target, aims.from, aims.to, aims.container]) : undefined
     if (hint) result.hint = hint
+    const dialog = this.registry.cdpFor(intent.window)?.dialog
+    if (dialog) result.dialog = dialog
     // The router already checked a failed plan. Successful actions and refusals before planning need one check too.
     if (!result.blocker && (result.ok || (!result.attempts.length && !result.skipped.length))) {
       const blocker = await this.blockerNow(intent.window)
