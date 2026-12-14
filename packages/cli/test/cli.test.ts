@@ -2336,11 +2336,19 @@ test('keys given as one string is a list of one on both routes: never pressed le
     assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window, keys: ['', 'Enter', ''] }))).message, empty(0))
   }
   for (const [keys, message] of [['', 'keys needs keys'], [['Enter', ''], empty(1)]] as const) assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, method: 'cdp', keys }))).message, message)
+  // No key at all is the same, left out or given as a text with nothing in it: a page pressed nothing and answered
+  // done, and the helper was asked, with a lease, for what it refuses.
+  for (const window of [11, page]) {
+    for (const none of [{}, { text: '' }, { mods: ['cmd'] }, { text: '', mods: ['cmd'] }, { keys: null, text: null }]) assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window, ...none }))).message, 'keys needs keys', `${window}: ${JSON.stringify(none)}`)
+  }
+  for (const none of [{}, { text: '' }]) assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, method: 'cdp', ...none }))).message, 'keys needs keys')
+  assert.equal((await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'keys', window: page, keys: 'Enter' } }, { tool: 'desktop_act', args: { act: 'keys', window: page } }] }))).message, 'steps[1]: keys needs keys')
   // A batch knows before its first step, so the keys before the empty one are not pressed either.
   assert.equal((await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'keys', window: page, keys: 'Enter' } }, { tool: 'desktop_act', args: { act: 'keys', window: page, keys: ['Tab', ''] } }] }))).message, `steps[1]: ${empty(1)}`)
   // Blank is nothing to the helper, which divides what is written at its spaces. To a page it names the space bar,
   // for as long as a page is sent each item as the name of one key (the last two lines).
   assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, keys: '  ' }))).message, 'keys needs keys')
+  for (const blank of [{ keys: [' '] }, { keys: [' ', '  '] }, { text: ' ' }, { text: ' ', mods: ['cmd'] }]) assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, ...blank }))).message, 'keys needs keys', JSON.stringify(blank))
   // What goes beside keys is the same for a string.
   assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'keys', window: 11, keys: 's', mods: ['cmd'] }))).message, 'mods go with one key given as text. Beside keys, write them in each combination, as "cmd+s"')
   assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'click', window: 11, target: 'ref:e3', keys: 'cmd+s' }))).message.split('.')[0], 'act click does not take keys (keys takes it)')

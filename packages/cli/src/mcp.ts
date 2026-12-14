@@ -767,7 +767,8 @@ function kindKeys(tool: string, kind: string, args: Args): void {
 /**
  * The keys the helper asks of each kind of act, asked before the session is, in the helper's words: no lease is
  * taken for an act that cannot run, and a batch knows before its first step. What a target must be for its act is
- * still the helper's to say, and an act sent to a page (method cdp, a window below zero) is the page's to judge.
+ * still the helper's to say, and an act sent to a page (method cdp, a window below zero) is the page's to judge,
+ * but for keys with no key in them: a page has no word for that, and presses nothing.
  */
 function actNeeds(args: Args): void {
   const kind = args.act as ActKind, has = (key: string): boolean => given(args, key)
@@ -780,6 +781,9 @@ function actNeeds(args: Args): void {
     const keys = [args.keys].flat() as string[], empty = keys.indexOf('')
     if (!keys.length || empty >= 0) throw bad(keys.length < 2 ? 'keys needs keys' : `keys[${empty}] is empty. Each is a key or a combination, as "return" or "cmd+s"`)
   }
+  // No key at all, left out or as a text with nothing in it, is none on either route: a page pressed nothing and
+  // answered done, and the helper was asked, lease and all, for what it refuses.
+  if (kind === 'keys' && !has('keys') && !args.text) throw bad('keys needs keys')
   if (args.method === 'cdp' || Number(args.window) < 0) return
   const needs = (met: boolean, message: string): void => { if (!met) throw bad(message) }
   switch (kind) {
@@ -791,7 +795,8 @@ function actNeeds(args: Args): void {
     // A path that is not a list is the tool's to refuse, in its own words.
     case 'drag': needs(has('target') && (has('to') || (has('path') && !(Array.isArray(args.path) && !args.path.length))), 'drag needs target and to'); break
     case 'type': needs(has('text'), 'type needs text'); break
-    case 'keys': needs(has('keys') ? (typeof args.keys === 'string' ? !!args.keys.trim() : (args.keys as unknown[]).length > 0) : has('text'), 'keys needs keys'); break
+    // Blank is nothing to the helper, which divides what is written at its spaces. To a page it names the space bar.
+    case 'keys': needs([args.keys ?? args.text].flat().some(key => typeof key === 'string' && !!key.trim()), 'keys needs keys'); break
   }
 }
 
