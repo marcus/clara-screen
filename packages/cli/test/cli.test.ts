@@ -308,6 +308,24 @@ test('command lines become the same tool calls MCP makes', () => {
   assert.deepEqual(runtimeOptionsFromArgv(['--vla-url', 'ws://a/ws,ws://b/ws', 'health', '--vla-url=ws://c/ws', '--socket=off', '--cdp-window', '42', '--profile', 'supervised']), { vlaUrls: ['ws://a/ws', 'ws://b/ws', 'ws://c/ws'], socket: 'off', cdpWindow: 42, profile: 'supervised' })
 })
 
+test('act --keys is split as the helper splits a sequence: a comma straight after a plus is the comma key', async () => {
+  const keys = (value: string) => toolCall(['act', 'keys'], { window: '11', keys: value }).args.keys
+  assert.deepEqual(keys('cmd+,'), ['cmd+,'], 'Settings: not cmd+ and an empty key')
+  assert.deepEqual(keys('cmd+a,cmd+c'), ['cmd+a', 'cmd+c'])
+  assert.deepEqual(keys('cmd+,,return'), ['cmd+,', 'return'], 'the comma after the key separates')
+  assert.deepEqual(keys('shift+cmd+, , escape'), ['shift+cmd+,', 'escape'])
+  assert.deepEqual(keys(','), [','], 'alone it is the key')
+  assert.deepEqual(keys('cmd+a delete'), ['cmd+a', 'delete'], 'spaces separate too')
+  assert.deepEqual(keys('down, down,,return,'), ['down', 'down', 'return'], 'an empty place is no key')
+  // What was typed is what the helper is sent.
+  const { helper, rt } = await runtime()
+  const settings = toolCall(['act', 'keys'], { window: '11', keys: 'cmd+,' })
+  await callTool(rt, settings.name, settings.args)
+  assert.deepEqual(helper.of('act').at(-1)!.keys, ['cmd+,'])
+  await rt.session.close()
+  assert.match((await run('help')).out, /--keys takes combinations separated by commas or spaces.*"cmd\+,"/)
+})
+
 test('the tool table drives a desktop: windows, ax, look, intent, act and leases', async () => {
   const { helper, rt } = await runtime()
   assert.equal(rt.caller.id, 'tester')
@@ -708,6 +726,31 @@ test('an act reports its effect at the top level, and a batch step that requires
   rt.session.close()
 })
 
+test('settleMs gives a slow window longer before the effect is read: on an act, a batch step and the command line', async () => {
+  const { helper, rt } = await runtime()
+  const press = { act: 'press', window: 11, target: 'ref:e3' }
+  await callTool(rt, 'desktop_act', { ...press, settleMs: 900 })
+  assert.equal(helper.of('act').at(-1)!.settle_ms, 900)
+  await callTool(rt, 'desktop_act', press)
+  assert.equal('settle_ms' in helper.of('act').at(-1)!, false, 'left out, the helper keeps its own 200 ms')
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { ...press, settleMs: 0 } }, { tool: 'desktop_act', args: { ...press, settleMs: 2000 } }] }) as { ok: boolean }
+  assert.deepEqual([batch.ok, helper.of('act').slice(-2).map(a => a.settle_ms)], [true, [0, 2000]])
+  // The helper holds any wait to two seconds. More is refused here, not cut short without a word.
+  const sent = helper.of('act').length
+  for (const settleMs of [2001, -1, 250.5, '900', true]) {
+    await assert.rejects(callTool(rt, 'desktop_act', { ...press, settleMs }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request' && e.message === 'settleMs must be an integer from 0 to 2000', String(settleMs))
+  }
+  assert.equal(helper.of('act').length, sent, 'and nothing reached the helper')
+  const schema = TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.settleMs as { type: string; minimum: number; maximum: number }
+  assert.deepEqual([schema.type, schema.minimum, schema.maximum], ['integer', 0, 2000])
+  await rt.session.close()
+  // From the command line it is --settle-ms, held to the same bounds before the helper is asked.
+  assert.deepEqual(toolCall(['act', 'press'], { window: '11', target: 'e3', 'settle-ms': '900' }).args, { act: 'press', window: 11, target: { ref: 'e3' }, settleMs: 900 })
+  assert.match((await run('help')).out, /--settle-ms n waits/)
+  const long = await run(...OFF, 'act', 'press', '--window', '11', '--target', 'e3', '--settle-ms', '5000', '--compact')
+  assert.deepEqual([long.code, long.json.error.code, long.json.error.message], [1, 'bad_request', 'settleMs must be an integer from 0 to 2000'])
+})
+
 test('an audit file gets a line per decision', async () => {
   const auditPath = join(scratch, 'audit.jsonl')
   const { rt } = await runtime({ auditPath })
@@ -1037,6 +1080,21 @@ test('desktop_act takes string and object targets alike, in target, to and path'
   rt.session.close()
 })
 
+test('a scroll that names no place is the wheel over the middle of the window', async () => {
+  const { helper, rt } = await runtime()
+  const aimed = async (args: Record<string, unknown>) => { await callTool(rt, 'desktop_act', { act: 'scroll', window: 11, dy: 3, ...args }); return helper.of('act').at(-1)!.target }
+  assert.deepEqual(await aimed({}), { point: { x: 400, y: 300 } }, 'window 11 is 800 by 600 points')
+  assert.deepEqual(await aimed({ target: 'point:20,30' }), { point: { x: 20, y: 30 } }, 'a place that is named is kept')
+  assert.deepEqual(await aimed({ target: 'ref:e3' }), { ref: 'e3' })
+  // Only a scroll has a middle to fall back on. Any other act goes on without a target, for the helper to refuse.
+  await callTool(rt, 'desktop_act', { act: 'click', window: 11 })
+  assert.equal('target' in helper.of('act').at(-1)!, false)
+  await rt.session.close()
+  assert.deepEqual(toolCall(['act', 'scroll'], { window: '11', dy: '3' }).args, { act: 'scroll', window: 11, dy: 3 })
+  assert.match((await run('help')).out, /scroll with no --target scrolls at the middle of the window/)
+  assert.match(TOOLS.find(t => t.name === 'desktop_act')!.description, /scroll with no target scrolls at the middle of the window/)
+})
+
 test('a batch takes the string targets an agent writes: point:900,260 is a point, not a crash', async () => {
   const { helper, rt } = await runtime()
   const batch = await callTool(rt, 'desktop_batch', { steps: [
@@ -1220,6 +1278,22 @@ test('batch accepts the CLI menu path and refuses ambiguous intent names before 
   const help = (await run('help')).out
   for (const term of ['desktop_intent', 'desktop_ax', 'native drag needs --method foreground', 'Drink\\tPrice', 'unverified']) assert.ok(help.includes(term), term)
   rt.session.close()
+})
+
+test('a menu path copied as a menu shows it is read: › separates like >, in --path and in a path string', async () => {
+  assert.deepEqual(toolCall(['intent', 'menu'], { window: '11', path: 'File › Export › PNG' }).args.path, ['File', 'Export', 'PNG'])
+  assert.deepEqual(toolCall(['intent', 'menu'], { window: '11', path: 'Format›Font > Bold' }).args.path, ['Format', 'Font', 'Bold'])
+  // Over MCP a path given as one string walks the menu bar as the same path given as a list does.
+  const walked = async (path: unknown) => {
+    const helper = new ScriptedHelper()
+    const rt = await createRuntime({ helper, policyPath: POLICY })
+    helper.tree = () => ({ text: 'e1 AXMenuBarItem "File"\n  e2 AXMenuItem "Delete"', refs: 2 })
+    const result = await callTool(rt, 'desktop_intent', { window: 11, verb: 'menu', path, strategy: 'ax' }) as { ok: boolean }
+    await rt.session.close()
+    return [result.ok, helper.of('act').map(f => f.target)]
+  }
+  assert.deepEqual(await walked('File › Delete'), await walked(['File', 'Delete']))
+  assert.equal((await walked('File›Delete'))[0], true)
 })
 
 test('AX waits ignore stale hits and surface headers, return fresh matches, and stop a batch on timeout', async () => {
@@ -2039,7 +2113,7 @@ test('the options a command lists are the ones it reads, and each reaches its to
     window: '11', app: 'Timetable', x: '40', y: '60', width: '640', height: '480', display: 'main', 'timeout-ms': '500', out: 'shot.jpg', edge: '640', crop: '1,2,30,40', quality: '0.5',
     query: 'Save', role: 'button', 'exact-name': 'Save', ref: 'e3', 'max-bytes': '4096', 'wait-ms': '100', target: 'ref:e3', from: 'ref:e4', to: 'ref:e5', container: 'ref:e6',
     text: 'Harbour', path: 'File>Export', 'target-text': 'Sailing 9', strategy: 'ax', hint: 'in the toolbar', button: 'right', count: '2', direction: 'down', 'max-steps': '5', step: '3',
-    expect: '{"window":{"titleChanged":true}}', roi: '1,2,30,40', 'no-progress-ms': '900', 'no-progress-calls': '4', method: 'event', keys: 'cmd+s', name: 'AXShowMenu', dx: '0', dy: '3', unit: 'line', mods: 'shift',
+    expect: '{"window":{"titleChanged":true}}', roi: '1,2,30,40', 'no-progress-ms': '900', 'no-progress-calls': '4', method: 'event', keys: 'cmd+s', name: 'AXShowMenu', dx: '0', dy: '3', unit: 'line', mods: 'shift', 'settle-ms': '900',
     instruction: 'Click Save', 'end-rule': 'status', params: '{"ignoreCache":true}', steps: '[{"tool":"desktop_health"}]', args: '{"force":true}', class: 'act.background', bundle: 'com.example.timetable', for: 'agent-7', 'trust-tier': 'local',
   }
   const LINE: Record<string, string[]> = {

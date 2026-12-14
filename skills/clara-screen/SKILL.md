@@ -19,6 +19,7 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 - Prefer `ax`, then `window_event`. Use `desktop_intent` with `strategy` or `desktop_act` with `method`. The background values are `"ax"` and `"event"`.
 - Move or resize with `desktop_window` in global points. A display to the left can have negative X. Set `display` (CLI `--display main|secondary|id`) to center omitted axes and clamp placement to the visible work area.
 - For unlabeled controls, use `desktop_look` with a `crop` in window points. Target pixels in that returned image with `shot:<id>:x,y`. Never guess window coordinates. If `occluded: true`, macOS may have frozen the pixels. Use a fresh `desktop_ax` read instead.
+- An act's effect is read 200 ms after it, so a slow page can read `no_effect` for an act that landed. Check with a fresh read before resending it, and give acts on that page longer with `settleMs` (CLI `--settle-ms`), up to 2000.
 
 ## Find a menu or status item
 

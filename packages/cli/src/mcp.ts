@@ -216,7 +216,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_act',
-    description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. targetAlreadyFront flags a background action on an app already in front during user activity. A refusal names a blocker on the desktop in error.detail.blocker.',
+    description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. A scroll with no target scrolls at the middle of the window. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. targetAlreadyFront flags a background action on an app already in front during user activity. A refusal names a blocker on the desktop in error.detail.blocker.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['act', 'window'],
       properties: {
@@ -225,6 +225,7 @@ export const TOOLS: readonly ToolDef[] = [
         mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { type: 'array', items: { type: 'string' } }, name: { type: 'string' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
         generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since.' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Ms to wait before the effect is read (default 200). Raise it when a slow page reads no_effect.' },
       },
     },
   },
@@ -504,6 +505,11 @@ const windowOf = (args: Args): number => {
   if (typeof w !== 'number' || !Number.isInteger(w)) throw bad('window must be a window number')
   return w
 }
+/** How long an act waits before its effect is read. The helper holds any wait to two seconds, so more is refused here, not cut short without a word. */
+const settleOf = (value: unknown): number => {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 2000) throw bad('settleMs must be an integer from 0 to 2000')
+  return value
+}
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
@@ -685,7 +691,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       if (args.strategy !== undefined && !STRATEGIES.includes(args.strategy as never)) throw bad(`strategy is one of ${STRATEGIES.join(', ')}`)
       const picked = pick(args, ['expect', 'verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs'])
       for (const key of ['target', 'from', 'to', 'container']) if (picked[key] !== undefined) picked[key] = intentTargetOf(picked[key], key)
-      if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = picked.path.split('>').map(part => part.trim())
+      if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = picked.path.split(/[>›]/).map(part => part.trim())
       const intent = { ...picked, window: windowOf(args), ...vlaControls(args) } as unknown as Intent
       return session.intent(caller, intent)
     }
@@ -701,6 +707,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
       const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive'])
+      if (args.settleMs !== undefined && args.settleMs !== null) picked.settleMs = settleOf(args.settleMs)
       for (const key of ['target', 'to']) if (picked[key] !== undefined) picked[key] = actTargetOf(picked[key], key)
       if (picked.path !== undefined) {
         if (!Array.isArray(picked.path)) throw bad('path is a list of targets')

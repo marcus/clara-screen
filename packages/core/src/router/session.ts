@@ -1240,6 +1240,8 @@ export class DesktopSession {
         resolved = { ref: tree.uniqueRef }
         rest.generation ??= tree.generation
       } else if (target) resolved = this.target(target, info)
+      // A scroll that names no place is the wheel over the middle of the window, where its main content usually is.
+      else if (request.act === 'scroll') resolved = { point: { x: Math.round(info.frame.width / 2), y: Math.round(info.frame.height / 2) } }
       const points = {
         ...(resolved ? { target: resolved } : {}),
         ...(to ? { to: this.target(to, info) } : {}),

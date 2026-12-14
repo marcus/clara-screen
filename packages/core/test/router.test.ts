@@ -779,6 +779,30 @@ test('an act says what it did apart from how it was delivered, and a look says w
   assert.deepEqual([plain.edge, 'edge' in desktop.of('capture').at(-1)!, 'rect' in desktop.of('capture').at(-1)!], [undefined, false, false])
 })
 
+test('a scroll that names no place is the wheel over the middle of the window, on a page as in a native window', async () => {
+  const { desktop, session } = sessionFor()
+  const aimed = () => desktop.of('act').at(-1)!.target
+  // Notes is 600 by 400 points with its corner at 100,100. A target point is the window's own, so the corner does not count.
+  await session.act(alice, { act: 'scroll', window: NOTES, dy: 3 })
+  assert.deepEqual(aimed(), { point: { x: 300, y: 200 } })
+  await session.act(alice, { act: 'scroll', window: NOTES, dy: 3, target: { ref: 'e7' } })
+  assert.deepEqual(aimed(), { ref: 'e7' }, 'a place that is named is kept')
+  await session.act(alice, { act: 'scroll', window: NOTES, dy: 3, target: { point: { x: 0, y: 0 } } })
+  assert.deepEqual(aimed(), { point: { x: 0, y: 0 } }, 'and the corner is a place')
+  // Only a scroll has a middle to fall back on: typing with no target still goes to whatever has the focus.
+  await session.act(alice, { act: 'type', window: NOTES, text: 'Drink' })
+  assert.equal('target' in desktop.of('act').at(-1)!, false)
+
+  // A page with no window of its own is as large as its viewport.
+  const { cdp } = fakePage()
+  const wheels: number[][] = []
+  cdp.wheel = async (x, y, dx, dy) => { wheels.push([x, y, dx, dy]) }
+  const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
+  const page = registry.attachCdp(cdp)
+  await new DesktopSession({ registry }).act(alice, { act: 'scroll', window: page, dy: 3 })
+  assert.deepEqual(wheels, [[640, 400, 0, 120]])
+})
+
 test('look keeps the shot and reports native occlusion only for the captured region', async () => {
   const { session, desktop } = sessionFor()
   const request = desktop.request.bind(desktop)
