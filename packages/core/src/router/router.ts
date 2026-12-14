@@ -8,7 +8,7 @@
  * The router holds no policy. A host passes a RouteContext whose gate runs before every attempt.
  */
 import { AX_CHOICE_ROLES, choiceTarget, parseAxText } from '../capabilities/ax-backend.ts'
-import { CdpVlaSurface, pagePoint } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, pagePoint, sentPartWay } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
 import { HelperVlaSurface, neverWritten, replyLost } from '../capabilities/helper-port.ts'
@@ -293,6 +293,15 @@ function deliveredWays(detail: Record<string, unknown> | undefined): string[] {
   const tried = detail?.tried
   if (!Array.isArray(tried)) return []
   return tried.flatMap(t => t && typeof t === 'object' && t.delivered === true && typeof t.method === 'string' ? [t.method as string] : [])
+}
+
+/**
+ * What a route over DevTools throws when a dialog on the page ended it after some of its input had gone out. The
+ * call that was refused wrote nothing and says so, which is not true of the route: it is thrown as input that
+ * stopped part-way, with what went out before it (sentPartWay). Any other failure is thrown as it came.
+ */
+function afterInput(thrown: unknown, sent: Parameters<typeof sentPartWay>[1]): unknown {
+  return thrown instanceof ScreenRefusal && thrown.code === 'dialog_open' ? sentPartWay(thrown, sent) : thrown
 }
 
 export class IntentRouter {
@@ -925,7 +934,8 @@ export class IntentRouter {
           const [query] = await this.cdpQueries(window, ctx, t)
           const at = await cdp.locate(query!)
           if (!at) return notFound(describeTarget(t) ?? 'the element')
-          return sent('cdp', cdp.click(at.x, at.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }), { point: { x: at.x, y: at.y } })
+          // A click that a dialog kept from going out is refused by the page, and one that went out in part says so: neither is a click that was sent.
+          return sent('cdp', cdp.click(at.x, at.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }).then(() => undefined), { point: { x: at.x, y: at.y } })
         },
       },
       vla: {
@@ -1261,8 +1271,14 @@ export class IntentRouter {
           const cdp = r.cdpFor(window)!
           const [query] = await this.cdpQueries(window, ctx, t)
           if (!await cdp.focus({ ...query, ...(t.role ? {} : { role: 'textfield' }) }) && !await cdp.focus(query!)) return notFound(describeTarget(t) ?? 'the field')
-          await cdp.insertText(text)
-          if (intent.submit) await cdp.key('Enter', { code: 'Enter', keyCode: 13, text: '\r' })
+          // The click that took the keyboard to the field has gone out. A dialog that keeps the text or its Return
+          // from following does not leave the field as it was: the refusal says what went out.
+          let typedChars = 0
+          try {
+            await cdp.insertText(text)
+            typedChars = Array.from(text.replace(/\r\n/g, '\n')).length
+            if (intent.submit) await cdp.key('Enter', { code: 'Enter', keyCode: 13, text: '\r' })
+          } catch (thrown) { throw afterInput(thrown, { pressesSent: 1, releasesSent: 1, typedChars }) }
           return ok()
         },
       },
@@ -1478,21 +1494,27 @@ export class IntentRouter {
 
     const cdpLoop = async (cdp: CdpBackend, wheel: boolean): Promise<Outcome> => {
       const px = sign * (intent.step ?? 4) * 100
-      let still = 0
-      for (let steps = 0; steps <= maxSteps; steps++) {
-        const state = await cdp.textState(targetText, container?.selector)
-        if (state.visible) return ok({ found: true, steps })
-        if (steps === maxSteps || !wheel) break
-        await sent(cdp.wheel(state.x, state.y, 0, px))
-        ctx.scrolled?.()
-        await this.sleep(settle)
-        const after = await cdp.textState(targetText, container?.selector)
-        still = after.scrollTop === state.scrollTop ? still + 1 : 0
-        if (still >= 2) {
-          // The wheel moves nothing more. Text that is in the page but in another scroller can still be brought in.
-          if (after.present && await cdp.locate({ text: targetText }) && (await cdp.textState(targetText)).visible) return ok({ found: true, steps: steps + 1, via: 'scrollIntoView' })
-          return fail('not_found', `"${targetText}" did not appear; the page stopped scrolling after ${steps + 1} steps`, { terminal: true, detail: { steps: steps + 1, reason: 'end_reached' } })
+      let still = 0, wheeled = 0
+      try {
+        for (let steps = 0; steps <= maxSteps; steps++) {
+          const state = await cdp.textState(targetText, container?.selector)
+          if (state.visible) return ok({ found: true, steps })
+          if (steps === maxSteps || !wheel) break
+          await sent(cdp.wheel(state.x, state.y, 0, px))
+          wheeled += 1
+          ctx.scrolled?.()
+          await this.sleep(settle)
+          const after = await cdp.textState(targetText, container?.selector)
+          still = after.scrollTop === state.scrollTop ? still + 1 : 0
+          if (still >= 2) {
+            // The wheel moves nothing more. Text that is in the page but in another scroller can still be brought in.
+            if (after.present && await cdp.locate({ text: targetText }) && (await cdp.textState(targetText)).visible) return ok({ found: true, steps: steps + 1, via: 'scrollIntoView' })
+            return fail('not_found', `"${targetText}" did not appear; the page stopped scrolling after ${steps + 1} steps`, { terminal: true, detail: { steps: steps + 1, reason: 'end_reached' } })
+          }
         }
+      } catch (thrown) {
+        // The steps that went out moved the page. A dialog that ended the looking after them says how many.
+        throw wheeled ? afterInput(thrown, { steps: wheeled }) : thrown
       }
       return fail('not_found', `"${targetText}" is not visible${wheel ? ` after ${maxSteps} scroll steps` : ''}`, { terminal: wheel, detail: { reason: wheel ? 'max_steps' : 'not_visible' } })
     }

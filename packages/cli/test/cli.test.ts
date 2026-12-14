@@ -6904,12 +6904,14 @@ test('a dialog act goes from the command line as it is written, and act names it
   assert.deepEqual((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.act as { enum: string[] }).enum.at(-1), 'dialog')
 })
 
-test('a single command says the dialog it raised went with it; a batch that acts and answers accepts', needsChrome, async () => {
+test('a single command says the dialog it raised went with it, beside a refusal too, and the one it may not answer stays; a batch that acts and answers accepts', needsChrome, async () => {
   const chrome = await headlessChrome()
   try {
     await chrome.open(`<!doctype html><title>Ferry booking</title>
       <button id="cancel" style="position: absolute; left: 20px; top: 20px; width: 200px; height: 30px">Cancel booking</button>
-      <script>const said = []; window.__said = () => said; document.getElementById('cancel').onclick = () => said.push('confirm ' + confirm('Cancel the booking?'))</script>`)
+      <script>const said = []; window.__said = () => said; document.getElementById('cancel').onclick = () => said.push('confirm ' + confirm('Cancel the booking?'))
+        // Armed, the page raises an alert the next time its button is measured, which a read of the page does.
+        window.__arm = () => { const button = document.getElementById('cancel'), measure = button.getBoundingClientRect.bind(button); button.getBoundingClientRect = () => { button.getBoundingClientRect = measure; alert('Sailing 9:40 is full'); said.push('alert over'); return measure() }; return 'armed' }</script>`)
     const page = [...OFF, '--cdp-url', `http://127.0.0.1:${chrome.port}`, '--compact']
     const said = async () => (await run(...page, 'cdp', '--window', '-1', '--method', 'Runtime.evaluate', '--params', '{"expression":"window.__said().join()"}')).json.result.result.value
     const dialog = { type: 'confirm', message: 'Cancel the booking?' }
@@ -6919,16 +6921,40 @@ test('a single command says the dialog it raised went with it; a batch that acts
     // The page was told Cancel as the command ended, so the next command finds it free and has nothing to answer.
     assert.equal(await said(), 'confirm false')
     const late = await run(...page, 'act', 'dialog', '--window', '-1', '--name', 'accept')
-    assert.deepEqual([late.code, late.json.error.code, /one left open when a connection closes is dismissed$/.test(late.json.error.message)], [1, 'bad_request', true])
+    assert.deepEqual([late.code, late.json.error.code, /dismisses the dialog it leaves open where it may: to accept one, act and answer in one batch$/.test(late.json.error.message)], [1, 'bad_request', true])
+
+    // A double click whose first click raises the dialog went out in part. The command is refused, says how far it
+    // got, and the dialog goes with it as it does with a command that went through.
+    const twice = await run(...page, 'act', 'click', '--window', '-1', '--target', 'point:120,35', '--count', '2')
+    assert.deepEqual([twice.code, twice.json.error.code, twice.json.error.retryable, twice.json.error.detail, twice.json.dismissedOnExit],
+      [1, 'dialog_open', false, { reason: 'delivery_unknown', dialog, pressesSent: 1, releasesSent: 1 }, [{ window: -1, ...dialog }]])
+    assert.equal(await said(), 'confirm false,confirm false')
 
     const steps = JSON.stringify([{ tool: 'desktop_act', args: { act: 'click', window: -1, target: 'point:120,35' } }, { tool: 'desktop_act', args: { act: 'dialog', window: -1, name: 'accept' } }])
     const batch = await run(...page, 'batch', '--steps', steps)
     assert.deepEqual([batch.code, batch.json.ok, batch.json.dismissedOnExit, batch.json.results.map((r: any) => r.result.dialog?.type ?? r.result.answered?.accepted)], [0, true, undefined, ['confirm', true]])
-    assert.equal(await said(), 'confirm false,confirm true')
+    assert.equal(await said(), 'confirm false,confirm false,confirm true')
 
     // A raw call that raises one has no reply to print: it prints the dialog.
     const raw = await run(...page, 'cdp', '--window', '-1', '--method', 'Runtime.evaluate', '--params', '{"expression":"alert(\'Sailing 9:40 is full\')"}')
     assert.deepEqual([raw.code, raw.json], [0, { dialog: { type: 'alert', message: 'Sailing 9:40 is full' }, dismissedOnExit: [{ window: -1, type: 'alert', message: 'Sailing 9:40 is full' }] }])
-    assert.equal(await said(), 'confirm false,confirm true')
+    assert.equal(await said(), 'confirm false,confirm false,confirm true')
+
+    // A command that ends in a refusal leaves the page as any other does, and says so beside the refusal. Here
+    // the page raises an alert as it is read: the read is refused, and the alert goes with the command.
+    const arm = () => run(...page, 'cdp', '--window', '-1', '--method', 'Runtime.evaluate', '--params', '{"expression":"window.__arm()"}')
+    const alert = { type: 'alert', message: 'Sailing 9:40 is full' }
+    await arm()
+    const read = await run(...page, 'ax', '--window', '-1')
+    assert.deepEqual([read.code, read.json.error.code, read.json.dismissedOnExit, read.json.leftOpenOnExit], [1, 'dialog_open', [{ window: -1, ...alert }], undefined])
+    assert.equal(await said(), 'confirm false,confirm false,confirm true,alert over')
+    // A caller that may only look sends no answer as it ends. The alert stays, the command says so and why, and
+    // the next command finds the page held until it is reloaded.
+    await arm()
+    const looked = await run(...page, '--profile', 'readonly', 'ax', '--window', '-1')
+    assert.deepEqual([looked.code, looked.json.error.code, looked.json.dismissedOnExit, looked.json.leftOpenOnExit], [1, 'dialog_open', undefined, [{ window: -1, ...alert, reason: 'policy_denied' }]])
+    const held = await run(...page, 'ax', '--window', '-1')
+    assert.deepEqual([held.code, held.json.error.detail.reason, held.json.dismissedOnExit, held.json.leftOpenOnExit], [1, 'page_not_answering', undefined, undefined])
+    assert.equal((await run(...page, 'cdp', '--window', '-1', '--method', 'Page.reload')).code, 0)
   } finally { await chrome.stop() }
 })

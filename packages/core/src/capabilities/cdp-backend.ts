@@ -93,21 +93,33 @@ export function pagePoint(frame: PageFrame | undefined, p: Point, window: number
   return { x: Math.round(x / frame.zoom * 100) / 100, y: Math.round(y / frame.zoom * 100) / 100 }
 }
 
-interface Pending { input?: SentInput; resolve(value: any): void; reject(error: Error): void; timer?: ReturnType<typeof setTimeout>; own?: boolean }
+/** A call that waits for its reply. `input`: what it does to the page once it arrives (sentInput). `moves`: it is input of any kind, a pointer's move included. */
+interface Pending { input?: SentInput; moves?: boolean; resolve(value: any): void; reject(error: Error): void; timer?: ReturnType<typeof setTimeout>; own?: boolean }
 
 /**
- * What a call gets when the page is waiting on a JavaScript dialog. `raised` marks the call that was under way when
- * the dialog opened: what it sent was delivered, and the dialog is what came of it.
+ * What a call gets when the page is waiting on a JavaScript dialog. The same call is refused again until the dialog
+ * is answered, so it is not retryable, and the sentence names what works. A call that wrote nothing the page can
+ * have acted on says so by its reason, `not_sent`: one that was refused before it was written, and a read that was
+ * waiting when the dialog opened.
+ *
+ * `raised` marks input that was written and still waiting when the dialog opened. Its reply went with the dialog,
+ * so whether the page took it is not known (`delivery_unknown`). It may be what raised the dialog, and it may not:
+ * a timer, or the request an earlier click started, opens one just the same, and nothing says which it was.
  */
-function dialogOpen(dialog: PageDialog, raised: boolean): ScreenRefusal {
+function dialogOpen(dialog: PageDialog, raised = false): ScreenRefusal {
   const said = dialog.message ? `: "${dialog.message.length > 200 ? `${dialog.message.slice(0, 200)}…` : dialog.message}"` : ''
   return new ScreenRefusal('dialog_open', `the page is showing a JavaScript ${dialog.type}${said}. Nothing else reaches the page until it is answered: act dialog with name accept or dismiss${dialog.type === 'prompt' ? ', and text to fill it in' : ''}`, {
-    detail: { dialog, ...(raised ? { raised: true } : {}) },
+    retryable: false, detail: { reason: raised ? 'delivery_unknown' : 'not_sent', dialog, ...(raised ? { raised: true } : {}) },
   })
 }
 
-/** True for the refusal of the call that raised a dialog (see dialogOpen). */
+/** True for the refusal of input that was written and waiting when a dialog opened (see dialogOpen). */
 export const raisedDialog = (error: unknown): boolean => error instanceof ScreenRefusal && error.code === 'dialog_open' && error.detail?.raised === true
+
+/** Refusals of calls that were written and waiting when a dialog opened, input or not. */
+const overtaken = new WeakSet<ScreenRefusal>()
+/** True for the refusal of a call whose reply a dialog took: the call was written, and the dialog opened before the page answered it. */
+export const replyTaken = (error: unknown): boolean => error instanceof ScreenRefusal && overtaken.has(error)
 
 /** Methods the browser answers itself, so they work while a page's own thread is held: by a dialog, or by a script. */
 const BROWSER_SIDE = /^(Target|Browser|SystemInfo)\.|^Page\.(handleJavaScriptDialog|reload|navigate|close|getNavigationHistory)$/
@@ -154,8 +166,10 @@ function refuseAfterStop(): void {
   throw stop
 }
 
-/** Whether a call presses, types or scrolls, as against moving the pointer or letting go of what is held. */
+/** Whether a call presses, types, scrolls or answers a dialog, as against moving the pointer or letting go of what is held. */
 function startsInput(method: string, params: Record<string, unknown>): boolean {
+  // The page goes on from an answer as it does from a click.
+  if (method === 'Page.handleJavaScriptDialog') return true
   if (!method.startsWith('Input.')) return false
   if (method === 'Input.dispatchMouseEvent') return params.type === 'mousePressed' || params.type === 'mouseWheel' || (params.type === 'mouseMoved' && !!params.buttons)
   if (method === 'Input.dispatchKeyEvent') return params.type !== 'keyUp'
@@ -171,12 +185,20 @@ function mayHaveArrived(error: unknown): boolean {
 }
 
 /**
+ * What an act wrote to a page: how many times the mouse button went down and came up, and, under the helper's names
+ * for them, how many characters of typed text (`typedChars`) and key combinations (`combosSent`) went out, and the
+ * Return that confirms text (`confirmed`).
+ */
+export interface PageSent { pressesSent?: number; releasesSent?: number; typedChars?: number; combosSent?: number; confirmed?: 'return' }
+
+/**
  * The refusal of an act on a page that stopped after some of its input was written. The page may have taken what
  * went out, so the same act is not one to send again: the refusal is not retryable, in the words and fields used for
  * any input whose reply was lost (`delivery_unknown`, which also keeps a caller from sending the input another way).
- * `sent` adds what went out, under the helper's names for it: `combosSent`, `typedChars`.
+ * `sent` adds what went out (`steps`: the steps of a scroll that looks for text). An act that a dialog ended keeps
+ * the dialog's code and sentence, and says that the rest of it was not sent.
  */
-export function sentPartWay(error: unknown, sent: { method?: string; combosSent?: number; typedChars?: number } = {}): ScreenRefusal {
+export function sentPartWay(error: unknown, sent: PageSent & { method?: string; steps?: number } = {}): ScreenRefusal {
   const refusal = error instanceof ScreenRefusal ? error : new ScreenRefusal('unavailable', error instanceof Error ? error.message : String(error))
   // A stop came before the next input was written, so nothing is in doubt: it stays the stop it is, with what went out.
   if (stopped.has(refusal)) {
@@ -185,8 +207,9 @@ export function sentPartWay(error: unknown, sent: { method?: string; combosSent?
     return kept
   }
   const said = refusal.detail?.reason === 'delivery_unknown'
-  return new ScreenRefusal(refusal.code, said ? refusal.message : `${refusal.message}. The input may have reached the page: read the page again before sending it again`,
-    { retryable: false, detail: { ...refusal.detail, reason: 'delivery_unknown', ...sent } })
+  const next = refusal.code === 'dialog_open' ? 'It opened part-way through this act, which is not one to send again whole: detail says what went out before it, and the rest was not sent. Answer the dialog, then read the page'
+    : 'The input may have reached the page: read the page again before sending it again'
+  return new ScreenRefusal(refusal.code, said ? refusal.message : `${refusal.message}. ${next}`, { retryable: false, detail: { ...refusal.detail, reason: 'delivery_unknown', ...sent } })
 }
 
 /**
@@ -205,14 +228,17 @@ function keyPair(key: string, options: { code?: string; keyCode?: number; modifi
 }
 /** The Return that confirms typed text. */
 const CONFIRM = keyPair('Enter', { code: 'Enter', keyCode: 13, text: '\r' })
-/** Input that was written to a page. `scroll`: it moves the view and presses nothing. */
-interface SentInput { method: string; scroll: boolean }
+/** Input that was written to a page. `scroll`: it moves the view and presses nothing. `answer`: it answers a dialog. */
+interface SentInput { method: string; scroll: boolean; answer?: true }
 
 /**
  * What a call does to the page once it arrives, for when its reply is lost. Nothing for a call that only reads, and
- * nothing for a pointer move with no button held: it presses nothing, and moving there again is the same move.
+ * nothing for a pointer move with no button held: it presses nothing, and moving there again is the same move. The
+ * answer to a dialog is input like a click: the page goes on from it, and the same answer sent again would go to
+ * whatever dialog the page opens next.
  */
 function sentInput(method: string, params: Record<string, unknown>): SentInput | undefined {
+  if (method === 'Page.handleJavaScriptDialog') return { method, scroll: false, answer: true }
   if (!method.startsWith('Input.')) return undefined
   const mouse = method === 'Input.dispatchMouseEvent' ? params.type : undefined
   if (mouse === 'mouseMoved' && !params.buttons) return undefined
@@ -225,12 +251,14 @@ function sentInput(method: string, params: Record<string, unknown>): SentInput |
  * scroll before the reply was lost (a click that opens an alert holds its reply), so the refusal is not retryable and
  * says what to do first. It also names `delivery_unknown`, which keeps a caller from sending the same input another
  * way. A scroll is the one input that does not name it: whoever scrolls reads the page before the next step, so
- * scrolling on another way is safe. Nothing here applies to a call that was never written.
+ * scrolling on another way is safe. An answer to a dialog says what a read will then show: the page as it went on,
+ * the dialog still open, or the next one. Nothing here applies to a call that was never written.
  */
 function unanswered(input: SentInput | undefined, code: 'timeout' | 'unavailable', message: string): ScreenRefusal {
   if (!input) return new ScreenRefusal(code, message, { retryable: true })
-  return new ScreenRefusal(code, `${message}. The input may have reached the page: read the page again before sending it again`,
-    { retryable: false, detail: { ...(input.scroll ? {} : { reason: 'delivery_unknown' }), method: input.method } })
+  const next = input.answer ? 'The answer may have reached the page, which may have gone on or be showing another dialog by now: read the page again before answering again'
+    : 'The input may have reached the page: read the page again before sending it again'
+  return new ScreenRefusal(code, `${message}. ${next}`, { retryable: false, detail: { ...(input.scroll ? {} : { reason: 'delivery_unknown' }), method: input.method } })
 }
 
 const defaultFactory: WebSocketFactory = url => new WebSocket(url) as unknown as WebSocketLike
@@ -441,6 +469,12 @@ export class CdpBackend implements CapabilityBackend {
   private stallMs: number
   private lastError?: string
   private openDialog?: PageDialog
+  /** Whether the open dialog came of something this connection sent (see dialogRaisedHere). */
+  private raisedHere = false
+  /** True while the page goes on from an answer to a dialog: what it opens next came of that answer. */
+  private goingOn = false
+  /** The dialog that an answer was last written for (see dialogAnswerUnseen). */
+  private answerOut?: PageDialog
   private dialogClosed: (() => void)[] = []
   /** Settles when the page has answered Page.enable: until then nothing says its own thread is running. */
   private answering?: Promise<void>
@@ -504,13 +538,15 @@ export class CdpBackend implements CapabilityBackend {
   }
 
   /**
-   * Closes the connection. A dialog that is still open is dismissed first, as Cancel would: only this connection
-   * could have answered it, and left behind it would hold the page for everyone who came after.
+   * Closes the connection, and sends nothing as it does. A dialog that is still open stays with the page: an answer
+   * to it is input, and whether a caller may send that is not the connection's to say. A session that is leaving
+   * dismisses what its caller may, before it closes anything (DesktopSession.leaveDialogs). Only the connection
+   * that saw a dialog open can answer it over DevTools, so after this a person answers it in the browser window,
+   * or Page.reload clears it.
    */
   close(): void {
     this.lookupStop?.abort()
     const s = this.socket
-    if (s && this.openDialog) { try { s.send(JSON.stringify({ id: ++this.next, method: 'Page.handleJavaScriptDialog', params: { accept: false } })) } catch { /* already gone */ } }
     this.socket = undefined
     this.openDialog = undefined
     try { s?.close() } catch { /* already gone */ }
@@ -534,13 +570,36 @@ export class CdpBackend implements CapabilityBackend {
   /** The JavaScript dialog the page is waiting on, if this connection saw one open. */
   get dialog(): PageDialog | undefined { return this.openDialog }
 
+  /**
+   * Whether the open dialog is taken to have come of something this connection sent: input it had written was
+   * waiting on the page when the dialog opened, or the page was going on from an answer to the dialog before it.
+   * A pointer's move counts here, though it presses nothing: a page can open a dialog as the pointer comes over an
+   * element. False for one that opened with no input in flight, which the page raised by itself or a person raised
+   * in the browser window. A read that was waiting does not make a dialog this connection's.
+   */
+  get dialogRaisedHere(): boolean { return this.openDialog !== undefined && this.raisedHere }
+
+  /**
+   * Whether an answer to the open dialog was written and the dialog was not seen to close: the reply was lost, so
+   * the answer may have landed and may not. A second answer could go against the first, or go to a dialog the page
+   * opened since, so one that only tidies up after a caller is not sent.
+   */
+  get dialogAnswerUnseen(): boolean { return this.openDialog !== undefined && this.answerOut === this.openDialog }
+
   private event(method: string, params: Record<string, any>): void {
     if (method === 'Page.javascriptDialogOpening') {
       const type = ['alert', 'confirm', 'prompt', 'beforeunload'].includes(params.type) ? params.type as PageDialog['type'] : 'alert'
       const dialog: PageDialog = { type, message: String(params.message ?? ''), ...(type === 'prompt' ? { defaultPrompt: String(params.defaultPrompt ?? '') } : {}) }
+      const waiting = [...this.pending.values()].filter(p => !p.own)
       this.openDialog = dialog
-      // The page answers nothing more until the dialog is answered, so what was waiting on it ends here.
-      for (const p of [...this.pending.values()]) if (!p.own) p.reject(dialogOpen(dialog, true))
+      this.raisedHere = this.goingOn || waiting.some(p => p.moves)
+      // The page answers nothing more until the dialog is answered, so what was waiting on it ends here. Input that
+      // was waiting went out and may be what raised the dialog. A read that was waiting is not said to have.
+      for (const p of waiting) {
+        const refusal = dialogOpen(dialog, p.input !== undefined)
+        overtaken.add(refusal)
+        p.reject(refusal)
+      }
     } else if (method === 'Page.javascriptDialogClosed') {
       this.openDialog = undefined
       for (const done of this.dialogClosed.splice(0)) done()
@@ -575,6 +634,8 @@ export class CdpBackend implements CapabilityBackend {
     if (!this.socket) throw new ScreenRefusal('unavailable', 'the DevTools connection closed', { retryable: true })
     // Asked last, with nothing to wait for between the answer and the write.
     if (startsInput(method, params)) refuseAfterStop()
+    // Once written, an answer may land whether or not its reply is seen (dialogAnswerUnseen).
+    if (method === 'Page.handleJavaScriptDialog') this.answerOut = this.openDialog
     const socket = this.socket
     if (!reply) { socket.send(JSON.stringify({ id: ++this.next, method, params })); return undefined as T }
     const id = ++this.next
@@ -583,7 +644,7 @@ export class CdpBackend implements CapabilityBackend {
       const settle = () => { this.pending.delete(id); clearTimeout(timer) }
       const timer = setTimeout(() => { settle(); reject(unanswered(input, 'timeout', `CDP ${method} did not answer within ${Math.round(this.timeoutMs / 1000)} s`)) }, this.timeoutMs)
       // The answer to one dialog is not ended by the next one opening: the browser replies to it whatever the page does.
-      this.pending.set(id, { ...(input ? { input } : {}), resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer, ...(method === 'Page.handleJavaScriptDialog' ? { own: true } : {}) })
+      this.pending.set(id, { ...(input ? { input } : {}), ...(method.startsWith('Input.') ? { moves: true } : {}), resolve: v => { settle(); resolve(v) }, reject: e => { settle(); reject(e) }, timer, ...(method === 'Page.handleJavaScriptDialog' ? { own: true } : {}) })
       socket.send(JSON.stringify({ id, method, params }))
     })
   }
@@ -793,9 +854,30 @@ export class CdpBackend implements CapabilityBackend {
   // Actuation
 
   /**
-   * Input ends where a dialog opens. The page took what was sent, a dialog is what came of it, and the rest of the
-   * act would wait on the dialog for good. The caller reads `dialog` to see it.
+   * `run` writes the input of one act. This says how far the act got when something ends it early.
+   *
+   * Input ends where a dialog opens: the page takes nothing more until the dialog is answered, and the rest of the
+   * act would wait on it for good. An act that had written all of its input (`whole`) went out, and returns: its
+   * caller reads `dialog` to see what the page waits on. One that had written part of it is refused with what went
+   * out (`sent`), and is not one to send again. One that had written none did not happen, and is refused as any
+   * call is while a dialog is open. Which input raised the dialog, if any did, is not known and not said.
    */
+  private async untilEnded(run: () => Promise<unknown>, whole: () => boolean, sent: () => PageSent | undefined): Promise<void> {
+    try { await run() } catch (error) {
+      if (!(error instanceof ScreenRefusal) || error.code !== 'dialog_open') throw error
+      if (whole()) return
+      const out = sent()
+      throw out ? sentPartWay(dialogOpen(error.detail?.dialog as PageDialog), out) : error
+    }
+  }
+
+  /** One piece of input, counted by `note` once it is written: the page answered it, or a dialog opened while it waited. */
+  private async written(call: Promise<unknown>, note: () => void): Promise<void> {
+    try { await call } catch (error) { if (raisedDialog(error)) note(); throw error }
+    note()
+  }
+
+  /** Input that is one call: once written it went out whole, whether the page answered it or a dialog opened first. */
   private async input(run: () => Promise<unknown>): Promise<void> {
     try { await run() } catch (error) { if (!raisedDialog(error)) throw error }
   }
@@ -804,26 +886,38 @@ export class CdpBackend implements CapabilityBackend {
     return this.send('Input.dispatchMouseEvent', { type, x, y, ...extra })
   }
 
-  /** `modifiers` are DevTools flags for keys held through the click (modifierFlags): a shift-click, a command-click. */
-  async click(x: number, y: number, options: { button?: MouseButton; count?: number; modifiers?: number } = {}): Promise<void> {
+  /**
+   * `modifiers` are DevTools flags for keys held through the click (modifierFlags): a shift-click, a command-click.
+   * Resolves with how many times the button went down and came up. The pointer's move there presses nothing: a
+   * dialog that opens before the button goes down leaves the click unsent. A click of several that a dialog ends
+   * after its first is refused with those counts.
+   */
+  async click(x: number, y: number, options: { button?: MouseButton; count?: number; modifiers?: number } = {}): Promise<PageSent> {
     const button = options.button ?? 'left', buttons = button === 'left' ? 1 : 2, count = options.count ?? 1
     const held = options.modifiers ? { modifiers: options.modifiers } : {}
-    await this.input(async () => {
+    const sent = { pressesSent: 0, releasesSent: 0 }
+    await this.untilEnded(async () => {
       await this.mouse('mouseMoved', x, y, { buttons: 0, ...held })
       for (let n = 1; n <= count; n++) {
-        await this.mouse('mousePressed', x, y, { button, buttons, clickCount: n, ...held })
-        await this.mouse('mouseReleased', x, y, { button, buttons: 0, clickCount: n, ...held })
+        await this.written(this.mouse('mousePressed', x, y, { button, buttons, clickCount: n, ...held }), () => { sent.pressesSent += 1 })
+        await this.written(this.mouse('mouseReleased', x, y, { button, buttons: 0, clickCount: n, ...held }), () => { sent.releasesSent += 1 })
       }
-    })
+    }, () => sent.releasesSent === count, () => sent.pressesSent ? sent : undefined)
+    return sent
   }
 
-  /** Press at `from`, move through `steps` points, release at `to`. Works in the background, sliders included. */
-  async drag(from: Point, to: Point, options: { steps?: number; holdMs?: number; modifiers?: number } = {}): Promise<void> {
+  /**
+   * Press at `from`, move through `steps` points, release at `to`. Works in the background, sliders included.
+   * Resolves with the press and the release. A dialog that opens while the button is down leaves it down: the
+   * page takes no release until it is answered.
+   */
+  async drag(from: Point, to: Point, options: { steps?: number; holdMs?: number; modifiers?: number } = {}): Promise<PageSent> {
     const steps = Math.max(2, options.steps ?? 12)
     const held = options.modifiers ? { modifiers: options.modifiers } : {}
-    await this.input(async () => {
+    const sent = { pressesSent: 0, releasesSent: 0 }
+    await this.untilEnded(async () => {
       await this.mouse('mouseMoved', from.x, from.y, { buttons: 0, ...held })
-      await this.mouse('mousePressed', from.x, from.y, { button: 'left', buttons: 1, clickCount: 1, ...held })
+      await this.written(this.mouse('mousePressed', from.x, from.y, { button: 'left', buttons: 1, clickCount: 1, ...held }), () => { sent.pressesSent = 1 })
       let last = from
       try {
         for (let i = 1; i <= steps; i++) {
@@ -838,8 +932,9 @@ export class CdpBackend implements CapabilityBackend {
         throw error
       }
       if (options.holdMs) await new Promise(r => setTimeout(r, options.holdMs))
-      await this.mouse('mouseReleased', to.x, to.y, { button: 'left', buttons: 0, clickCount: 1, ...held })
-    })
+      await this.written(this.mouse('mouseReleased', to.x, to.y, { button: 'left', buttons: 0, clickCount: 1, ...held }), () => { sent.releasesSent = 1 })
+    }, () => sent.releasesSent === 1, () => sent.pressesSent ? sent : undefined)
+    return sent
   }
 
   /** Positive deltaY scrolls the content up, showing what is further down. */
@@ -853,12 +948,13 @@ export class CdpBackend implements CapabilityBackend {
    * answer them: a page that is busy answers nothing until it is done, and takes the key-ups in their turn when it
    * is. (A page that shows a dialog takes no input at all: the browser drops key-ups written while it shows, as it
    * does when a hand lets go of the keys with the dialog up.) `count` is what the press adds to the tally in `d`
-   * once its key has gone out.
+   * once its key has gone out, and `went` is told then. A dialog that ends the press is thrown as it came, once
+   * the tally is right: whoever sent the press knows how much of its act that was (untilEnded).
    */
-  private async press(events: readonly { type: string; key: string; code?: string }[], d: Delivery, count = 1): Promise<void> {
+  private async press(events: readonly { type: string; key: string; code?: string }[], d: Delivery, count = 1, went?: () => void): Promise<void> {
     const downs = events.filter(e => e.type !== 'keyUp').length
     let written = 0
-    const wrote = (): void => { d.left = true; written += 1; if (written === downs) d.sent += count }
+    const wrote = (): void => { d.left = true; written += 1; if (written === downs) { d.sent += count; went?.() } }
     try {
       for (const event of events) { await this.send('Input.dispatchKeyEvent', { ...event }); wrote() }
     } catch (error) {
@@ -869,41 +965,57 @@ export class CdpBackend implements CapabilityBackend {
       const down = events.slice(0, written).filter(e => e.type !== 'keyUp')
       const owed = events.slice(written).filter(e => e.type === 'keyUp' && down.some(k => k.key === e.key && k.code === e.code))
       try { for (const up of owed) await this.send('Input.dispatchKeyEvent', { ...up }, false) } catch { /* the page is gone, and its keys with it */ }
-      if (raisedDialog(error)) return
+      if (error instanceof ScreenRefusal && error.code === 'dialog_open') throw error
       throw partWay(error, d, 'Input.dispatchKeyEvent')
     }
   }
 
   /** One key event pair exactly as given. `keys()` and `type()` are the ones that know what a keyboard sends. */
   async key(key: string, options: { code?: string; keyCode?: number; modifiers?: number; text?: string } = {}): Promise<void> {
-    await this.press(keyPair(key, options), { left: false, sent: 0 })
+    const d: Delivery = { left: false, sent: 0 }
+    await this.untilEnded(() => this.press(keyPair(key, options), d), () => d.sent > 0, () => undefined)
   }
 
   /**
    * Key combinations in the native route's grammar ("cmd+a", "shift+right,return"), as the events a keyboard sends.
    * The whole sequence is parsed first: a name it does not know is refused before any key is sent. One that fails
-   * later says how many combinations went out (`combosSent`: those whose key went down) and is not retryable.
+   * later, or that a dialog ends before its last combination, says how many combinations went out (`combosSent`:
+   * those whose key went down) and is not retryable. Resolves with that count.
    */
-  async keys(sequence: string | readonly string[]): Promise<void> {
+  async keys(sequence: string | readonly string[]): Promise<PageSent> {
     const d: Delivery = { left: false, sent: 0, counts: 'combosSent' }
-    for (const combo of parseKeys(sequence)) { await this.press(keyEvents(combo), d); if (this.dialog) return }
+    const combos = parseKeys(sequence)
+    await this.untilEnded(async () => { for (const combo of combos) await this.press(keyEvents(combo), d) },
+      () => d.sent === combos.length, () => d.left ? { combosSent: d.sent } : undefined)
+    return { combosSent: d.sent }
   }
 
   /**
    * Typed text as a keyboard gives it: a key press for each character it has a key for, Return and Tab as their keys,
-   * and anything else inserted whole. `confirm` presses Return after the text. Text that fails part-way says how many
-   * characters went out (`typedChars`, a line break of either kind as one) and is not retryable.
+   * and anything else inserted whole. `confirm` presses Return after the text. Text that fails part-way, or that a
+   * dialog ends before its last character or its Return, says how many characters went out (`typedChars`, a line
+   * break of either kind as one) and is not retryable. Resolves with that count, and with `confirmed` once the
+   * Return has gone out.
    */
-  async type(text: string, options: { confirm?: boolean } = {}): Promise<void> {
+  async type(text: string, options: { confirm?: boolean } = {}): Promise<PageSent> {
     const d: Delivery = { left: false, sent: 0, counts: 'typedChars' }
-    for (const step of typingSteps(text)) {
-      if ('events' in step) { await this.press(step.events, d); if (this.dialog) return; continue }
-      const wrote = (): void => { d.left = true; d.sent += Array.from(step.insert).length }
-      try { await this.insertText(step.insert) } catch (error) { if (mayHaveArrived(error)) wrote(); throw partWay(error, d, 'Input.insertText') }
-      if (this.dialog) return
-      wrote()
-    }
-    if (options.confirm) await this.press(CONFIRM, d, 0)
+    const steps = typingSteps(text)
+    const all = steps.reduce((n, step) => n + ('events' in step ? 1 : Array.from(step.insert).length), 0)
+    let confirmed = false
+    const sent = (): PageSent => ({ typedChars: d.sent, ...(confirmed ? { confirmed: 'return' as const } : {}) })
+    await this.untilEnded(async () => {
+      for (const step of steps) {
+        if ('events' in step) { await this.press(step.events, d); continue }
+        const wrote = (): void => { d.left = true; d.sent += Array.from(step.insert).length }
+        try { await this.send('Input.insertText', { text: step.insert }) } catch (error) {
+          if (mayHaveArrived(error)) wrote()
+          throw error instanceof ScreenRefusal && error.code === 'dialog_open' ? error : partWay(error, d, 'Input.insertText')
+        }
+        wrote()
+      }
+      if (options.confirm) await this.press(CONFIRM, d, 0, () => { confirmed = true })
+    }, () => d.sent === all && (!options.confirm || confirmed), () => d.left ? sent() : undefined)
+    return sent()
   }
 
   /**
@@ -915,24 +1027,33 @@ export class CdpBackend implements CapabilityBackend {
   async answerDialog(accept: boolean, text?: string): Promise<PageDialog> {
     await this.connect()
     const dialog = this.openDialog
-    if (!dialog) throw new ScreenRefusal('bad_request', 'this page is not showing a JavaScript dialog that this connection saw open. A dialog can be answered only over the connection that was attached when it opened, and one left open when a connection closes is dismissed')
+    if (!dialog) throw new ScreenRefusal('bad_request', 'this page is not showing a JavaScript dialog that this connection saw open. A dialog can be answered only over the connection that was attached when it opened. A single command ends with its connection, and dismisses the dialog it leaves open where it may: to accept one, act and answer in one batch')
     const closed = new Promise<void>(resolve => { this.dialogClosed.push(resolve) })
     const promptText = dialog.type === 'prompt' && accept ? text ?? dialog.defaultPrompt : undefined
-    await this.send('Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) })
-    await Promise.race([closed, pause(1_000)])
-    if (this.openDialog === dialog) this.openDialog = undefined
-    // The page goes on from where it stopped. It answers again once it has, or opens its next dialog first.
-    if (!this.openDialog) await Promise.race([this.send('Runtime.evaluate', { expression: '0' }).catch(() => undefined), pause(1_000)])
+    this.goingOn = true
+    try {
+      await this.send('Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) })
+      await Promise.race([closed, pause(1_000)])
+      if (this.openDialog === dialog) this.openDialog = undefined
+      // The page goes on from where it stopped. It answers again once it has, or opens its next dialog first.
+      if (!this.openDialog) await Promise.race([this.send('Runtime.evaluate', { expression: '0' }).catch(() => undefined), pause(1_000)])
+    } finally { this.goingOn = false }
     return dialog
   }
 
-  /** Focuses an element and selects what it holds, so inserted text replaces it. False when there is no such element. */
+  /**
+   * Focuses an element by a click and selects what it holds, so inserted text replaces it. False when there is no
+   * such element. True once the click has gone out whole: one press and one release. A page that shows a dialog by
+   * then takes no selection, and whoever asked hears of the dialog with the next thing it sends.
+   */
   async focus(query: CdpQuery): Promise<boolean> {
     const at = await this.locate(query)
     if (!at) return false
     await this.click(at.x, at.y)
     if (this.openDialog) return true
-    await this.evaluate('(() => { const e = document.activeElement; if (e && typeof e.select === "function") e.select(); else if (e && e.isContentEditable) document.execCommand("selectAll"); return true })()')
+    try {
+      await this.evaluate('(() => { const e = document.activeElement; if (e && typeof e.select === "function") e.select(); else if (e && e.isContentEditable) document.execCommand("selectAll"); return true })()')
+    } catch (error) { if (!(error instanceof ScreenRefusal) || error.code !== 'dialog_open') throw error }
     return true
   }
 }

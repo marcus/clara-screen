@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HARNESSES, installSkill } from './install-skill.ts'
-import { ACTION_AS_KEY, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, dismissedOnExit, menuPathOf, intentTargetOf, optionAsValue, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
+import { ACTION_AS_KEY, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, exitDialogs, menuPathOf, intentTargetOf, optionAsValue, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -154,10 +154,13 @@ Commands
          whether the window that was in front is in front again, and focusNote beside a false says why not: an
          app the user went to or clicked in, or a window the app opened or the user chose, is left alone on purpose
          act dialog --name accept|dismiss [--text s] answers a JavaScript dialog (alert, confirm, prompt, or the
-         question before leaving a page) on a page attached over DevTools. The act that raised it returns it as
-         dialog, and that page takes nothing else until it is answered. Only the connection that saw it open can
-         answer: a single command dismisses a dialog it leaves open (dismissedOnExit), so to accept one, act and
-         answer in one batch or over the MCP server
+         question before leaving a page) on a page attached over DevTools. An act that went out whole before it
+         returns it as dialog, with what it wrote (pressesSent, releasesSent, typedChars, combosSent). One that
+         the dialog ended part-way is refused as dialog_open with those counts in detail and reason
+         delivery_unknown, and one that had sent nothing with reason not_sent. That page takes nothing else
+         until it is answered. Only the connection that saw it open can answer: a single command dismisses a
+         dialog it leaves open where it may answer one (dismissedOnExit), and says which it left and why
+         (leftOpenOnExit), so to accept one, act and answer in one batch or over the MCP server
          act action --target ref:e12 --name check|uncheck|expand|collapse|select|clear|scroll_to reaches that state
          and reads it back as checked, expanded, selected or visible. already: true means it was so: nothing needed doing
          (scroll_to always asks the app to scroll, so it never says already)
@@ -526,6 +529,8 @@ async function vlaCheck(urls: string[]): Promise<{ report: unknown; available: b
 }
 
 const toStdout = (line: string): void => { process.stdout.write(line + '\n') }
+/** What a command that did not go through prints: the refusal as it is, or the error's own words. */
+const failure = (error: unknown): { error: unknown } => ({ error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } })
 
 /** `terminal` says a person is reading the output. Default: this process writes to stdout and stdout is a terminal. */
 export async function main(argv: readonly string[], out: (line: string) => void = toStdout, err: (line: string) => void = line => process.stderr.write(line + '\n'),
@@ -580,15 +585,22 @@ export async function main(argv: readonly string[], out: (line: string) => void 
     const call = toolCall(positional, flags)
     const runtime = await createRuntime(options)
     try {
-      const result = await callTool(runtime, call.name, call.args)
-      print(dismissedOnExit(runtime, result))
+      let result: unknown
+      try { result = await callTool(runtime, call.name, call.args) } catch (error) {
+        if (error instanceof UsageError || error instanceof OptionError) throw error
+        // A command that ends in a refusal leaves its pages as any other does, and says so beside the refusal.
+        print({ ...failure(error), ...await exitDialogs(runtime) })
+        return 1
+      }
+      const left = await exitDialogs(runtime)
+      print(result && typeof result === 'object' && !Array.isArray(result) ? { ...result, ...left } : result)
       return toolFailed(call.name, result) ? 1 : 0
     } finally { await closeRuntime(runtime) }
   } catch (error) {
     if (error instanceof UsageError || error instanceof OptionError) { err(`clara-screen: ${error.message}`); err('Run clara-screen help for the commands.'); return 2 }
     // Stdout is the protocol's channel: why the server did not start goes to stderr, as clara-screen-mcp says it.
     if (command === 'mcp') { err(`clara-screen: ${error instanceof Error ? error.message : String(error)}`); err('The MCP server did not start.'); return 1 }
-    print({ error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } })
+    print(failure(error))
     return 1
   }
 }

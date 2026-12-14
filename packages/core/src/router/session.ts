@@ -13,9 +13,9 @@ import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
-import { CdpVlaSurface, pagePoint, raisedDialog, sentPartWay, untilStopped } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, pagePoint, replyTaken, sentPartWay, untilStopped } from '../capabilities/cdp-backend.ts'
 import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
-import type { PageFrame } from '../capabilities/cdp-backend.ts'
+import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
 import type { AxTreeOptions, HelperReadTextReply, TextRow } from '../capabilities/helper-port.ts'
 import { CONNECTION_LOST, HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
@@ -288,11 +288,28 @@ export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' |
   targetDescription?: string
   expect?: Expectation
 }
+/** A JavaScript dialog a page was showing as its caller left, with the page's window. */
+export interface ExitDialog extends PageDialog { window: number }
+/**
+ * What became of the dialogs pages were showing as a caller left (DesktopSession.leaveDialogs): the ones that were
+ * dismissed, and the ones left open, each with why in a word.
+ */
+export interface ExitDialogs { dismissed: ExitDialog[]; left: (ExitDialog & { reason: string })[] }
 export interface SessionActResult extends ActResult {
   /** Advice, not a refusal: the act was sent as asked. Set when a bare point may have been read off a picture whose pixels are not window points. */
   hint?: string
   /** The JavaScript dialog a page is waiting on after this act. Answer it with a `dialog` act before anything else on that page. */
   dialog?: PageDialog
+  /**
+   * Beside `dialog`, for an act over DevTools: what the act wrote to the page before the dialog, which is all of it.
+   * How many times the mouse button went down and came up, how many characters of text and how many key
+   * combinations went out, and `confirmed` for the Return after text. An act that a dialog ended part-way is
+   * refused as `dialog_open` with the same counts in its detail, and one that had sent nothing is refused bare.
+   */
+  pressesSent?: number
+  releasesSent?: number
+  typedChars?: number
+  combosSent?: number
   /** For a `dialog` act: the dialog that was answered, and how. */
   answered?: PageDialog & { accepted: boolean }
   matchedMenu?: string
@@ -581,6 +598,8 @@ const HELPER_LEASE_MS = 60_000
 const CLOSE_SETTLE_MS = 1_000
 const WINDOW_CACHE_MS = 1_500
 const USED_WINDOWS_MAX = 256
+/** The most dialogs one page has dismissed as its caller leaves: a page can open one after another without end. */
+const MOST_EXIT_DIALOGS = 4
 
 const isShotPoint = (p: PointInput): p is ShotPoint => 'shot' in p
 /** What a policy request says of a page whose browser is not known: why not, and whether the lookup or the browser may yet tell. */
@@ -1039,6 +1058,10 @@ export class DesktopSession {
   private foregroundHolds = new Map<string, ForegroundHold>()
   /** Caller and window pairs that were told a bare point may be a pixel of a picture. Said once each. */
   private hintedFor = new Set<string>()
+  /** Dialogs that a caller's leaving left open, or passed over, with the callers it was so for: looked at once for each (leaveDialogs). */
+  private leftOpen = new WeakMap<PageDialog, Set<string>>()
+  /** Dialogs that opened on a page under an act of this session that sent input, to the page or to its window. */
+  private raisedByAct = new WeakSet<PageDialog>()
 
   constructor(options: SessionOptions) {
     this.options = options
@@ -1089,6 +1112,86 @@ export class DesktopSession {
 
   private now(): number { return this.options.now?.() ?? Date.now() }
   private get idleMs(): number { return this.options.userIdleMs ?? 3_000 }
+
+  /**
+   * What becomes of the JavaScript dialogs that pages are showing as `caller` leaves. A host asks this before it
+   * closes the connections to its pages: closing sends nothing (CdpBackend.close), and over DevTools only the
+   * connection that saw a dialog open can answer it, so on a page with no window of its own a dialog left behind
+   * holds the page until it is reloaded.
+   *
+   * Dismissing is input, as Cancel is. So a dialog is dismissed only where an act by this caller would be let
+   * through with nobody asked: no person is asked on the way out, and a window that another caller holds is not
+   * waited for. On a page that shows in a window of its own it is dismissed only when it came of something this
+   * session sent, to the page or to its window: one that the page or a person raised there can be answered there,
+   * by the person it may be meant for. A page that opens another dialog as it goes on from the answer has that one
+   * dismissed too, up to MOST_EXIT_DIALOGS. Each dismissal is on the audit trail as the act it is, marked `onExit`,
+   * and so is one that failed.
+   *
+   * Every other dialog stays open, and `left` says why in a word: the refusal an answer would have met
+   * (`look_only`, `policy_denied`, `stopped`, `busy`), `needs_approval` where a person would have been asked,
+   * `not_raised_here`, `more_dialogs`, or `delivery_unknown` for one whose answer went out and was not seen to
+   * arrive, here or in an act before it: that one is not answered a second time. A page this caller may not read
+   * is passed over: nothing is sent to it, and nothing is said of it. Never throws, and a dialog that was left is
+   * said once to the caller it was left for: another caller that leaves later is judged for itself.
+   */
+  async leaveDialogs(caller: Caller): Promise<ExitDialogs> {
+    const out: ExitDialogs = { dismissed: [], left: [] }
+    for (const window of this.registry.cdpWindows()) {
+      const page = this.registry.cdpFor(window)
+      for (let sent = 0; page?.dialog && !this.leftOpen.get(page.dialog)?.has(caller.id); ) {
+        const dialog = page.dialog
+        const looked = (): void => { this.leftOpen.set(dialog, (this.leftOpen.get(dialog) ?? new Set<string>()).add(caller.id)) }
+        const info = await this.readablePage(window, page)
+        if (!info) { looked(); break }
+        const actionClass = this.actClass(info, false)
+        let reason = this.exitRefusal(caller, info, actionClass)
+          // An answer went out for it already and was not seen to arrive: it is not answered a second time.
+          ?? (page.dialogAnswerUnseen ? 'delivery_unknown'
+            : window >= 0 && !page.dialogRaisedHere && !this.raisedByAct.has(dialog) ? 'not_raised_here' : sent >= MOST_EXIT_DIALOGS ? 'more_dialogs' : undefined)
+        if (!reason) {
+          const line = { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}) }, what = { answer: 'dismiss', dialog: dialog.type, onExit: true }
+          try {
+            await page.answerDialog(false)
+            sent += 1
+            out.dismissed.push({ window, ...dialog })
+            this.record('screen.act', caller, { ...line, effect: 'ok', detail: { window, act: 'dialog', methodUsed: 'cdp', ...what } })
+            continue
+          } catch (error) {
+            const said = error instanceof ScreenRefusal ? error.detail?.reason ?? error.code : undefined
+            reason = typeof said === 'string' && /^[a-z_]{1,48}$/.test(said) ? said : 'failed'
+            // It was tried, and where its reply was lost it may have landed: the trail has the attempt either way.
+            this.record('screen.act', caller, { ...line, effect: 'refused', reason: actRefusal({ act: 'dialog', window, name: 'dismiss' }, error), detail: { window, act: 'dialog', ...what } })
+          }
+        }
+        looked()
+        out.left.push({ window, ...dialog, reason })
+        break
+      }
+    }
+    return out
+  }
+
+  /** The window of a page as an act on it reads it, or undefined for a page this session may say nothing of: one policy hides, or one whose browser is not told yet. */
+  private async readablePage(window: number, page: CdpBackend): Promise<WindowInfo | undefined> {
+    try {
+      if (window < 0 && this.unread(await page.browserNow())) return undefined
+      const info = await this.windowInfo(window)
+      return this.policy.access(info.bundle, info.detail !== undefined) === 'hidden' ? undefined : info
+    } catch { return undefined }
+  }
+
+  /** The code of the refusal that an act on this page by `caller` would meet before anything was sent or anyone asked, if it would meet one. */
+  private exitRefusal(caller: Caller, info: WindowInfo, actionClass: ActionClass): string | undefined {
+    try { this.refuseStopped(caller) } catch { return 'stopped' }
+    // A session with a target classifier takes native acts only (unsupportedTarget).
+    if (this.policy.requiresFacts) return 'policy_denied'
+    const decision = this.policy.evaluate({ caller, actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false })
+    // Somebody could be asked. Nobody is, by a caller that is leaving: it would wait on them with its work done.
+    if (decision.effect !== 'allow') return decision.effect === 'prompt' ? 'needs_approval' : refusalFor(decision).code
+    // Another caller holds the window: an act would wait behind it, and the dialog may be that caller's to answer.
+    const holder = this.leases.get(info.window)
+    return holder && holder.caller.id !== caller.id ? 'busy' : undefined
+  }
 
   /** Stops listening to the helper and gives back every lease. */
   async close(): Promise<void> {
@@ -2975,6 +3078,8 @@ export class DesktopSession {
         stillGood()
       }) : undefined
       const page = this.registry.cdpFor(request.window)
+      // What the page was showing before the act. A dialog that is open after it and is not this one opened under it.
+      const openBefore = page?.dialog
       // A scroll, or an accessibility action that scrolls (scroll_to brings an element into view), moves what the window's pictures show.
       const scrolls = request.act === 'scroll' || (request.act === 'action' && /scroll/i.test(rest.name ?? ''))
       handed = true
@@ -2986,10 +3091,19 @@ export class DesktopSession {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
         const lost = deliveryUnknown(error)
         if (lost && scrolls) this.shots.noteScroll(request.window, caller.id)
+        // Input of this act went out, and a dialog ended it or opened behind it.
+        if (lost && page?.dialog && page.dialog !== openBefore) this.raisedByAct.add(page.dialog)
         if (!verify || !(error instanceof ScreenRefusal) || !lost) throw error
         result = { methodUsed: 'unknown', raw: {}, error: { ...error.toJSON(), retryable: false } }
       }
       if (scrolls && !result.error && !result.blockedBy) this.shots.noteScroll(request.window, caller.id)
+      // An act that went to the window, by events or by accessibility, can raise a dialog on the page that shows in
+      // it. Where the page's connection heard it open, the act says so, as an act over DevTools does. Whichever way
+      // the act went, a dialog that opened under it is one this session may dismiss as it leaves (leaveDialogs).
+      if (page?.dialog) {
+        result.dialog ??= page.dialog
+        if (page.dialog !== openBefore) this.raisedByAct.add(page.dialog)
+      }
 
       if (one) result.found = one
       if ((request.act === 'click' || request.act === 'press') && !request.mods?.some(m => ['ctrl', 'control'].includes(m))) {
@@ -3063,39 +3177,48 @@ export class DesktopSession {
     }
     // Keys held through a click, a drag or a scroll, as the native route holds them. A name it does not know is refused here.
     const held = modifierFlags(request.mods), modifiers = held ? { modifiers: held } : {}
+    // What the act wrote to the page, for the reply of one that ends with a dialog open.
+    let sent: PageSent = {}
     // Typing and keys go where a click at the target put the focus. That click is part of the act: once it has gone
-    // out, a failure of what follows is not the act not having happened, so it is not one to send again whole.
-    const aimed = async (send: () => Promise<void>): Promise<void> => {
-      if (!request.target) return send()
+    // out, a failure of what follows is not the act not having happened, so it is not one to send again whole. A
+    // dialog that keeps the text or the keys from going says that the click went out and how much of the rest did.
+    const aimed = async (send: () => Promise<PageSent>, none: PageSent): Promise<void> => {
+      if (!request.target) { sent = await send(); return }
       const p = await point(request.target, 'target')
-      await page.click(p.x, p.y)
-      if (!page.dialog) try { await send() } catch (error) { throw sentPartWay(error) }
+      const click = await page.click(p.x, p.y)
+      try { sent = { ...click, ...await send() } } catch (error) {
+        if (!(error instanceof ScreenRefusal) || error.code !== 'dialog_open') throw sentPartWay(error)
+        // Text or keys that went out in part say how much themselves. `none` is for those that did not start.
+        const counted = typeof error.detail?.typedChars === 'number' || typeof error.detail?.combosSent === 'number'
+        throw sentPartWay(error, counted ? click : { ...click, ...none })
+      }
     }
     let answered: SessionActResult['answered']
     switch (request.act) {
       case 'dialog': answered = { ...await page.answerDialog(request.name === 'accept', request.text), accepted: request.name === 'accept' }; break
-      case 'click': case 'press': { const p = await point(request.target, 'target'); await page.click(p.x, p.y, { ...(request.button ? { button: request.button } : {}), ...(request.count ? { count: request.count } : {}), ...modifiers }); break }
-      case 'drag': { const from = await point(request.target, 'target'), to = await point(request.path?.at(-1) ?? request.to, 'to'); await page.drag(from, to, modifiers); break }
+      case 'click': case 'press': { const p = await point(request.target, 'target'); sent = await page.click(p.x, p.y, { ...(request.button ? { button: request.button } : {}), ...(request.count ? { count: request.count } : {}), ...modifiers }); break }
+      case 'drag': { const from = await point(request.target, 'target'), to = await point(request.path?.at(-1) ?? request.to, 'to'); sent = await page.drag(from, to, modifiers); break }
       case 'scroll': { const p = await point(request.target, 'target'), k = request.unit === 'pixel' ? 1 : 40; await page.wheel(p.x, p.y, (request.dx ?? 0) * k, (request.dy ?? 0) * k, held); break }
-      case 'type': await aimed(() => page.type(request.text ?? '', request.confirm ? { confirm: true } : {})); break
+      case 'type': await aimed(() => page.type(request.text ?? '', request.confirm ? { confirm: true } : {}), { typedChars: 0 }); break
       case 'keys': {
         // The helper's two forms: a sequence in `keys`, or one key name in `text` with `mods`. Parsed before the click, so a bad name does nothing.
         const sequence = request.keys ?? (request.text ? [[...(request.mods ?? []), request.text === '+' ? 'plus' : request.text].join('+')] : [])
         parseKeys(sequence)
-        await aimed(() => page.keys(sequence))
+        await aimed(() => page.keys(sequence), { combosSent: 0 })
         break
       }
       default: throw new ScreenRefusal('bad_request', `${request.act} has no page form; use cdp for anything else`)
     }
-    // A dialog the act raised is still open: the page took the act, and now waits on the answer.
+    // A dialog is open: all of the act went out, and the page now waits on the answer. What the act wrote is said
+    // beside it. An act that a dialog kept from going out whole was refused above, by the page.
     const dialog = page.dialog
-    return { methodUsed: 'cdp', raw: {}, ...(answered ? { answered } : {}), ...(dialog ? { dialog } : {}) }
+    return { methodUsed: 'cdp', raw: {}, ...(answered ? { answered } : {}), ...(dialog ? { dialog, ...sent } : {}) }
   }
 
   /**
    * Any DevTools method on the page attached to a window. Counted as an act: it can do anything a page can.
-   * A call that raises a JavaScript dialog has no reply until the dialog is answered, so it resolves with nothing
-   * and the page's window lists the dialog (`windows`).
+   * A call whose reply a JavaScript dialog took has none until the dialog is answered, so it resolves with nothing
+   * and the page's window lists the dialog (`windows`). The call was written, and may be what raised the dialog.
    */
   async cdp(caller: Caller, request: { window: number; method: string; params?: Record<string, unknown> }): Promise<unknown> {
     this.refuseStopped(caller)
@@ -3107,8 +3230,9 @@ export class DesktopSession {
     await this.authorize(caller, actionClass, info, `${request.method} in ${info.title ?? 'a page'}`)
     const lease = await this.lease(caller, request.window)
     const result = await untilStopped(() => this.whyEnded(caller, [lease]), () => page.send(request.method, request.params ?? {})).catch(error => {
-      if (raisedDialog(error) && page.dialog) return undefined
-      throw error
+      if (!replyTaken(error) || !page.dialog) throw error
+      this.raisedByAct.add(page.dialog)
+      return undefined
     })
     this.leases.touch(request.window)
     this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: request.method } })
@@ -3326,12 +3450,15 @@ export class DesktopSession {
         stillGood()
       }),
     }), { now: this.options.now }) : this.router
+    const openBefore = this.registry.cdpFor(intent.window)?.dialog
     const result = await untilStopped(() => this.whyEnded(caller, [lease]), () => router.run(routed, ctx))
     // A failed intent says nothing about its point and uses nothing up: the hint is for input that went through.
     const hint = result.ok ? this.pointHint(caller, current, [aims.target, aims.from, aims.to, aims.container]) : undefined
     if (hint) result.hint = hint
     const dialog = this.registry.cdpFor(intent.window)?.dialog
     if (dialog) result.dialog = dialog
+    // One that opened under an intent whose input went out, whole or in part, is this session's to dismiss as it leaves.
+    if (dialog && dialog !== openBefore && (result.ok || result.error?.detail?.reason === 'delivery_unknown')) this.raisedByAct.add(dialog)
     // The router already checked a failed plan. Successful actions and refusals before planning need one check too.
     if (!result.blocker && (result.ok || (!result.attempts.length && !result.skipped.length))) {
       const blocker = await this.blockerNow(intent.window)
