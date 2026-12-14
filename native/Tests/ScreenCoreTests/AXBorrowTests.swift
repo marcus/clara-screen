@@ -481,6 +481,33 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(mac.log.filter { $0 == "perform box AXPress" }.count, 1)
   }
 
+  /// A box whose value macOS says is read-only and that has no press takes nothing by accessibility.
+  func testCheckOnAReadOnlyBoxWithNoPressSaysSoAndSendsNothing() throws {
+    mac.nodes["lamp"] = NodeInfo(role: "AXCheckBox", label: "Lit", value: "0", actions: [], frame: mac.nodes["box"]!.frame)
+    mac.values["lamp"] = "0"
+    mac.attrResults["AXValue"] = .notSettable("AXValue")
+    for name in ["check", "uncheck"] {
+      mac.values["lamp"] = name == "check" ? "0" : "1"
+      let e = error { try self.verb("lamp", name) }
+      XCTAssertEqual(e?.code, .failed, name)
+      XCTAssertEqual(e?.extra["reason"] as? String, "unsupported_action", "\(name): the reason scroll_to gives for an element that does not take it")
+      XCTAssertEqual(e?.retryable, false, "\(name): the same call would be refused again")
+      XCTAssertEqual(e?.detail, "the checkBox refused the value (AXValue is not settable) and has no press; nothing was done")
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
+    // A read-only box that has a press is pressed, as before.
+    mac.onPress = { [unowned self] e in mac.values[e] = mac.values[e] == "1" ? "0" : "1" }
+    XCTAssertEqual(try verb("box", "check")["effect"] as? String, "changed")
+    XCTAssertEqual(mac.log.filter { $0 == "perform box AXPress" }.count, 1)
+    // A write that was refused for another cause, or taken and ignored, keeps its own words: neither is a read-only
+    // value. What reason each carries is not this test's business.
+    mac.attrResults["AXValue"] = .unsupported("AXError -25205")
+    mac.values["lamp"] = "0"
+    XCTAssertEqual(error { try self.verb("lamp", "check") }?.detail, "the checkBox refused the value and has no press")
+    mac.attrResults = [:]; mac.ignoredAttrs = ["AXValue"]
+    XCTAssertEqual(error { try self.verb("lamp", "check") }?.detail, "the checkBox ignored the value and has no press")
+  }
+
   func testUncertainCheckIsReadBackNeverPressed() throws {
     mac.attrResults["AXValue"] = .failed("AXError -25200")
     XCTAssertEqual(error { try self.verb("box", "check") }?.code, .failed)

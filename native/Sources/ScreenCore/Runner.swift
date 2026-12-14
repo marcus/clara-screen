@@ -1849,7 +1849,14 @@ public final class Runner<P: Platform> {
       d.left = true
       // Chromium reports AXValue settable on a web tab (AXRadioButton, subrole AXTabButton) and crashes when it is
       // written, so a tab is only ever pressed. Follows vercel-labs/agent-desktop (Apache-2.0), toggle_state_radio.rs.
-      let wrote = info.subrole == "AXTabButton" ? false : try settle(platform.setAttribute(e, "AXValue", .int(want ? 1 : 0)), reached)
+      let r = info.subrole == "AXTabButton" ? nil : platform.setAttribute(e, "AXValue", .int(want ? 1 : 0))
+      let wrote = try r.map { try settle($0, reached) } ?? false
+      // A box whose value is read-only and that has no press does not take the verb, as an element without
+      // AXScrollToVisible does not take scroll_to: nothing was sent, and the same call would be refused again.
+      if r?.isNotSettable("AXValue") == true, !info.actions.contains("AXPress"), !reached() {
+        throw ScreenError(.failed, "the \(AXTree.shortRole(info.role)) refused the value (AXValue is not settable) and has no press; nothing was done",
+                          retryable: false, extra: ["reason": "unsupported_action"])
+      }
       // A written value some controls ignore (AppKit buttons) is pressed instead, while it still differs.
       if !(wrote && waitFor(reached)) {
         guard try pressIfStill(reached, e, info) else {
