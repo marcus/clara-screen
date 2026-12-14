@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import type { ChildProcess } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer } from 'node:net'
 import type { AddressInfo, Server, Socket } from 'node:net'
-import { tmpdir } from 'node:os'
+import { networkInterfaces, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
@@ -641,7 +642,8 @@ class FakeSocket implements WebSocketLike {
   mouse(): string[] { return this.sent.filter(m => m.method === 'Input.dispatchMouseEvent').map(m => `${m.params.type}@${m.params.x},${m.params.y}:${m.params.buttons ?? '-'}`) }
 }
 
-const page = (socket: FakeSocket, extra: object = {}) => new CdpBackend({ wsUrl: 'ws://page/1', webSocket: () => socket, ...extra })
+// Who serves this page is asked of nobody, this machine's resolver included, unless a test says how.
+const page = (socket: FakeSocket, extra: object = {}) => new CdpBackend({ wsUrl: 'ws://page/1', webSocket: () => socket, identify: async () => ({ reason: 'the endpoint is on another machine' }), ...extra })
 
 test('cdp sends id-matched commands: screenshot, click, wheel, insertText, evaluate', async () => {
   const socket = new FakeSocket()
@@ -1070,6 +1072,17 @@ const machine = (asked: string[] = []): BrowserProbe => ({
     50: '/opt/tools/headless-shell',
   } as Record<number, string>)[pid],
   bundleId: async app => { asked.push(`bundleId ${app}`); return ({ [HARBOR]: 'com.example.harbor', '/Applications/Tunnel.app': 'com.example.tunnel' } as Record<string, string>)[app] },
+  addresses: () => ['127.0.0.1', '::1', 'fe80::1', '192.0.2.10', '2001:db8::10', 'fe80::1c2d:3e4f:5a6b:7c8d'],
+  resolve: async name => {
+    asked.push(`resolve ${name}`)
+    const found = ({
+      'harbor-mac.example': ['192.0.2.10', '2001:db8::10'], 'harbor-mac.local.': ['fe80::1c2d:3e4f:5a6b:7c8d%en0'],
+      'build-box.example': ['198.51.100.7'], '127.0.0.1.example': ['198.51.100.8'], 'localhost.example': ['198.51.100.9'], 'notlocalhost': ['198.51.100.9'],
+      'two-homes.example': ['192.0.2.10', '198.51.100.7'], 'empty.example': [],
+    } as Record<string, string[]>)[name]
+    if (!found) throw new Error(`getaddrinfo ENOTFOUND ${name}`)
+    return found
+  },
 })
 const says = (pid?: number) => async () => pid
 
@@ -1092,17 +1105,57 @@ test('the browser behind a local DevTools endpoint is the app whose process list
   assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9444), says(12), machine()), { reason: 'the process that listens on the port is not the browser' })
   assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9666), says(4242), machine()), { reason: 'no process of this user listens on the port' })
 
-  // Another machine: nothing here can say who serves it, so nothing is asked, the browser included.
+  // Another machine: nothing here can say who serves it, so once a name is resolved nothing is asked, the browser included.
   let browserAsked = 0
   asked.length = 0
   for (const remote of ['ws://build-box.example:9222/devtools/page/A', 'ws://192.0.2.7:9222/devtools/page/A', 'wss://127.0.0.1.example/devtools/page/A']) {
     assert.deepEqual(await identifyBrowser(remote, async () => { browserAsked += 1; return 4242 }, machine(asked)), { reason: 'the endpoint is on another machine' })
   }
-  assert.deepEqual([asked, browserAsked], [[], 0])
+  assert.deepEqual([asked, browserAsked], [['resolve build-box.example', 'resolve 127.0.0.1.example'], 0])
   assert.deepEqual(await identifyBrowser('not a url', says(4242), machine()), { reason: 'the endpoint is not a URL' })
   // What cannot be read is a reason, never an exception and never an identity.
   const broken = { ...machine(), listeners: async () => { throw new Error('lsof is missing') } }
   assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(4242), broken), { reason: 'the listening process could not be read: lsof is missing' })
+})
+
+test('an endpoint on this machine is on this machine however its address is written, and a name is judged by every address it leads to', async () => {
+  const at = (host: string, port: number) => `ws://${host}:${port}/devtools/page/A`
+  const tunnel = { listener: 'com.example.tunnel', reason: 'the process that listens on the port is not the browser' }
+  const here = [
+    // Loopback, all of it, in every notation a URL takes.
+    '127.0.0.1', '127.9.8.7', '127.1', '0x7f.0.0.1', '2130706433', '[::1]', '[0:0:0:0:0:0:0:1]',
+    // The unspecified address: a connection to it reaches this host.
+    '0.0.0.0', '0', '[::]',
+    // IPv4 inside IPv6.
+    '[::ffff:127.0.0.1]', '[::ffff:7f00:1]', '[::ffff:0.0.0.0]', '[::ffff:192.0.2.10]',
+    // localhost and the names under it, with or without the root dot, in any case.
+    'localhost', 'LOCALHOST', 'localhost.', 'LocalHost.', 'pier.localhost', 'Pier.Two.Localhost.',
+    // The addresses of this machine's own interfaces, and names that lead to nothing else.
+    '192.0.2.10', '[2001:db8::10]', '[2001:DB8:0:0:0:0:0:10]', '[fe80::1c2d:3e4f:5a6b:7c8d]', 'harbor-mac.example', 'harbor-mac.local.',
+  ]
+  for (const host of here) {
+    // The app that listens there is held against the page, and the browser that says so is believed.
+    assert.deepEqual(await identifyBrowser(at(host, 9333), says(12), machine()), tunnel, `${host}: the listener`)
+    assert.deepEqual(await identifyBrowser(at(host, 9222), says(4242), machine()), { bundle: 'com.example.harbor' }, `${host}: the browser`)
+  }
+
+  const asked: string[] = []
+  let browserAsked = 0
+  const browser = async () => { browserAsked += 1; return 4242 }
+  for (const host of ['192.0.2.7', '198.51.100.7', '[2001:db8::7]', '[::ffff:192.0.2.7]', '[fe80::2]', '128.0.0.1', '126.255.255.255', 'build-box.example', '127.0.0.1.example', 'localhost.example', 'notlocalhost']) {
+    assert.deepEqual(await identifyBrowser(at(host, 9222), browser, machine(asked)), { reason: 'the endpoint is on another machine' }, host)
+  }
+  assert.deepEqual([asked, browserAsked], [['resolve build-box.example', 'resolve 127.0.0.1.example', 'resolve localhost.example', 'resolve notlocalhost'], 0])
+
+  // A name that leads here and elsewhere may have been followed to the other machine. What listens here counts
+  // against the page, and nobody here is taken for its browser.
+  assert.deepEqual(await identifyBrowser(at('two-homes.example', 9222), browser, machine()), { listener: 'com.example.harbor', reason: 'the endpoint\'s name leads to this machine and to another one' })
+  assert.deepEqual(await identifyBrowser(at('two-homes.example', 9666), browser, machine()), { reason: 'no process of this user listens on the port' })
+  assert.equal(browserAsked, 0)
+  // A name that leads nowhere says nothing about where the endpoint is.
+  assert.deepEqual(await identifyBrowser(at('adrift.example', 9222), browser, machine()), { reason: 'where the endpoint is could not be told: getaddrinfo ENOTFOUND adrift.example' })
+  assert.deepEqual(await identifyBrowser(at('empty.example', 9222), browser, machine()), { reason: 'where the endpoint is could not be told: empty.example has no address' })
+  assert.equal(browserAsked, 0)
 })
 
 test('this machine says who listens on a port, where that process runs from, and which app a bundle is', { skip: process.platform === 'darwin' ? false : 'reads macOS process and bundle metadata' }, async () => {
@@ -1111,6 +1164,7 @@ test('this machine says who listens on a port, where that process runs from, and
   const port = (server.address() as AddressInfo).port
   const dir = mkdtempSync(join(tmpdir(), 'clara-cdp-app-'))
   const app = join(dir, 'Ferry Timetable.app')
+  let listener: ChildProcess | undefined
   try {
     assert.deepEqual(await localProbe.listeners(port), [process.pid])
     assert.equal(realpathSync((await localProbe.executable(process.pid))!), realpathSync(process.execPath))
@@ -1119,9 +1173,32 @@ test('this machine says who listens on a port, where that process runs from, and
     assert.equal(await localProbe.bundleId(app), 'com.example.ferry')
     assert.equal(await localProbe.bundleId(join(dir, 'Missing.app')), undefined)
     assert.equal(await localProbe.executable(0x7ffffff0), undefined)
+    assert.ok(localProbe.addresses().includes('127.0.0.1'), 'its own interfaces, loopback among them')
+    assert.ok((await localProbe.resolve('localhost')).some(address => ['127.0.0.1', '::1'].includes(address)))
     // The whole chain on a real listener: this test process, which says it is the browser and is no app.
     assert.deepEqual(await identifyBrowser(`ws://127.0.0.1:${port}/devtools/page/A`, async () => process.pid), { reason: 'the browser is not an app with a bundle id' })
+
+    // And on a process that runs from inside an app: this Node under the app's own name, listening on a port of
+    // its own. Who listens is asked of the machine and not of the address, so every way to write this machine
+    // finds the app, as the browser when it says so and as no more than a listener when another process does.
+    mkdirSync(join(app, 'Contents/MacOS'))
+    symlinkSync(process.execPath, join(app, 'Contents/MacOS/ferry'))
+    listener = spawn(join(app, 'Contents/MacOS/ferry'), ['-e', 'const s = require("node:net").createServer(); s.listen(0, "127.0.0.1", () => console.log(s.address().port))'], { stdio: ['ignore', 'pipe', 'ignore'] })
+    const running = listener
+    const served = Number(await new Promise<string>((resolve, reject) => {
+      running.stdout!.once('data', data => resolve(String(data)))
+      running.once('error', reject)
+      running.once('exit', () => reject(new Error('the scratch app ended before it listened')))
+    }))
+    const own = Object.values(networkInterfaces()).flat().find(entry => entry?.family === 'IPv4' && !entry.internal)?.address
+    for (const host of ['127.0.0.1', '0.0.0.0', '[::ffff:127.0.0.1]', 'localhost.', '[::1]', ...(own ? [own] : [])]) {
+      assert.deepEqual(await identifyBrowser(`ws://${host}:${served}/devtools/page/A`, async () => running.pid), { bundle: 'com.example.ferry' }, host)
+    }
+    for (const host of ['0.0.0.0', 'LOCALHOST.']) {
+      assert.deepEqual(await identifyBrowser(`ws://${host}:${served}/devtools/page/A`, async () => process.pid), { listener: 'com.example.ferry', reason: 'the process that listens on the port is not the browser' }, host)
+    }
   } finally {
+    listener?.kill()
     await new Promise(r => server.close(r))
     rmSync(dir, { recursive: true, force: true })
   }
@@ -1175,8 +1252,8 @@ test('a page backend asks once who serves it, of the browser target on its own h
   const never = async () => { throw new Error('never asked') }
   assert.deepEqual(await page(new FakeSocket(), { bundle: 'com.example.ferry', identify: never }).browser(), { bundle: 'com.example.ferry' })
   assert.deepEqual(await page(new FakeSocket(), { identify: never }).browser(), { reason: 'never asked' })
-  // `ws://page/1` is not this machine, so the page of every other test here goes unidentified without a single probe.
-  assert.deepEqual((await page(new FakeSocket()).health()).detail, { wsUrl: 'ws://page/1', unidentified: 'the endpoint is on another machine' })
+  // An address that is not this machine's is settled without a single probe.
+  assert.deepEqual((await new CdpBackend({ wsUrl: 'ws://192.0.2.7/1', webSocket: () => new FakeSocket() }).health()).detail, { wsUrl: 'ws://192.0.2.7/1', unidentified: 'the endpoint is on another machine' })
 })
 
 test('a page is listed under the bundle id of the browser that serves it, with none when that is unknown, and policy can keep it unread', async () => {
