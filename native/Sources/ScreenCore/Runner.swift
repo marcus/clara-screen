@@ -565,7 +565,7 @@ public final class Runner<P: Platform> {
         throw ScreenError(.staleGeneration, "window owner changed")
       }
     }
-    let (element, elementInfo) = try resolveTarget(a.target, window: w, generation: a.generation)
+    let (element, elementInfo, targetWindows) = try resolveTarget(a.target, window: w, generation: a.generation)
     // A disabled control takes nothing: say so plainly rather than an uncertain failure. Scrolling over one still
     // scrolls what contains it. Follows vercel-labs/agent-desktop (Apache-2.0), core/actionability/gates.rs.
     if let info = elementInfo, !info.enabled, a.op != .scroll, case let .ref(r)? = a.target {
@@ -689,6 +689,7 @@ public final class Runner<P: Platform> {
       }
     }
     var stateBefore: AXState?
+    var pendingSheetPress: (button: P.Element, owner: UInt32, sheet: UInt32, result: AXOutcome)?
     var axEffect: Effect?
     var targeted = false   // the action was aimed at the state read, so no change means no effect
     var acted = elementInfo   // what the action was aimed at, named in the reply
@@ -803,6 +804,14 @@ public final class Runner<P: Platform> {
       }
       if raw == "AXPress", let element, let elementInfo { try checkHeader(element, elementInfo) }
       if plan == .axPress {
+        // A sheet button may be read by either window number. Identify both before the press can remove it.
+        var pair: (owner: UInt32, sheet: UInt32)?
+        if elementInfo?.role == "AXButton", targetWindows.count == 2, targetWindows.contains(w.id),
+           let other = targetWindows.first(where: { $0 != w.id }), othersBefore?.contains(other) == true,
+           let owner = platform.elementWindowID(element!), targetWindows.contains(owner) {
+          pair = (owner, owner == w.id ? other : w.id)
+          try checkCancelled(start, a, foreground)
+        }
         d.left = true
         let r = platform.perform(element!, action: raw, timeout: 2)
         // Web content can refuse AXPress outright: then, and only then, the element's middle gets a window-targeted
@@ -819,6 +828,8 @@ public final class Runner<P: Platform> {
           } else {
             try check(r, raw)
           }
+        } else if let pair, r == AXCode.grade(AXCode.attributeUnsupported, write: false) {
+          pendingSheetPress = (element!, pair.owner, pair.sheet, r)
         } else {
           try check(r, raw)
         }
@@ -1077,6 +1088,20 @@ public final class Runner<P: Platform> {
       platform.pause(a.settle)
     }
 
+    // Some responders return attributeUnsupported after dismissing their sheet. Only report the
+    // observed dismissal. A stale ref, a failed read or a different window closing alone proves nothing.
+    var evidence = Evidence()
+    if let press = pendingSheetPress {
+      let visible = platform.appWindows(pid: w.pid)
+      if visible.contains(press.owner), !visible.contains(press.sheet),
+         case .gone = platform.liveInfo(press.button),
+         !leases.userInputSince(start, window: a.window, foreground: false) {
+        evidence.changed(press.sheet == w.id ? .windowClosed : .windows)
+      } else {
+        try check(press.result, "AXPress")
+      }
+    }
+
     // What the ladder's click did, from its control's state before and after.
     var ladderClosed = false
     if let ladder {
@@ -1224,7 +1249,6 @@ public final class Runner<P: Platform> {
 
     // What the act changed, and what says so (Evidence). First the act's own reading: the state of the element it
     // was aimed at, or what a typed field holds.
-    var evidence = Evidence()
     if let axEffect {
       evidence.add(axEffect, plan == .axCancelMenu ? .menu : plan == .foreground && a.op == .focus ? .focus : .state)
     } else if let element, let stateBefore {
@@ -1897,15 +1921,19 @@ public final class Runner<P: Platform> {
 
   // MARK: pieces
 
-  private func resolveTarget(_ t: Target?, window w: WindowInfo, generation: Int?) throws -> (P.Element?, NodeInfo?) {
-    guard case let .ref(r)? = t else { return (nil, nil) }
-    let (e, info) = try live(r, window: w, generation: generation)
-    return (e, info)
+  private func resolveTarget(_ t: Target?, window w: WindowInfo, generation: Int?) throws -> (P.Element?, NodeInfo?, Set<UInt32>) {
+    guard case let .ref(r)? = t else { return (nil, nil, []) }
+    return try liveWithWindows(r, window: w, generation: generation)
   }
 
   /// A ref's element, checked at the moment of acting: under a minute old, still alive, and still the role and label
   /// the agent read. A ref that fails is dropped, so it never presses whatever took its place.
   func live(_ r: String, window w: WindowInfo, generation: Int?) throws -> (P.Element, NodeInfo) {
+    let (element, info, _) = try liveWithWindows(r, window: w, generation: generation)
+    return (element, info)
+  }
+
+  private func liveWithWindows(_ r: String, window w: WindowInfo, generation: Int?) throws -> (P.Element, NodeInfo, Set<UInt32>) {
     let entry = try refs.entry(r, window: w.id, generation: generation)
     let info: NodeInfo
     switch platform.liveInfo(entry.element) {
@@ -1940,7 +1968,7 @@ public final class Runner<P: Platform> {
       refs.drop(r, window: w.id)
       throw ScreenError(.staleRef, "\(r) changed since it was read: \(changed.joined(separator: "; ")); read it again")
     }
-    return (entry.element, info)
+    return (entry.element, info, wids)
   }
 
   /// A native toolbar can wrap its search field in groups. Stop at any other container, including

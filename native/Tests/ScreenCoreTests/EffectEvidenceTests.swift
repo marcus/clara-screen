@@ -483,6 +483,57 @@ final class EffectEvidenceRunnerTests: XCTestCase {
 
   // MARK: another window of the app
 
+  private func sheetPress() {
+    mac.windows[8] = WindowInfo(id: 8, pid: 200, bundle: "com.example.bakery", app: "Bakery", frame: CGRect(x: 200, y: 160, width: 300, height: 200))
+    mac.elementWindowSets["bake"] = [7, 8]
+    mac.elementWindows["bake"] = 7
+    mac.performResults["AXPress"] = AXCode.grade(AXCode.attributeUnsupported, write: false)
+  }
+
+  func testSheetPressThatReportsAnAttributeErrorButDismissesTheSheet() throws {
+    for target: UInt32 in [7, 8] {
+      setUp()
+      sheetPress()
+      if target == 8 {
+        try leases.set(Lease(id: "sheet", agent: Agent(name: "clara", colour: "#0a0"), window: 8, expires: t0.addingTimeInterval(60)))
+      }
+      runner.refs.observe(target, size: mac.windows[target]!.frame.size)
+      let button = Target.ref(runner.refs.ref(for: "bake", window: target))
+      var request = ActRequest(op: .click, window: target)
+      request.target = button
+      request.lease = target == 7 ? "L" : "sheet"
+      mac.onPerform = { [unowned self] _ in
+        mac.onPause = { [unowned self] in mac.windows[8] = nil; mac.nodes["bake"] = nil }
+      }
+      let reply = try runner.act(request)
+      XCTAssertEqual(verdict(reply), target == 7 ? "changed windows" : "changed window_closed")
+      XCTAssertEqual(reply["method_used"] as? String, "ax")
+      XCTAssertEqual(reply["took_focus"] as? Bool, false)
+      XCTAssertEqual(mac.log.filter { $0 == "perform bake AXPress" }.count, 1)
+      XCTAssertTrue(mac.posted.isEmpty)
+    }
+  }
+
+  func testSheetPressNeedsTheSameSheetAndButtonGoneWithOwnerStillPresent() {
+    for scenario in ["still open", "button alive", "unread", "owner gone", "unrelated", "other error"] {
+      setUp()
+      sheetPress()
+      if scenario == "unrelated" { mac.elementWindowSets["bake"] = [7] }
+      if scenario == "other error" { mac.performResults["AXPress"] = .failed("cannot complete") }
+      mac.onPerform = { [unowned self] _ in
+        if scenario != "still open" { mac.windows[8] = nil }
+        if scenario != "button alive" { mac.nodes["bake"] = nil }
+        if scenario == "unread" { mac.liveReadOverride["bake"] = .unresponsive }
+        if scenario == "owner gone" { mac.windows[7] = nil }
+      }
+      XCTAssertThrowsError(try act(.click, ref("bake")), scenario) { error in
+        XCTAssertEqual((error as? ScreenError)?.extra["reason"] as? String, "delivery_unknown", scenario)
+      }
+      XCTAssertEqual(mac.log.filter { $0 == "perform bake AXPress" }.count, 1)
+      XCTAssertTrue(mac.posted.isEmpty)
+    }
+  }
+
   func testAnotherWindowOfTheAppThatOpenedOrClosedIsAChange() throws {
     let slip = WindowInfo(id: 8, pid: 200, bundle: "com.example.bakery", app: "Bakery", title: "Packing slip", frame: CGRect(x: 200, y: 160, width: 300, height: 200))
     // A double click on a row that was selected already: the picture stays as it was, and a window opens.
