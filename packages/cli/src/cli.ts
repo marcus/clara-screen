@@ -107,7 +107,8 @@ Options
   --profile <name>        override the default profile: readonly, supervised, concurrent, unattended
   --caller <id>           who is asking (CLARA_SCREEN_CALLER)
   --colour <#rrggbb>      this caller's cursor colour (--color, CLARA_SCREEN_COLOUR); otherwise one of twelve,
-                          fixed by the caller id, so agents sharing a screen are told apart
+                          fixed by the caller id, so agents sharing a screen are told apart (agent-1, agent-2
+                          and so on each get another)
   --audit <file>          append the audit trail as JSON lines (CLARA_SCREEN_AUDIT)
   --shots-file <file|off> where shot ids are kept between commands (CLARA_SCREEN_SHOTS_FILE,
                           else ~/Library/Caches/clara-screen/shots.json); off keeps them in memory only

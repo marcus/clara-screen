@@ -343,6 +343,9 @@ test('a caller has a cursor colour: the one given, else one fixed by its id', as
     assert.deepEqual(await sent(), { agent: { id: 'tester', name: 'tester', colour: callerColour('tester') }, warnings: [] })
     assert.deepEqual((await sent({ caller: 'agent-7' })).agent, { id: 'agent-7', name: 'agent-7', colour: callerColour('agent-7') })
     assert.notEqual(callerColour('tester'), callerColour('agent-7'))
+    // Agents numbered in a row each get their own.
+    const numbered = [(await sent({ caller: 'agent-4' })).agent.colour, (await sent({ caller: 'agent-5' })).agent.colour, (await sent({ caller: 'agent-6' })).agent.colour]
+    assert.equal(new Set(numbered).size, 3, numbered.join(' '))
     // Given, as an option or in the environment under either spelling. The option wins.
     assert.equal((await sent({ colour: '#36C' })).agent.colour, '#3366cc')
     assert.equal((await sent({}, { CLARA_SCREEN_COLOUR: '#AA5500' })).agent.colour, '#aa5500')

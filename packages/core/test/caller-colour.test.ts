@@ -25,22 +25,66 @@ function oklab(hex: string, eye = 'normal'): [number, number, number] {
 }
 const apart = (a: string, b: string, eye = 'normal'): number => Math.hypot(...oklab(a, eye).map((v, i) => v - oklab(b, eye)[i]!))
 
-test('a caller keeps one colour: the same id gives the same one, and ids that differ by a digit scatter', () => {
-  assert.equal(callerColour('claude-code'), callerColour('claude-code'))
-  assert.ok(CALLER_COLOURS.includes(callerColour('claude-code')))
-  assert.equal(CALLER_COLOURS.length, 12)
+// The least two colours are apart to a normal and to a red-green colour-blind eye.
+const told = (a: string, b: string): number => Math.min(apart(a, b), apart(a, b, 'protan'), apart(a, b, 'deutan'))
+
+// The names a host is likeliest to give a client. The first four are the ones the app's setup writes.
+const SETUP = ['claude-code', 'codex', 'cursor', 'mcp-client']
+const CLIENTS = [...SETUP, 'aider', 'zed', 'gemini', 'opencode', 'goose', 'windsurf', 'cline', 'copilot']
+
+test('a caller keeps one colour, and ids that differ by the number at their end get different ones', () => {
+  assert.equal(new Set(CALLER_COLOURS).size, 12)
   for (const colour of CALLER_COLOURS) assert.match(colour, /^#[0-9a-f]{6}$/)
-  // The clients the MCP guide names are told apart.
-  assert.equal(new Set(['claude-code', 'codex', 'cursor', 'mcp-client'].map(callerColour)).size, 4)
+  for (const id of ['claude-code', 'agent-4', 'mcp-proof-40123', '', '7', '-7', 'büro-2', 'agent-']) {
+    assert.equal(callerColour(id), callerColour(id), id)
+    assert.ok(CALLER_COLOURS.includes(callerColour(id)), id)
+  }
+  // Agents sharing a screen are usually numbered. Twelve numbers in a row are twelve colours, wherever the row starts
+  // and however the number is joined on: a server that was given no name ends in its process number.
+  assert.equal(new Set(['agent-4', 'agent-5', 'agent-6'].map(callerColour)).size, 3)
+  for (const [stem, from] of [['agent-', 0], ['agent-', 4], ['worker_', 95], ['agent', 1], ['v1.', 8], ['run ', 2026], ['', 0], ['mcp-proof-', 40123]] as const) {
+    const run = Array.from({ length: 12 }, (_, i) => callerColour(`${stem}${from + i}`))
+    assert.equal(new Set(run).size, 12, `${stem}${from} and the eleven after it: ${run.join(' ')}`)
+  }
+  // An id with no number is its own number 0, so the second session of a client is told from the first.
+  assert.equal(new Set(['claude-code', 'claude-code-2', 'claude-code-3'].map(callerColour)).size, 3)
+  assert.equal(new Set(['worker', 'worker-1', 'worker_2', 'worker.3', 'worker 4', 'worker5'].map(callerColour)).size, 6)
+  assert.equal(callerColour('worker'), callerColour('worker-0'))
+  // Twelve apart is the same colour again. The number is as long as it likes, and zeros before it change nothing.
+  assert.equal(callerColour('agent-1'), callerColour('agent-13'))
+  assert.equal(callerColour('agent-7'), callerColour('agent-007'))
+  assert.equal(callerColour(`agent-${'9'.repeat(400)}`), callerColour('agent-3'))
+  // Only a number at the end counts, and only the digits 0 to 9. One in the middle is part of the name: a row of
+  // them is spread like any other names, not stepped.
+  assert.ok(new Set(Array.from({ length: 12 }, (_, i) => callerColour(`agent-${i}-review`))).size < 12)
+  assert.notEqual(callerColour('agent-\u0664'), callerColour('agent-4'))
+})
+
+test('numbers in a row get colours that are far apart, to a red-green colour-blind eye too', () => {
+  for (const [i, colour] of CALLER_COLOURS.entries()) {
+    const after = (steps: number): string => CALLER_COLOURS[(i + steps) % CALLER_COLOURS.length]!
+    const say = (steps: number): string => `${colour} and ${after(steps)}, ${steps} apart in the list: ${apart(colour, after(steps)).toFixed(3)}, colour-blind ${told(colour, after(steps)).toFixed(3)}`
+    // Any two in a row, any three, any four.
+    assert.ok(apart(colour, after(1)) >= 0.18 && told(colour, after(1)) >= 0.09, say(1))
+    assert.ok(apart(colour, after(2)) >= 0.09 && told(colour, after(2)) >= 0.055, say(2))
+    assert.ok(told(colour, after(3)) >= 0.039, say(3))
+  }
+})
+
+test('names that share nothing are spread over the twelve, and the likeliest client names do not share one', () => {
   // Every colour is used, and none much more than its share.
   const counts = new Map<string, number>()
-  for (let i = 0; i < 240; i++) { const colour = callerColour(`agent-${i}`); counts.set(colour, (counts.get(colour) ?? 0) + 1) }
+  for (let i = 0; i < 240; i++) { const colour = callerColour(`agent-${i}-review`); counts.set(colour, (counts.get(colour) ?? 0) + 1) }
   assert.equal(counts.size, 12)
   assert.ok(Math.max(...counts.values()) <= 40, `the commonest colour came up ${Math.max(...counts.values())} times in 240, where 20 is its share`)
-  // An MCP caller's id ends in its process id: neighbouring processes do not walk the list in step.
-  const run = Array.from({ length: 12 }, (_, i) => callerColour(`mcp-client-${4000 + i}`))
-  assert.ok(new Set(run).size >= 6, run.join(' '))
-  assert.equal(callerColour(''), callerColour(''))
+  // Twelve names is as many as twelve colours hold apart. Where the hash starts was chosen for these.
+  assert.equal(new Set(CLIENTS.map(callerColour)).size, 12, CLIENTS.map(id => `${id} ${callerColour(id)}`).join(', '))
+  // The four the setup writes are purple, pink, teal and ochre. Pinned: a change here changes a colour people know
+  // their agent by. They are far apart to every eye, the blue-yellow colour-blind one too.
+  assert.deepEqual(SETUP.map(callerColour), ['#8f50d7', '#cf2f6f', '#007c8e', '#936a00'])
+  for (const [i, a] of SETUP.entries()) for (const b of SETUP.slice(i + 1)) for (const eye of Object.keys(EYES)) {
+    assert.ok(apart(callerColour(a), callerColour(b), eye) >= 0.08, `${a} and ${b} are ${apart(callerColour(a), callerColour(b), eye).toFixed(3)} apart to a ${eye} eye`)
+  }
 })
 
 test('each colour reads on a light and on a dark screen, and no two are close, to a red-green colour-blind eye either', () => {
