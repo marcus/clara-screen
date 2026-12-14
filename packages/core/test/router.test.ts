@@ -2366,6 +2366,23 @@ test('one AX wait authorizes and audits once across fresh reads', async () => {
   assert.equal(audit.filter(e => e.event === 'policy.decision' && e.actionClass === 'observe.ax').length, 1)
 })
 
+test('one gone wait authorizes once too, and stops when the window number passes to another app instead of reading it', async () => {
+  const { session, desktop, audit } = sessionFor()
+  desktop.tree = () => desktop.of('ax_tree').length < 3 ? TREE : 'e1 AXWindow "Inbox"'
+  const gone = await session.ax(alice, { window: MAIL, query: 'Save', gone: true, waitMs: 5000 })
+  assert.deepEqual([gone.gone, gone.reads, gone.refs, gone.windowClosed], [true, 3, 0, undefined])
+  assert.equal(audit.filter(e => e.event === 'policy.decision' && e.actionClass === 'observe.ax').length, 1)
+  // The number now names a window of an app the caller was never cleared to read. That is not "gone", and it is not read.
+  desktop.calls = []
+  desktop.tree = () => {
+    desktop.windows[0] = { ...desktop.windows[0], pid: 3, bundle: 'com.1password.1password', app: '1Password' }
+    desktop.emit({ event: 'window_changed', window: MAIL })
+    return TREE
+  }
+  await assert.rejects(session.ax(alice, { window: MAIL, query: 'Save', gone: true, waitMs: 5000 }), (e: any) => e.code === 'no_window' && /changed during the AX wait/.test(e.message))
+  assert.equal(desktop.of('ax_tree').length, 1)
+})
+
 test('releasing a grant still waiting on the previous caller never returns their handback', async () => {
   const { session, desktop } = sessionFor()
   const request = desktop.request.bind(desktop)
@@ -2599,6 +2616,11 @@ test('window postconditions check same-owner openings, title transitions and clo
   const opened = await session.intent(alice, { window: MAIL, verb: 'click', target: { point: { x: 3, y: 5 } },
     expect: { window: { opened: true, closed: false, titleContains: 'New', titleChanged: true }, waitMs: 0 } })
   assert.deepEqual([opened.ok, opened.verification?.opened, opened.verification?.outcome], [true, [21], 'verified'])
+  // A title is matched as desktop_windows matches it: by its words, whatever their case.
+  desktop.onAct = () => ({ method_used: 'event', effect: 'changed' })
+  const titled = (titleContains: string) => session.act(alice, { window: MAIL, act: 'keys', keys: ['tab'], expect: { window: { titleContains }, waitMs: 0 } })
+  assert.deepEqual([(await titled('new TITLE')).verification?.outcome, (await titled('Old title')).verification?.outcome], ['verified', 'failed'])
+  assert.equal((await titled('new\u00a0  title')).verification?.outcome, 'verified', 'and any kind of space, or a run of them, as one')
   desktop.onAct = () => { desktop.windows.shift(); return { method_used: 'ax_menu' } }
   const closed = await session.act(alice, { window: MAIL, act: 'keys', keys: ['cmd+w'], expect: { window: { closed: true }, waitMs: 0 } })
   assert.deepEqual([closed.ok, closed.verification?.outcome], [true, 'verified'])

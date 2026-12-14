@@ -5,5 +5,5 @@ export type {
 export { AUTO_ROUTES, INTENT_VERBS, STRATEGIES } from './types.ts'
 export type { RouterOptions } from './router.ts'
 export { IntentRouter, describeIntent, describeTarget } from './router.ts'
-export type { AppLauncher, ClipboardRequest, ClipboardResult, AxElement, AxOptions, AxResult, LookOptions, LookResult, OpenRequest, OpenResult, PointInput, QuitRequest, QuitResult, ReadTextOptions, ReadTextResult, SessionActRequest, SessionHealth, SessionOptions, VlaRequest } from './session.ts'
+export type { AppLauncher, ClipboardRequest, ClipboardResult, AxElement, AxOptions, AxResult, LookOptions, LookResult, OpenRequest, OpenResult, PointInput, QuitRequest, QuitResult, ReadTextOptions, ReadTextResult, SessionActRequest, SessionHealth, SessionOptions, VlaRequest, WindowsFilter, WindowsWait, WindowsWaitResult } from './session.ts'
 export { DesktopSession, SENSITIVE_BUNDLES, TEXT_COLUMNS, macLauncher } from './session.ts'

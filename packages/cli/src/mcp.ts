@@ -17,7 +17,7 @@ import {
 } from '../../core/src/index.ts'
 import { InitialFocusRefusal, WINDOW_ACTIONS, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { vlaFocus } from '../../core/src/router/router.ts'
-import type { Verification, WindowAction } from '../../core/src/router/session.ts'
+import type { Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
 import type { ActKind, ActionClass, AppLauncher, AuditSink, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.1.6'
@@ -213,7 +213,17 @@ export const TOOLS: readonly ToolDef[] = [
       includeTypes: { type: 'boolean', description: 'Include type names on read or copy.' },
     } },
   },
-  { name: 'desktop_windows', description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).', inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' }, onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' } } } },
+  {
+    name: 'desktop_windows',
+    description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+      app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' },
+      titleContains: { type: 'string', description: 'Only titles containing this, in any case.' },
+      onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' },
+      waitMs: { ...WAIT, description: 'Wait this long for a window that fits app or titleContains. A timeout fails the call.' },
+      gone: { type: 'boolean', description: 'With waitMs: wait until none fits. neverSeen: none ever did.' },
+    } },
+  },
   {
     name: 'desktop_window',
     description: 'Move, resize, close, minimize or restore a native app window in the background. Give action alone, or at least one coordinate, dimension or display. Global points start at the main display’s top left. A frame returns before, requested, after, moved, resized and effect. ok is false if the app adjusted or ignored the requested frame. A close that asks first, as about unsaved changes, is ok false: windows lists what it opened.',
@@ -241,7 +251,8 @@ export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_ax',
     description: 'Read a window as text with element refs. A line says the state the app reports: selected, checked (a menu item), expanded or collapsed, level=N (an outline row), running (a Dock item). A line cuts a long label or value, and clipped counts those: read one by ref (element has its label and value whole, line breaks and quotes kept), or pass full to fit as much of each as maxBytes leaves (no element is dropped; a text still cut is followed by its size, valueBytes=N). Only the visible part of the window is read, and offscreen counts what lies outside it (a page below the fold, rows scrolled away): offscreen: true reads and searches there too, each such line marked offscreen, within maxBytes. in: "web" keeps a read to the page in a browser window, without its toolbar and tabs. ' + MENUBAR + ' If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. CDP pages support query for waits.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, full: { type: 'boolean' }, offscreen: { type: 'boolean' }, in: { type: 'string', enum: ['web'] }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' } } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, full: { type: 'boolean' }, offscreen: { type: 'boolean' }, in: { type: 'string', enum: ['web'] }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' },
+      gone: { type: 'boolean', description: 'With waitMs: wait until a fresh, complete read of what is in view has no match, or the window closes. neverSeen: no look matched. omitted: rows out of view, not read.' } } },
   },
   {
     name: 'desktop_act',
@@ -379,7 +390,7 @@ function intentArgs(input: Args, prefix = ''): Args {
  * Tool calls in order on one runtime. The session keeps the caller's window lease from one step to the next, so the
  * helper sees one continuous holder. A step fails by throwing a refusal or by a result its own tool counts as failed.
  */
-async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
+async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): Promise<BatchResult> {
   const steps = args.steps
   if (!Array.isArray(steps) || !steps.length) throw bad('steps is a list of {tool, args}, at least one')
   if (steps.length > MAX_BATCH_STEPS) throw bad(`a batch takes at most ${MAX_BATCH_STEPS} steps`)
@@ -488,10 +499,10 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
             if (input.generation !== undefined && input.generation !== child.generation) throw new ScreenRefusal('stale_generation', 'Unexpected window generation')
             input.generation = child.generation
           }
-          if (call.tool !== 'desktop_ax' || !(input.exactName || input.query || input.role)) delete input.waitMs
+          if (call.tool !== 'desktop_ax' || !(input.exactName || input.query || input.role || input.gone)) delete input.waitMs
           else input.waitMs = Math.max(0, waitBudget(input.waitMs) - (Date.now() - t0))
         }
-        const result = await callTool(runtime, call.tool, input)
+        const result = await callTool(runtime, call.tool, input, cancelled)
         if (focusWindow !== undefined && isObject(result) && (result.methodUsed === 'foreground' ||
             result.backendUsed === 'foreground' || result.backendUsed === 'vla+foreground' ||
             (call.tool === 'desktop_vla' && input.foreground === true))) {
@@ -512,6 +523,9 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
             entry.result = receipt
           }
         }
+        // A gone wait that never saw what it waited for answers all the same, and the steps after it run. The step
+        // is listed: that the thing came and went is not something this wait saw.
+        if (entry.ok && isObject(result) && result.neverSeen === true) unverified.push(i)
       } catch (error) {
         entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
       }
@@ -762,6 +776,9 @@ const aims = (keys: readonly string[]): Record<string, string> => Object.fromEnt
 export const ACTION_AS_KEY: Readonly<Record<string, string>> = Object.fromEntries(WINDOW_ACTIONS.map(action => [action, 'action']))
 /** What spelling cannot tell about a key a tool does not take: the other tool's word for what to do, an aim given beside target instead of in it, or a window action given as a key of its own. */
 const MEANT: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  // A wait is waitMs on the two tools that wait for a match, whatever the others call theirs, and a title is asked for by a part of it.
+  desktop_windows: { title: 'titleContains', timeoutMs: 'waitMs' },
+  desktop_ax: { timeoutMs: 'waitMs' },
   desktop_act: { ...aims(ACT_TARGET), verb: 'act', from: 'target' },
   desktop_intent: { ...aims(INTENT_TARGET), act: 'verb' },
   desktop_window: ACTION_AS_KEY,
@@ -781,7 +798,7 @@ function strictArgs(tool: string, args: unknown, at = ''): void {
     // In a batch, what is the step's is said to be: the tool's list of keys would not tell where it goes.
     const own = ['requireEffect', 'expectChanged'].filter(key => key in args)
     if (own.length) throw new ScreenRefusal('bad_request', `${at}${own.join(', ')} ${own.length > 1 ? 'go' : 'goes'} on the step, beside tool and args, not in args`, { detail: { unknown: own, suggestions: {} } })
-    if ('waitMs' in args && !accepted.includes('waitMs')) throw new ScreenRefusal('bad_request', `${at}waitMs is the wait for window "$new", or for a desktop_ax match: this step has neither. ${tool} takes ${accepted.join(', ')}`, { detail: { unknown: ['waitMs'], suggestions: {} } })
+    if ('waitMs' in args && !accepted.includes('waitMs')) throw new ScreenRefusal('bad_request', `${at}waitMs is the wait for window "$new", a desktop_ax match or a desktop_windows listing: this step is none of them. ${tool} takes ${accepted.join(', ')}`, { detail: { unknown: ['waitMs'], suggestions: {} } })
   }
   refuseUnknownKeys(at + tool, args, accepted, MEANT[tool])
 }
@@ -1003,9 +1020,9 @@ async function restoreFirst(runtime: Runtime, message: string, window: unknown):
 }
 
 /** Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result. */
-export async function callTool(runtime: Runtime, name: string, args: Args = {}): Promise<unknown> {
+export async function callTool(runtime: Runtime, name: string, args: Args = {}, cancelled?: AbortSignal): Promise<unknown> {
   try {
-    const result = await runTool(runtime, name, args)
+    const result = await runTool(runtime, name, args, cancelled)
     if (name === 'desktop_intent' && isObject(result) && isObject(result.error) && result.error.code === 'minimized' && typeof result.error.message === 'string') {
       result.error = { ...result.error, message: await restoreFirst(runtime, result.error.message, args.window) }
     }
@@ -1016,7 +1033,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
   }
 }
 
-async function runTool(runtime: Runtime, name: string, args: Args): Promise<unknown> {
+async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: AbortSignal): Promise<unknown> {
   const { session, registry } = runtime
   const caller = runtime.caller
   strictArgs(name, args)
@@ -1041,7 +1058,13 @@ async function runTool(runtime: Runtime, name: string, args: Args): Promise<unkn
       if (args.action === undefined) return session.windowFrame(caller, { ...args, window })
       return session.windowAction(caller, { window, action: args.action as WindowAction })
     }
-    case 'desktop_windows': return { windows: await session.windows(caller, { ...(typeof args.app === 'string' ? { app: args.app } : {}), onScreenOnly: args.onScreenOnly === true }) }
+    case 'desktop_windows': {
+      const filter = { ...(typeof args.app === 'string' ? { app: args.app } : {}), ...pick(args, ['titleContains']), onScreenOnly: args.onScreenOnly === true }
+      // waitMs makes the listing a wait. gone alone goes there too, to be refused: listed, it would read as "none left".
+      const wait = pick(args, ['waitMs', 'gone'])
+      if (wait.waitMs === undefined && (wait.gone === undefined || wait.gone === false)) return { windows: await session.windows(caller, filter) }
+      return session.waitWindows(caller, { ...filter, ...wait, ...(cancelled ? { signal: cancelled } : {}) } as WindowsWait)
+    }
     case 'desktop_look': {
       if (args.edge !== undefined && args.edge !== null && (!finite(args.edge) || args.edge < 1)) throw bad('edge is the longest side of the image in pixels')
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined
@@ -1059,7 +1082,7 @@ async function runTool(runtime: Runtime, name: string, args: Args): Promise<unkn
       args = axArgs(args)
       // The caller reads these lines itself, so a search shows the part of a cut text that matched. Lookups inside the session never ask.
       const excerpt = typeof args.query === 'string' && args.query.trim() !== ''
-      return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'waitMs', 'maxBytes']), ...(excerpt ? { excerpt } : {}) })
+      return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'waitMs', 'gone', 'maxBytes']), ...(cancelled ? { signal: cancelled } : {}), ...(excerpt ? { excerpt } : {}) })
     }
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
@@ -1094,7 +1117,7 @@ async function runTool(runtime: Runtime, name: string, args: Args): Promise<unkn
       if (typeof args.app !== 'string' || !args.app.trim()) throw bad('app is an app name such as "TextEdit"')
       return session.quit(caller, { app: args.app, ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}) })
     }
-    case 'desktop_batch': return runBatch(runtime, args)
+    case 'desktop_batch': return runBatch(runtime, args, cancelled)
     case 'desktop_cdp': {
       if (typeof args.method !== 'string') throw bad('method is a DevTools method name such as Page.navigate')
       return { result: await session.cdp(caller, { window: windowOf(args), method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) }) }

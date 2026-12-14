@@ -27,7 +27,10 @@ Commands
   policy show|profiles|check            policy for this caller, or for another with --for <caller> [--trust-tier <tier>]
                                         check takes --class, --bundle, --user-active|--user-idle
   clipboard read [--types] | write --text TEXT | copy --window N [--types]
-  windows [--app Numbers] [--on-screen-only]   filter by app name or bundle id. Skip off-screen windows for a faster list
+  windows [--app Numbers] [--title-contains text] [--on-screen-only] [--wait-ms n] [--gone]
+                                        filter by app name or bundle id, or by part of the title. Skip off-screen windows
+                                        for a faster list. --wait-ms 5000 waits for a window that fits to exist, or with
+                                        --gone for none to be left. A timeout fails, and says which windows are still there
   window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]
                                         move or resize in the background with global points (negative x allowed)
                                         --display centers omitted axes and fits placement inside the usable display area
@@ -63,7 +66,7 @@ Commands
                                         most likely first (ja-JP, zh-Hans, ko-KR, th-TH, ar-SA): with it each
                                         line is read in the script it is detected as, which takes longer
   ax --window N [--query text] [--role r] [--exact-name s] [--menubar] [--ref e12] [--skeleton] [--full] [--offscreen] [--in web]
-     [--fresh] [--max-bytes n] [--wait-ms n]
+     [--fresh] [--max-bytes n] [--wait-ms n] [--gone]
                                         --menubar reads the left-side main menu (File, Edit) of an app window.
                                         For right-side status items, find the Menubar window with windows --app "Window Server"
                                         and use ax --window N --query label. Press the item and read its menu with --ref.
@@ -71,6 +74,11 @@ Commands
                                         --skeleton lists only the containers; --fresh reads past the helper's cache;
                                         --wait-ms 5000 polls fresh reads for a query, role or exact name.
                                         The wait budget limits new reads and fails on timeout. CDP pages support --query for waits
+                                        --gone waits for no match instead: only a fresh, complete read of what is in view
+                                        with none counts, or the window closing. neverSeen in the answer: no look found a
+                                        match, in the second the wait gives one to show (less with a shorter --wait-ms).
+                                        omitted: rows scrolled out of view that were not read
+                                        A timeout says what is still there
                                         --max-bytes is the budget for the text (512 to 65536)
                                         a line says the state the app reports, after disabled and focused: selected,
                                         checked (menu item), expanded or collapsed, level=2 (outline row), running (Dock)
@@ -131,6 +139,7 @@ Commands
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too
                                         ok covers delivery and checks. unverified lists steps without observed changes
+                                        a gone wait that never saw what it waited for is listed there too
                                         tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}
                                         expect goes on a step or its args. Batch --expect checks the final act or intent
                                         window "$new" or "$opened" waits for one new same-owner window after an act or intent
@@ -167,7 +176,7 @@ Options
   --pretty                indented JSON, which is the default when stdout is a terminal
 `
 
-const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
+const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
 const EVERYWHERE = [...RUNTIME_OPTIONS, 'pretty', 'compact', 'help']
@@ -187,10 +196,10 @@ const WORDS: Readonly<Record<string, string>> = {
 export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: [],
   health: ['force'], policy: ['class', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
-  windows: ['app', 'on-screen-only'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
+  windows: ['app', 'title-contains', 'on-screen-only', 'wait-ms', 'gone'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
   open: ['app', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
-  ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms'],
+  ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone'],
   intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'expect', ...POINTER_MODEL],
   act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms'],
   vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
@@ -353,7 +362,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         display: display === 'main' || display === 'secondary' ? display : number(flags, 'display'), action: text(flags, 'action') }) }
     }
     case 'clipboard': return { name: 'desktop_clipboard', args: defined({ action: sub, window, text: text(flags, 'text'), includeTypes: flags.types }) }
-    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), onScreenOnly: flags['on-screen-only'] }) }
+    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), titleContains: text(flags, 'title-contains'), onScreenOnly: flags['on-screen-only'], waitMs: number(flags, 'wait-ms'), gone: flags.gone }) }
     case 'policy': {
       const action = sub ?? 'show'
       const userActive = flags['user-active'] ? true : flags['user-idle'] ? false : undefined
@@ -369,7 +378,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       if (flags.languages !== undefined && !languages?.length) throw new UsageError('--languages needs language names such as ja-JP,ko-KR')
       return { name: 'desktop_read_text', args: defined({ window, crop: crop === undefined ? undefined : usage(() => cropOf(crop.startsWith('{') ? json(crop, 'crop') : crop)), languages }) }
     }
-    case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, full: flags.full, offscreen: flags.offscreen, in: text(flags, 'in'), fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
+    case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, full: flags.full, offscreen: flags.offscreen, in: text(flags, 'in'), gone: flags.gone, fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
     case 'intent': {
       if (!sub) throw new UsageError('intent needs a verb: click, drag, set_field, menu or scroll_until')
       const path = text(flags, 'path')

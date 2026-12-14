@@ -35,6 +35,22 @@ const ENV = { ...process.env, HOME: scratch, CLARA_SCREEN_SOCKET: 'off', CLARA_S
 const refusedAs = (code: string) => (e: unknown) => e instanceof ScreenRefusal && e.code === code
 const OFF = ['--socket', 'off', '--policy', POLICY]
 
+/**
+ * Runs a call on a clock the test moves, after `t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })`. What is
+ * pending settles, the clock goes on 50 ms, and so on until the call answers: a second of waiting takes no time, and
+ * each look of a wait lands on the millisecond it is due.
+ */
+async function onClock<T>(t: { mock: { timers: { tick(ms: number): void } } }, call: Promise<T>): Promise<T> {
+  let done = false
+  const settled = call.finally(() => { done = true })
+  settled.catch(() => {})
+  for (let ms = 0; !done && ms < 120_000; ms += 50) {
+    for (let turn = 0; turn < 3; turn++) await new Promise<void>(resolve => setImmediate(resolve))
+    if (!done) t.mock.timers.tick(50)
+  }
+  return settled
+}
+
 /** Runs the CLI in this process and collects what it printed. */
 async function run(...argv: string[]): Promise<{ code: number; out: string; err: string; json: any }> {
   const out: string[] = [], err: string[] = []
@@ -1695,6 +1711,143 @@ test('windows --app is a tool argument, a command line flag and in the help', as
   assert.equal(((await callTool(rt, 'desktop_windows', { app: '  ' })) as { windows: unknown[] }).windows.length, 2, 'a blank filter is no filter')
 })
 
+test('windows keeps the titles that hold the words, whatever their case, and waits for one to show or to go', async t => {
+  assert.deepEqual(toolCall(['windows'], { app: 'Mail', 'title-contains': 'order form', 'wait-ms': '2000', gone: true }), { name: 'desktop_windows', args: { app: 'Mail', titleContains: 'order form', waitMs: 2000, gone: true } })
+  const help = (await run('help')).out
+  for (const words of ['windows [--app Numbers] [--title-contains text] [--on-screen-only] [--wait-ms n] [--gone]']) assert.ok(help.includes(words), words)
+  const schema = TOOLS.find(t => t.name === 'desktop_windows')!.inputSchema.properties as Record<string, { type: string; maximum?: number }>
+  assert.deepEqual([schema.titleContains?.type, schema.waitMs?.type, schema.waitMs?.maximum, schema.gone?.type], ['string', 'integer', 30000, 'boolean'])
+
+  const { helper, rt } = await runtime()
+  const form = { window: 31, bundle: 'com.apple.Mail', app: 'Mail', title: 'Order Form: Café Harbour', frame: { x: 0, y: 0, width: 520, height: 420 }, onscreen: true }
+  const list = async (args: Record<string, unknown>) => callTool(rt, 'desktop_windows', args) as Promise<{ windows: { window: number }[]; waitedMs?: number; gone?: boolean; neverSeen?: boolean }>
+  const numbers = (reply: { windows: { window: number }[] }) => reply.windows.map(w => w.window)
+  // With no wait it is one more filter: part of the title, read without case or accents.
+  helper.extraWindows = [form]
+  assert.deepEqual(numbers(await list({ titleContains: 'INBOX' })), [11])
+  assert.deepEqual(numbers(await list({ app: 'mail', titleContains: ' cafe harbour ' })), [31])
+  assert.deepEqual(await list({ titleContains: 'Timetable' }), { windows: [] })
+  assert.deepEqual(numbers(await list({ titleContains: '  ' })), [31, 11, 12], 'a blank filter is no filter')
+
+  // Every kind of space reads as one space, and a run of them as one: a title has the no-break space its app put
+  // there, and nobody types that into a filter. Unmatched, a gone wait would call the window gone.
+  const spaced = (title: string) => { helper.extraWindows = [{ ...form, title }] }
+  for (const [title, words] of [['Order\u00a0Form', 'order form'], ['Sailings 9:41\u202fAM', '9:41 am'], ['Order  Form', 'order form'], ['Order Form', 'order  form'], ['Order\tForm', 'order form'], ['Order Form', ' order\u00a0form ']]) {
+    spaced(title!)
+    assert.deepEqual(numbers(await list({ titleContains: words })), [31], JSON.stringify([title, words]))
+    assert.deepEqual(numbers(await list({ app: 'Mail', titleContains: words, waitMs: 0 })), [31], JSON.stringify([title, words]))
+    assert.equal((await refusal(list({ titleContains: words, gone: true, waitMs: 0 }))).code, 'timeout', JSON.stringify([title, words]))
+  }
+  spaced('OrderForm')
+  assert.deepEqual(numbers(await list({ titleContains: 'order form' })), [], 'a space is still a space')
+  // The app filter is read the same way, and the helper is asked for it with plain single spaces.
+  helper.extraWindows = [{ ...form, app: 'Harbour\u00a0Mail', bundle: 'com.example.harbour-mail' }]
+  assert.deepEqual(numbers(await list({ app: 'harbour  mail' })), [31])
+  assert.equal(helper.of('windows').at(-1)!.app, 'harbour mail')
+  // The form opens a moment after it is asked for: the wait answers when it is listed, long before its budget.
+  helper.extraWindows = []
+  helper.calls = []
+  setTimeout(() => { helper.extraWindows = [form] }, 200)
+  const shown = await list({ app: 'Mail', titleContains: 'order form', waitMs: 8000 })
+  assert.deepEqual([numbers(shown), shown.gone], [[31], undefined])
+  assert.ok(shown.waitedMs! >= 100 && shown.waitedMs! < 6000, String(shown.waitedMs))
+  assert.ok(helper.of('windows').length >= 2 && helper.of('windows').every(f => f.app === 'Mail'), 'each look asks the helper for that app only')
+  assert.ok(helper.of('windows').length <= Math.floor(shown.waitedMs! / 140) + 1, `${helper.of('windows').length} looks in ${shown.waitedMs} ms: a look, then a rest of 150 ms`)
+  assert.equal(helper.calls.every(c => c.op === 'windows'), true, 'and for nothing else')
+  // And it closes a moment later: gone waits until no window matches.
+  setTimeout(() => { helper.extraWindows = [] }, 200)
+  const went = await list({ app: 'Mail', titleContains: 'ORDER FORM', gone: true, waitMs: 8000 })
+  assert.deepEqual([went.windows, went.gone, went.neverSeen], [[], true, undefined])
+  assert.ok(went.waitedMs! >= 100 && went.waitedMs! < 6000, String(went.waitedMs))
+  // An app alone is a wait for any window of it, or for its last one to go.
+  assert.deepEqual([numbers(await list({ app: 'Notes', waitMs: 0 })), (await list({ app: 'Timetable', gone: true, waitMs: 0 })).gone], [[12], true])
+  // No listing of the wait had such a window: it says so, since a title that never matched reads the same as one that went.
+  helper.calls = []
+  assert.deepEqual(await list({ app: 'Timetable', gone: true, waitMs: 0 }).then(r => [r.windows, r.gone, r.neverSeen]), [[], true, true])
+  assert.equal(helper.of('windows').length, 1, 'no time to look again: the one listing answers')
+
+  // Time up is a timeout, as for an element: a refusal that can be tried again, with the windows as they stand.
+  const none = await refusal(list({ app: 'Mail', titleContains: 'order form', waitMs: 0 }))
+  assert.deepEqual(none.toJSON(), { code: 'timeout', message: 'No matching window appeared within the wait budget.', retryable: true, detail: { waitedMs: none.detail!.waitedMs, windows: [] } })
+  helper.extraWindows = [form]
+  const stays = await refusal(list({ titleContains: 'order form', gone: true, waitMs: 0 }))
+  assert.deepEqual([stays.code, stays.message, stays.retryable, (stays.detail!.windows as { window: number; title: string }[]).map(w => [w.window, w.title])],
+    ['timeout', 'A matching window was still there when the wait budget ended.', true, [[31, 'Order Form: Café Harbour']]], 'what is still there')
+  assert.equal(toolFailed('desktop_windows', await list({ app: 'Mail' })), false)
+  const late = (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_windows', arguments: { app: 'Mail', titleContains: 'Timetable', waitMs: 0 } } }))!.result as any
+  assert.deepEqual([late.isError, late.structuredContent.error.code, late.structuredContent.error.detail.windows], [true, 'timeout', []])
+  const gate = (titleContains: string) => [{ tool: 'desktop_windows', args: { app: 'Mail', titleContains, waitMs: 0 } }, { tool: 'desktop_act', args: { act: 'keys', window: 11, keys: ['return'] } }]
+  const stopped = await callTool(rt, 'desktop_batch', { steps: gate('Timetable') }) as any
+  assert.deepEqual([stopped.ok, stopped.failedAt, stopped.stopped, stopped.results[0].error.code, helper.of('act').length], [false, 0, true, 'timeout', 0])
+  const passed = await callTool(rt, 'desktop_batch', { steps: gate('order form') }) as any
+  assert.deepEqual([passed.ok, passed.completed, numbers(passed.results[0].result), helper.of('act').length], [true, 2, [31], 1])
+
+  // A wait names what it waits for, has a budget, and takes text and a switch: anything else lists nothing.
+  const before = helper.calls.length
+  for (const bad of [{ waitMs: 100 }, { app: ' ', titleContains: ' ', waitMs: 100 }, { app: 'Mail', gone: true }, { app: 'Mail', waitMs: -1 }, { app: 'Mail', waitMs: 30001 }, { app: 'Mail', waitMs: '100' },
+    { app: 'Mail', waitMs: 100, gone: 'yes' }, { app: 'Mail', gone: 0 }, { titleContains: 7 }, { titleContains: ['Order'], waitMs: 100 }]) {
+    await assert.rejects(callTool(rt, 'desktop_windows', bad), refusedAs('bad_request'), JSON.stringify(bad))
+  }
+  assert.equal(helper.calls.length, before)
+  assert.deepEqual(numbers(await list({ app: 'Mail', gone: false })), [31, 11], 'gone: false is a plain listing')
+  await rt.session.close()
+
+  // Titles come with the Screen Recording grant. A helper without it reads none: that is said, not answered with "no such window".
+  const untitled = new MemoryHelper()
+  untitled.state = () => ({ connected: true, socket: 'memory', hello: { grants: { ax: true, screen: false } } })
+  const dark = await createRuntime({ helper: untitled, policyPath: POLICY, caller: 'tester' })
+  for (const args of [{ titleContains: 'Inbox' }, { app: 'Mail', titleContains: 'Inbox', waitMs: 0 }, { titleContains: 'Inbox', gone: true, waitMs: 0 }]) {
+    await assert.rejects(callTool(dark, 'desktop_windows', args), (e: any) => e.code === 'no_grant' && e.detail.grant === 'screen_recording', JSON.stringify(args))
+  }
+  assert.deepEqual(numbers(await callTool(dark, 'desktop_windows', { app: 'Mail', waitMs: 0 }) as { windows: { window: number }[] }), [11], 'a wait by app needs no title')
+  // A wait for an app's windows to go does. The helper lists a window that is off screen (its app hidden, another
+  // Space) only when it has a title, so without titles a hidden app's windows drop out of the list: not gone.
+  untitled.calls = []
+  const blind = await refusal(callTool(dark, 'desktop_windows', { app: 'Mail', gone: true, waitMs: 5000 }))
+  assert.deepEqual([blind.code, blind.detail, untitled.of('windows').length], ['no_grant', { grant: 'screen_recording' }, 0])
+  assert.match(blind.message, /hidden/)
+  await dark.session.close()
+
+  // From the command line the exit status says whether the window came.
+  const memory = new MemoryHelper()
+  t.mock.method(OffHelperPort.prototype, 'request', memory.request.bind(memory))
+  const missed = await run(...OFF, 'windows', '--app', 'Mail', '--title-contains', 'Timetable', '--wait-ms', '0', '--compact')
+  assert.deepEqual([missed.code, missed.json.error.code, missed.json.error.detail.windows], [1, 'timeout', []])
+  const found = await run(...OFF, 'windows', '--title-contains', 'inbox', '--wait-ms', '0', '--compact')
+  assert.deepEqual([found.code, found.json.windows.map((w: { window: number }) => w.window), found.json.error], [0, [11], undefined])
+})
+
+test('a window wait ends at once when the helper cannot list, and never takes a list without it for an answer', async () => {
+  const helper = new MemoryHelper()
+  const request = helper.request.bind(helper)
+  let locked = false
+  helper.request = async (op, fields) => {
+    if (op === 'windows' && locked) throw new ScreenRefusal('locked', 'the screen is locked or asleep')
+    return request(op, fields)
+  }
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  // The screen locks during the wait: it ends with that refusal there and then.
+  setTimeout(() => { locked = true }, 200)
+  const started = Date.now()
+  await assert.rejects(callTool(rt, 'desktop_windows', { app: 'Mail', titleContains: 'Timetable', waitMs: 20000 }), refusedAs('locked'))
+  assert.ok(Date.now() - started < 5000, 'long before the budget ran out')
+  await rt.session.close()
+  // With a page attached, a plain listing still shows the page while the helper is away. A wait does not take that
+  // list for an answer: it would call every app's windows gone.
+  const both = await createRuntime({ helper, cdpUrl: 'ws://127.0.0.1:9/devtools/page/x', policyPath: POLICY, caller: 'tester' })
+  assert.deepEqual((await callTool(both, 'desktop_windows', {}) as { windows: { window: number }[] }).windows.map(w => w.window), [-1])
+  await assert.rejects(callTool(both, 'desktop_windows', { app: 'Mail', gone: true, waitMs: 0 }), refusedAs('locked'))
+  await assert.rejects(callTool(both, 'desktop_windows', { app: 'Mail', waitMs: 20000 }), refusedAs('locked'))
+  locked = false
+  await assert.rejects(callTool(both, 'desktop_windows', { app: 'Mail', gone: true, waitMs: 0 }), refusedAs('timeout'))
+  await both.session.close()
+  // A host with pages and no helper has only its pages to wait for.
+  const headless = await createRuntime({ socket: 'off', cdpUrl: 'ws://127.0.0.1:9/devtools/page/x', policyPath: POLICY })
+  const page = await callTool(headless, 'desktop_windows', { app: 'CDP page', waitMs: 0 }) as { windows: { window: number }[] }
+  assert.deepEqual(page.windows.map(w => w.window), [-1])
+  await headless.session.close()
+})
+
 test('desktop_batch holds the foreground across its steps: one lease taken by the first foreground step and given back once at the end', async () => {
   const { helper, rt } = await runtime()
   const fgLeases = () => helper.of('lease_set').filter(f => f.foreground === true).length
@@ -1799,6 +1952,10 @@ test('AX waits ignore stale hits and surface headers, return fresh matches, and 
   const reply = await callTool(rt, wait.name, wait.args) as any
   assert.deepEqual([reply.text, reply.reads, reply.cached], [match.text, 3, false])
   assert.ok(helper.of('ax_tree').every(f => f.fresh === true && f.query === 'Most stars' && !('waitMs' in f)))
+  // The last look is taken when the time is up, so what shows late in the budget is found, not timed out a rest early.
+  helper.calls = []
+  helper.tree = () => helper.of('ax_tree').length < 2 ? { text: '', refs: 0, cached: false } : match
+  assert.equal((await callTool(rt, wait.name, { ...wait.args, waitMs: 120 }) as any).reads, 2)
   helper.tree = () => ({ text: '… incomplete', refs: 0, truncated: true, timed_out: true })
   const batch = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
     name: 'desktop_batch', arguments: { steps: [
@@ -1816,6 +1973,392 @@ test('AX waits ignore stale hits and surface headers, return fresh matches, and 
     await assert.rejects(callTool(rt, wait.name, { ...wait.args, ...bad }), (e: any) => e.code === 'bad_request')
   }
   assert.equal(helper.calls.length, before)
+  rt.session.close()
+})
+
+test('an AX gone wait holds only on a fresh, complete read with no match, and a timeout says what is still there', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const wait = toolCall(['ax'], { window: '11', query: 'Saving', gone: true, 'wait-ms': '5000' })
+  assert.deepEqual(wait, { name: 'desktop_ax', args: { window: 11, query: 'Saving', gone: true, waitMs: 5000 } })
+  const still = { text: 'e7 AXStaticText "Saving..."', refs: 1, cached: false }
+  const none = { text: '', refs: 0, cached: false, generation: 4 }
+  // Still there on the first look, gone on the second: the wait ends there, long before its budget.
+  helper.tree = () => helper.of('ax_tree').length < 2 ? still : none
+  const reply = await callTool(rt, wait.name, wait.args) as any
+  assert.deepEqual([reply.gone, reply.refs, reply.text, reply.reads, reply.generation, reply.windowClosed, reply.neverSeen], [true, 0, '', 2, 4, undefined, undefined])
+  assert.ok(reply.waitedMs >= 100 && reply.waitedMs < 4000, String(reply.waitedMs))
+  // Every look is fresh and small: while the element is there, one line of it is enough.
+  assert.ok(helper.of('ax_tree').every(f => f.fresh === true && f.query === 'Saving' && f.max_bytes === 1024 && !('gone' in f) && !('waitMs' in f)))
+  await callTool(rt, wait.name, { ...wait.args, maxBytes: 4096 })
+  assert.equal(helper.of('ax_tree').at(-1)!.max_bytes, 4096, 'a byte budget the caller gave is kept')
+  // A wait that has seen no match says so. With no time to look again, the one look answers.
+  helper.calls = []
+  helper.tree = () => none
+  const once = await callTool(rt, wait.name, { ...wait.args, waitMs: 0 }) as any
+  assert.deepEqual([once.gone, once.neverSeen, once.reads, helper.of('ax_tree').length], [true, true, 1, 1])
+  // The element shows in the tree a moment after the wait began: the second look finds it, and the wait is on.
+  helper.calls = []
+  helper.tree = () => helper.of('ax_tree').length === 2 ? still : none
+  const trailing = await callTool(rt, wait.name, wait.args) as any
+  assert.deepEqual([trailing.gone, trailing.neverSeen, trailing.reads], [true, undefined, 3])
+  // A look that finds nothing proves nothing when it was cached, cut, timed out or left a menu bar host unread.
+  for (const partial of [{ cached: true }, { truncated: true }, { timed_out: true }, { status_hosts_skipped: 1 }]) {
+    helper.tree = () => ({ ...none, ...partial })
+    await assert.rejects(callTool(rt, wait.name, { ...wait.args, waitMs: 0 }), (e: any) => {
+      assert.deepEqual([e.code, e.retryable, e.detail.reads, 'still' in e.detail, 'matches' in e.detail], ['timeout', true, 1, false, false], JSON.stringify(partial))
+      assert.match(e.message, /cannot show that it is gone/)
+      return true
+    })
+  }
+  // A read lists what is in view. Rows of a long list that it did not read are counted in the answer: the element
+  // may be among them, which is not the same as gone.
+  helper.tree = () => ({ text: '… at least 40 more elements not listed; scroll, or use query or ref\n', refs: 0, cached: false, omitted: 40 })
+  const below = await callTool(rt, wait.name, { ...wait.args, waitMs: 0 }) as any
+  assert.deepEqual([below.gone, below.omitted, below.truncated], [true, 40, false])
+  assert.equal(((await callTool(rt, 'desktop_ax', { window: 11, query: 'Saving' })) as any).omitted, 40, 'a plain read says so too')
+  helper.tree = () => none
+  assert.equal('omitted' in ((await callTool(rt, wait.name, { ...wait.args, waitMs: 0 })) as object), false, 'nothing left out, nothing said')
+  // Time up with the element there: the refusal carries the lines, so no second read is needed to see what stayed.
+  helper.tree = () => ({ text: 'e7 AXStaticText "Saving..."\ne9 AXStaticText "Saving a copy"', refs: 2, cached: false })
+  await assert.rejects(callTool(rt, wait.name, { ...wait.args, waitMs: 0 }), (e: any) => {
+    assert.deepEqual([e.code, e.retryable, e.detail], ['timeout', true, { window: 11, reads: 1, waitedMs: e.detail.waitedMs, truncated: false, matches: 2, still: 'e7 AXStaticText "Saving..."\ne9 AXStaticText "Saving a copy"' }])
+    assert.equal(e.message, 'A matching element was still there when the AX wait budget ended.')
+    return true
+  })
+  // A widget that is collapsed, not removed, is still in the tree. It is not called gone, and the refusal says why it may look so.
+  helper.tree = () => ({ text: 'e41 AXTextArea "Search orders" value="rolls" press,menu disabled @380,64 160×1 in Group "Search bar"', refs: 1, cached: false })
+  await assert.rejects(callTool(rt, 'desktop_ax', { window: 11, role: 'AXTextArea', gone: true, waitMs: 0 }), (e: any) => {
+    assert.deepEqual([e.code, e.detail.matches, e.detail.collapsed], ['timeout', 1, true])
+    assert.match(e.message, /still there .* at most one point high or wide, so it may be hidden rather than removed/)
+    return true
+  })
+  // With one match of a size to be seen, nothing is said about hiding.
+  helper.tree = () => ({ text: 'e41 AXTextArea "Search orders" value="rolls" press,menu disabled @380,64 160×1 in Group "Search bar"\ne52 AXTextArea "Notes" press focused @20,120 300×80', refs: 2, cached: false })
+  await assert.rejects(callTool(rt, 'desktop_ax', { window: 11, role: 'AXTextArea', gone: true, waitMs: 0 }), (e: any) => {
+    assert.deepEqual([e.message, e.detail.matches, 'collapsed' in e.detail], ['A matching element was still there when the AX wait budget ended.', 2, false])
+    return true
+  })
+  // In a batch the wait is a gate: the act after it runs once the sheet has gone, and not at all when it stays.
+  const steps = [{ tool: 'desktop_ax', args: { window: 11, role: 'AXSheet', gone: true, wait_ms: 0 } }, { tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['return'] } }]
+  helper.tree = () => none
+  const passed = await callTool(rt, 'desktop_batch', { steps }) as any
+  assert.deepEqual([passed.ok, passed.results[0].result.gone, passed.results[0].result.neverSeen, helper.of('act').length], [true, true, true, 1])
+  assert.deepEqual(passed.unverified, [0, 1], 'the wait never saw a sheet: its step is listed, beside the keys whose effect is not known')
+  helper.tree = () => ({ text: 'open surfaces:\ne2 AXSheet "" @0,22 480×300\ne2 AXSheet "" @0,22 480×300', refs: 1, cached: false })
+  const held = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_batch', arguments: { steps } } })
+  const { isError, structuredContent } = held!.result as any
+  assert.deepEqual([isError, structuredContent.failedAt, structuredContent.stopped, structuredContent.results[0].error.code, structuredContent.results[0].error.detail.matches, helper.of('act').length], [true, 0, true, 'timeout', 1, 1])
+  assert.equal(structuredContent.results[0].error.detail.still, 'e2 AXSheet "" @0,22 480×300', 'the match, without the open surfaces a read lists first')
+  // gone is a wait: without a budget, with a value that is not a switch or with nothing to look for, nothing is read.
+  const before = helper.calls.length
+  for (const bad of [{ waitMs: undefined }, { gone: 'yes' }, { gone: 1 }, { query: undefined }, { skeleton: true }]) {
+    await assert.rejects(callTool(rt, wait.name, { ...wait.args, ...bad }), (e: any) => e.code === 'bad_request', JSON.stringify(bad))
+  }
+  assert.equal(helper.calls.length, before)
+  assert.equal(((await callTool(rt, 'desktop_ax', { window: 11, query: 'Saving', gone: false })) as any).gone, undefined, 'gone: false is a plain read')
+  // A page's outline lists controls, headings and labels only: text missing from it was never there to go.
+  const headless = await createRuntime({ socket: 'off', cdpUrl: 'ws://127.0.0.1:9/devtools/page/x', policyPath: POLICY })
+  await assert.rejects(callTool(headless, 'desktop_ax', { window: -1, query: 'Saving', gone: true, waitMs: 0 }), (e: any) => e.code === 'bad_request' && /outline/.test(e.message))
+  headless.session.close()
+  assert.equal((TOOLS.find(t => t.name === 'desktop_ax')!.inputSchema.properties.gone as { type: string }).type, 'boolean')
+  assert.match((await run('help')).out, /\[--wait-ms n\] \[--gone\]/)
+  rt.session.close()
+})
+
+test('a batch refuses a wait written on the step when the step is not for a new window: it would not wait', async () => {
+  const { helper, rt } = await runtime()
+  const key = { tool: 'desktop_act', args: { act: 'keys', window: 11, keys: ['return'] } }
+  const said = async (...steps: object[]) => { const e = await refusal(callTool(rt, 'desktop_batch', { steps })); assert.equal(e.code, 'bad_request'); return e.message }
+  const where = 'waitMs on a step is the wait for window "$new" or "$opened", which this step does not ask for'
+  const inArgs = `${where}. A wait for a match or a listing goes in args`
+  // A listing and a read take their wait in args. Beside tool and args it was dropped: the step looked once, and the
+  // batch went on to the next act as if it had waited.
+  assert.equal(await said({ tool: 'desktop_windows', args: { app: 'Mail', titleContains: 'export' }, waitMs: 5000 }, key), `steps[0]: ${inArgs}`)
+  assert.equal(await said(key, { tool: 'desktop_windows', args: { app: 'Mail', gone: true }, waitMs: 5000 }, key), `steps[1]: ${inArgs}`)
+  assert.equal(await said(key, { tool: 'desktop_ax', args: { window: 11, query: 'Saving', gone: true }, waitMs: 5000 }, key), `steps[1]: ${inArgs}`)
+  assert.equal(await said({ tool: 'desktop_ax', args: { window: 11, query: 'Saved' }, waitMs: 5000 }, key), `steps[0]: ${inArgs}`)
+  // Written both ways, the step's is still one that nothing reads.
+  assert.equal(await said({ tool: 'desktop_windows', args: { app: 'Mail', titleContains: 'export', waitMs: 200 }, waitMs: 5000 }, key), `steps[0]: ${inArgs}`)
+  // A tool with no wait of its own is told only what the step's is for.
+  assert.equal(await said(key, { tool: 'desktop_look', args: { window: 11 }, waitMs: 500 }), `steps[1]: ${where}`)
+  assert.equal(await said({ ...key, waitMs: 0 }), `steps[0]: ${where}`)
+  assert.deepEqual([helper.calls, rt.session.leases.all()], [[], []], 'no step of any of them ran')
+  // With no budget anywhere, gone says where one goes.
+  for (const [tool, args] of [['desktop_ax', { window: 11, query: 'Saving', gone: true }], ['desktop_windows', { app: 'Mail', gone: true }]] as const) {
+    assert.match((await refusal(callTool(rt, tool, args))).message, /^gone is a wait: give waitMs beside it, /, tool)
+  }
+  // In args the wait is the tool's, and it holds the batch: the key after it is not sent.
+  const held = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_windows', args: { app: 'Mail', titleContains: 'export', waitMs: 0 } }, key] }) as any
+  assert.deepEqual([held.ok, held.failedAt, helper.of('act').length], [false, 0, 0])
+  await rt.session.close()
+})
+
+test('a gone wait that has not seen its match goes on looking for a second before it says so, and a batch lists that step', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const still = { text: 'e7 AXStaticText "Saving..."', refs: 1, cached: false }
+  const none = { text: '', refs: 0, cached: false }
+  const gone = { window: 11, query: 'Saving', gone: true, waitMs: 8000 }
+  const ax = (args: Record<string, unknown>) => onClock(t, callTool(rt, 'desktop_ax', args)) as Promise<any>
+  const at = () => Date.now()
+  // How long a wait that has seen no match goes on looking: the session's own figure.
+  const { NEVER_SEEN_MS } = await import('../../core/src/router/session.ts')
+  assert.equal(NEVER_SEEN_MS, 1000)
+
+  // Nothing ever matches. The wait looks every 150 ms for that second and once more when it is up, then says so.
+  helper.tree = () => none
+  const unseen = await ax(gone)
+  assert.deepEqual([unseen.gone, unseen.neverSeen, unseen.waitedMs, unseen.reads], [true, true, NEVER_SEEN_MS, 8])
+  // A budget below the second ends the looking when it ends.
+  const short = await ax({ ...gone, waitMs: 400 })
+  assert.deepEqual([short.gone, short.neverSeen, short.waitedMs, short.reads], [true, true, 400, 4])
+  // The status shows 400 ms after the wait began, as after the press that starts the work, and stays 2 s: the wait
+  // sees it, and answers when it has gone.
+  let began = at()
+  helper.tree = () => { const ms = at() - began; return ms >= 400 && ms < 2400 ? still : none }
+  const late = await ax(gone)
+  assert.deepEqual([late.gone, late.neverSeen, late.waitedMs], [true, undefined, 2400])
+  // One that shows after the second is not waited for, and the answer says that the wait never saw it.
+  began = at()
+  helper.tree = () => at() - began >= 1200 ? still : none
+  const missed = await ax(gone)
+  assert.deepEqual([missed.gone, missed.neverSeen, missed.waitedMs], [true, true, NEVER_SEEN_MS])
+  // A look that could not have found the element is no answer when the second is up: the next whole one is.
+  began = at()
+  helper.tree = () => at() - began < 1300 ? { ...none, truncated: true } : none
+  const cut = await ax(gone)
+  assert.deepEqual([cut.gone, cut.neverSeen, cut.waitedMs], [true, true, 1300])
+
+  // A window, the same: none ever listed, one that opens late and closes, one that opens too late.
+  const form = { window: 31, bundle: 'com.apple.Mail', app: 'Mail', title: 'Order Form', frame: { x: 0, y: 0, width: 520, height: 420 }, onscreen: true }
+  const windows = (args: Record<string, unknown>) => onClock(t, callTool(rt, 'desktop_windows', args)) as Promise<any>
+  const closes = { app: 'Mail', titleContains: 'order form', gone: true, waitMs: 8000 }
+  helper.calls = []
+  const never = await windows(closes)
+  assert.deepEqual([never.windows, never.gone, never.neverSeen, never.waitedMs, helper.of('windows').length], [[], true, true, NEVER_SEEN_MS, 8])
+  assert.deepEqual(await windows({ ...closes, waitMs: 400 }).then(r => [r.gone, r.neverSeen, r.waitedMs]), [true, true, 400])
+  setTimeout(() => { helper.extraWindows = [form] }, 400)
+  setTimeout(() => { helper.extraWindows = [] }, 2400)
+  const closed = await windows(closes)
+  assert.deepEqual([closed.windows, closed.gone, closed.neverSeen, closed.waitedMs], [[], true, undefined, 2400])
+  setTimeout(() => { helper.extraWindows = [form] }, 1200)
+  const tooLate = await windows(closes)
+  assert.deepEqual([tooLate.gone, tooLate.neverSeen, tooLate.waitedMs], [true, true, NEVER_SEEN_MS])
+  await onClock(t, new Promise(resolve => setTimeout(resolve, 300)))
+  // Time up, to the millisecond: the last look is taken when the budget ends, and the refusal has what it found.
+  const stayed = await refusal(windows({ ...closes, waitMs: 2000 }))
+  assert.deepEqual([stayed.code, stayed.detail!.waitedMs, (stayed.detail!.windows as { window: number }[]).map(w => w.window)], ['timeout', 2000, [31]])
+  helper.extraWindows = []
+  const absent = await refusal(windows({ app: 'Mail', titleContains: 'order form', waitMs: 2000 }))
+  assert.deepEqual([absent.code, absent.detail], ['timeout', { waitedMs: 2000, windows: [] }])
+
+  // The Screen Recording grant goes during a gone wait: titles stop coming, and with them the windows of a hidden
+  // app. The wait ends on that, not on a list it can no longer trust.
+  helper.extraWindows = [form]
+  const granted = helper.state.bind(helper)
+  setTimeout(() => { helper.state = () => ({ ...granted(), hello: { grants: { ax: true, screen: false } } }); helper.extraWindows = [] }, 400)
+  const dark = await refusal(windows({ app: 'Mail', gone: true, waitMs: 8000 }))
+  assert.deepEqual([dark.code, dark.detail], ['no_grant', { grant: 'screen_recording' }])
+  helper.state = granted
+  // In a batch: a key, the wait, a key. The status shows 400 ms after the first key and stays 2 s. The second key
+  // goes out when the status has gone, not before it showed.
+  const sent: number[] = []
+  let pressed: number | undefined
+  helper.act = f => { pressed ??= at(); sent.push(at() - pressed); return { method_used: f.method ?? 'auto', effect: 'changed' } }
+  helper.tree = () => { const ms = pressed === undefined ? -1 : at() - pressed; return ms >= 400 && ms < 2400 ? still : none }
+  const key = { tool: 'desktop_act', args: { act: 'keys', window: 11, keys: ['return'] } }
+  const steps = [key, { tool: 'desktop_ax', args: gone }, key]
+  const batch = await onClock(t, callTool(rt, 'desktop_batch', { steps })) as any
+  assert.deepEqual([batch.ok, batch.completed, batch.unverified, batch.results[1].result.gone, batch.results[1].result.neverSeen], [true, 3, undefined, true, undefined])
+  assert.ok(sent[1]! >= 2400 && sent[1]! < 2700, `the second key went out ${sent[1]} ms after the first`)
+  // The status never shows: the wait gives up looking after the second, the batch goes on, and the step is listed.
+  sent.length = 0
+  pressed = undefined
+  helper.tree = () => none
+  const blind = await onClock(t, callTool(rt, 'desktop_batch', { steps })) as any
+  assert.deepEqual([blind.ok, blind.completed, blind.unverified, blind.results[1].result.neverSeen], [true, 3, [1], true])
+  assert.ok(sent[1]! >= NEVER_SEEN_MS && sent[1]! < NEVER_SEEN_MS + 300, `the second key went out ${sent[1]} ms after the first`)
+  const unlisted = await onClock(t, callTool(rt, 'desktop_batch', { steps: [key, { tool: 'desktop_windows', args: closes }, key] })) as any
+  assert.deepEqual([unlisted.ok, unlisted.unverified, unlisted.results[1].result.neverSeen], [true, [1], true])
+  rt.session.close()
+})
+
+test('a wait its caller cancels ends there: it reads no more, and a batch does not go on', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  helper.tree = () => ({ text: 'e7 AXStaticText "Saving..."', refs: 1, cached: false })
+  const key = { tool: 'desktop_act', args: { act: 'keys', window: 11, keys: ['return'] } }
+  const waits: [string, Record<string, unknown>, string][] = [
+    ['desktop_ax', { window: 11, query: 'Saving', gone: true, waitMs: 8000 }, 'ax_tree'],
+    ['desktop_ax', { window: 11, query: 'Saved', role: 'AXButton', waitMs: 8000 }, 'ax_tree'],
+    ['desktop_windows', { app: 'Mail', titleContains: 'order form', waitMs: 8000 }, 'windows'],
+    ['desktop_windows', { app: 'Mail', gone: true, waitMs: 8000 }, 'windows'],
+  ]
+  for (const [tool, args, op] of waits) {
+    if (args.query === 'Saved') helper.tree = () => ({ text: '', refs: 0, cached: false })
+    // Cancelled 400 ms into its 8 s: the wait is refused there and then, and the helper hears nothing more.
+    helper.calls = []
+    const cancel = new AbortController()
+    setTimeout(() => cancel.abort(), 400)
+    const began = Date.now()
+    const ended = await refusal(onClock(t, callTool(rt, tool, args, cancel.signal)))
+    assert.deepEqual([ended.code, ended.retryable, ended.detail?.reason, ended.detail?.waitedMs, Date.now() - began], ['stopped', true, 'cancelled', 400, 400], JSON.stringify(args))
+    const looks = helper.of(op).length
+    assert.equal(looks, 3, 'the looks at 0, 150 and 300 ms')
+    await onClock(t, new Promise(resolve => setTimeout(resolve, 1000)))
+    assert.equal(helper.of(op).length, looks, 'and none after it was cancelled')
+    // Cancelled before it began, it does not look at all.
+    helper.calls = []
+    assert.equal((await refusal(callTool(rt, tool, args, cancel.signal))).code, 'stopped')
+    assert.deepEqual(helper.calls, [])
+    // As a step, it ends the batch: the key after it is not sent.
+    const again = new AbortController()
+    setTimeout(() => again.abort(), 400)
+    const batch = await onClock(t, callTool(rt, 'desktop_batch', { steps: [{ tool, args }, key] }, again.signal)) as any
+    assert.deepEqual([batch.ok, batch.failedAt, batch.results[0].error.code, batch.results[0].error.detail.reason, helper.of('act').length], [false, 0, 'stopped', 'cancelled', 0], JSON.stringify(args))
+  }
+  // A call nobody cancels is not changed by being able to be.
+  helper.tree = () => ({ text: '', refs: 0, cached: false })
+  const live = new AbortController()
+  assert.equal(((await callTool(rt, 'desktop_ax', { window: 11, query: 'Saving', gone: true, waitMs: 0 }, live.signal)) as any).gone, true)
+  rt.session.close()
+})
+
+test('a cancelled tools/call ends a wait that is in flight', async t => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  // The server learns to cancel a call in another change (notifications/cancelled), which gives the session a way
+  // to end one. This test runs once it has.
+  const ends = rt.session as { during?: unknown; halt?: unknown }
+  if (typeof ends.during !== 'function' && typeof ends.halt !== 'function') { rt.session.close(); t.skip('the server does not cancel calls yet'); return }
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  helper.tree = () => ({ text: 'e7 AXStaticText "Saving..."', refs: 1, cached: false })
+  for (const [name, args, op] of [['desktop_ax', { window: 11, query: 'Saving', gone: true, waitMs: 8000 }, 'ax_tree'], ['desktop_windows', { app: 'Mail', titleContains: 'order form', waitMs: 8000 }, 'windows']] as const) {
+    helper.calls = []
+    const server = new McpServer(rt)
+    const began = Date.now()
+    const pending = server.handle({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: args } })
+    setTimeout(() => { void server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7, reason: 'the person stopped the turn' } }) }, 400)
+    assert.equal(await onClock(t, pending), undefined, 'a cancelled request gets no reply')
+    assert.ok(Date.now() - began < 1000, `${name} ended ${Date.now() - began} ms after it began`)
+    const looks = helper.of(op).length
+    await onClock(t, new Promise(resolve => setTimeout(resolve, 1000)))
+    assert.equal(helper.of(op).length, looks, `${name} looked again after it was cancelled`)
+  }
+  rt.session.close()
+})
+
+test('an AX gone wait takes a closed window for gone, not one it cannot read, and a locked screen ends any wait at once', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const dialog = { window: 21, bundle: 'com.apple.Mail', app: 'Mail', title: 'Export orders', frame: { x: 0, y: 0, width: 460, height: 300 }, onscreen: true }
+  const writing = { text: 'e4 AXStaticText "Writing 14 orders"', refs: 1, cached: false }
+  const args = { window: 21, query: 'Writing', gone: true, waitMs: 5000 }
+  // The dialog closes after the first look: the next read is refused, and a fresh look at the window finds none.
+  helper.extraWindows = [dialog]
+  helper.tree = () => {
+    if (helper.of('ax_tree').length < 2) return writing
+    helper.extraWindows = []
+    throw new ScreenRefusal('no_window', 'window 21 is gone')
+  }
+  const closed = await callTool(rt, 'desktop_ax', args) as any
+  assert.deepEqual([closed.gone, closed.windowClosed, closed.window, closed.refs, closed.text, closed.reads, closed.neverSeen], [true, true, 21, 0, '', 2, undefined])
+  assert.ok(closed.waitedMs < 4000, String(closed.waitedMs))
+  // A window that was never there is a wrong number, not something that went.
+  await assert.rejects(callTool(rt, 'desktop_ax', { ...args, window: 99 }), refusedAs('no_window'))
+  // Still listed but unreadable (closing, or its app is not answering) is not gone: the wait looks again, and says so when time is up.
+  helper.extraWindows = [dialog]
+  helper.calls = []
+  helper.tree = () => { throw new ScreenRefusal('no_window', 'Mail exposes no accessibility window for 21') }
+  await assert.rejects(callTool(rt, 'desktop_ax', { ...args, waitMs: 400 }), (e: any) => {
+    assert.deepEqual([e.code, e.retryable, e.detail.window, e.detail.reason, e.detail.reads >= 2], ['timeout', true, 21, 'no_window', true])
+    assert.match(e.message, /could not be read.*exposes no accessibility window/)
+    return true
+  })
+  // A wait for something to appear is as before: the refusal of a read is its answer, at once.
+  helper.calls = []
+  await assert.rejects(callTool(rt, 'desktop_ax', { window: 21, query: 'Writing', waitMs: 5000 }), refusedAs('no_window'))
+  assert.equal(helper.of('ax_tree').length, 1)
+  // The screen locks during a wait: the wait ends with that refusal there and then, whichever way it was waiting.
+  for (const gone of [false, true]) {
+    helper.calls = []
+    helper.tree = () => {
+      if (helper.of('ax_tree').length > 1) throw new ScreenRefusal('locked', 'the screen is locked or asleep')
+      return gone ? writing : { text: '', refs: 0, cached: false }
+    }
+    const started = Date.now()
+    await assert.rejects(callTool(rt, 'desktop_ax', { window: 21, query: 'Writing', waitMs: 20000, gone }), refusedAs('locked'))
+    assert.ok(Date.now() - started < 5000, 'long before the budget ran out')
+    assert.equal(helper.of('ax_tree').length, 2)
+  }
+  rt.session.close()
+})
+
+test('an AX gone wait asks the helper for the one window when a read is refused, and takes its answer', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  // The shipped helper answers for one window by its number. The fakes above answer nothing, so a wait there reads the list.
+  class OneWindowHelper extends ScriptedHelper {
+    info: (window: number) => HelperReply = () => ({})
+    override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+      if (op !== 'window_info') return super.request(op, fields)
+      this.calls.push({ op, fields })
+      return this.info(Number(fields.window))
+    }
+  }
+  const helper = new OneWindowHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const dialog = { window: 21, bundle: 'com.apple.Mail', app: 'Mail', title: 'Export orders', frame: { x: 0, y: 0, width: 460, height: 300 }, onscreen: true }
+  const writing = { text: 'e4 AXStaticText "Writing 14 orders"', refs: 1, cached: false }
+  const wait = (waitMs = 5000) => onClock(t, callTool(rt, 'desktop_ax', { window: 21, query: 'Writing', gone: true, waitMs })) as Promise<any>
+  const listed = (): HelperReply => ({ window: dialog })
+  const closed = (window: number): HelperReply => { throw new ScreenRefusal('no_window', `there is no window ${window}`) }
+  const asked = () => [helper.of('window_info').map(f => f.window), helper.of('windows').length]
+
+  // The dialog closes after the first look: the read is refused, and the helper says there is no such window.
+  helper.info = listed
+  helper.tree = () => {
+    if (helper.of('ax_tree').length < 2) return writing
+    helper.info = closed
+    throw new ScreenRefusal('no_window', 'window 21 is gone')
+  }
+  const shut = await wait()
+  assert.deepEqual([shut.gone, shut.windowClosed, shut.window, shut.refs, shut.reads, shut.neverSeen, shut.waitedMs], [true, true, 21, 0, 2, undefined, 150])
+  assert.deepEqual(asked(), [[21, 21], 0], 'one look at the window when the wait began, one to tell whether it closed, and no list')
+
+  // Still there but not to be read, as while it closes or its app is not answering: the helper answers for the
+  // window, so it has not gone. The wait looks again, and says so when the time is up.
+  helper.calls = []
+  helper.info = listed
+  helper.tree = () => { throw new ScreenRefusal('no_window', 'Mail exposes no accessibility window for 21') }
+  await assert.rejects(wait(400), (e: any) => {
+    assert.deepEqual([e.code, e.retryable, e.detail], ['timeout', true, { window: 21, reads: 4, waitedMs: 400, reason: 'no_window' }])
+    assert.equal(e.message, 'Window 21 is still listed but could not be read when the AX wait budget ended, so the wait cannot tell: Mail exposes no accessibility window for 21')
+    return true
+  })
+  assert.deepEqual(asked(), [[21, 21, 21, 21, 21], 0], 'asked after each refused read, and no list')
+
+  // The helper's refusal of that look is an answer of its own: a screen that locked as the window went is not "gone".
+  helper.calls = []
+  helper.info = () => { if (helper.of('ax_tree').length) throw new ScreenRefusal('locked', 'the screen is locked or asleep'); return listed() }
+  helper.tree = () => { throw new ScreenRefusal('no_window', 'window 21 is gone') }
+  await assert.rejects(wait(), refusedAs('locked'))
+  assert.equal(helper.of('ax_tree').length, 1)
+
+  // A helper that does not know the op says so, and its list answers instead.
+  helper.calls = []
+  helper.info = () => { throw new ScreenRefusal('bad_request', 'unknown op "window_info"') }
+  helper.extraWindows = [dialog]
+  helper.tree = () => {
+    if (helper.of('ax_tree').length < 2) return writing
+    helper.extraWindows = []
+    throw new ScreenRefusal('no_window', 'window 21 is gone')
+  }
+  const older = await wait()
+  assert.deepEqual([older.gone, older.windowClosed, older.reads], [true, true, 2])
+  assert.ok(helper.of('windows').length >= 2, 'the list told where the window was, and that it went')
   rt.session.close()
 })
 
@@ -3176,6 +3719,9 @@ test('a refusal names the key plainly meant: a typo, another spelling, an aim be
   assert.deepEqual(await meant('desktop_ax', { window: 11, exactname: 'Save', waitms: 100, Fresh: true }), { exactname: 'exactName', waitms: 'waitMs', Fresh: 'fresh' })
   assert.deepEqual(await meant('desktop_look', { window: 11, crops: '0,0,10,10', annotated: true }), { crops: 'crop', annotated: 'annotate' })
   assert.deepEqual(await meant('desktop_open', { app: 'Timetable', timeout: 500 }), { timeout: 'timeoutMs' })
+  // A wait is waitMs on the two tools that wait for a match, and a title is asked for by a part of it.
+  assert.deepEqual(await meant('desktop_windows', { title: 'Export', timeoutMs: 500 }), { title: 'titleContains', timeoutMs: 'waitMs' })
+  assert.deepEqual(await meant('desktop_ax', { window: 11, query: 'Save', timeoutMs: 500 }), { timeoutMs: 'waitMs' })
   assert.deepEqual(await meant('desktop_batch', { steps: [{ tool: 'desktop_health' }], continue_on_error: true }), { continue_on_error: 'continueOnError' })
   // The aim of an act is its target: a ref beside it would be lost, and the keys would go to whatever has the focus.
   const aimless = await refusal(callTool(rt, 'desktop_act', { act: 'type', window: 11, text: 'two returns, please', ref: 'e5' }))
@@ -3276,7 +3822,7 @@ test('a batch checks the keys of every step before step one: a typo in a later s
   assert.match(aimless.message, /^steps\[2\]: desktop_act does not take ref \(did you mean target\?\)\. It takes expect, act, /)
   assert.deepEqual([aimless.detail?.unknown, aimless.detail?.suggestions], [['ref'], { ref: 'target' }])
   // A reading that lost its filter would have been every window.
-  assert.match((await said(type('Harbour'), { tool: 'desktop_windows', args: { apps: 'Timetable' } })).message, /^steps\[1\]: desktop_windows does not take apps \(did you mean app\?\)\. It takes app, onScreenOnly$/)
+  assert.match((await said(type('Harbour'), { tool: 'desktop_windows', args: { apps: 'Timetable' } })).message, /^steps\[1\]: desktop_windows does not take apps \(did you mean app\?\)\. It takes app, titleContains, onScreenOnly, waitMs, gone$/)
   // Keys inside a target or a region, and the step's own.
   assert.match((await said(type('Harbour'), { tool: 'desktop_act', args: { act: 'press', window: 11, target: { exactName: 'Save', rol: 'button' } } })).message, /^steps\[1\]: target does not take rol \(did you mean role\?\)/)
   assert.match((await said(type('Harbour'), { tool: 'desktop_act', args: { act: 'drag', window: 11, target: 'e3', path: [{ point: { x: 1, y: 2, z: 3 } }] } })).message, /^steps\[1\]: path\[0\]\.point does not take z\. It takes x, y$/)
@@ -3298,8 +3844,8 @@ test('a batch checks the keys of every step before step one: a typo in a later s
   assert.equal((await press({ expectChanged: 'changed', requireEffect: false })).message, 'steps[1]: requireEffect, expectChanged go on the step, beside tool and args, not in args')
   assert.deepEqual((await press({ requireEffect: true, colour: 'red' })).detail, { unknown: ['requireEffect'], suggestions: {} })
   // A new window's wait may ride in the arguments of the step that waits for it, and nowhere else.
-  assert.match((await press({ waitMs: 50 })).message, /^steps\[1\]: waitMs is the wait for window "\$new", or for a desktop_ax match: this step has neither\. desktop_act takes expect, act, window, target, /)
-  assert.equal((await said(type('Harbour'), { tool: 'desktop_open', args: { app: 'Timetable', waitMs: 500 } })).message, 'steps[1]: waitMs is the wait for window "$new", or for a desktop_ax match: this step has neither. desktop_open takes app, activate, timeoutMs')
+  assert.match((await press({ waitMs: 50 })).message, /^steps\[1\]: waitMs is the wait for window "\$new", a desktop_ax match or a desktop_windows listing: this step is none of them\. desktop_act takes expect, act, window, target, /)
+  assert.equal((await said(type('Harbour'), { tool: 'desktop_open', args: { app: 'Timetable', waitMs: 500 } })).message, 'steps[1]: waitMs is the wait for window "$new", a desktop_ax match or a desktop_windows listing: this step is none of them. desktop_open takes app, activate, timeoutMs')
   assert.deepEqual(helper.calls, [], 'no step of any of them ran')
   assert.deepEqual(rt.session.leases.all(), [])
   // The same over MCP and from the command line, where the tool refuses and the exit is 1.
@@ -3826,7 +4372,7 @@ test('a batch checks every step in full before step one: a wrong value, kind, ta
 
 test('a command refuses an option it does not take, with the nearest it does, and exits 2', async () => {
   const stray = async (...argv: string[]) => { const result = await runRefused(...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err }
-  assert.equal(await stray('windows', '--apps', 'Timetable'), 'clara-screen: windows does not take --apps (did you mean --app?). It takes --app, --on-screen-only and the options every command does\nRun clara-screen help for the commands.')
+  assert.equal(await stray('windows', '--apps', 'Timetable'), 'clara-screen: windows does not take --apps (did you mean --app?). It takes --app, --title-contains, --on-screen-only, --wait-ms, --gone and the options every command does\nRun clara-screen help for the commands.')
   assert.match(await stray('ax', '--window', '11', '--exact_name', 'Save'), /ax does not take --exact_name \(did you mean --exact-name\?\)\. It takes --window, --query, /)
   assert.match(await stray('ax', '--window', '11', '--exactName', 'Save', '--refresh', '1'), /--exactName \(did you mean --exact-name\?\), --refresh \(did you mean --fresh\?\)/)
   // An aim spelt as its own option is the target.
@@ -4041,7 +4587,7 @@ test('the options a command lists are the ones it reads, and each reaches its to
   // A value for each option that takes one. An option that is not here is a switch.
   const VALUE: Record<string, string> = {
     window: '11', app: 'Timetable', x: '40', y: '60', width: '640', height: '480', display: 'main', action: 'close', 'timeout-ms': '500', out: 'shot.jpg', edge: '640', crop: '1,2,30,40', quality: '0.5',
-    query: 'Save', role: 'button', 'exact-name': 'Save', ref: 'e3', in: 'web', 'max-bytes': '4096', 'wait-ms': '100', target: 'ref:e3', from: 'ref:e4', to: 'ref:e5', container: 'ref:e6',
+    query: 'Save', role: 'button', 'exact-name': 'Save', ref: 'e3', in: 'web', 'title-contains': 'Order form', 'max-bytes': '4096', 'wait-ms': '100', target: 'ref:e3', from: 'ref:e4', to: 'ref:e5', container: 'ref:e6',
     text: 'Harbour', path: 'File>Export', 'target-text': 'Sailing 9', strategy: 'ax', hint: 'in the toolbar', button: 'right', count: '2', direction: 'down', 'max-steps': '5', step: '3',
     expect: '{"window":{"titleChanged":true}}', roi: '1,2,30,40', 'no-progress-ms': '900', 'no-progress-calls': '4', method: 'event', keys: 'cmd+s', name: 'AXShowMenu', dx: '0', dy: '3', unit: 'line', mods: 'shift', 'settle-ms': '900',
     instruction: 'Click Save', 'end-rule': 'status', params: '{"ignoreCache":true}', steps: '[{"tool":"desktop_health"}]', args: '{"force":true}', class: 'act.background', bundle: 'com.example.timetable', for: 'agent-7', 'trust-tier': 'local', shot: 'shot_a1', languages: 'ja-JP,ko-KR',
