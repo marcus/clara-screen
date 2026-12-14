@@ -56,8 +56,8 @@ Use `desktop_intent` with `verb: "choose"`, the control as `target` and the opti
 - The target has to be a dropdown. A name that fits none, or several alike, ends as `not_found` with the lines it fits in `error.detail.candidates`: aim at one by its ref. A ref to anything else is a `bad_request` that names its role.
 - `detail.already` means the control read the option as chosen and nothing was sent. `detail.verified: false` means the control did not read the choice back, and text typed into a combo box's field does not count: read the control before going on.
 - `not_found` lists what the control offers in `error.detail.options`, or the options the text fits in `error.detail.candidates`. Send the full text of one. Options that read the same come with `positions`: press the one you mean by its ref.
-- A list that could not be read, or was read in part, is not `not_found`: `error.detail.reason` is `options_unread`. Read the control and press the option by its ref.
-- A menu that has to open is left closed in the background and the intent moves to the foreground route. Check policy first, and check `tookFocus` and `focusRestored` afterwards.
+- A list that could not be read, or was read in part, is not `not_found`: `error.detail.reason` is `options_unread`. So is a dropdown whose page puts up something that is not a list or a menu: text that merely holds the words is never taken for an option. Open the control, read the window and press the option by its ref.
+- A menu that has to open is left closed in the background and the intent moves to the foreground route. So does a field of a WebKit page that needs the keyboard focus (`reason: takes_front`): the background route does not bring its browser forward for it. Check policy first, and check `tookFocus` and `focusRestored` afterwards.
 - An option is sent once, and no key goes into a closed list. `error.detail.reason: "delivery_unknown"` means the option may have been chosen: read the control before you choose again. `closed: false` means a list the call opened may still be open.
 - One approval per route covers what `choose` sends on it: a focus, typed text, presses, a click and an Escape.
 
