@@ -361,6 +361,125 @@ final class ForegroundHandoffTests: XCTestCase {
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") })
   }
 
+  // MARK: the key window of an app that was in front already
+
+  /// The target's app is in front with another of its documents as the key window: that is where the user is. The
+  /// fake has one key window for every app, so a test that leaves the app sets it again by hand.
+  private func anotherDocumentIsKey() {
+    mac.windows[8] = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Harbour notes", frame: CGRect(x: 140, y: 140, width: 600, height: 400))
+    mac.front = 200; mac.keyWindow = 8
+  }
+  private func foregroundFocus(_ window: UInt32 = 7) throws -> JSON {
+    var a = ActRequest(op: .focus, window: window); a.lease = "F"; a.method = .foreground
+    return try runner.act(a)
+  }
+  private func raises() -> [String] { mac.log.filter { $0.hasPrefix("raise") || $0.hasPrefix("activate") || $0.hasPrefix("done-note") } }
+
+  func testAWindowRaisedOverItsAppsKeyWindowGivesTheKeyboardBack() throws {
+    anotherDocumentIsKey()
+    _ = try runner.setForegroundLease(fg())
+    let receipt = try foregroundFocus()
+    XCTAssertEqual(receipt["took_focus"] as? Bool, false, "the app was in front already")
+    XCTAssertNil(receipt["focus_restored"], "only lease release can report restoration")
+    XCTAssertEqual(mac.keyWindow, 7, "the agent's window has the keyboard while the foreground is held")
+    mac.log = []
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)
+    XCTAssertEqual(mac.keyWindow, 8, "the document the user was in is the key window again")
+    XCTAssertEqual(raises(), ["raise 8", "done-note Clara"], "the app is not activated again: it never left the front")
+  }
+
+  func testTheFirstKeyWindowIsTheOneGivenBackHoweverManyWindowsTheAgentRaised() throws {
+    anotherDocumentIsKey()
+    mac.windows[10] = WindowInfo(id: 10, pid: 200, bundle: "com.example.target", app: "Target", title: "Fares", frame: CGRect(x: 180, y: 180, width: 600, height: 400))
+    _ = try runner.setForegroundLease(fg())
+    _ = try foregroundFocus()
+    _ = try foregroundFocus(10)   // over window 7, which the agent itself put there
+    XCTAssertEqual(mac.keyWindow, 10)
+    mac.log = []
+    release()
+    XCTAssertEqual(mac.keyWindow, 8, "not window 7, which was never the user's")
+    XCTAssertEqual(raises(), ["raise 8", "done-note Clara"])
+  }
+
+  func testTheKeyWindowIsLeftAloneOnceTheUserOrTheAppChoseAnother() throws {
+    /// One hold that raised window 7 over the user's document, then `change`, then the lease ends.
+    func ended(_ what: String, expect restored: Bool, key: UInt32?, after change: () -> Void) throws {
+      setUp()
+      anotherDocumentIsKey()
+      _ = try runner.setForegroundLease(fg())
+      _ = try foregroundFocus()
+      change()
+      mac.log = []
+      XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), restored, what)
+      XCTAssertEqual(mac.keyWindow, key, what)
+      XCTAssertFalse(mac.log.contains { $0.hasPrefix("raise") || $0.hasPrefix("activate") }, "\(what): \(mac.log)")
+      XCTAssertEqual(mac.doneNotes.count, 1, "\(what): the user is still told the agent is done")
+    }
+    let later = t.addingTimeInterval(1)
+    try ended("a click in the app", expect: false, key: 7) {
+      leases.noteSwitchInput(now: later, click: true)
+      leases.placeSwitchInput(at: later, pid: 200)
+    }
+    try ended("a shortcut, which can cycle windows", expect: false, key: 7) { leases.noteSwitchInput(now: later) }
+    try ended("the user went to another app", expect: false, key: 7) { mac.front = 100 }
+    try ended("a third window became the key window", expect: false, key: 9) { mac.keyWindow = 9 }
+    try ended("the user's document was closed", expect: false, key: 7) { mac.windows[8] = nil }
+    try ended("the screen locked", expect: false, key: 7) { mac.locked = true }
+    // The command closed the agent's window and the app made the user's document key by itself.
+    try ended("the document is the key window already", expect: true, key: 8) { mac.windows[7] = nil; mac.keyWindow = 8 }
+  }
+
+  func testTheKeyWindowIsLeftAloneWhileAnotherHoldHasTheForeground() throws {
+    anotherDocumentIsKey()
+    _ = try runner.setForegroundLease(fg())
+    _ = try foregroundFocus()
+    let ended = try XCTUnwrap(leases.clear("F"))
+    try leases.set(fg("F2"))   // the next hold is in before this one's hand-back runs, and may be using the window
+    mac.log = []
+    XCTAssertEqual(runner.foregroundEnded(ended), false)
+    XCTAssertEqual(mac.keyWindow, 7)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("raise") || $0.hasPrefix("activate") }, "\(mac.log)")
+  }
+
+  func testASheetOnTheAgentsWindowDoesNotKeepTheUsersDocumentBack() throws {
+    anotherDocumentIsKey()
+    _ = try runner.setForegroundLease(fg())
+    _ = try foregroundFocus()
+    mac.keyWindow = 99; mac.ownsFocused = true   // the command opened a sheet on window 7
+    mac.log = []
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)
+    XCTAssertEqual(mac.keyWindow, 8)
+    XCTAssertEqual(raises(), ["raise 8", "done-note Clara"])
+  }
+
+  func testAnAppBroughtForwardOverAnotherKeepsTheWindowTheAgentRaised() throws {
+    anotherDocumentIsKey()
+    mac.front = 100   // the user is in another app; Target is behind it, its other document key
+    _ = try runner.setForegroundLease(fg())
+    XCTAssertEqual(try foregroundFocus()["took_focus"] as? Bool, true)
+    mac.log = []
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)
+    XCTAssertEqual(mac.front, 100, "the user's app is in front again")
+    XCTAssertEqual(mac.keyWindow, 7)
+    XCTAssertEqual(raises(), ["activate 100", "done-note Clara"], "a window raised inside an app in the background could come up over the app the user is in")
+  }
+
+  func testTheUsersAppGetsItsKeyWindowBackWhenTheHoldLeftItAndCameBack() throws {
+    anotherDocumentIsKey()
+    mac.windows[9] = WindowInfo(id: 9, pid: 300, bundle: "com.example.second", app: "Second", frame: CGRect(x: 800, y: 100, width: 400, height: 300))
+    _ = try runner.setForegroundLease(fg())
+    _ = try foregroundFocus(9)    // Second over Target, where the user was
+    XCTAssertEqual(mac.front, 300)
+    mac.keyWindow = 8             // Target's own key window is still the user's document
+    _ = try foregroundFocus()     // back in Target, window 7 over that document
+    XCTAssertEqual(mac.keyWindow, 7)
+    mac.log = []
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertEqual(mac.keyWindow, 8)
+    XCTAssertEqual(raises(), ["raise 8", "done-note Clara"])
+  }
+
   // MARK: the wire
 
   func testPromptForegroundAndSystemChromeAreBooleansOrRefused() throws {

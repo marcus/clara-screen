@@ -1729,6 +1729,42 @@ test('holdForeground focuses before AX, keeps keys and type together and hands b
   }
 })
 
+test('a menu bar command refused for the key window is pressed in one batch that holds the foreground', async () => {
+  // The helper is scripted as it behaves with two documents of an app in front: a press on a command of the menu bar
+  // is refused until this window was brought forward, and the document that had the keyboard gets it back when the
+  // foreground lease ends. The helper's own tests are AuditActionTests and ForegroundHandoffTests.
+  const { helper, rt } = await runtime()
+  const refusal = "Mail's key window is another window, so a menu command would act there; within one foreground hold, bring this window forward (act focus, method foreground) and press again"
+  const state = { key: false, foreground: undefined as string | undefined, pressedInHold: false }
+  const original = helper.request.bind(helper)
+  helper.request = async (op, fields) => {
+    const reply = await original(op, fields)
+    if (op === 'lease_set' && fields?.foreground) state.foreground = fields.lease as string
+    if (op === 'lease_clear' && fields?.lease === state.foreground) { state.key = false; state.foreground = undefined; return { focus_restored: true } }
+    if (op === 'act' && fields?.act === 'focus') { state.key = true; return { ...reply, took_focus: false } }
+    if (op === 'act' && fields?.act === 'press') {
+      if (!state.key) throw new ScreenRefusal('needs_foreground', refusal, { retryable: true, detail: { helper: true, helperCode: 'needs_foreground', reason: 'key_window' } })
+      state.pressedInHold = state.foreground !== undefined
+    }
+    return reply
+  }
+  const press = { window: 11, act: 'press', target: 'ref:m5' }
+  const keyWindow = (e: unknown) => refusedAs('needs_foreground')(e) && (e as ScreenRefusal).message === refusal && (e as ScreenRefusal).detail?.reason === 'key_window'
+  // The refusal reaches the caller with its words and its reason. A focus act on its own does not last: its hold
+  // ends with the act, and the keyboard goes back.
+  await assert.rejects(callTool(rt, 'desktop_act', press), keyWindow)
+  await callTool(rt, 'desktop_act', { window: 11, act: 'focus', method: 'foreground' })
+  await assert.rejects(callTool(rt, 'desktop_act', press), keyWindow)
+  // What the skill says to do: the press in one batch that holds the foreground. The batch brings the window
+  // forward first, presses inside that hold, and hands back once.
+  helper.calls = []
+  const batch = await callTool(rt, 'desktop_batch', { holdForeground: true, steps: [{ tool: 'desktop_act', args: press }] }) as any
+  assert.deepEqual([batch.ok, batch.focusRestored, batch.results.length], [true, true, 1])
+  assert.deepEqual(helper.calls.filter(c => c.op === 'act' || c.op === 'lease_clear').map(c => c.fields.act ?? c.op), ['focus', 'press', 'lease_clear'])
+  assert.deepEqual([state.pressedInHold, state.key], [true, false], 'pressed while the foreground was held, and the other document has the keyboard again')
+  await rt.session.close()
+})
+
 test('MCP distinguishes an already focused window from a refused initial focus even with continueOnError', async () => {
   for (const ok of [true, false]) {
     const { helper, rt } = await runtime()

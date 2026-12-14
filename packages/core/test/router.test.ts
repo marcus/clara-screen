@@ -1119,6 +1119,76 @@ test('a menu command whose press may have happened ends the intent, and no other
   }
 })
 
+test('a menu command the helper refuses while another window of its app is the key window is chosen with this one brought forward', async () => {
+  // Two documents of one app. A command of the menu bar acts on the app's key window, so while the other document
+  // is key the helper refuses the press rather than close the wrong one. Brought forward, this window is the key
+  // one. Afterwards the window that was in front is in front again, and that goes for the other document too.
+  const DRAFTS = 16
+  const refusal = 'Mail\'s key window is another window, so a menu command would act there; within one foreground hold, bring this window forward (act focus, method foreground) and press again'
+  const script = (desktop: Desktop, front: number = NOTES) => {
+    desktop.windows.push({ window: DRAFTS, pid: 1, bundle: 'com.apple.Mail', app: 'Mail', title: 'Drafts', frame: { x: 40, y: 40, width: 800, height: 600 }, onscreen: true })
+    desktop.windows.find(w => w.window === front)!.front = true
+    // Mail's key window: its other document at first, then whichever of its windows was brought forward last.
+    const state = { key: DRAFTS }
+    desktop.menubar = 'm1 AXMenuBarItem "File"\n  m2 AXMenu "File"\n    m5 AXMenuItem "Close" [cmd+w] press'
+    desktop.onAct = f => {
+      if (f.act === 'focus' && f.method === 'foreground') {
+        if (f.window === MAIL || f.window === DRAFTS) state.key = f.window
+        return { method_used: 'foreground', took_focus: front === NOTES }
+      }
+      if (f.act === 'press' && state.key !== MAIL) throw new ScreenRefusal('needs_foreground', refusal, { retryable: true, detail: { helper: true, helperCode: 'needs_foreground', reason: 'key_window' } })
+      return { method_used: f.method }
+    }
+    return { state, acts: () => desktop.of('act').map(a => `${a.act}:${a.method}:${a.target?.ref ?? a.window}`) }
+  }
+  const path = ['File', 'Close']
+
+  // Another app is in front, and the other document is the key window of Mail behind it.
+  const a = sessionFor({ vla: pointerModel().vla })
+  const behind = script(a.desktop)
+  const closed = await a.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.equal(closed.error, undefined)
+  assert.deepEqual([closed.ok, closed.backendUsed, closed.triedBackends], [true, 'foreground', ['ax', 'foreground']])
+  assert.deepEqual([closed.attempts[0]!.code, closed.attempts[0]!.message], ['needs_foreground', refusal])
+  assert.deepEqual(behind.acts(), ['press:ax:m5', `focus:foreground:${MAIL}`, 'press:ax:m5', `focus:foreground:${NOTES}`],
+    'the press the helper refused went nowhere; the one that counts is sent with this window in front, and focus goes back')
+  assert.equal(closed.detail?.focusRestored, true)
+
+  // The other document is the window in front: the person is in it. It gets its place back as another app's window
+  // does, so the command does not leave the two documents swapped.
+  const s = sessionFor()
+  const sibling = script(s.desktop, DRAFTS)
+  const swapped = await s.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.deepEqual([swapped.ok, swapped.backendUsed, swapped.triedBackends], [true, 'foreground', ['ax', 'foreground']])
+  assert.deepEqual(sibling.acts(), ['press:ax:m5', `focus:foreground:${MAIL}`, 'press:ax:m5', `focus:foreground:${DRAFTS}`])
+  assert.deepEqual([sibling.state.key, swapped.detail?.focusRestored], [DRAFTS, true])
+
+  // A helper that owns the hand-back gives the key window back itself when the foreground lease ends (its own tests
+  // are ForegroundHandoffTests), so the router sends no focus act of its own that could undo a hold in progress.
+  const h = sessionFor()
+  h.desktop.hello.capabilities = { foreground_restore: true }
+  const held = script(h.desktop, DRAFTS)
+  const viaHelper = await h.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.deepEqual([viaHelper.ok, viaHelper.backendUsed], [true, 'foreground'])
+  assert.deepEqual(held.acts(), ['press:ax:m5', `focus:foreground:${MAIL}`, 'press:ax:m5'])
+
+  // Pinned to accessibility the refusal is the answer, with its reason: the command is not sent to the other document.
+  const b = sessionFor()
+  const pinnedActs = script(b.desktop).acts
+  const pinned = await b.session.intent(alice, { verb: 'menu', window: MAIL, path, strategy: 'ax' })
+  assert.deepEqual([pinned.ok, pinned.error?.code, pinned.error?.retryable, pinned.error?.message], [false, 'needs_foreground', true, refusal])
+  assert.equal(pinned.error?.detail?.reason, 'key_window')
+  assert.deepEqual(pinnedActs(), ['press:ax:m5'])
+
+  // A refused press delivered nothing: a postcondition is checked once, after the press that was sent.
+  const c = setup()
+  script(c.desktop)
+  let checks = 0
+  const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+  const checked = await c.router.run({ verb: 'menu', window: MAIL, path }, { verify })
+  assert.deepEqual([checked.ok, checked.backendUsed, checks], [true, 'foreground', 1])
+})
+
 test('scroll_until scrolls a step, checks for the text itself, and stops at the end of the content', async () => {
   // A page: wheel until the text is in view.
   const page = fakePage({ visibleAfter: 3 })
