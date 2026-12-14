@@ -267,6 +267,11 @@ public final class LeaseTable {
   /// Record any user activity, including input outside leased windows.
   public func noteUserActivity(now: Date) { lock.withLock { lastUserActivity = max(lastUserActivity ?? now, now) } }
 
+  /// Includes activity outside leases and before the input tap has identified a window.
+  public func userActiveSince(_ start: Date) -> Bool {
+    lock.withLock { lastUserActivity.map { $0 >= start } ?? false }
+  }
+
   /// Ask before taking the foreground if the user was active within this interval.
   public func userRecentlyActive(now: Date, within: TimeInterval = LeaseTable.userRecent) -> Bool {
     lock.withLock { lastUserActivity.map { now.timeIntervalSince($0) < within } ?? false }

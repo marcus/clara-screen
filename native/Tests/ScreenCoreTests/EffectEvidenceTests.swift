@@ -490,18 +490,48 @@ final class EffectEvidenceRunnerTests: XCTestCase {
     mac.performResults["AXPress"] = AXCode.grade(AXCode.attributeUnsupported, write: false)
   }
 
+  private func sheetRequest(_ target: UInt32) throws -> ActRequest {
+    sheetPress()
+    if target == 8 {
+      leases.clear("L")
+      try leases.set(Lease(id: "sheet", agent: Agent(name: "clara", colour: "#0a0"), window: 8, expires: t0.addingTimeInterval(60)))
+    }
+    runner.refs.observe(target, size: mac.windows[target]!.frame.size)
+    var request = ActRequest(op: .click, window: target)
+    request.target = .ref(runner.refs.ref(for: "bake", window: target))
+    request.lease = target == 7 ? "L" : "sheet"
+    return request
+  }
+
+  func testSheetPressCannotClaimAUserDismissalOnTheUnleasedWindow() throws {
+    for target: UInt32 in [7, 8] {
+      for placed in [true, false] {
+        setUp()
+        let request = try sheetRequest(target)
+        mac.onPerform = { [unowned self] _ in
+          let when = t0.addingTimeInterval(0.01)
+          if placed {
+            XCTAssertFalse(leases.noteUserInput(window: target == 7 ? 8 : 7, now: when, kind: target == 7 ? "click" : "key"))
+          } else {
+            leases.noteUserActivity(now: when)
+          }
+          mac.windows[8] = nil
+          mac.nodes["bake"] = nil
+        }
+        XCTAssertThrowsError(try runner.act(request)) { error in
+          XCTAssertEqual((error as? ScreenError)?.extra["reason"] as? String, "delivery_unknown")
+        }
+        XCTAssertEqual(mac.log.filter { $0 == "perform bake AXPress" }.count, 1)
+        XCTAssertTrue(mac.posted.isEmpty)
+      }
+    }
+  }
+
   func testSheetPressThatReportsAnAttributeErrorButDismissesTheSheet() throws {
     for target: UInt32 in [7, 8] {
       setUp()
-      sheetPress()
-      if target == 8 {
-        try leases.set(Lease(id: "sheet", agent: Agent(name: "clara", colour: "#0a0"), window: 8, expires: t0.addingTimeInterval(60)))
-      }
-      runner.refs.observe(target, size: mac.windows[target]!.frame.size)
-      let button = Target.ref(runner.refs.ref(for: "bake", window: target))
-      var request = ActRequest(op: .click, window: target)
-      request.target = button
-      request.lease = target == 7 ? "L" : "sheet"
+      let request = try sheetRequest(target)
+      leases.noteUserActivity(now: t0.addingTimeInterval(-0.1))
       mac.onPerform = { [unowned self] _ in
         mac.onPause = { [unowned self] in mac.windows[8] = nil; mac.nodes["bake"] = nil }
       }

@@ -1095,7 +1095,8 @@ public final class Runner<P: Platform> {
       let visible = platform.appWindows(pid: w.pid)
       if visible.contains(press.owner), !visible.contains(press.sheet),
          case .gone = platform.liveInfo(press.button),
-         !leases.userInputSince(start, window: a.window, foreground: false) {
+         // A click can land on the sheet and Escape on its owner. Only one may be leased.
+         !leases.userActiveSince(start) {
         evidence.changed(press.sheet == w.id ? .windowClosed : .windows)
       } else {
         try check(press.result, "AXPress")

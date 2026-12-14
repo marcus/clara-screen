@@ -53,7 +53,7 @@ final class InputTap {
   /// The app a noted click landed in, once the window lookup is done.
   var onSwitchPlaced: (_ at: Date, _ pid: pid_t?) -> Void = { _, _ in }
   var onUser: (_ window: UInt32?, _ pid: pid_t?, _ kind: String) -> Void = { _, _, _ in }
-  /// Any user activity, at most twice a second.
+  /// Report each click and key immediately, even while its window is still unknown.
   var onActivity: (_ at: Date) -> Void = { _ in }
   /// Whether a point is on the helper's own foreground prompt: a click on Allow or Deny is a response
   /// to the prompt and should not count as input in the window below.
@@ -92,7 +92,10 @@ final class InputTap {
       onStopKey(); return
     }
     let seen = Date()
-    if seen.timeIntervalSince(lastActivity) > 0.5 { lastActivity = seen; onActivity(seen) }
+    if kind == "click" || kind == "key" || seen.timeIntervalSince(lastActivity) > 0.5 {
+      lastActivity = seen
+      onActivity(seen)
+    }
     if type != .keyDown, onOwnControls(e.location) { return }
     if TapClassifier.couldSwitchApps(type, flags: e.flags) {
       let now = Date()
