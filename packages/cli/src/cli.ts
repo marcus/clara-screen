@@ -42,6 +42,8 @@ Commands
                                         --edge is the longest side in pixels; the reply's edge says when it was
                                         clamped. --crop is part of the window in window points; the reply's crop
                                         says whether it was applied. The shot id works in later commands too
+                                        --crop shot:<id>:x,y,w,h is a rectangle seen in an earlier look, in that
+                                        image's pixels: its crop and scale are applied for you
                                         occluded means the image may be stale. Check occludedBy and prefer ax
   ax --window N [--query text] [--role r] [--exact-name s] [--menubar] [--ref e12] [--skeleton] [--fresh] [--max-bytes n] [--wait-ms n]
                                         --menubar reads the left-side main menu (File, Edit) of an app window.

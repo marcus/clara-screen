@@ -23,10 +23,10 @@ import type { Lease, LeaseKey } from '../leases.ts'
 import { PolicyEngine, refusalFor } from '../policy/index.ts'
 import { guardedHelper, pinAction } from './target-facts.ts'
 import type { ActionClass, PolicyConfig, TargetFacts } from '../policy/index.ts'
-import { Shots, windowPoint } from '../shots.ts'
+import { Shots, windowPoint, windowRegion } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal } from '../types.ts'
-import type { ApprovalHandler, AuditSink, Caller, Frame, Point, ShotPoint, WindowInfo } from '../types.ts'
+import type { ApprovalHandler, AuditSink, Caller, Frame, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, describeIntent, unchangedHeader } from './router.ts'
 import type { CheckedRoute } from './router.ts'
 import type { Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
@@ -187,8 +187,8 @@ export interface LookOptions {
   window: number; out?: string; quality?: number; annotate?: boolean
   /** The image's longest side in pixels. The helper has a ceiling of its own; the result says when it applied. */
   edge?: number
-  /** Only this part of the window, in window points from its top left. */
-  crop?: Frame
+  /** Only this part of the window: in window points from its top left, or, with a shot id, in the pixels of that earlier look. */
+  crop?: Frame | ShotRegion
 }
 export interface LookResult {
   shot: string; path: string; size: { width: number; height: number }; scale: number; window: number; generation?: number; ax?: string
@@ -197,7 +197,7 @@ export interface LookResult {
   occludedBy?: number[]
   /** Set when an edge was asked for: what came back, and whether it is smaller than asked (the helper's ceiling, or a window with fewer pixels). */
   edge?: { requested: number; longest: number; clamped: boolean; max?: number }
-  /** Set when a crop was asked for. `applied: false` means the image is the whole window; shot pixels map correctly either way. */
+  /** Set when a crop was asked for, with `requested` in window points whichever way it was given. `applied: false` means the image is the whole window; shot pixels map correctly either way. */
   crop?: { requested: Frame; applied: boolean; rect?: Frame }
 }
 export interface WindowFrameRequest extends Partial<Frame> {
@@ -891,6 +891,8 @@ export class DesktopSession {
   async look(caller: Caller, options: LookOptions): Promise<LookResult> {
     const info = await this.windowInfo(options.window)
     await this.authorize(caller, 'observe.pixels', info)
+    // A rectangle seen in an earlier look is that part of the window, under the checks a shot point gets.
+    const crop = options.crop && 'shot' in options.crop ? windowRegion(this.shots.get(options.crop.shot), options.crop, info, 0, info.generation) : options.crop
     const id = `shot_${randomUUID().slice(0, 12)}`
     const page = this.registry.cdpFor(options.window)
     let result: LookResult, shot: Shot
@@ -907,7 +909,7 @@ export class DesktopSession {
       result = { shot: id, path, size, scale: view.scale, window: options.window }
     } else {
       const helper = this.requireHelper()
-      const reply = await helper.capture({ window: options.window, agent: caller, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}), ...(options.crop ? { rect: options.crop } : {}) })
+      const reply = await helper.capture({ window: options.window, agent: caller, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}), ...(crop ? { rect: crop } : {}) })
       if (reply.edge !== undefined) edgeMax = reply.edge
       if (reply.clamped !== undefined) clamped = reply.clamped
       if (reply.rect) cropped = reply.rect
@@ -926,7 +928,7 @@ export class DesktopSession {
       const longest = Math.max(result.size.width, result.size.height)
       result.edge = { requested: options.edge, longest, clamped: clamped ?? longest < options.edge, ...(edgeMax !== undefined ? { max: edgeMax } : {}) }
     }
-    if (options.crop) result.crop = { requested: options.crop, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}) }
+    if (crop) result.crop = { requested: crop, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}) }
     this.shots.add(shot)
     this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id } })
     return result

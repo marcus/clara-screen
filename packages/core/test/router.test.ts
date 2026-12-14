@@ -800,6 +800,53 @@ test('look keeps the shot and reports native occlusion only for the captured reg
   await session.close()
 })
 
+test('a crop given in the pixels of an earlier look reaches the helper in window points, also from inside a crop', async () => {
+  const { session, desktop } = sessionFor()
+  // This helper crops: the image is the rectangle asked for, at 4 pixels a point.
+  const request = desktop.request.bind(desktop)
+  let crops = true
+  desktop.request = async (op, fields) => {
+    const reply = await request(op, fields)
+    const rect = op === 'capture' && crops ? fields?.rect as { x: number; y: number; width: number; height: number } | undefined : undefined
+    if (!rect) return reply
+    return { ...reply, rect, frame: { ...rect, x: reply.frame.x + rect.x, y: reply.frame.y + rect.y }, window_frame: reply.frame, scale: 4, size: { width: rect.width * 4, height: rect.height * 4 } }
+  }
+  const captures = () => desktop.of('capture').length
+  // The whole window is 800 by 600 points, drawn at 2 pixels a point.
+  const whole = await session.look(alice, { window: MAIL })
+  const zoom = await session.look(alice, { window: MAIL, crop: { shot: whole.shot, x: 400, y: 300, width: 600, height: 200 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 200, y: 150, width: 300, height: 100 })
+  assert.deepEqual(zoom.crop, { requested: { x: 200, y: 150, width: 300, height: 100 }, applied: true, rect: { x: 200, y: 150, width: 300, height: 100 } })
+  assert.deepEqual([zoom.size, zoom.scale], [{ width: 1200, height: 400 }, 4])
+  // A rectangle seen in the crop is in the crop's pixels: its corner and its scale are the tool's to apply.
+  const closer = await session.look(alice, { window: MAIL, crop: { shot: zoom.shot, x: 400, y: 100, width: 400, height: 200 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 300, y: 175, width: 100, height: 50 })
+  await session.act(alice, { act: 'click', window: MAIL, target: { shot: closer.shot, x: 200, y: 100 }, method: 'event' })
+  assert.deepEqual(desktop.of('act').at(-1)!.target, { point: { x: 350, y: 200 } })
+  // A rectangle that runs past the image is cut at the image.
+  await session.look(alice, { window: MAIL, crop: { shot: zoom.shot, x: 1000, y: 300, width: 900, height: 900 } })
+  assert.deepEqual(desktop.of('capture').at(-1)!.rect, { x: 450, y: 225, width: 50, height: 25 })
+
+  // Refused as a shot point is, before the helper is asked for a picture.
+  const taken = captures()
+  const other = await session.look(alice, { window: NOTES })
+  const crop = (shot: string, x = 0) => session.look(alice, { window: MAIL, crop: { shot, x, y: 0, width: 100, height: 100 } })
+  await assert.rejects(crop('shot_nope'), refusal('no_shot'))
+  await assert.rejects(crop(whole.shot, 1600), refusal('bad_point'))
+  await assert.rejects(crop(other.shot), refusal('bad_point'))
+  desktop.windows[0] = { ...desktop.windows[0], frame: { x: 0, y: 0, width: 900, height: 600 } }
+  desktop.emit({ event: 'window_changed', window: MAIL, generation: 2 })
+  await assert.rejects(crop(whole.shot), refusal('stale_shot'))
+  assert.equal(captures(), taken + 1, 'only the look at the other window reached the helper')
+
+  // A helper that cannot crop: the reply says so, with the rectangle in window points.
+  crops = false
+  const again = await session.look(alice, { window: MAIL })
+  const uncut = await session.look(alice, { window: MAIL, crop: { shot: again.shot, x: 20, y: 40, width: 600, height: 80 } })
+  assert.deepEqual(uncut.crop, { requested: { x: 10, y: 20, width: 300, height: 40 }, applied: false })
+  await session.close()
+})
+
 // Session: many agents
 
 test('two agents drive two windows at the same time without waiting for each other', async () => {

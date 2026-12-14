@@ -45,7 +45,7 @@ Restart the client or reload its MCP configuration. In a new session ask it to p
 
 1. Call `desktop_policy` with `{"action":"show"}`. Confirm `profile.name` is `readonly`, check `source` and resolve any warnings.
 2. Call `desktop_health` with `{}`. Check the backends you intend to use. A missing VLA server is normal.
-3. With a blank document open, call `desktop_windows` with `{"app":"TextEdit"}`. Pass the returned window number to `desktop_ax`. Screenshots from `desktop_look` include an image by default. Avoid capturing private content.
+3. With a blank document open, call `desktop_windows` with `{"app":"TextEdit"}`. Pass the returned window number to `desktop_ax`. Screenshots from `desktop_look` include an image by default. Avoid capturing private content. A `desktop_look` step inside `desktop_batch` attaches its image too, under a line naming its step. A batch keeps its reply within 1 MB, which some clients require: it attaches the newest images first, at most 8, and lists the steps it left out in `imagesOmitted`. Two looks of a full window at the default size fit. A smaller `edge` or a `crop` fits more. Set `image: false` on a step to get its path alone.
 
 To preview a refusal without sending input, call `desktop_policy` with
 
