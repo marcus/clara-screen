@@ -1358,6 +1358,18 @@ test('a failed result says all of a blocker that is up, whatever was said before
   seen = looks()
   assert.deepEqual([(await call('desktop_vla', point)).blocker, looks() - seen], [undefined, 0])
   rt.session.vla = async () => [{ ok: false } as never]
+  // A window change refused while it was being made names it in its refusal, as a refused act does, for one look.
+  // One refused before that, for a window that is not there, names none and is not looked at.
+  const answers = helper.request
+  helper.request = async (op, fields) => { if (op === 'window_frame') throw new ScreenRefusal('unavailable', 'the window did not answer'); return answers(op, fields) }
+  seen = looks()
+  await assert.rejects(call('desktop_window', { window: 11, width: 500 }), (error: ScreenRefusal) => { assert.deepEqual([error.code, error.detail?.blocker, looks() - seen], ['unavailable', whole, 1]); return true })
+  await assert.rejects(call('desktop_window', { window: 999, width: 500 }), (error: ScreenRefusal) => { assert.deepEqual([error.code, error.detail?.blocker, looks() - seen], ['no_window', undefined, 1]); return true })
+  // As a batch step it has been looked at by then, and is not looked at again.
+  seen = looks()
+  const unmoved = await batch([{ tool: 'desktop_intent', args: click }, { tool: 'desktop_window', args: { window: 11, width: 500 } }])
+  assert.deepEqual([unmoved.ok, said(unmoved), looks() - seen], [false, [[true, undefined, kind, undefined], [false, 'unavailable', undefined, whole]], 2])
+  helper.request = answers
 
   // In a batch the step that failed says it, and the steps that passed keep to the kind. A step whose own result
   // says it failed has been looked at once and is not looked at again.

@@ -615,7 +615,11 @@ export class DesktopSession {
     }
   }
 
-  /** Move or resize a native window in global points, without raising it. Readback decides success. */
+  /**
+   * Move or resize a native window in global points, without raising it. Readback decides success. A result that
+   * answers `ok: false` names the blocker on the desktop, when there is one, and so does the detail of a refusal
+   * once the change has its window, its permission and its lease, as with an act.
+   */
   async windowFrame(caller: Caller, request: WindowFrameRequest): Promise<WindowFrameResult> {
     const { window, x, y, width, height, display } = request
     const id = (n: unknown) => typeof n === 'number' && Number.isInteger(n) && n > 0 && n <= 0xffffffff
@@ -647,7 +651,8 @@ export class DesktopSession {
       return { window, ok: matched, before, after, requested, moved, resized, effect, ...(blocker ? { blocker } : {}) }
     } catch (error) {
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: String(error), detail: { window } })
-      throw error
+      // A change refused while it was being made names what a person must clear, as a refused act does.
+      throw await this.withBlocker(error, window)
     } finally {
       this.windowCache.delete(window)
     }
