@@ -528,6 +528,34 @@ test('a pointer model saying it is done scrolling is not believed without the ch
   assert.deepEqual([confirmed.ok, confirmed.backendUsed], [true, 'vla'])
 })
 
+test('a scroll that may have happened does not end scroll_until: the next route reads first and goes on from there', async () => {
+  // The helper's own lines for showing an element when the app did not confirm it. Showing it twice is the same as
+  // showing it once, so they keep their words and name no reason, and the events route takes over.
+  for (const [error, detail] of [
+    ['failed', 'scrolltovisible failed (AXError -25204); it may have happened, so read the element before retrying'],
+    ['timeout', 'scrolltovisible did not return within 2 s; read the element before retrying'],
+  ] as const) {
+    const { desktop, router } = setup()
+    desktop.onAct = f => {
+      if (f.name === 'scroll_to') throw new ScreenRefusal(error === 'timeout' ? 'timeout' : 'unavailable', detail, { retryable: false, detail: { helper: true, helperCode: error } })
+      return { method_used: f.method }
+    }
+    const shown = await router.scrollUntil(MAIL, undefined, 'Message 1')
+    assert.deepEqual([shown.ok, shown.backendUsed, shown.triedBackends, shown.detail, desktop.acts()], [true, 'window_event', ['ax', 'window_event'], { found: true, steps: 0 }, ['action:ax']], detail)
+  }
+
+  // A page that did not answer a wheel event: its backend does not name a reason for a scroll either, and events
+  // scroll on from wherever the page is now.
+  const lost = new ScreenRefusal('timeout', 'CDP Input.dispatchMouseEvent did not answer within 10 s. The input may have reached the page: read the page again before sending it again',
+    { retryable: false, detail: { method: 'Input.dispatchMouseEvent' } })
+  const page = setup({ page: Object.assign(fakePage().cdp, { wheel: async () => { throw lost } }), window: NOTES })
+  let scrolls = 0
+  page.desktop.onAct = f => { if (f.act === 'scroll') scrolls += 1; return { method_used: f.method } }
+  page.desktop.tree = () => ['e1 AXWindow "Notes"', ...(scrolls >= 2 ? ['  e9 AXStaticText "Chapter 9"'] : [])].join('\n')
+  const read = await page.router.scrollUntil(NOTES, undefined, 'Chapter 9')
+  assert.deepEqual([read.ok, read.backendUsed, read.triedBackends, read.detail, page.desktop.acts()], [true, 'window_event', ['ax', 'cdp', 'window_event'], { found: true, steps: 2 }, ['scroll:event', 'scroll:event']])
+})
+
 // Blockers
 
 test('a blocker is surfaced at once instead of working through every route', async () => {

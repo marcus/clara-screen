@@ -1828,6 +1828,30 @@ final class AuditActionTests: XCTestCase {
     XCTAssertTrue(mac.log.contains("perform row AXScrollToVisible"))
   }
 
+  func testAScrollIntoViewThatMayHaveHappenedNamesNoReason() throws {
+    // Showing an element twice is the same as showing it once, so a caller may go on and scroll another way. The
+    // reply keeps its words and is still not the same call to send again, and it does not name delivery_unknown.
+    mac.nodes["row"] = NodeInfo(role: "AXRow", label: "Far", actions: ["AXScrollToVisible", "AXPress"], frame: f)
+    mac.performResults["AXScrollToVisible"] = .failed("cannot complete")
+    let failed = try XCTUnwrap(error { try self.verb("row", "scroll_to") })
+    XCTAssertEqual(failed.code, .failed)
+    XCTAssertEqual(failed.retryable, false)
+    XCTAssertNil(failed.extra["reason"])
+    XCTAssertNil(Wire.failure(1, failed)["reason"])
+    XCTAssertTrue(failed.detail.contains("it may have happened"), failed.detail)
+    mac.performResults["AXScrollToVisible"] = .stillRunning
+    let late = try XCTUnwrap(error { try self.verb("row", "scroll_to") })
+    XCTAssertEqual(late.code, .timeout)
+    XCTAssertEqual(late.retryable, false)
+    XCTAssertNil(late.extra["reason"])
+    // The app saying that the element has no such action is still a refusal that is certain.
+    mac.performResults["AXScrollToVisible"] = .unsupported("AXError -25206")
+    XCTAssertEqual(error { try self.verb("row", "scroll_to") }?.extra["reason"] as? String, "unsupported_action")
+    // A press of the same element that fails the same way did something that must not be done twice, and says so.
+    mac.performResults["AXPress"] = .failed("cannot complete")
+    XCTAssertEqual(error { try self.act(.click, self.ref("row")) }?.extra["reason"] as? String, "delivery_unknown")
+  }
+
   func testARefWhoseElementSaysItIsInAnotherWindowIsStale() throws {
     let r = ref("ok")
     mac.elementWindows["ok"] = 99   // the window it was read in closed; the element lingers with its old role and name

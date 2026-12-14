@@ -742,7 +742,6 @@ test('a page that does not answer an input method may have taken it: not retryab
   for (const [run, method] of [
     [(cdp: CdpBackend) => cdp.insertText('Ada Harbour'), 'Input.insertText'],
     [(cdp: CdpBackend) => cdp.key('Enter'), 'Input.dispatchKeyEvent'],
-    [(cdp: CdpBackend) => cdp.wheel(1, 2, 0, 100), 'Input.dispatchMouseEvent'],
   ] as const) {
     const dropped = new FakeSocket()
     dropped.respond = m => { if (m.method !== method) return {}; queueMicrotask(() => dropped.emit('close', {})); return undefined }
@@ -750,6 +749,14 @@ test('a page that does not answer an input method may have taken it: not retryab
     assert.deepEqual(shape(gone), ['unavailable', false, { reason: 'delivery_unknown', method }])
     assert.match(gone!.message, /^the DevTools connection closed\. The input may have reached the page: /)
   }
+
+  // A scroll that was not answered may have happened as well, so it is not the same call to send again. It names no
+  // reason: whoever scrolls reads the page before the next step, so a caller may go on and scroll another way.
+  const rolling = new FakeSocket()
+  rolling.respond = m => { if (m.method !== 'Input.dispatchMouseEvent') return {}; queueMicrotask(() => rolling.emit('close', {})); return undefined }
+  const wheel = await lost(cdp => cdp.wheel(1, 2, 0, 100), rolling)
+  assert.deepEqual(shape(wheel), ['unavailable', false, { method: 'Input.dispatchMouseEvent' }])
+  assert.match(wheel!.message, /^the DevTools connection closed\. The input may have reached the page: /)
 
   // A read changes nothing in the page, so it is still safe to ask again, and so is a page that was never reached.
   const silent = new FakeSocket()
