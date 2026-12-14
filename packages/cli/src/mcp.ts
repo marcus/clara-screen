@@ -1092,6 +1092,9 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
     const name = eq > 0 ? arg.slice(2, eq) : arg.slice(2)
     const value = eq > 0 ? arg.slice(eq + 1) : argv[i + 1]
     if (value === undefined) continue
+    // Nothing where a value goes, as a shell variable that is not set leaves it, is no value: read as one it was
+    // the default profile or helper, and for --policy no policy file at all.
+    if (value === '' && SERVER_OPTIONS.includes(name)) throw new OptionError(`--${name} needs a value`)
     const used = (): void => { if (eq < 0) i++ }
     switch (name) {
       case 'text': used(); break // A literal value may itself look like a runtime option.

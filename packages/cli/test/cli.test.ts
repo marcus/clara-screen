@@ -2534,6 +2534,10 @@ test('a word a command does not take, a value on a switch and an aim given twice
   // An option every command takes is held to its values too.
   assert.equal(await stray('health', '--cdp-window', 'eleven'), 'clara-screen: --cdp-window is a window number')
   assert.equal(await stray('health', '--surface', 'desk'), 'clara-screen: --surface is one of local-macos, headless-cdp, tart-vm, linux-wayland')
+  // Nothing where the value of an option of the runtime goes was the default, and for --policy no policy file at all.
+  // Asked of a command that reads the rules and nothing else, so that it stays one if this is ever let through.
+  for (const name of RUNTIME_OPTIONS) for (const empty of [[`--${name}`, ''], [`--${name}=`]]) assert.equal(await stray('policy', 'show', ...empty), `clara-screen: --${name} needs a value`, empty.join(' '))
+  assert.equal(await stray('windows', '--app', 'Timetable', '--policy', ''), 'clara-screen: --policy needs a value')
   // What is still taken: the app as a word, a switch spelt out, a value that only looks like a switch's.
   assert.deepEqual(toolCall(['open', 'Timetable'], {}), { name: 'desktop_open', args: { app: 'Timetable' } })
   assert.equal((await run(...OFF, 'health', '--force=false', '--compact')).code, 0)
@@ -2555,6 +2559,12 @@ test('the server refuses a command line it cannot read: a misspelt option would 
   assert.equal(await refused('--profile'), 'clara-screen-mcp: --profile needs a value')
   assert.equal(await refused('--surface', 'desk'), 'clara-screen-mcp: --surface is one of local-macos, headless-cdp, tart-vm, linux-wayland')
   assert.equal(await refused('--cdp-window', '1.5'), 'clara-screen-mcp: --cdp-window is a window number')
+  // Nothing where a value goes, as a shell variable that is not set leaves it. The server started all the same:
+  // with no policy file at all, not even the one in the home folder, or under the default profile.
+  assert.equal(await refused('--policy', ''), 'clara-screen-mcp: --policy needs a value')
+  assert.equal(await refused('--policy='), 'clara-screen-mcp: --policy needs a value')
+  assert.equal(await refused('--policy', POLICY, '--profile', ''), 'clara-screen-mcp: --profile needs a value')
+  assert.deepEqual(await shell(CLI, ['mcp', '--profile', '']).then(r => [r.code, r.stdout, r.stderr.trim().split('\n')[0]]), [2, '', 'clara-screen: --profile needs a value'])
   // Asked for its help it prints it and stops, as a command does.
   const help = await shell(MCP, ['--help'])
   assert.deepEqual([help.code, help.stdout, help.stderr], [0, SERVER_USAGE + '\n', ''])
