@@ -57,10 +57,12 @@ extension Runner {
         return result
       case .point:
         guard let global = try point(t, element: nil, window: w),
-              let hit = platform.policyHit(w, at: global), case .ok(let node) = platform.liveInfo(hit) else {
+              let hit = platform.policyHit(w, at: global), case .ok(let node) = platform.liveInfo(hit.element) else {
           throw ScreenError(.staleRef, "no live target at point")
         }
-        return try facts(hit, node)
+        var result = try facts(hit.element, node)
+        if !node.secure && !hit.labels.isEmpty { result["pointLabels"] = try hit.labels.map(metadata) }
+        return result
       }
     }
 

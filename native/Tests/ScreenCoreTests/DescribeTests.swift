@@ -37,6 +37,7 @@ extension RunnerTests {
     request.target = .point(CGPoint(x: 60, y: 60))
     mac.candidates = [("ok", mac.nodes["ok"]!, false, false, 7)]
     XCTAssertEqual(try runner.describe(request)["label"] as? String, "OK")
+    XCTAssertEqual(try runner.describe(request)["pointLabels"] as? [String], ["OK"])
     mac.hidden.insert("com.example.target")
     XCTAssertThrowsError(try runner.describe(request))
   }

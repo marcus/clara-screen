@@ -55,6 +55,7 @@ export interface ElementFacts {
   label?: string
   secure?: boolean
   ref?: string
+  pointLabels?: readonly string[]
   menuPath?: readonly string[]
 }
 
@@ -91,6 +92,7 @@ export interface PolicyRequest {
 }
 
 export interface PolicyDecision {
+  classifiedAs?: 'act.sensitive'
   effect: Effect
   reason: string
   /** The profile that applied to this caller. */

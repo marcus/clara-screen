@@ -8,14 +8,14 @@ import type { ApprovalRequest, AuditEntry, Effect, HelperPort, TargetFacts, Poli
 const caller = { id: 'fixture', name: 'Test' }
 const press = { window: 1, act: 'press', target: { ref: 'e1' } } as const
 
-function fixture(effect: Effect | undefined, config: PolicyConfig = {}, active = false) {
+function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyConfig = {}, active = false) {
   const state = {
     ref: 'e1', label: 'Send', generation: 1, missing: false, secure: false, host: 'example.test', approvals: [] as ApprovalRequest[],
     classified: [] as TargetFacts[], audit: [] as AuditEntry[], change: () => {},
     reads: [] as Record<string, unknown>[], acts: [] as Record<string, unknown>[],
   }
   const helper: HelperPort = {
-    state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true }, armed: true } }),
+    state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true } }),
     onEvent: () => () => {},
     async request(op, fields = {}) {
       const window = { window: 1, pid: 2, bundle: 'example.test', frame: { x: 0, y: 0, width: 100, height: 80 } }
@@ -28,6 +28,7 @@ function fixture(effect: Effect | undefined, config: PolicyConfig = {}, active =
         return { window: 1, pid: 2, bundle: window.bundle, generation: state.generation, title: 'Compose',
           ...(state.secure ? { role: 'AXSecureTextField', label: '', secure: true } :
             { role: 'AXMenuItem', label: state.label, secure: false, menuPath: ['File', state.label] }),
+          ...(fields.target && 'point' in (fields.target as object) ? { pointLabels: ['Envelope', 'Send'] } : {}),
           ...(fields.act === 'keys' ? { keys: ['cmd+s'] } : {}), ref: state.ref,
           browserHost: state.host, value: 'omitted' }
       }
@@ -146,4 +147,26 @@ test('no classifier keeps the original delivery path with an older helper', asyn
   assert.equal(f.acts.length, 1)
   assert.equal(f.acts[0]?.expected_facts, undefined)
   await f.session.close()
+})
+
+test('point labels and a sensitive classification reach the approval handler', async () => {
+  const f = fixture('act.sensitive')
+  await f.session.act(caller, { window: 1, act: 'click', target: { point: { x: 4, y: 4 } } })
+  assert.equal(f.approvals.length, 1)
+  assert.equal(f.approvals[0]?.actionClass, 'act.sensitive')
+  assert.deepEqual(f.approvals[0]?.facts?.pointLabels, ['Envelope', 'Send'])
+  assert.equal(f.acts.length, 1)
+  await f.session.close()
+})
+
+test('sensitive classification preserves foreground refusal and unattended profile rules', async () => {
+  const f = fixture('act.sensitive', {}, true)
+  await assert.rejects(f.session.act(caller, { ...press, method: 'foreground' }), { code: 'user_active' })
+  assert.equal(f.acts.length, 0)
+  await f.session.close()
+  const unattended = fixture('act.sensitive', { defaultProfile: 'unattended' })
+  await unattended.session.act(caller, press)
+  assert.equal(unattended.approvals.length, 0)
+  assert.equal(unattended.acts.length, 1)
+  await unattended.session.close()
 })

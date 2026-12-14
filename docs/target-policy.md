@@ -10,14 +10,16 @@ const policy = new PolicyEngine(config, {
   approvals,
   classify(facts) {
     if (facts.secure) return 'deny'
-    if (facts.label === 'Send' || facts.menuPath?.at(-1) === 'Send') return 'prompt'
+    if (facts.label === 'Send' || facts.menuPath?.at(-1) === 'Send') return 'act.sensitive'
     return 'allow'
   },
 })
 const session = new DesktopSession({ registry, policy })
 ```
 
-The classifier can tighten bundle and profile rules. A throw or invalid result
+Return `act.sensitive` to apply the profile's sensitive rule alongside the
+delivery rule. The classifier can also return `allow`, `prompt` or `deny`.
+An `allow` keeps existing bundle and profile rules. A throw or invalid result
 denies delivery. A prompt needs an approving handler. Sensitive targets also
 have to pass the delivery class, including active-user foreground rules. Both
 checks can ask for approval. Existing sessions without a classifier keep their
@@ -46,7 +48,8 @@ generation and reads live metadata. Exact names resolve to a unique ref first.
 The host and approval handler receive the same facts. These include the act,
 method, window, generation, bundle and title. A resolved control contributes
 its role, label, secure flag and ref when addressed by ref. A drag includes
-the destination. Menu items contribute their live ancestor path. Command
+the destination. Point targets include `pointLabels` from the hit up to the
+selected control when labels are available. Menu items contribute their live ancestor path. Command
 shortcuts include a path when the app advertises an equivalent. Key names
 use canonical spellings. Text contributes its UTF-16 length and whether it
 contains a line break. Submission is a separate flag.

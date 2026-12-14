@@ -27,19 +27,23 @@ final class MacPlatform: Platform {
   }
 
   // One hit and at most six ancestors. Never walk all descendants for policy.
-  func policyHit(_ w: WindowInfo, at point: CGPoint) -> El? {
+  func policyHit(_ w: WindowInfo, at point: CGPoint) -> (element: El, labels: [String])? {
     var hit: AXUIElement?
     guard AXUIElementCopyElementAtPosition(AX.app(w.pid), Float(point.x), Float(point.y), &hit) == .success,
           let hit else { return nil }
     let first = El(e: hit)
     var element = first
+    var labels = [String]()
     for _ in 0..<6 {
       guard let node = info(element) else { return nil }
-      if node.secure || node.actions.contains("AXPress") || node.role == "AXButton" { return element }
+      if node.secure { return (element, []) }
+      let label = AXTree.displayLabel(node)
+      if !label.isEmpty && labels.last != label { labels.append(label) }
+      if node.actions.contains("AXPress") || node.role == "AXButton" { return (element, labels) }
       guard let next = parent(element), next != element else { break }
       element = next
     }
-    return first
+    return (first, labels)
   }
 
   func window(_ id: UInt32) -> WindowInfo? { Windows.info(id) }

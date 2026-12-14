@@ -107,7 +107,7 @@ public struct ColumnHeaderState<Element: Hashable>: Equatable {
 public protocol Platform: AnyObject {
   associatedtype Element: Hashable
   func documentHost(_ w: WindowInfo) -> String?
-  func policyHit(_ w: WindowInfo, at point: CGPoint) -> Element?
+  func policyHit(_ w: WindowInfo, at point: CGPoint) -> (element: Element, labels: [String])?
   func window(_ id: UInt32) -> WindowInfo?
   func topWindow(at global: CGPoint) -> WindowInfo?
   /// Other apps' on-screen windows that overlap `w` and are in front of it (or, with `behind`, behind it), for telling
@@ -255,8 +255,9 @@ private struct ShortcutSource: AXSource {
 
 public extension Platform {
   func documentHost(_ w: WindowInfo) -> String? { nil }
-  func policyHit(_ w: WindowInfo, at point: CGPoint) -> Element? {
-    pickCandidates(pid: w.pid, at: point).first { $0.window == w.id }?.element
+  func policyHit(_ w: WindowInfo, at point: CGPoint) -> (element: Element, labels: [String])? {
+    guard let hit = pickCandidates(pid: w.pid, at: point).first(where: { $0.window == w.id }) else { return nil }
+    return (hit.element, hit.info.secure ? [] : [AXTree.displayLabel(hit.info)])
   }
   func menuEquivalent(pid: Int32, combo: Keys.Combo) -> (path: String, disabled: Bool)? {
     let app = AXUIElementCreateApplication(pid)
@@ -808,7 +809,7 @@ public final class Runner<P: Platform> {
       var webMenu = false
       if let (i, how) = AXTree.pick(cands.map { ($0.info, $0.selectable, $0.focusable) }, right: a.button == .right, showMenu: a.method == .ax) {
         let e = cands[i].element
-        if a.expectedFacts != nil, platform.policyHit(w, at: p) != e {
+        if a.expectedFacts != nil, platform.policyHit(w, at: p)?.element != e {
           throw ScreenError(.staleRef, "the point resolved to a different control")
         }
         watchPid = owner(e)

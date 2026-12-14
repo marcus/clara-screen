@@ -26,12 +26,13 @@ function element(raw: HelperReply, target?: ActTarget): ElementFacts {
   if (target || raw.role !== undefined) {
     if (!field(raw.role) || typeof raw.secure !== 'boolean') unavailable()
     field(raw.label)
-    if (raw.secure && raw.label) unavailable()
+    if (raw.secure && (raw.label || raw.pointLabels !== undefined)) unavailable()
   }
   if (['AXMenuItem', 'AXMenuBarItem'].includes(raw.role) && !raw.menuPath) unavailable()
   return Object.freeze({
     ...(raw.role ? { role: raw.role, label: raw.label, secure: raw.secure } : {}),
     ...(raw.ref !== undefined ? { ref: field(raw.ref) } : {}),
+    ...(raw.pointLabels !== undefined ? { pointLabels: names(raw.pointLabels) } : {}),
     ...(raw.menuPath !== undefined ? { menuPath: names(raw.menuPath) } : {}),
   })
 }

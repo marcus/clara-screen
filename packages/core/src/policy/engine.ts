@@ -14,7 +14,7 @@ import type { BundleAccess, PolicyConfig, PolicyDecision, PolicyRequest, RiskPro
 
 export interface PolicyPorts {
   /** Trusted code only. May tighten a decision, never relax it. */
-  classify?(facts: Readonly<import('./types.ts').TargetFacts>): import('./types.ts').Effect
+  classify?(facts: Readonly<import('./types.ts').TargetFacts>): import('./types.ts').Effect | 'act.sensitive'
   approvals?: ApprovalHandler
   audit?: AuditSink
   now?(): number
@@ -116,7 +116,12 @@ export class PolicyEngine {
       let result: unknown
       try { result = this.ports.classify!(request.facts) } catch { /* deny below */ }
       if (result === 'prompt') return decide('prompt', 'target', 'This action needs approval')
-      if (result !== 'allow') return decide('deny', 'target', 'Target policy denied the action', 'policy_denied')
+      if (result === 'act.sensitive' && actionClass !== 'act.sensitive') {
+        // Keep the original delivery constraints, including a stricter foreground prompt.
+        const raised = this.evaluate({ ...request, actionClass: 'act.sensitive', facts: undefined })
+        if (raised.effect !== 'allow' || effect !== 'prompt') return { ...raised, classifiedAs: 'act.sensitive' }
+      }
+      if (result !== 'allow' && result !== 'act.sensitive') return decide('deny', 'target', 'Target policy denied the action', 'policy_denied')
     }
     if (effect === 'prompt') return decide('prompt', profileRule, `${bound} (${profile.name}) needs approval for ${actionClass}`)
     if (act && rule.access === 'prompt') return decide('prompt', ruleName, `${app} needs approval before it is driven`)
@@ -138,7 +143,7 @@ export class PolicyEngine {
         try {
           response = await this.ports.approvals.requestApproval({
             id: this.ports.id?.() ?? `approval_${++this.count}`,
-            caller: request.caller, actionClass: request.actionClass, reason: first.reason, profile: first.profile,
+            caller: request.caller, actionClass: first.classifiedAs ?? request.actionClass, reason: first.reason, profile: first.profile,
             ...(request.bundle ? { bundle: request.bundle } : {}),
             ...(request.facts ? { facts: request.facts } : request.targetDescription ? { targetDescription: request.targetDescription } : {}),
           })
@@ -177,7 +182,7 @@ export class PolicyEngine {
     if (!this.ports.audit) return
     try {
       const done = this.ports.audit.record({
-        at: this.ports.now?.() ?? Date.now(), event: 'policy.decision', caller: request.caller, actionClass: request.actionClass,
+        at: this.ports.now?.() ?? Date.now(), event: 'policy.decision', caller: request.caller, actionClass: decision.classifiedAs ?? request.actionClass,
         effect: decision.effect, reason: decision.reason,
         ...(request.bundle ? { bundle: request.bundle } : {}),
         detail: {
