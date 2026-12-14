@@ -194,6 +194,20 @@ final class MacPlatform: Platform {
     AX.isSecure(e.e) ? nil : AX.attr(e.e, kAXSelectedTextAttribute) as? String
   }
 
+  /// Sets AXSelectedTextRange to an empty range after the last character and reads it back. The count is the
+  /// value's, as in replaceTextViaSelection. False for a field that does not take the range, or answers another.
+  func caretToEnd(_ e: El) -> Bool {
+    guard !AX.isSecure(e.e), AX.settable(e.e, kAXSelectedTextRangeAttribute) else { return false }
+    let count = (AX.string(AX.attr(e.e, kAXValueAttribute)) ?? "").utf16.count
+    var range = CFRange(location: count, length: 0)
+    guard let rv = AXValueCreate(.cfRange, &range),
+          AXUIElementSetAttributeValue(e.e, kAXSelectedTextRangeAttribute as CFString, rv) == .success else { return false }
+    var back = CFRange(location: -1, length: -1)
+    guard let got = AX.attr(e.e, kAXSelectedTextRangeAttribute), CFGetTypeID(got) == AXValueGetTypeID(),
+          AXValueGetValue(got as! AXValue, .cfRange, &back) else { return false }
+    return back.location == count && back.length == 0
+  }
+
   /// The option an element names as its active one (AXActiveElement, as WebKit has it for a field with an active
   /// descendant) and what it owns (AXOwns: in Chromium the list that holds a text field's active option).
   func ownedElements(_ e: El) -> [El] {

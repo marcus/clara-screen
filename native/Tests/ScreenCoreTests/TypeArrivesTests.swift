@@ -541,6 +541,98 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(mac.values["field"], "hi")
   }
 
+  /// A field that takes its keys at a caret: a click puts the caret in the middle of what it holds, and the
+  /// accessibility write (when the field takes it) puts it at the end.
+  private func caretField(_ field: String, takesCaret: Bool) {
+    var caret = (mac.values[field] ?? "").count
+    let earlier = mac.onPost
+    mac.onPost = { [unowned self] e in
+      earlier?(e)
+      if case .mouse(.up, _, _, _, _, _) = e { caret = (self.mac.values[field] ?? "").count / 2 }
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      var text = Array(self.mac.values[field] ?? "")
+      text.insert(contentsOf: s, at: min(caret, text.count))
+      caret += s.count
+      self.mac.values[field] = String(text)
+    }
+    mac.onCaretToEnd = { [unowned self] e in
+      guard takesCaret, e == field else { return false }
+      caret = (self.mac.values[field] ?? "").count
+      return true
+    }
+  }
+
+  func testAfterTheClickForFocusTheCaretGoesToTheEndOfWhatTheFieldHolds() throws {
+    func clickedField(holding text: String, takesCaret: Bool) {
+      setUp()
+      mac.values["field"] = text
+      mac.focused = "other"
+      mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+      mac.onPost = { [unowned self] e in if case .mouse(.up, _, _, _, _, _) = e { self.mac.focused = "field" } }
+      caretField("field", takesCaret: takesCaret)
+    }
+    // The click lands in the middle of the text, and the caret is put after it before the first key.
+    clickedField(holding: "harbour", takesCaret: true)
+    let r = try act(.type, ref("field")) { $0.text = " master" }
+    XCTAssertEqual(r["focus_click"] as? Bool, true)
+    XCTAssertEqual(r["caret_at_end"] as? Bool, true)
+    XCTAssertEqual(mac.values["field"], "harbour master")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    // A field that does not take the caret gets the text where the click left it, and the reply says so.
+    clickedField(holding: "harbour", takesCaret: false)
+    let mid = try act(.type, ref("field")) { $0.text = " master" }
+    XCTAssertEqual(mid["caret_at_end"] as? Bool, false)
+    XCTAssertEqual(mac.values["field"], "har masterbour")
+    XCTAssertEqual(mid["effect"] as? String, "changed", "the text is there, in one piece")
+    // An empty field has no middle: nothing is asked of it, and nothing is said.
+    clickedField(holding: "", takesCaret: true)
+    let empty = try act(.type, ref("field")) { $0.text = "hi" }
+    XCTAssertEqual(empty["focus_click"] as? Bool, true)
+    XCTAssertNil(empty["caret_at_end"])
+    XCTAssertFalse(mac.log.contains("caret-to-end field"))
+    // No click, no move: a field the app already names keeps the caret the app has.
+    setUp()
+    mac.values["field"] = "harbour"
+    mac.focused = "field"
+    caretField("field", takesCaret: true)
+    let named = try act(.type, ref("field")) { $0.text = "!" }
+    XCTAssertNil(named["caret_at_end"])
+    XCTAssertFalse(mac.log.contains("caret-to-end field"))
+    // Nor after a focus write the field took without a click.
+    setUp()
+    mac.values["field"] = "harbour"
+    caretField("field", takesCaret: true)
+    let written = try act(.type, ref("field")) { $0.text = "!" }
+    XCTAssertNil(written["caret_at_end"])
+    XCTAssertNil(written["focus_click"])
+  }
+
+  func testTheOtherTwoClicksForFocusPutTheCaretAtTheEndToo() throws {
+    // The click for a window that is not the app's key window.
+    mac.values["field"] = "harbour"
+    mac.focused = "field"
+    mac.keyWindow = 8
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    mac.onPost = { [unowned self] e in if case .mouse(.up, _, _, _, _, _) = e { self.mac.keyWindow = 7 } }
+    caretField("field", takesCaret: true)
+    let r = try act(.type, ref("field")) { $0.text = " master" }
+    XCTAssertEqual(r["focus_click"] as? Bool, true)
+    XCTAssertEqual(r["caret_at_end"] as? Bool, true)
+    XCTAssertEqual(mac.values["field"], "harbour master")
+    // The real pointer's click in the foreground.
+    setUp()
+    try foregroundLease()
+    mac.values["field"] = "harbour"
+    mac.focused = "other"
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    mac.onPost = { [unowned self] e in if case .mouse(.up, _, _, _, _, _) = e { self.mac.focused = "field" } }
+    caretField("field", takesCaret: true)
+    let front = try act(.type, ref("field")) { $0.text = " master"; $0.method = .foreground }
+    XCTAssertEqual(front["focus_click"] as? Bool, true)
+    XCTAssertEqual(front["caret_at_end"] as? Bool, true)
+    XCTAssertEqual(mac.values["field"], "harbour master")
+  }
+
   func testAFieldTheAppAlreadyNamesIsTypedIntoWithNothingWritten() throws {
     mac.values["field"] = ""
     mac.focused = "field"

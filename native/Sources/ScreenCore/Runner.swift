@@ -131,6 +131,9 @@ public protocol Platform: AnyObject {
   /// The text selected in a field, empty when only a caret is there; nil when it cannot be read. Never asked of a
   /// secure field. Read before keys go, to tell text typed over an identical selection from keys that were dropped.
   func selectedText(_ e: Element) -> String?
+  /// Puts the caret after the last character of a field's text through accessibility and reads it back: true only
+  /// when the app then says the caret is there. Never asked of a secure field.
+  func caretToEnd(_ e: Element) -> Bool
   /// Value (never a secure field's), selected, expanded and focused, for the before-and-after check; nil when gone.
   func state(_ e: Element) -> AXState?
   func columnHeader(_ e: Element) -> ColumnHeaderState<Element>?
@@ -307,6 +310,7 @@ public extension Platform {
   func focusReading(pid: Int32) -> FocusReading<Element> { focusedElement(pid: pid).map(FocusReading.named) ?? .nothing }
   func ownedElements(_ e: Element) -> [Element] { [] }
   func selectedText(_ e: Element) -> String? { nil }
+  func caretToEnd(_ e: Element) -> Bool { false }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
   func chromeWindows() -> Set<UInt32> { [] }
   func keyboardFocusPid() -> Int32? { focusedPid() }
@@ -1665,7 +1669,8 @@ public final class Runner<P: Platform> {
   /// there. The app's own answer decides (FocusStep.next). A field it already names as its focus is typed into with
   /// nothing written, since Safari comes forward for a moment on every AXFocused write to a web field. Otherwise the
   /// field is focused through accessibility, and clicked at its middle when it refuses that or the app goes on
-  /// naming another element. An app that still names another element gets no keys, and neither does one that named
+  /// naming another element (after that click the caret is put at the end of what the field holds, `caret_at_end`
+  /// in the reply). An app that still names another element gets no keys, and neither does one that named
   /// another element and then names nothing. An app that does not answer where its focus is gets no key at any
   /// point: a read that failed is not an app with nothing focused. `focus_confirmed: false` in the reply means the
   /// app did not name the field (it said it has no focused element, or named only something the field is inside),
@@ -1691,6 +1696,10 @@ public final class Runner<P: Platform> {
           // An app that names nothing was not waited for: give the write a moment to land.
           if focus == .nothing, wrote == true, !clicked { platform.pause(0.05) }
         }
+        // A click for focus leaves the caret where it landed, in the middle of what the field holds, and the text
+        // would go in there. It is meant to follow what is there: the caret is put at the end, and the reply says
+        // whether it could be. An empty field has no middle.
+        if clicked, platform.value(e)?.isEmpty != true { extra["caret_at_end"] = platform.caretToEnd(e) }
         return
       case .axFocus:
         let took = platform.setFocused(e)

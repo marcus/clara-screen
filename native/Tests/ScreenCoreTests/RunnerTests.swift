@@ -117,6 +117,9 @@ final class FakeMac: Platform {
   /// The text selected in a field. A field the test says nothing about cannot be read, as before this was asked.
   var selections: [String: String] = [:]
   func selectedText(_ e: String) -> String? { nodes[e]?.secure == true ? nil : selections[e] }
+  /// Moving the caret to the end of a field's text: what the app answers, and anything the test does with it.
+  var onCaretToEnd: ((String) -> Bool)?
+  func caretToEnd(_ e: String) -> Bool { log.append("caret-to-end \(e)"); return onCaretToEnd?(e) ?? false }
   func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { candidates }
   func post(_ e: InputEvent, pid: Int32, window: WindowInfo, foreground: Bool) {
     posted.append(e); log.append(foreground ? "fg-event" : "event"); onPost?(e)
