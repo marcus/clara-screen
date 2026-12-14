@@ -55,7 +55,11 @@ The session acquires a window lease for input. Different windows can have differ
 
 Interacting with a held window can pause or cancel input. Re-read state after `user_active`. Respect `user_denied`. Press **Control + Option + Command + Period** to stop input when the event tap is active. Disconnect clients before re-arming. Locked screens and system prompts may require a person.
 
-**Stop** on an agent’s pill stops that one agent. A client that is running, such as an MCP server, then refuses that agent’s input as `stopped` until you re-arm or restart the client. Each CLI call is a new process and does not remember the stop. When an MCP client cancels a call, the server gives back the windows the caller holds and runs none of the call’s remaining steps. The MCP server ends a window lease after a minute without input. A lease that a call still running has used is not idle, so a long batch keeps the windows it works in and the one it opened them from.
+**Stop** on an agent’s pill stops that one agent. A client that is running, such as an MCP server, then refuses as `stopped` whatever that agent would change: input, holding a window, the clipboard (reading it too), and starting or quitting an app. It can still read windows. This lasts until you re-arm or restart the client. Each CLI call is a new process and does not remember the stop. While everything is stopped, starting and quitting an app are refused too.
+
+When an MCP client cancels a call, that call ends and no other: a wait in it returns, the helper ends input it has in flight, and its remaining steps do not run. The client’s other calls go on, and it keeps the windows it holds.
+
+The MCP server ends a window lease after a minute without input. A lease that a call still running has used is not idle, so a long batch keeps the windows it works in and the one it opened them from. The foreground lease ends after two minutes however it is used, because taking the keyboard and pointer has to end. A batch with `holdForeground` that reaches that limit stops there: the refusal names the step, and the steps from it on go in another batch.
 
 ## Audit and approval hooks
 

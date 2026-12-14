@@ -443,6 +443,11 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
       }
       if (!entry.ok && anchors.has(i)) resolveOpened = undefined
+      // The hold has a limit. The step it ended is named, so the caller knows where to pick the work up.
+      const failure = entry.ok ? undefined : entry.error ?? (isObject(entry.result) && isObject(entry.result.error) ? entry.result.error as NonNullable<BatchStepResult['error']> : undefined)
+      if (failure?.detail?.reason === 'foreground_limit') {
+        entry.error = { ...failure, message: `This batch held the foreground for its limit of ${Math.round(Number(failure.detail.heldMs) / 1000)} s, which ended it at steps[${i}], and the foreground has been given back. Split the batch: look at what steps[${i}] left, then run it and the steps after it in another`, detail: { ...failure.detail, step: i } }
+      }
       results.push(entry)
       if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true) break }
     }
@@ -638,7 +643,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}, 
       return session.quit(caller, { app: args.app, ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}) })
     }
     // What a batch has used it rests on until it ends, so none of it is swept as idle under a later step.
-    case 'desktop_batch': return session.during(() => runBatch(runtime, args, cancelled))
+    case 'desktop_batch': return session.during(() => runBatch(runtime, args, cancelled), cancelled)
     case 'desktop_cdp': {
       if (typeof args.method !== 'string') throw bad('method is a DevTools method name such as Page.navigate')
       return { result: await session.cdp(caller, { window: windowOf(args), method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) }) }
@@ -692,26 +697,22 @@ export class McpServer {
   constructor(runtime: Runtime) { this.runtime = runtime }
 
   /**
-   * Runs one call so that `notifications/cancelled` can end it. Cancelled while it runs, the call gives its windows
-   * back at once, which ends an act in flight, and sends no more input. Whatever it then returns or throws, the
-   * answer is CANCELLED.
+   * Runs one call so that `notifications/cancelled` can end it, and so that the server's tick ends no lease it is
+   * still using. Cancelled while it runs, this call ends and no other of the client: its waits return, the helper
+   * ends input it has in flight, and it sends no more. Whatever it then returns or throws, the answer is CANCELLED.
    */
   private async cancellable(id: JsonRpcMessage['id'], run: (cancelled: AbortSignal) => Promise<unknown>): Promise<unknown> {
-    const cancel = new AbortController(), caller = this.runtime.caller
-    let ended: (() => void) | undefined
-    cancel.signal.addEventListener('abort', () => { ended = this.runtime.session.halt(caller) }, { once: true })
+    const cancel = new AbortController()
     const tracked = typeof id === 'string' || typeof id === 'number'
     if (tracked) this.running.set(id, cancel)
     try {
-      // Inside `during`, so the server's tick ends no lease the call is still using.
-      const result = await this.runtime.session.during(() => run(cancel.signal))
+      const result = await this.runtime.session.during(() => run(cancel.signal), cancel.signal)
       return cancel.signal.aborted ? CANCELLED : result
     } catch (error) {
       if (cancel.signal.aborted) return CANCELLED
       throw error
     } finally {
       if (tracked && this.running.get(id) === cancel) this.running.delete(id)
-      ended?.()
     }
   }
 

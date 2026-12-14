@@ -11,9 +11,9 @@ import { PassThrough, Readable, Writable } from 'node:stream'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { rmSync } from 'node:fs'
 import { CapabilityRegistry, DesktopSession } from '../../core/src/index.ts'
 import type { Runtime } from '../src/mcp.ts'
+import { rmSync } from 'node:fs'
 import { pointerModel } from '../../core/test/pointer-model.ts'
 import { refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
@@ -911,71 +911,143 @@ class EventfulHelper extends ScriptedHelper {
   emit(event: HelperEvent): void { for (const l of this.listeners) l(event) }
 }
 
-test('an agent the person stopped is told so by every input tool until the helper is re-armed', async () => {
+test('an agent the person stopped is told so by every tool that changes something until the helper is re-armed', async () => {
   const helper = new EventfulHelper()
-  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  // Never the real launcher: this one writes down what it is asked and does nothing.
+  const launched: string[] = []
+  const launcher = {
+    bundleOf: async (app: string) => { launched.push(`lookup ${app}`); return 'com.example.Ledger' },
+    launch: async (app: string) => { launched.push(`launch ${app}`) },
+    quit: async (bundle: string) => { launched.push(`quit ${bundle}`) },
+    isRunning: async () => true,
+  }
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', launcher })
   const server = new McpServer(rt)
   const type = { act: 'type', window: 11, text: 'hello' }
+  const ledger = { app: 'Ledger', timeoutMs: 0 }
   await callTool(rt, 'desktop_act', type)
   // Stop on the agent's pill: the helper drops its leases and tells every client.
   helper.emit({ event: 'agent_stop', agent: 'tester', leases: helper.of('lease_set').map(l => l.lease) })
   const stopped = { code: 'stopped', message: 'The user stopped tester. It sends no input until the user re-arms screen control or this client is restarted', retryable: false, detail: { reason: 'agent_stopped' } }
-  for (const [name, args] of [['desktop_act', type], ['desktop_lease', { action: 'hold', window: 11 }], ['desktop_window', { window: 11, x: 5 }]] as const) {
+  for (const [name, args] of [
+    ['desktop_act', type], ['desktop_lease', { action: 'hold', window: 11 }], ['desktop_window', { window: 11, x: 5 }],
+    ['desktop_clipboard', { action: 'write', text: 'x' }], ['desktop_clipboard', { action: 'read' }], ['desktop_clipboard', { action: 'copy', window: 11 }],
+    ['desktop_open', ledger], ['desktop_open', { ...ledger, activate: true }], ['desktop_quit', ledger],
+  ] as const) {
     const reply = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
-    assert.deepEqual(reply!.result, { content: [{ type: 'text', text: JSON.stringify({ error: stopped }) }], structuredContent: { error: stopped }, isError: true }, name)
+    assert.deepEqual(reply!.result, { content: [{ type: 'text', text: JSON.stringify({ error: stopped }) }], structuredContent: { error: stopped }, isError: true }, `${name} ${JSON.stringify(args)}`)
   }
   const intent = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' }) as { ok: boolean; error: unknown }
   assert.deepEqual([intent.ok, intent.error, toolFailed('desktop_intent', intent)], [false, stopped, true])
   const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: type }, { tool: 'desktop_act', args: type }] }) as { failedAt: number; results: { ok: boolean; error: unknown }[] }
   assert.deepEqual([batch.failedAt, batch.results.map(r => [r.ok, r.error]), toolFailed('desktop_batch', batch)], [0, [[false, stopped]], true])
-  const call = toolCall(['act', 'type'], { window: '11', text: 'hello' })
-  await assert.rejects(callTool(rt, call.name, call.args), refusedAs('stopped'))
-  assert.deepEqual([helper.of('act').length, await callTool(rt, 'desktop_lease')], [1, { leases: [] }], 'nothing more was sent and nothing is held')
+  for (const call of [toolCall(['act', 'type'], { window: '11', text: 'hello' }), toolCall(['clipboard', 'write'], { text: 'x' }), toolCall(['open', 'Ledger'], {}), toolCall(['quit', 'Ledger'], {})]) {
+    await assert.rejects(callTool(rt, call.name, call.args), refusedAs('stopped'), call.name)
+  }
+  assert.deepEqual([helper.of('act').length, helper.of('clipboard'), launched, await callTool(rt, 'desktop_lease')], [1, [], [], { leases: [] }], 'nothing more was sent, looked up or started, and nothing is held')
   // Looking is not input.
   assert.match((await callTool(rt, 'desktop_ax', { window: 11 }) as { text: string }).text, /AXWindow/)
   helper.emit({ event: 'armed', armed: true })
   await callTool(rt, 'desktop_act', type)
   assert.equal(helper.of('act').length, 2)
   await rt.session.close()
+
+  // Stopped midway through a batch that goes on after a failure: the act that was in flight, which the helper ends
+  // as not leased, and every later step that would change something say that the user stopped it. The read runs.
+  const midway = new EventfulHelper()
+  const unattended = await createRuntime({ helper: midway, policyPath: POLICY, caller: 'tester', profile: 'unattended', launcher })
+  let acts = 0
+  midway.act = f => {
+    if (++acts !== 2) return { method_used: f.method ?? 'auto' }
+    midway.emit({ event: 'agent_stop', agent: 'tester', leases: midway.of('lease_set').map(l => l.lease) })
+    throw new ScreenRefusal('not_leased', 'window 11 is not leased to this caller')
+  }
+  const act = { tool: 'desktop_act', args: type }
+  const steps = [act, act, { tool: 'desktop_ax', args: { window: 11 } }, { tool: 'desktop_open', args: ledger }, { tool: 'desktop_clipboard', args: { action: 'write', text: 'x' } }, { tool: 'desktop_quit', args: ledger }, act]
+  const cut = await callTool(unattended, 'desktop_batch', { continueOnError: true, steps }) as { failedAt: number; results: { ok: boolean; error?: unknown }[] }
+  assert.deepEqual([cut.failedAt, cut.results.map(r => r.ok ? 'ok' : r.error)], [1, ['ok', stopped, 'ok', stopped, stopped, stopped, stopped]])
+  assert.deepEqual([midway.of('act').length, midway.of('clipboard'), launched], [2, [], []])
+  await unattended.session.close()
+
+  // Everything stopped: the helper refuses input and the clipboard itself. Starting and quitting an app go through
+  // the host, so the session refuses them, and lets them through again once the helper is armed.
+  const all = new MemoryHelper()
+  let armed = false
+  all.state = () => ({ connected: true, socket: 'memory', hello: { armed } })
+  const whole = await createRuntime({ helper: all, policyPath: POLICY, caller: 'tester', profile: 'unattended', launcher })
+  const allStopped = { code: 'stopped', message: 'Screen control is stopped. The user can re-arm it', retryable: false, detail: { reason: 'all_stopped' } }
+  for (const name of ['desktop_open', 'desktop_quit']) {
+    const reply = await new McpServer(whole).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: ledger } })
+    assert.deepEqual((reply!.result as { structuredContent: unknown }).structuredContent, { error: allStopped }, name)
+  }
+  assert.deepEqual([launched, all.calls], [[], []], 'nothing was looked up or started, and the helper was asked nothing')
+  armed = true
+  await callTool(whole, 'desktop_open', ledger)
+  await callTool(whole, 'desktop_quit', ledger)
+  assert.deepEqual(launched, ['lookup Ledger', 'launch Ledger', 'lookup Ledger', 'quit com.example.Ledger'])
+  await whole.session.close()
 })
 
-test('notifications/cancelled ends a running call: its windows are free at once, the steps it had left do not run, it gets no reply, and the next call goes ahead', async () => {
+test('notifications/cancelled ends the call it names and no other: its wait returns, its input in flight ends, the steps it had left do not run, and it gets no reply', async () => {
   const helper = new ScriptedHelper()
+  helper.extraWindows = [{ window: 40, bundle: 'com.apple.iWork.Numbers', app: 'Numbers', title: 'Blank', frame: { x: 50, y: 60, width: 800, height: 600 }, onscreen: true }]
   const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
   const server = new McpServer(rt)
-  // The first act stays in the helper until the test lets it come home.
+  const call = (id: number, name: string, args: object) => server.handle({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })
+  const cancel = (requestId?: unknown) => server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { ...(requestId !== undefined ? { requestId } : {}), reason: 'the turn was stopped' } })
+  const held = async () => (await callTool(rt, 'desktop_lease') as { leases: { key: number }[] }).leases.map(l => l.key)
+  const failed = (reply: unknown) => ((reply as { result: { isError: boolean } }).result).isError
+  const type = (text: string, window = 11) => ({ tool: 'desktop_act', args: { act: 'type', window, text } })
+
+  // A read that would wait twenty seconds for something that never shows is over as soon as it is cancelled.
+  helper.tree = () => ({ refs: 0, text: '' })
+  const waiting = call(1, 'desktop_ax', { window: 11, query: 'never there', waitMs: 20_000 })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(await cancel(1), undefined)
+  const outcome = await Promise.race([waiting.then(reply => reply === undefined ? 'returned without a reply' : 'replied'), new Promise(resolve => setTimeout(() => resolve('still waiting'), 3_000))])
+  assert.equal(outcome, 'returned without a reply')
+  // A host that runs the tool table itself gives a batch its signal: the step that waits ends, and the next does not run.
+  const direct = new AbortController()
+  const own = callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11, query: 'never there', waitMs: 20_000 } }, type('never typed')] }, direct.signal) as Promise<{ completed: number; stopped?: boolean; results: { error?: { code: string; detail?: { reason?: string } } }[] }>
+  await new Promise(resolve => setTimeout(resolve, 30))
+  direct.abort()
+  const ended = await Promise.race([own, new Promise<undefined>(resolve => setTimeout(() => resolve(undefined), 3_000))])
+  assert.deepEqual([ended?.completed, ended?.stopped, ended?.results.map(r => [r.error?.code, r.error?.detail?.reason]), helper.of('act').length], [0, true, [['stopped', 'cancelled']], 0])
+  helper.tree = undefined
+
+  // The client holds a window from an earlier call. The first act of a batch in another window stays in the helper
+  // until the test lets it come home.
+  await callTool(rt, 'desktop_lease', { action: 'hold', window: 40 })
   let reached!: () => void, release!: () => void
-  const inFlight = new Promise<void>(resolve => { reached = resolve }), held = new Promise<void>(resolve => { release = resolve })
+  const inFlight = new Promise<void>(resolve => { reached = resolve }), kept = new Promise<void>(resolve => { release = resolve })
   const request = helper.request.bind(helper)
   let first = true
   helper.request = async (op, fields) => {
     const reply = await request(op, fields)
-    if (op === 'act' && first) { first = false; reached(); await held }
+    if (op === 'act' && first) { first = false; reached(); await kept }
     return reply
   }
-  const type = (text: string) => ({ tool: 'desktop_act', args: { act: 'type', window: 11, text } })
   const steps = [type('one'), { tool: 'desktop_ax', args: { window: 11 } }, type('two'), type('three')]
-  const batch = server.handle({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'desktop_batch', arguments: { continueOnError: true, steps } } })
+  const batch = call(7, 'desktop_batch', { continueOnError: true, steps })
   await inFlight
-  assert.deepEqual((await callTool(rt, 'desktop_lease') as { leases: { key: number }[] }).leases.map(l => l.key), [11])
-  assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7, reason: 'the turn was stopped' } }), undefined)
-  // The window is given back before the act in flight has come home, which is what ends that act in the helper.
-  assert.deepEqual([await callTool(rt, 'desktop_lease'), helper.of('lease_clear').length], [{ leases: [] }, 1])
-  // Another call that arrives while the cancelled one is still ending sends nothing either, and may be tried again.
-  await assert.rejects(callTool(rt, 'desktop_act', type('early').args), (e: unknown) => refusedAs('stopped')(e) && (e as ScreenRefusal).retryable === true)
+  assert.deepEqual(await held(), [40, 11])
+  assert.equal(await cancel(7), undefined)
+  // The helper is told to forget the window the batch was typing in, which is what ends that act there. Nothing is
+  // given back: the client keeps both windows.
+  const mail = helper.of('lease_set').find(l => l.window === 11)!.lease
+  assert.deepEqual([await held(), helper.of('lease_clear').map(c => c.lease)], [[40, 11], [mail]])
+  // Its other calls go ahead while the cancelled one has yet to come home: in the other window, and in the same one.
+  assert.deepEqual([failed(await call(8, 'desktop_act', type('elsewhere', 40).args)), failed(await call(9, 'desktop_act', type('here').args))], [false, false])
   const reads = helper.of('ax_tree').length
   release()
   assert.equal(await batch, undefined, 'a cancelled request gets no reply')
-  assert.deepEqual([helper.of('act').map(a => a.text), helper.of('ax_tree').length], [['one'], reads])
-  // The next call takes the lease again without a word.
-  const next = await server.handle({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'desktop_act', arguments: type('four').args } })
-  assert.equal((next!.result as { isError: boolean }).isError, false)
-  assert.deepEqual(helper.of('act').map(a => a.text), ['one', 'four'])
+  assert.deepEqual([helper.of('act').map(a => a.text), helper.of('ax_tree').length], [['one', 'elsewhere', 'here'], reads], 'the steps it had left did not run')
   // A request that has ended, one that never was, and a notification with no id change nothing.
-  for (const params of [{ requestId: 7 }, { requestId: 8 }, { requestId: 'none' }, {}]) assert.equal(await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params }), undefined)
-  assert.deepEqual((await callTool(rt, 'desktop_lease') as { leases: { key: number }[] }).leases.map(l => l.key), [11])
-  // The helper ends an act whose window was given back, so a cancelled act comes home as a refusal. No reply for that
-  // either, and the caller goes on afterwards.
+  for (const requestId of [7, 8, 'none', undefined]) assert.equal(await cancel(requestId), undefined)
+  assert.equal(failed(await call(10, 'desktop_act', type('four').args)), false)
+  assert.deepEqual(await held(), [40, 11])
+  // The helper ends an act whose lease it was told to forget, so a cancelled act comes home as a refusal. No reply
+  // for that either, and the client goes on afterwards.
   let failing!: () => void, fail!: () => void
   const failingInFlight = new Promise<void>(resolve => { failing = resolve }), failNow = new Promise<void>(resolve => { fail = resolve })
   helper.request = async (op, fields) => {
@@ -984,14 +1056,14 @@ test('notifications/cancelled ends a running call: its windows are free at once,
     await failNow
     throw new ScreenRefusal('not_leased', 'window 11 is not leased to this caller')
   }
-  const act = server.handle({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'desktop_act', arguments: type('five').args } })
+  const act = call(11, 'desktop_act', type('five').args)
   await failingInFlight
-  await server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9 } })
+  await cancel(11)
   fail()
   assert.equal(await act, undefined, 'a cancelled request that failed gets no reply')
   helper.request = request
   await callTool(rt, 'desktop_act', type('six').args)
-  assert.deepEqual(helper.of('act').map(a => a.text), ['one', 'four', 'six'])
+  assert.deepEqual(helper.of('act').map(a => a.text), ['one', 'elsewhere', 'here', 'four', 'six'])
   await rt.session.close()
 })
 
@@ -1046,6 +1118,38 @@ test('the tick ends no lease a running call rests on: a batch keeps the window i
   helper.act = () => { tick(70); return { effect: 'changed' } }
   const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: { act: 'type', window: 11, text: 'a long text' } } })
   assert.deepEqual([(reply!.result as { isError: boolean }).isError, rt.session.leases.all().map(l => l.key), helper.of('lease_clear').length], [false, [11], 2])
+  await rt.session.close()
+})
+
+test('a batch that holds the foreground to its limit stops at the step it had reached, says so, names the step and reports the handback', async () => {
+  const helper = new ScriptedHelper()
+  const { tick, rt } = timed(helper)
+  // The helper's side: told to forget the foreground lease, it hands focus back and refuses foreground input.
+  const foreground = (): string | undefined => helper.of('lease_set').find(l => l.foreground)?.lease
+  const gone = (): boolean => helper.of('lease_clear').some(c => c.lease === foreground())
+  const request = helper.request.bind(helper)
+  helper.request = async (op, fields) => {
+    const reply = await request(op, fields)
+    return op === 'lease_clear' && fields?.lease === foreground() ? { focus_restored: true } : reply
+  }
+  // Every step types for nine seconds, so the two minutes are up inside the fourteenth.
+  helper.act = f => {
+    if (f.act === 'type') tick(9)
+    if (f.method === 'foreground' && gone()) throw new ScreenRefusal('not_leased', 'foreground input needs the foreground lease')
+    return { method_used: f.method ?? 'auto', effect: 'changed', ...(f.method === 'foreground' ? { took_focus: true } : {}) }
+  }
+  const steps = Array.from({ length: 16 }, () => ({ tool: 'desktop_act', args: { window: 11, act: 'type', text: 'x' } }))
+  const batch = await callTool(rt, 'desktop_batch', { holdForeground: true, steps }) as { ok: boolean; completed: number; failedAt: number; stopped: boolean; focusRestored: boolean | null; results: { ok: boolean; error?: { code: string; message: string; retryable?: boolean; detail?: Record<string, unknown> } }[] }
+  assert.deepEqual([batch.ok, batch.completed, batch.failedAt, batch.stopped, batch.focusRestored], [false, 13, 13, true, true])
+  const error = batch.results[13]!.error!
+  assert.deepEqual([error.code, error.retryable, error.detail], ['not_held', false, { reason: 'foreground_limit', heldMs: 120_000, step: 13 }])
+  assert.match(error.message, /held the foreground for its limit of 120 s, which ended it at steps\[13\].*Split the batch/)
+  assert.equal(rt.session.leases.get('foreground'), undefined)
+
+  // A batch that goes on after a failure: each step that is left is refused for the same reason, by its own number.
+  helper.calls.length = 0
+  const on = await callTool(rt, 'desktop_batch', { holdForeground: true, continueOnError: true, steps }) as typeof batch
+  assert.deepEqual([on.completed, on.failedAt, on.results.slice(13).map(r => [r.error?.code, r.error?.detail?.step]), on.focusRestored], [13, 13, [['not_held', 13], ['not_held', 14], ['not_held', 15]], true])
   await rt.session.close()
 })
 

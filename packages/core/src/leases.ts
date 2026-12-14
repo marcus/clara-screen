@@ -33,12 +33,12 @@ export class Leases {
   private held = new Map<LeaseKey, Lease>()
   private queues = new Map<LeaseKey, Waiter[]>()
   private options: LeaseOptions
-  private endings = new Set<(lease: Lease) => void>()
+  private endings = new Set<(lease: Lease, reason: EndReason) => void>()
   private count = 0
   constructor(options: LeaseOptions = {}) { this.options = options }
 
-  /** Sessions also need lease endings when a host supplies its own lease table. */
-  onEnd(listener: (lease: Lease) => void): () => void {
+  /** Sessions also need lease endings, and why, when a host supplies its own lease table. */
+  onEnd(listener: (lease: Lease, reason: EndReason) => void): () => void {
     this.endings.add(listener)
     return () => { this.endings.delete(listener) }
   }
@@ -49,26 +49,34 @@ export class Leases {
   holds(key: LeaseKey, callerId: string): boolean { return this.held.get(key)?.caller.id === callerId }
   waiting(key: LeaseKey): Caller[] { return (this.queues.get(key) ?? []).map(w => w.caller) }
 
-  /** The caller's lease on `key`: granted now, after the ones ahead of it, or refused as `busy` at the timeout. */
-  acquire(key: LeaseKey, caller: Caller, timeoutMs = 0): Promise<Lease> {
+  /**
+   * The caller's lease on `key`: granted now, after the ones ahead of it, or refused as `busy` at the timeout. A
+   * caller that waits leaves the line at once, refused as `stopped`, when `cancelled` aborts.
+   */
+  acquire(key: LeaseKey, caller: Caller, timeoutMs = 0, cancelled?: AbortSignal): Promise<Lease> {
     const current = this.held.get(key)
     if (current?.caller.id === caller.id) return Promise.resolve(current)
     const queue = this.queues.get(key) ?? []
     const queued = queue.findIndex(w => w.caller.id === caller.id)
     if (queued >= 0) return Promise.reject(new ScreenRefusal('busy', `${leaseLabel(key)} is already being waited for by this caller`, { retryable: true, detail: { holder: current?.caller.name, position: queued + 1 } }))
     if (!current && !queue.length) return Promise.resolve(this.grant(key, caller))
+    const left = (): ScreenRefusal => new ScreenRefusal('stopped', `the wait for ${leaseLabel(key)} was cancelled`, { retryable: true })
+    if (cancelled?.aborted) return Promise.reject(left())
     return new Promise<Lease>((resolve, reject) => {
+      const leave = () => { this.drop(key, waiter); reject(left()) }
+      const settled = <T>(settle: (value: T) => void) => (value: T) => { cancelled?.removeEventListener('abort', leave); settle(value) }
       const waiter: Waiter = {
-        caller, resolve, reject,
+        caller, resolve: settled(resolve), reject: settled(reject),
         timer: setTimeout(() => {
           const position = (this.queues.get(key) ?? []).indexOf(waiter) + 1
           this.drop(key, waiter)
           const by = this.held.get(key)?.caller
-          reject(new ScreenRefusal('busy', `${leaseLabel(key)} is held by ${by?.name ?? 'another caller'}; still queued at position ${position} after ${Math.round(timeoutMs / 1000)} s`, { retryable: true, detail: { holder: by?.name, holderId: by?.id, position } }))
+          waiter.reject(new ScreenRefusal('busy', `${leaseLabel(key)} is held by ${by?.name ?? 'another caller'}; still queued at position ${position} after ${Math.round(timeoutMs / 1000)} s`, { retryable: true, detail: { holder: by?.name, holderId: by?.id, position } }))
         }, Math.max(0, timeoutMs)),
       }
       queue.push(waiter)
       this.queues.set(key, queue)
+      cancelled?.addEventListener('abort', leave, { once: true })
     })
   }
 
@@ -97,7 +105,7 @@ export class Leases {
     if (!lease) return undefined
     this.held.delete(key)
     this.options.onEnd?.(lease, reason)
-    for (const listener of this.endings) listener(lease)
+    for (const listener of this.endings) listener(lease, reason)
     this.next(key)
     return lease
   }

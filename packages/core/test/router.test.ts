@@ -938,30 +938,315 @@ test('a stop by the person holds: the agent they stopped sends nothing until the
   await session.close()
 })
 
-test('a caller whose call was cancelled gives its windows back at once and sends nothing more until that call has ended', async () => {
+test('a cancelled call ends alone: its wait returns, the helper drops what it was using, and nothing else of the caller is refused or released', async () => {
   const { desktop, session } = sessionFor()
   const press = (window: number) => ({ act: 'press' as const, window, target: { ref: 'e3' } })
-  const ending = (e: unknown): boolean => refusal('stopped')(e) && (e as ScreenRefusal).retryable === true && (e as ScreenRefusal).detail?.reason === 'cancelled'
-  await session.act(alice, press(MAIL))
+  const cancelled = (e: unknown): boolean => refusal('stopped')(e) && (e as ScreenRefusal).retryable === true && (e as ScreenRefusal).detail?.reason === 'cancelled'
+  // The helper's side: it refuses input under a lease it was told to forget, and an act in Mail can stay in it for a while.
+  const live = new Set<string>()
+  desktop.onLease = f => { live.add(f.lease); return {} }
+  const request = desktop.request.bind(desktop)
+  let gate: { open: Promise<void>; reached(): void } | undefined
+  const hold = () => {
+    let release!: () => void, reached!: () => void
+    const inHelper = new Promise<void>(resolve => { reached = resolve })
+    gate = { open: new Promise<void>(resolve => { release = resolve }), reached }
+    return { inHelper, release: () => { gate = undefined; release() } }
+  }
+  desktop.request = async (op, fields = {}) => {
+    if (op === 'lease_clear') live.delete(fields.lease as string)
+    if (op === 'act' && fields.window === MAIL && gate) { gate.reached(); await gate.open }
+    if (op === 'act' && !live.has(fields.lease as string)) throw new ScreenRefusal('not_leased', `window ${fields.window} is not leased to this caller`)
+    return request(op, fields)
+  }
+  const cleared = (): string[] => desktop.of('lease_clear').map(c => c.lease)
+  const held = (): unknown[] => session.leases.all().map(l => l.key)
+
+  // An earlier call holds Notes. A read that waits in Mail for something that never shows is cancelled.
   await session.lease(alice, NOTES)
-  // Her client cancelled a call that is still running (a batch between two steps, an intent between two routes).
-  const ended = session.halt(alice)
-  assert.deepEqual([session.leases.all(), desktop.of('lease_clear').length], [[], 2])
-  await assert.rejects(session.act(alice, press(MAIL)), ending)
-  const viaIntent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
-  assert.deepEqual([viaIntent.ok, viaIntent.error?.code, viaIntent.triedBackends], [false, 'stopped', []])
-  assert.equal(desktop.of('act').length, 1)
-  // The windows are free for others meanwhile.
-  assert.equal((await session.act(bob, press(MAIL))).methodUsed, 'auto')
-  session.release(bob, MAIL)
-  // Two cancelled calls: she waits for both to end, and each ends once.
-  const other = session.halt(alice)
-  ended(); ended()
-  await assert.rejects(session.act(alice, press(MAIL)), ending)
-  other()
-  // Her next call takes the lease again without a word.
+  const stop = new AbortController(), t0 = performance.now()
+  const waiting = session.during(() => session.ax(alice, { window: MAIL, query: 'never there', waitMs: 30_000 }), stop.signal)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  stop.abort()
+  await assert.rejects(waiting, cancelled)
+  assert.ok(performance.now() - t0 < 5_000, 'the wait returned without its half minute')
+  assert.deepEqual([held(), cleared()], [[NOTES], []], 'the hold is where it was')
+
+  // An act that is in the helper is cancelled: the helper is told to forget the lease it runs under, which ends
+  // it there. The lease stays with her, and her other call, in another window, is neither refused nor cut short.
+  let first = hold()
+  const stopAct = new AbortController()
+  const acting = session.during(() => session.act(alice, press(MAIL)), stopAct.signal)
+  await first.inHelper
+  const mail = session.leases.get(MAIL)!
+  stopAct.abort()
+  assert.deepEqual([held(), cleared()], [[NOTES, MAIL], [mail.id]])
+  assert.equal((await session.during(() => session.act(alice, press(NOTES)))).methodUsed, 'auto')
+  first.release()
+  // The helper says the act had no lease. The call hears why: it was cancelled.
+  await assert.rejects(acting, cancelled)
+  // Her next call in Mail goes ahead under the same lease, which the helper is told about again.
   assert.equal((await session.act(alice, press(MAIL))).methodUsed, 'auto')
+  assert.deepEqual([session.leases.get(MAIL), desktop.of('lease_set').filter(l => l.window === MAIL).map(l => l.lease)], [mail, [mail.id, mail.id]])
+
+  // What the cancelled call tries next is refused, by every route, and so is what a call it started tries.
+  const acts = desktop.of('act').length
+  const stopSteps = new AbortController()
+  await session.during(async () => {
+    await session.act(alice, press(MAIL))
+    stopSteps.abort()
+    await assert.rejects(session.act(alice, press(MAIL)), cancelled)
+    await assert.rejects(session.lease(alice, SETTINGS), cancelled)
+    await assert.rejects(session.during(() => session.act(alice, press(NOTES))), cancelled)
+    const viaIntent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+    assert.deepEqual([viaIntent.ok, viaIntent.error?.code, viaIntent.triedBackends], [false, 'stopped', []])
+  }, stopSteps.signal)
+  assert.equal(desktop.of('act').length, acts + 1)
+
+  // A window that another running call is using too is not taken from under that call.
+  const before = cleared().length
+  first = hold()
+  const other = session.during(() => session.act(alice, press(MAIL)))
+  await first.inHelper
+  const stopShared = new AbortController()
+  const sharing = session.during(async () => { await session.lease(alice, MAIL); await session.ax(alice, { window: MAIL, query: 'never there', waitMs: 30_000 }) }, stopShared.signal)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  stopShared.abort()
+  await assert.rejects(sharing, cancelled)
+  first.release()
+  assert.equal((await other).methodUsed, 'auto')
+  assert.equal(cleared().length, before)
+
+  // Cancelled between two routes of an intent: the next route sends nothing, and the helper is not asked for a
+  // lease again, which for the foreground could mean asking the person.
+  const stopRoutes = new AbortController()
+  let setsAtCancel = -1
+  desktop.onAct = () => { stopRoutes.abort(); setsAtCancel = desktop.of('lease_set').length; throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }) }
+  const sentBefore = desktop.of('act').length
+  const routed = await session.during(() => session.intent(alice, { verb: 'click', window: MAIL, target: { point: { x: 5, y: 5 } } }), stopRoutes.signal)
+  assert.deepEqual([routed.ok, routed.error?.code, routed.error?.detail?.reason, desktop.of('act').length - sentBefore, desktop.of('lease_set').length], [false, 'stopped', 'cancelled', 1, setsAtCancel])
+  desktop.onAct = fields => ({ method_used: fields.method ?? 'auto' })
+
+  // Cancelled while the helper is being told of a lease: what it was given is taken back, and nothing goes out under it.
+  session.release(alice, NOTES)
+  const stopSet = new AbortController()
+  desktop.onLease = f => { live.add(f.lease); if (f.window === NOTES) stopSet.abort(); return {} }
+  const setting = session.during(() => session.act(alice, press(NOTES)), stopSet.signal)
+  await assert.rejects(setting, cancelled)
+  const given = desktop.of('lease_set').findLast(l => l.window === NOTES)!.lease
+  assert.deepEqual([cleared().includes(given), live.has(given), session.leases.get(NOTES), desktop.of('act').length - sentBefore], [true, false, undefined, 1])
+  desktop.onLease = f => { live.add(f.lease); return {} }
+
+  // A call that waits in line for a window another agent holds leaves the line when it is cancelled.
+  await session.lease(bob, SETTINGS)
+  const stopQueued = new AbortController(), queuedAt = performance.now()
+  const queued = session.during(() => session.act(alice, press(SETTINGS)), stopQueued.signal)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(session.leases.waiting(SETTINGS).map(c => c.id), [alice.id])
+  stopQueued.abort()
+  await assert.rejects(queued, cancelled)
+  assert.ok(performance.now() - queuedAt < 5_000, 'it did not wait out its ten seconds')
+  assert.deepEqual([session.leases.waiting(SETTINGS), session.leases.holds(SETTINGS, bob.id)], [[], true])
   await session.close()
+})
+
+test('a call inside another is part of it: it ends with it, can be ended alone, and the outer call rests on what it used', async () => {
+  const clock = { now: 1_000_000 }
+  const { desktop, session } = sessionFor({ now: () => clock.now })
+  const press = (window: number) => ({ act: 'press' as const, window, target: { ref: 'e3' } })
+  const cancelled = (e: unknown): boolean => refusal('stopped')(e) && (e as ScreenRefusal).detail?.reason === 'cancelled'
+  const wait = () => session.ax(alice, { window: MAIL, query: 'never there', waitMs: 30_000 })
+  const soon = () => new Promise(resolve => setTimeout(resolve, 20))
+  const outer = new AbortController(), inner = new AbortController(), second = new AbortController()
+  const t0 = performance.now()
+  await session.during(async () => {
+    // Ended alone: the outer call goes on.
+    const part = session.during(wait, inner.signal)
+    await soon()
+    inner.abort()
+    await assert.rejects(part, cancelled)
+    assert.equal((await session.during(() => session.act(alice, press(NOTES)), second.signal)).methodUsed, 'auto')
+    // Three minutes in Mail, swept every second: Notes, which only that part used, is not idle while this call runs.
+    for (let s = 0; s < 180; s++) { clock.now += 1_000; if (s % 30 === 0) await session.act(alice, press(MAIL)); session.sweep() }
+    assert.deepEqual(session.leases.all().map(l => l.key), [NOTES, MAIL])
+    // A part that is cancelled in a window the outer call has used too: the helper is still told to forget it.
+    const third = new AbortController()
+    const inMail = session.during(async () => { await session.lease(alice, MAIL); await wait() }, third.signal)
+    await soon()
+    third.abort()
+    await assert.rejects(inMail, cancelled)
+    assert.deepEqual(desktop.of('lease_clear').map(c => c.lease), [session.leases.get(MAIL)!.id])
+    // Ended with the outer call: a part that has a signal of its own, and one that has none.
+    const parts = [session.during(wait, second.signal), session.during(wait)]
+    await soon()
+    outer.abort()
+    for (const part of parts) await assert.rejects(part, cancelled)
+    await assert.rejects(session.during(() => session.act(alice, press(MAIL)), new AbortController().signal), cancelled)
+  }, outer.signal)
+  assert.ok(performance.now() - t0 < 10_000, 'no wait ran its half minute')
+  await session.close()
+
+  // One long wait is cut short as well: an app given five seconds to settle after its first window. Never the real
+  // launcher: this one puts a window into the fake desktop and nothing else.
+  const settling = sessionFor({ openSettleMs: 5_000, launcher: {
+    bundleOf: async () => 'com.example.Ledger',
+    launch: async () => { settling.desktop.windows.push({ window: 70, pid: 9, bundle: 'com.example.Ledger', app: 'Ledger', title: 'Ledger', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true }) },
+  } })
+  const stopOpen = new AbortController(), openedAt = performance.now()
+  const opening = settling.session.during(() => settling.session.open(alice, { app: 'Ledger' }), stopOpen.signal)
+  await new Promise(resolve => setTimeout(resolve, 50))
+  stopOpen.abort()
+  await assert.rejects(opening, cancelled)
+  assert.ok(performance.now() - openedAt < 3_000, 'the settle wait ended with the call')
+  await settling.session.close()
+})
+
+test('a stop covers the clipboard and starting or quitting an app: refused before anything is looked up or anyone is asked, while reads go on', async () => {
+  const launched: string[] = []
+  // Never the real launcher: this one writes down what it is asked and does nothing.
+  const launcher = {
+    bundleOf: async (app: string) => { launched.push(`lookup ${app}`); return 'com.example.Ledger' },
+    launch: async (app: string) => { launched.push(`launch ${app}`) },
+    quit: async (bundle: string) => { launched.push(`quit ${bundle}`) },
+    isRunning: async () => launched.findLast(l => !l.startsWith('lookup'))?.startsWith('launch') ?? false,
+  }
+  const asked: string[] = []
+  let onAsk = (): void => {}
+  const { desktop, session } = sessionFor({
+    launcher, openSettleMs: 0, config: { defaultProfile: 'supervised', bundles: { 'com.example.Ledger': 'prompt' } },
+    approvals: { requestApproval: async request => { asked.push(request.actionClass); onAsk(); return { approved: true } } },
+  })
+  const clipboard: string[] = []
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields = {}) => {
+    if (op !== 'clipboard') return request(op, fields)
+    clipboard.push(String(fields.action))
+    return { restoration: fields.window ? 'restored' : 'notRequested', text: 'what the person copied' }
+  }
+  const sent = () => [asked.length, launched.filter(l => !l.startsWith('lookup')).length, launched.length, clipboard.length]
+  const stoppedAs = (reason: string) => (e: unknown): boolean => refusal('stopped')(e) && (e as ScreenRefusal).retryable === false && (e as ScreenRefusal).detail?.reason === reason
+  const open = (who: Caller, activate = false) => session.open(who, { app: 'Ledger', timeoutMs: 0, ...(activate ? { activate } : {}) })
+  const quit = (who: Caller) => session.quit(who, { app: 'Ledger', timeoutMs: 0 })
+
+  // Before the stop all of it goes through, and the person is asked where the profile says so.
+  await session.clipboard(alice, { action: 'write', text: 'x' })
+  await open(alice)
+  await quit(alice)
+  assert.deepEqual([asked, launched.filter(l => !l.startsWith('lookup')), clipboard], [['clipboard', 'act.background', 'act.background'], ['launch Ledger', 'quit com.example.Ledger'], ['write']])
+
+  desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+  const before = sent()
+  for (const attempt of [
+    () => session.clipboard(alice, { action: 'write', text: 'x' }), () => session.clipboard(alice, { action: 'read' }), () => session.clipboard(alice, { action: 'copy', window: MAIL }),
+    () => open(alice), () => open(alice, true), () => quit(alice),
+  ]) await assert.rejects(attempt(), stoppedAs('agent_stopped'))
+  assert.deepEqual(sent(), before, 'nobody was asked, nothing was looked up or started, and the clipboard was left alone')
+  // Looking is not stopped, and nobody else is.
+  assert.match((await session.ax(alice, { window: MAIL })).text, /AXWindow/)
+  assert.equal((await session.clipboard(bob, { action: 'read' })).text, 'what the person copied')
+  await open(bob)
+
+  // A stop that comes while the person is being asked: saying yes afterwards starts nothing and quits nothing.
+  onAsk = () => desktop.emit({ event: 'agent_stop', agent: bob.id, leases: [] })
+  const started = sent()[1]
+  await assert.rejects(quit(bob), stoppedAs('agent_stopped'))
+  desktop.emit({ event: 'armed', armed: true })
+  await assert.rejects(open(bob), stoppedAs('agent_stopped'))
+  assert.equal(sent()[1], started)
+  onAsk = () => {}
+
+  // Everything stopped. The helper refuses input and the clipboard itself; starting and quitting an app go through
+  // the host, so they are refused here, for everyone, until the helper is armed again.
+  desktop.hello = { ...desktop.hello, armed: false }
+  desktop.emit({ event: 'stop_key', reason: 'key' })
+  const stopped = sent()
+  await assert.rejects(open(alice), stoppedAs('all_stopped'))
+  await assert.rejects(quit(alice), stoppedAs('all_stopped'))
+  assert.deepEqual(sent(), stopped)
+  desktop.hello = { ...desktop.hello, armed: true }
+  desktop.emit({ event: 'armed', armed: true })
+  await open(alice)
+  assert.equal(launched.at(-1), 'launch Ledger')
+  // Stopped while the person is asked about this one: again nothing starts.
+  onAsk = () => { desktop.hello = { ...desktop.hello, armed: false } }
+  const last = sent()[1]
+  await assert.rejects(quit(bob), stoppedAs('all_stopped'))
+  assert.equal(sent()[1], last)
+  await session.close()
+})
+
+test('input that ended because its lease did says why: the person\'s stop, with what had been delivered, or the foreground limit', async () => {
+  const clock = { now: 1_000_000 }
+  const { desktop, session } = sessionFor({ now: () => clock.now, config: { defaultProfile: 'unattended' } })
+  const press = (window: number) => ({ act: 'press' as const, window, target: { ref: 'e3' } })
+  const unleased = (window: number, detail?: Record<string, unknown>) => new ScreenRefusal('not_leased', `window ${window} is not leased to this caller`, detail ? { detail } : {})
+  // The helper's side: Stop on an agent's pill while input of that agent is in flight ends the input as not leased.
+  let stop: string | undefined
+  const stopNow = (): boolean => { if (!stop) return false; desktop.emit({ event: 'agent_stop', agent: stop, leases: [] }); stop = undefined; return true }
+  desktop.onAct = f => { if (stopNow()) throw unleased(f.window, { typedChars: 3 }); return { method_used: f.method ?? 'auto' } }
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields = {}) => {
+    if ((op === 'window_frame' || op === 'clipboard') && stopNow()) throw unleased(Number(fields.window))
+    if (op === 'lease_clear') { const reply = await request(op, fields); return desktop.of('lease_set').some(l => l.lease === fields.lease && l.foreground) ? { ...reply, focus_restored: true } : reply }
+    return request(op, fields)
+  }
+  const told = (who: Caller) => (e: unknown): boolean => refusal('stopped')(e) && (e as ScreenRefusal).message.includes(who.name) && (e as ScreenRefusal).detail?.reason === 'agent_stopped'
+  const rearm = () => desktop.emit({ event: 'armed', armed: true })
+
+  stop = alice.id
+  await assert.rejects(session.act(alice, { act: 'type', window: MAIL, text: 'hello' }), (e: unknown) => told(alice)(e) && (e as ScreenRefusal).detail?.typedChars === 3)
+  rearm()
+  stop = alice.id
+  const viaIntent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([viaIntent.ok, viaIntent.error?.code, viaIntent.error?.detail?.reason, viaIntent.triedBackends], [false, 'stopped', 'agent_stopped', ['ax']])
+  rearm()
+  stop = alice.id
+  await assert.rejects(session.windowFrame(alice, { window: MAIL, x: 5 }), told(alice))
+  rearm()
+  stop = alice.id
+  await assert.rejects(session.clipboard(alice, { action: 'copy', window: MAIL }), told(alice))
+  rearm()
+  // Anything else the helper says about a lease is passed on as it is.
+  desktop.onAct = f => { throw unleased(f.window) }
+  await assert.rejects(session.act(alice, press(MAIL)), refusal('not_leased'))
+  desktop.onAct = f => { if (stopNow()) throw unleased(f.window); return { method_used: f.method ?? 'auto', ...(f.method === 'foreground' ? { took_focus: true } : {}) } }
+
+  // A held foreground. Stopped between two steps, the next step is told so, not that it lost a lease.
+  await session.withForegroundHold(alice, async beforeStep => {
+    await beforeStep()
+    desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+    await assert.rejects(beforeStep(), told(alice))
+  }, undefined, MAIL)
+  rearm()
+
+  // The foreground limit. A sweep ends the hold after two minutes however busy it is, and the helper ends the
+  // input under it. That input, the next step and the handback all say what happened.
+  const limit = (e: unknown): boolean => refusal('not_held')(e) && (e as ScreenRefusal).retryable === false && /limit of 120 s/.test((e as ScreenRefusal).message)
+    && (e as ScreenRefusal).detail?.reason === 'foreground_limit' && (e as ScreenRefusal).detail?.heldMs === 120_000
+  const handbacks: boolean[] = []
+  await session.during(() => session.withForegroundHold(alice, async beforeStep => {
+    // A step now and then, as a batch has: each tells the helper again before its copy of the leases lapses.
+    for (let s = 1; s <= 119; s++) { clock.now += 1_000; session.sweep(); if (s % 45 === 0) await beforeStep() }
+    await beforeStep()
+    desktop.onAct = () => { clock.now += 1_000; session.sweep(); throw new ScreenRefusal('not_leased', 'foreground input needs the foreground lease', { detail: { typedChars: 2 } }) }
+    await assert.rejects(session.act(alice, { act: 'type', window: MAIL, text: 'hello', method: 'foreground' }), (e: unknown) => limit(e) && (e as ScreenRefusal).detail?.typedChars === 2)
+    await assert.rejects(beforeStep(), limit)
+  }, restored => { handbacks.push(restored) }, MAIL))
+  assert.deepEqual([handbacks, session.leases.get('foreground')], [[true], undefined], 'the batch hears what became of focus when the sweep gave it back')
+
+  // An intent's foreground route and a pointer model run in the foreground say the same of the limit. Each is one
+  // call of a host that sweeps, so its foreground lease is in use until the limit and never idle.
+  const lapse = (from: { session: DesktopSession }) => () => { clock.now += 120_000; from.session.sweep(); throw new ScreenRefusal('not_leased', 'foreground input needs the foreground lease') }
+  desktop.onAct = lapse({ session })
+  const routed = await session.during(() => session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', strategy: 'foreground' }))
+  assert.deepEqual([routed.ok, routed.error?.code, routed.error?.retryable, routed.error?.detail?.reason, routed.error?.detail?.heldMs, routed.triedBackends],
+    [false, 'not_held', false, 'foreground_limit', 120_000, ['foreground']])
+  await session.close()
+  const model = sessionFor({ now: () => clock.now, vla: pointerModel().vla, config: { defaultProfile: 'unattended' } })
+  model.desktop.onAct = lapse(model)
+  await assert.rejects(model.session.during(() => model.session.vla(alice, { window: MAIL, instruction: 'Click "Save"', foreground: true })), limit)
+  assert.equal(model.session.leases.get('foreground'), undefined)
+  await model.session.close()
 })
 
 test('a sweep ends a lease left idle for a minute and tells the helper, and never one that is in use', async () => {

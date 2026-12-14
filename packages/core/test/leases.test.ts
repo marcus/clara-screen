@@ -166,6 +166,46 @@ test('endCaller with stopped refuses its waits as stopped', async () => {
   assert.ok(leases.holds(1, 'a'))
 })
 
+test('a wait that is cancelled leaves the line at once, and the line goes on without it', async () => {
+  const { leases } = setup()
+  const held = await leases.acquire(1, ana)
+  const stop = new AbortController()
+  const waiting = leases.acquire(1, ben, 60_000, stop.signal)
+  const behind = leases.acquire(1, cy, 60_000)
+  assert.deepEqual(leases.waiting(1).map(c => c.id), ['b', 'c'])
+  stop.abort()
+  await assert.rejects(waiting, (e: unknown) => refused('stopped')(e) && (e as ScreenRefusal).retryable === true)
+  assert.deepEqual([leases.waiting(1).map(c => c.id), leases.get(1)], [['c'], held], 'the holder and the other waiter are where they were')
+  leases.release(1, 'a')
+  assert.equal((await behind).caller.id, 'c')
+  // Nothing is left listening once a wait has ended another way, and a wait that starts cancelled never queues.
+  const granted = leases.acquire(1, ben, 60_000, stop.signal)
+  await assert.rejects(granted, refused('stopped'))
+  const live = new AbortController()
+  const next = leases.acquire(1, ben, 60_000, live.signal)
+  leases.release(1, 'c')
+  assert.equal((await next).caller.id, 'b')
+  live.abort()
+  assert.ok(leases.holds(1, 'b'), 'a cancel after the grant takes nothing back')
+  // The holder asking again is answered at once, cancelled or not: it waits for nothing.
+  assert.equal((await leases.acquire(1, ben, 0, stop.signal)).caller.id, 'b')
+})
+
+test('a listener hears why each lease ended', async () => {
+  const { leases, clock } = setup()
+  const heard: [unknown, EndReason][] = []
+  const off = leases.onEnd((lease, reason) => heard.push([lease.key, reason]))
+  await leases.acquire(1, ana); await leases.acquire('foreground', ana); await leases.acquire(2, ben)
+  leases.release(1, 'a')
+  clock.now += FOREGROUND_MAX_MS
+  leases.touch('foreground'); leases.touch(2)
+  leases.sweep()
+  leases.endCaller('b', 'stopped')
+  off()
+  await leases.acquire(3, ana); leases.release(3, 'a')
+  assert.deepEqual(heard, [[1, 'released'], ['foreground', 'expired'], [2, 'stopped']])
+})
+
 test('stop-all ends every lease and refuses every waiter without granting anything', async () => {
   const { leases, granted, ended } = setup()
   await leases.acquire(1, ana)
