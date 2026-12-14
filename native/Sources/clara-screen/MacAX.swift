@@ -793,7 +793,6 @@ enum AX {
   // MARK: Chromium and Electron expose web content only when asked.
 
   private static let enabledLock = NSLock()
-  private static var enabled: Set<pid_t> = []
 
   enum Kind { case chromium, electron, catalyst, appKit }
 
@@ -825,28 +824,43 @@ enum AX {
     return .appKit
   }
 
-  /// Asks a Chromium or Electron app for its web content once per process: AXManualAccessibility when the app lets
-  /// it be set, else AXEnhancedUserInterface, which slows Electron's window animations and is not set when the
-  /// manual flag works. A flag already true is not written. Returns true when something was written, so the caller
-  /// waits for the tree to fill. Follows vercel-labs/agent-desktop (Apache-2.0), tree/renderer_probe.rs and
-  /// system/renderer_activation.rs.
-  @discardableResult
-  static func enableWebAccessibility(pid: pid_t) -> Bool {
-    let first = enabledLock.withLock { enabled.insert(pid).inserted }
-    guard first else { return false }
-    let k = kind(pid: pid)
-    guard k == .chromium || k == .electron else { return false }
-    let a = app(pid)
-    func on(_ name: String) -> Bool { (attr(a, name) as? Bool) == true }
-    let manual = "AXManualAccessibility", enhanced = "AXEnhancedUserInterface"
-    if on(manual) { return false }
-    if settable(a, manual) {
-      AXUIElementSetAttributeValue(a, manual as CFString, kCFBooleanTrue)
-      if on(manual) { return true }
+  /// The live side of WebContent: the application element's two flags, read and written, and a bounded look for a
+  /// web area in a window. When to read, when to write and how long to wait is WebContentGate's.
+  final class LiveWebContent: WebContentHost {
+    func buildsPagesOnRequest(pid: Int32) -> Bool {
+      let k = AX.kind(pid: pid)
+      return k == .chromium || k == .electron
     }
-    if on(enhanced) { return false }
-    AXUIElementSetAttributeValue(a, enhanced as CFString, kCFBooleanTrue)
-    return true
+    func isOn(_ flag: WebContent.Flag, pid: Int32) -> Bool { (AX.attr(AX.app(pid), flag.rawValue) as? Bool) == true }
+    func isSettable(_ flag: WebContent.Flag, pid: Int32) -> Bool { AX.settable(AX.app(pid), flag.rawValue) }
+    func turnOn(_ flag: WebContent.Flag, pid: Int32) {
+      AXUIElementSetAttributeValue(AX.app(pid), flag.rawValue as CFString, kCFBooleanTrue)
+    }
+    func page(in w: WindowInfo) -> WebContent.Probe {
+      guard let root = AX.root(window: w) else { return .unknown }
+      return WebContent.probe(root: root, role: { AX.attr($0, kAXRoleAttribute) as? String }, children: {
+        let kids = AX.childrenRead($0)
+        return kids.answered ? kids.elements : nil
+      })
+    }
+  }
+
+  static let webContent = WebContentGate(host: LiveWebContent())
+
+  /// Asks a Chromium or Electron app for its web content before a read of `w`, or before an act looks its target
+  /// up in it: AXManualAccessibility when the app lets it be set, else AXEnhancedUserInterface, which slows
+  /// Electron's window animations and is not set when the manual flag works. A flag already true is not written.
+  /// The flags are read every time, since an app can switch them off again while it runs, and after a write the
+  /// window's page is waited for within WebContent's bound. Follows vercel-labs/agent-desktop (Apache-2.0),
+  /// tree/renderer_probe.rs and system/renderer_activation.rs.
+  @discardableResult
+  static func askForWebContent(_ w: WindowInfo, awaitPage: Bool = true) -> WebContent.Look {
+    let look = webContent.look(w, awaitPage: awaitPage)
+    if look.asked {
+      let page = look.page.map { "; window \(w.id) \($0 ? "had its page" : "had no page") after \(Int(look.seconds * 1000)) ms" } ?? ""
+      log("web content: \(w.app) (pid \(w.pid)) was not giving its pages to accessibility and was asked for them\(page)")
+    }
+    return look
   }
 
   /// AXPress and friends can block until the target app answers (or until an opened menu closes),

@@ -1340,6 +1340,46 @@ test('offscreen and in go only to a helper whose hello says it reads them, and t
   assert.equal('offscreen' in await none.axTree({ window: 11 }), false)
 })
 
+test('a read of a browser window without its page carries why, and its closing line is no element', async () => {
+  const toolbar = 'e2 AXButton "Back" press @6,46 34×34\ne7 AXTextField "Address and search bar" value="ferry.example/timetable" press @194,51 823×24\n'
+  const asked = '… no page in this read: Ferry Desk was not giving its pages to accessibility and has been asked for them; read again\n'
+  const hidden = "… no page in this read: other windows cover this window, and Ferry Desk does not build a page's accessibility tree while its window is not showing; show part of the window, or read the page over DevTools\n"
+  let reply: Record<string, unknown> = {}
+  const port = new MemoryHelper(op => op === 'ax_tree' ? { refs: 2, truncated: false, window: 11, generation: 4, ...reply } : {})
+  const client = new HelperClient(port)
+
+  // The helper asked the app again and the page had not come when its wait ended: the same read may find it.
+  reply = { text: toolbar + asked, no_page: { reason: 'page_asked', retryable: true } }
+  const again = await client.axTree({ window: 11 })
+  assert.deepEqual(again.noPage, { reason: 'page_asked', retryable: true })
+  assert.equal(again.truncated, false, 'what the read lists is all the tree has')
+  // The window is covered: the same read would find the same, and the windows over it are named.
+  reply = { text: toolbar + hidden, no_page: { reason: 'page_hidden', retryable: false, occluded_by: [31, 32] } }
+  assert.deepEqual((await client.axTree({ window: 11 })).noPage, { reason: 'page_hidden', retryable: false, occludedBy: [31, 32] })
+  // Not on screen at all: nothing covers it.
+  reply = { text: toolbar + hidden, no_page: { reason: 'page_hidden', retryable: false } }
+  assert.deepEqual((await client.axTree({ window: 11 })).noPage, { reason: 'page_hidden', retryable: false })
+  // A helper from before this, a window that has its page, and a reply that names no reason: nothing is made up.
+  for (const said of [{}, { no_page: null }, { no_page: {} }, { no_page: { retryable: true } }, { no_page: 'page_hidden' }]) {
+    reply = { text: toolbar, ...said }
+    assert.equal('noPage' in await client.axTree({ window: 11 }), false, JSON.stringify(said))
+  }
+  // Only window numbers count as what covers it, and only a true counts as retryable.
+  reply = { text: toolbar + hidden, no_page: { reason: 'page_hidden', retryable: 'no', occluded_by: [31, 'x', -2, 0, 32.5] } }
+  assert.deepEqual((await client.axTree({ window: 11 })).noPage, { reason: 'page_hidden', retryable: false, occludedBy: [31] })
+
+  // Each closing line is a note. It is no element, and no name finds it: not the app's, and not a word of it.
+  for (const note of [asked, hidden]) {
+    assert.deepEqual(parseAxText(note), [], note)
+    assert.deepEqual(parseAxText(toolbar + note).map(n => n.ref), ['e2', 'e7'], note)
+    for (const text of ['Ferry Desk', 'page', 'DevTools', 'accessibility']) assert.deepEqual(matchAxNodes(parseAxText(toolbar + note), { text }), [], `${text}: ${note}`)
+    assert.equal(countCutTexts(toolbar + note), 0, 'its ellipsis is not a cut text')
+  }
+  // What such a read does list is found by name as ever.
+  reply = { text: toolbar + hidden, no_page: { reason: 'page_hidden', retryable: false } }
+  assert.equal((await new AxBackend(client).find(11, { name: 'Back' }))?.ref, 'e2')
+})
+
 test('a search that finds nothing in view looks once past it, for a caller that can act on what is there', async () => {
   const below = 'e9 AXButton "Send order" press offscreen @20,860 120×24\n'
   const note = '… at least 5 elements out of view not searched; scroll, or search with offscreen\n'

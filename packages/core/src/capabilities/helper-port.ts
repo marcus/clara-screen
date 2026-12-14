@@ -103,6 +103,15 @@ const blockedByOf = (raw: unknown): BlockedBy | undefined => {
   return Object.keys(out).length ? out : undefined
 }
 
+/** Why a read has no page in it, from the helper's `no_page`; undefined when it says none or names no reason. */
+const noPageOf = (raw: unknown): NoPage | undefined => {
+  if (!raw || typeof raw !== 'object') return undefined
+  const p = raw as Record<string, unknown>
+  if (typeof p.reason !== 'string' || !p.reason) return undefined
+  const covers = Array.isArray(p.occluded_by) ? p.occluded_by.filter((id): id is number => Number.isInteger(id) && id > 0) : []
+  return { reason: p.reason, retryable: p.retryable === true, ...(covers.length ? { occludedBy: covers } : {}) }
+}
+
 /** The field a written value went into instead of the one it was sent to: its role and label, never what is in it. */
 function landedInOf(raw: unknown): { role: string; label: string } | undefined {
   if (!raw || typeof raw !== 'object') return undefined
@@ -532,6 +541,18 @@ export interface AxTreeOptions {
   /** Calling agent identity, used by the helper to refresh active cursor liveness on reads. */
   agent?: { id: string; name: string; colour?: string }
 }
+/**
+ * Why the page of a Chromium browser's or an Electron app's window is not in a read of the window. Such an app
+ * builds a page's accessibility tree only while it has been asked to, and builds none for a window that is not
+ * showing.
+ *
+ * `page_asked`, `retryable: true`: the app had stopped giving its pages. The helper asked it again and waited, and
+ * the page had not come when the wait ended: the same read may find it.
+ * `page_hidden`, `retryable: false`: the app is giving its pages and the window is not showing, covered by the
+ * windows in `occludedBy` or not on screen at all. The same read would find the same: show part of the window, for
+ * which a move is enough, or read the page over DevTools.
+ */
+export interface NoPage { reason: string; retryable: boolean; occludedBy?: number[] }
 export interface AxTreeReply {
   text: string; refs: number; generation?: number; truncated: boolean; uniqueRef?: string; window: number
   /** Labels and values the text shows only in part, when the helper counts them. */
@@ -545,6 +566,13 @@ export interface AxTreeReply {
    * well, and a reply of theirs that names no dialog cannot be told from one of 0.2.3.
    */
   blockedBy?: BlockedBy
+  /**
+   * On a whole-window read of a Chromium or Electron app's window: the read has no page in it, and why. The text
+   * ends with a line that says the same, where the line fits in `maxBytes`. The read is whole all the same
+   * (`truncated` is about what a limit left out), so a name on the page that it does not find is not shown to be
+   * absent. An older helper never says it.
+   */
+  noPage?: NoPage
   raw: HelperReply
 }
 export interface LeaseSetOptions {
@@ -894,6 +922,7 @@ export class HelperClient {
     // A menu bar can have unread hosts even when every row returned by the other hosts fit.
     const truncated = Boolean(reply.truncated) || Number(reply.status_hosts_skipped) > 0
     const blockedBy = options.menubar ? blockedByOf(reply.blocked_by) : undefined
+    const noPage = noPageOf(reply.no_page)
     return {
       text: String(reply.text ?? ''), refs: Number(reply.refs ?? 0), truncated, window: Number(reply.window ?? options.window),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
@@ -901,6 +930,7 @@ export class HelperClient {
       ...(typeof reply.clipped === 'number' ? { clipped: reply.clipped } : {}),
       ...(typeof reply.offscreen === 'number' && reply.offscreen > 0 ? { offscreen: reply.offscreen } : {}),
       ...(blockedBy ? { blockedBy } : {}),
+      ...(noPage ? { noPage } : {}),
       raw: reply,
     }
   }

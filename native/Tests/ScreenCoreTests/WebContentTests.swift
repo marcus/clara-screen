@@ -1,0 +1,560 @@
+import CoreGraphics
+import XCTest
+@testable import ScreenCore
+
+/// An app in memory: its two flags, what it lets be written, and a page that is in the window's tree or not.
+final class FakeWebApp: WebContentHost {
+  /// Processes that are a Chromium browser or an Electron app.
+  var builds: Set<Int32> = [200]
+  /// Flags that read true.
+  var on: Set<WebContent.Flag> = []
+  /// Flags the app lets be written. A Chromium browser does not have the manual one.
+  var settable: Set<WebContent.Flag> = []
+  /// Flags that read true once they are written.
+  var shows: Set<WebContent.Flag> = [.manual, .enhanced]
+  /// Every read and write of a flag, in order.
+  var log: [String] = []
+  var writes: [String] { log.filter { $0.hasPrefix("write ") }.map { String($0.dropFirst(6)) } }
+  var onWrite: (() -> Void)?
+  /// What a look into the window finds; `pageFrom` puts a page there from that moment on.
+  var tree: WebContent.Probe = .absent
+  var pageFrom: TimeInterval?
+  var now: () -> TimeInterval = { 0 }
+  var probes = 0
+
+  func buildsPagesOnRequest(pid: Int32) -> Bool { builds.contains(pid) }
+  func isOn(_ flag: WebContent.Flag, pid: Int32) -> Bool { log.append("on? \(flag)"); return on.contains(flag) }
+  func isSettable(_ flag: WebContent.Flag, pid: Int32) -> Bool { log.append("settable? \(flag)"); return settable.contains(flag) }
+  func turnOn(_ flag: WebContent.Flag, pid: Int32) {
+    log.append("write \(flag)")
+    if shows.contains(flag) { on.insert(flag) }
+    onWrite?()
+  }
+  func page(in window: WindowInfo) -> WebContent.Probe {
+    probes += 1
+    if let pageFrom, now() >= pageFrom { return .found }
+    return tree
+  }
+}
+
+/// When a Chromium or Electron app is asked for its pages, how long a page is waited for, and what a read of a
+/// window without its page says. In a live run a browser's flag was true before the helper's first read, so the
+/// helper wrote nothing, and minutes later it read false: the page had left the tree though it was still drawn, and
+/// no read brought it back. Written again, the flag brought the page back between two and three seconds later.
+final class WebContentTests: XCTestCase {
+  var app: FakeWebApp!
+  var gate: WebContentGate<FakeWebApp>!
+  var clock: TimeInterval = 1000
+  var rests: [TimeInterval] = []
+  let window = WindowInfo(id: 7, pid: 200, bundle: "org.example.browser", app: "Ferry Desk", title: "Timetable",
+                          frame: CGRect(x: 100, y: 100, width: 900, height: 600))
+
+  override func setUp() {
+    clock = 1000; rests = []
+    app = FakeWebApp()
+    app.now = { [unowned self] in clock }
+    gate = WebContentGate(host: app)
+    gate.now = { [unowned self] in clock }
+    gate.pause = { [unowned self] s in rests.append(s); clock += s }
+  }
+
+  /// The page comes into the tree so long after any write, as a browser brings it back.
+  func pageReturns(after seconds: TimeInterval) {
+    app.onWrite = { [unowned self] in app.pageFrom = clock + seconds }
+  }
+
+  // MARK: the flag is looked at before every read
+
+  func testAFlagThatFellBetweenTwoReadsIsAskedForAgain() {
+    // As it was seen: something else had the flag on before the first read, so the first read wrote nothing.
+    app.on = [.enhanced]; app.pageFrom = 0
+    XCTAssertEqual(gate.look(window), WebContent.Look(applies: true))
+    XCTAssertEqual(app.writes, [])
+    // Five minutes on the flag has fallen and the page has left the tree.
+    clock += 300
+    app.on = []; app.pageFrom = nil
+    pageReturns(after: 2.3)
+    let second = gate.look(window)
+    XCTAssertEqual(app.writes, ["enhanced"], "the second read asks again")
+    XCTAssertTrue(second.asked)
+    XCTAssertEqual(second.page, true, "and has its page")
+    // The read after that finds the flag on and writes nothing.
+    clock += 30
+    XCTAssertEqual(gate.look(window), WebContent.Look(applies: true))
+    XCTAssertEqual(app.writes, ["enhanced"])
+  }
+
+  func testEveryFallIsAskedForAgainWhoeverWroteTheFlagLast() {
+    // The helper's own write falls like any other.
+    pageReturns(after: 2.3)
+    for fall in 1...3 {
+      XCTAssertTrue(gate.look(window).asked, "fall \(fall)")
+      XCTAssertEqual(app.writes.count, fall)
+      XCTAssertFalse(gate.look(window).asked, "still on: not written twice")
+      clock += 300
+      app.on = []; app.pageFrom = nil
+    }
+  }
+
+  func testAFlagStillTrueIsNotWritten() {
+    // A browser with the enhanced flag on and no manual flag; an app with the manual flag on, whether or not it
+    // can be written; both on.
+    let cases: [(on: Set<WebContent.Flag>, settable: Set<WebContent.Flag>)] = [
+      ([.enhanced], []), ([.manual], [.manual]), ([.manual], []), ([.manual, .enhanced], [.manual]),
+    ]
+    for c in cases {
+      setUp()
+      app.on = c.on; app.settable = c.settable
+      for _ in 0..<5 { XCTAssertEqual(gate.look(window), WebContent.Look(applies: true)); clock += 60 }
+      XCTAssertEqual(app.writes, [], "\(c)")
+      XCTAssertEqual(rests, [], "and nothing is waited for")
+      XCTAssertEqual(app.probes, 0, "nor is the tree looked through")
+    }
+  }
+
+  func testALookAtAnAppThatStillGivesItsPagesCostsItsFlagReads() {
+    // A browser: whether the manual flag can be written is asked once, and the enhanced flag is on.
+    app.on = [.enhanced]
+    _ = gate.look(window)
+    XCTAssertEqual(app.log, ["on? manual", "settable? manual", "on? enhanced"])
+    app.log = []
+    _ = gate.look(window)
+    XCTAssertEqual(app.log, ["on? manual", "on? enhanced"])
+    // An app that has the manual flag on is read once.
+    setUp()
+    app.on = [.manual]
+    _ = gate.look(window)
+    XCTAssertEqual(app.log, ["on? manual"])
+  }
+
+  func testAnAppThatIsNeitherChromiumNorElectronIsNeverWrittenTo() {
+    app.builds = []
+    for _ in 0..<3 { XCTAssertEqual(gate.look(window), WebContent.Look()); clock += 300 }
+    XCTAssertEqual(app.log, [], "not read either")
+    XCTAssertEqual(app.probes, 0)
+    XCTAssertEqual(rests, [])
+    // And nothing explains a window of it that has no page.
+    XCTAssertNil(WebContent.missing(look: WebContent.Look(), metPage: false, onscreen: false, probe: { .absent }, covered: { true }))
+  }
+
+  func testTheEnhancedFlagIsWrittenOnlyWhereTheManualOneDoesNotWork() {
+    // The manual flag can be written and shows on: it is the only one written, at the first ask and at every fall.
+    app.settable = [.manual]
+    XCTAssertTrue(gate.look(window).asked)
+    clock += 300; app.on = []
+    XCTAssertTrue(gate.look(window).asked)
+    XCTAssertEqual(app.writes, ["manual", "manual"])
+    XCTAssertFalse(app.log.contains("on? enhanced"), "the enhanced flag is not even read")
+
+    // It cannot be written: the enhanced flag is.
+    setUp()
+    XCTAssertTrue(gate.look(window).asked)
+    XCTAssertEqual(app.writes, ["enhanced"])
+
+    // It can be written and does not show on: the enhanced flag is written after it, and at the next fall alone.
+    setUp()
+    app.settable = [.manual]; app.shows = [.enhanced]
+    XCTAssertTrue(gate.look(window).asked)
+    XCTAssertEqual(app.writes, ["manual", "enhanced"])
+    clock += 300; app.on = []
+    XCTAssertTrue(gate.look(window).asked)
+    XCTAssertEqual(app.writes, ["manual", "enhanced", "enhanced"])
+
+    // It does not show on and the enhanced flag is on already: nothing that brings a page was written.
+    setUp()
+    app.settable = [.manual]; app.shows = []; app.on = [.enhanced]
+    XCTAssertEqual(gate.look(window), WebContent.Look(applies: true))
+    XCTAssertEqual(app.writes, ["manual"])
+    XCTAssertEqual(rests, [])
+
+    // The enhanced flag is on and the manual one can be written: the manual one is, as it always was, and the
+    // enhanced one is left as it is.
+    setUp()
+    app.settable = [.manual]; app.on = [.enhanced]; app.tree = .found
+    XCTAssertTrue(gate.look(window).asked)
+    XCTAssertEqual(app.writes, ["manual"])
+    XCTAssertEqual(app.on, [.manual, .enhanced])
+  }
+
+  func testAnAppThatNeverShowsItsFlagOnIsAskedOnce() {
+    // Such a flag cannot be seen to fall, so it is written once, as it was before reads looked again.
+    app.shows = []
+    XCTAssertTrue(gate.look(window).asked)
+    XCTAssertEqual(app.writes, ["enhanced"])
+    for _ in 0..<4 {
+      clock += 60
+      XCTAssertEqual(gate.look(window), WebContent.Look(applies: true))
+    }
+    XCTAssertEqual(app.writes, ["enhanced"])
+    XCTAssertEqual(rests.reduce(0, +), WebContent.settle, accuracy: 0.001, "one wait, after the one write")
+  }
+
+  // MARK: the wait after a write
+
+  func testAfterAWriteThePageIsWaitedForAsLongAsItWasSeenToTake() {
+    // A page was not back 1.3 s after a write and was back from 2.3 s to 3.2 s after one: a look gives it that
+    // long, and returns a step after it has come.
+    for (returns, waited) in [(1.4, 1.75), (2.3, 2.75), (3.2, 3.5)] {
+      setUp()
+      pageReturns(after: returns)
+      let look = gate.look(window)
+      XCTAssertEqual(look.page, true, "back after \(returns) s")
+      XCTAssertEqual(look.seconds, waited, accuracy: 0.001, "the first look after it is back, and one step for the page to fill")
+      XCTAssertEqual(rests.max(), WebContent.step)
+      XCTAssertTrue(look.asked && look.settling)
+    }
+  }
+
+  func testTheWaitEndsAtItsBound() {
+    // A window whose page does not come: one that is not showing, or one that has none.
+    let look = gate.look(window)
+    XCTAssertEqual(look, WebContent.Look(applies: true, asked: true, settling: true, page: false, seconds: WebContent.settle))
+    XCTAssertEqual(rests.count, 16)
+    XCTAssertEqual(app.probes, 17)
+    XCTAssertEqual(clock, 1000 + WebContent.settle, accuracy: 0.001)
+    XCTAssertGreaterThan(WebContent.settle, 3.2, "longer than a page was seen to take")
+  }
+
+  func testAClockThatStandsStillDoesNotHoldALookForever() {
+    gate.pause = { [unowned self] s in rests.append(s) }
+    XCTAssertEqual(gate.look(window).page, false)
+    XCTAssertEqual(rests.count, 16)
+  }
+
+  func testAPageThatIsStillThereAfterAWriteIsNotWaitedFor() {
+    app.tree = .found
+    let look = gate.look(window)
+    XCTAssertEqual(look, WebContent.Look(applies: true, asked: true, settling: true, page: true))
+    XCTAssertEqual(rests, [])
+    XCTAssertEqual(app.probes, 1)
+  }
+
+  func testOnlyAWriteIsWaitedAfter() {
+    // No page and no write: the look does not wait, and does not look through the tree.
+    app.on = [.enhanced]
+    XCTAssertEqual(gate.look(window), WebContent.Look(applies: true))
+    XCTAssertEqual(rests, []); XCTAssertEqual(app.probes, 0)
+    // A write that is older than the bound is not waited after either.
+    setUp()
+    _ = gate.look(window)
+    rests = []; app.probes = 0
+    clock += 0.5
+    XCTAssertEqual(gate.look(window), WebContent.Look(applies: true))
+    XCTAssertEqual(rests, []); XCTAssertEqual(app.probes, 0)
+  }
+
+  func testALookSoonAfterAnotherLooksWriteWaitsOutTheSameBound() {
+    // A read that needs no page (a menu bar) asks and does not wait.
+    let bar = gate.look(window, awaitPage: false)
+    XCTAssertEqual(bar, WebContent.Look(applies: true, asked: true))
+    XCTAssertEqual(rests, []); XCTAssertEqual(app.probes, 0)
+    // A read of the window a second later waits for the page, until four seconds after that write and not after its own start.
+    clock += 1
+    let look = gate.look(window)
+    XCTAssertEqual(look, WebContent.Look(applies: true, asked: false, settling: true, page: false, seconds: 3))
+    XCTAssertEqual(app.writes, ["enhanced"])
+    // And the one after it finds the time up.
+    XCTAssertEqual(gate.look(window), WebContent.Look(applies: true))
+  }
+
+  // MARK: looking for a page
+
+  typealias Tree = [String: (role: String?, kids: [String]?)]
+  /// A browser window: a toolbar, a tab strip and, under two groups, the page with what is in it.
+  let browser: Tree = [
+    "w": ("AXWindow", ["root"]), "root": ("AXGroup", ["bar", "tabs", "view"]),
+    "bar": ("AXToolbar", ["back", "address"]), "back": ("AXButton", []), "address": ("AXTextField", []),
+    "tabs": ("AXTabGroup", ["tab"]), "tab": ("AXRadioButton", []),
+    "view": ("AXGroup", ["web"]), "web": ("AXWebArea", ["h1", "row"]), "h1": ("AXHeading", []), "row": ("AXStaticText", []),
+  ]
+  /// A look for a page in `tree`, with the elements it asked for their role, in order.
+  func probe(_ tree: Tree, maxElements: Int = WebContent.probeElements, maxDepth: Int = WebContent.probeDepth) -> (found: WebContent.Probe, read: [String]) {
+    var read: [String] = []
+    let found = WebContent.probe(root: "w", maxElements: maxElements, maxDepth: maxDepth,
+                                 role: { read.append($0); return tree[$0]!.role }, children: { tree[$0]!.kids })
+    return (found, read)
+  }
+
+  func testAPageIsFoundWithoutGoingIntoIt() {
+    let look = probe(browser)
+    XCTAssertEqual(look.found, .found)
+    XCTAssertEqual(look.read, ["w", "root", "bar", "tabs", "view", "back", "address", "tab", "web"], "level by level, and nothing of the page")
+  }
+
+  func testATreeIsSaidToHaveNoPageOnlyWhenAllOfItWasSeen() {
+    var gone = browser
+    gone["view"] = ("AXGroup", [])
+    XCTAssertEqual(probe(gone).found, .absent)
+    XCTAssertEqual(probe(gone).read.count, 8)
+    // The limit of elements came first: the rest may hold a page.
+    XCTAssertEqual(probe(gone, maxElements: 7).found, .unknown)
+    XCTAssertEqual(probe(gone, maxElements: 8).found, .absent)
+    // So may what lies below the last level read. A tree that ends there was seen whole.
+    XCTAssertEqual(probe(gone, maxDepth: 2).found, .unknown)
+    XCTAssertEqual(probe(gone, maxDepth: 3).found, .absent)
+    // And an element that did not say what it is: it is not gone into, and the tree is not said to have no page.
+    var silent = gone
+    silent["tabs"] = (nil, ["tab"])
+    XCTAssertEqual(probe(silent).found, .unknown)
+    XCTAssertFalse(probe(silent).read.contains("tab"))
+    // Nor is it when an element did not answer for its children, as a busy app does not.
+    var busy = gone
+    busy["bar"] = ("AXToolbar", nil)
+    XCTAssertEqual(probe(busy).found, .unknown)
+  }
+
+  func testAPageThatIsFoundIsFoundWhateverElseDidNotAnswer() {
+    var busy = browser
+    busy["tabs"] = (nil, ["tab"]); busy["bar"] = ("AXToolbar", nil)
+    XCTAssertEqual(probe(busy).found, .found)
+    XCTAssertEqual(probe(browser, maxElements: 9).found, .found, "the page is the ninth element read")
+    XCTAssertEqual(probe(browser, maxElements: 8).found, .unknown)
+  }
+
+  // MARK: what a read without its page says
+
+  let asked = WebContent.Look(applies: true, asked: true, settling: true, page: false, seconds: WebContent.settle)
+  let givesPages = WebContent.Look(applies: true)
+
+  func testNoPageAfterAskingSaysToReadAgain() {
+    let why = WebContent.missing(look: asked, metPage: false, onscreen: true, probe: { .absent }, covered: { false })
+    XCTAssertEqual(why, .asked)
+    XCTAssertEqual(why?.reason, "page_asked")
+    XCTAssertEqual(why?.retryable, true)
+    XCTAssertEqual(why?.note(app: "Ferry Desk"),
+                   "… no page in this read: Ferry Desk was not giving its pages to accessibility and has been asked for them; read again\n")
+    XCTAssertEqual(why?.json["reason"] as? String, "page_asked")
+    XCTAssertEqual(why?.json["retryable"] as? Bool, true)
+    // A look that waited out another look's write says the same.
+    let waited = WebContent.Look(applies: true, asked: false, settling: true, page: false, seconds: 3)
+    XCTAssertEqual(WebContent.missing(look: waited, metPage: false, onscreen: true, probe: { .absent }, covered: { false }), .asked)
+  }
+
+  func testNoPageInAWindowThatIsNotShowingNamesWhatWorks() {
+    let covered = WebContent.missing(look: givesPages, metPage: false, onscreen: true, probe: { .absent }, covered: { true })
+    XCTAssertEqual(covered, .hidden(covered: true))
+    XCTAssertEqual(covered?.reason, "page_hidden")
+    XCTAssertEqual(covered?.retryable, false, "the same read would find the same")
+    XCTAssertEqual(covered?.note(app: "Ferry Desk"),
+                   "… no page in this read: other windows cover this window, and Ferry Desk does not build a page's accessibility tree while its window is not showing; show part of the window, or read the page over DevTools\n")
+    XCTAssertEqual(covered?.json["reason"] as? String, "page_hidden")
+    XCTAssertEqual(covered?.json["retryable"] as? Bool, false)
+    // On another desktop the window is not covered: it is not on screen at all, and what covers it is not asked.
+    var askedWhatCovers = false
+    let away = WebContent.missing(look: givesPages, metPage: false, onscreen: false, probe: { .absent }, covered: { askedWhatCovers = true; return true })
+    XCTAssertEqual(away, .hidden(covered: false))
+    XCTAssertFalse(askedWhatCovers)
+    XCTAssertEqual(away?.reason, "page_hidden")
+    XCTAssertEqual(away?.note(app: "Ferry Desk"),
+                   "… no page in this read: this window is not on screen, and Ferry Desk does not build a page's accessibility tree while its window is not showing; bring the window on screen, or read the page over DevTools\n")
+  }
+
+  func testAPageJustAskedForIsToldApartFromOneThatIsHidden() {
+    // Right after a write the helper cannot know that the page will stay out, covered or not: read again.
+    for onscreen in [true, false] {
+      XCTAssertEqual(WebContent.missing(look: asked, metPage: false, onscreen: onscreen, probe: { .absent }, covered: { true }), .asked)
+    }
+    // The read after it finds the flag on, and says what hides the page.
+    XCTAssertEqual(WebContent.missing(look: givesPages, metPage: false, onscreen: true, probe: { .absent }, covered: { true }), .hidden(covered: true))
+  }
+
+  func testEachNoteIsOneClosingLine() {
+    for why in [WebContent.Missing.asked, .hidden(covered: true), .hidden(covered: false)] {
+      let note = why.note(app: "Ferry Desk")
+      XCTAssertTrue(note.hasPrefix("… no page in this read: "), note)
+      XCTAssertEqual(note.filter { $0 == "\n" }.count, 1, note)
+      XCTAssertTrue(note.hasSuffix("\n"), note)
+      XCTAssertFalse(note.contains("\""), "a quoted part would make it read as an element's line")
+    }
+  }
+
+  func testTheClosingLineIsSaidOnlyWhereItFitsInTheBytesAskedFor() {
+    let text = "e1 AXButton \"Back\" press @6,46 34×34\n"
+    for why in [WebContent.Missing.asked, .hidden(covered: true), .hidden(covered: false)] {
+      let line = why.note(app: "Ferry Desk"), whole = text.utf8.count + line.utf8.count
+      XCTAssertEqual(why.closing(text, app: "Ferry Desk", maxBytes: 8192), text + line)
+      XCTAssertEqual(why.closing(text, app: "Ferry Desk", maxBytes: whole), text + line, "a text that fills its bytes exactly is whole")
+      // A read gives no more text than it was asked for. The line is left out, never cut: the reply's field says why.
+      XCTAssertEqual(why.closing(text, app: "Ferry Desk", maxBytes: whole - 1), text)
+      XCTAssertEqual(why.closing(text, app: "Ferry Desk", maxBytes: text.utf8.count), text)
+      XCTAssertEqual(why.json["reason"] as? String, why.reason)
+    }
+  }
+
+  func testNothingIsSaidOfAPageThatIsThereOrMayBe() {
+    var probed = 0
+    func why(_ look: WebContent.Look, met: Bool = false, _ tree: WebContent.Probe = .absent, covered: Bool = true) -> WebContent.Missing? {
+      WebContent.missing(look: look, metPage: met, onscreen: true, probe: { probed += 1; return tree }, covered: { covered })
+    }
+    // The read came to a web area: the tree is not looked through again.
+    XCTAssertNil(why(asked, met: true)); XCTAssertNil(why(givesPages, met: true))
+    XCTAssertEqual(probed, 0)
+    // The look that waited saw the page come, and the read was one that stops above it.
+    XCTAssertNil(why(WebContent.Look(applies: true, asked: true, settling: true, page: true, seconds: 2.75)))
+    XCTAssertEqual(probed, 0)
+    // The read came to none and the tree has one, or could not be seen whole.
+    XCTAssertNil(why(asked, .found)); XCTAssertNil(why(givesPages, .found))
+    XCTAssertNil(why(asked, .unknown)); XCTAssertNil(why(givesPages, .unknown))
+    XCTAssertEqual(probed, 4)
+    // The flag is on and the window is showing: a window that never had a page says nothing new.
+    XCTAssertNil(why(givesPages, covered: false))
+  }
+
+  func testAFallThenAReadWithoutItsPageThenAReadOfACoveredWindow() {
+    // The whole of it on one window that other windows cover: the flag falls, the next read asks again and waits,
+    // the page does not come, and that read says to read again. The read after it says what hides the page.
+    app.on = [.enhanced]; app.pageFrom = 0
+    _ = gate.look(window)
+    clock += 300
+    app.on = []; app.pageFrom = nil
+    func read() -> WebContent.Missing? {
+      let look = gate.look(window)
+      return WebContent.missing(look: look, metPage: false, onscreen: true, probe: { self.app.page(in: self.window) }, covered: { true })
+    }
+    XCTAssertEqual(read(), .asked)
+    XCTAssertEqual(rests.reduce(0, +), WebContent.settle, accuracy: 0.001)
+    rests = []
+    XCTAssertEqual(read(), .hidden(covered: true))
+    XCTAssertEqual(rests, [], "and waits for nothing")
+    XCTAssertEqual(app.writes, ["enhanced"])
+  }
+
+  // MARK: a read counts the web areas it came to
+
+  func testAReadSaysHowManyWebAreasItCameTo() {
+    let frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+    var nodes: [String: (NodeInfo, [String])] = [
+      "w": (NodeInfo(role: "AXWindow", label: "Timetable", frame: frame), ["bar", "web"]),
+      "bar": (NodeInfo(role: "AXToolbar", frame: CGRect(x: 0, y: 0, width: 800, height: 40)), ["back"]),
+      "back": (NodeInfo(role: "AXButton", label: "Back", actions: ["AXPress"], frame: CGRect(x: 10, y: 8, width: 24, height: 24)), []),
+      "web": (NodeInfo(role: "AXWebArea", label: "Timetable", frame: CGRect(x: 0, y: 40, width: 800, height: 560)), ["h1"]),
+      "h1": (NodeInfo(role: "AXHeading", label: "Sailings", frame: CGRect(x: 20, y: 60, width: 400, height: 30)), []),
+    ]
+    func read(_ o: AXTree.Options = AXTree.Options()) -> AXTree.Result {
+      AXTree.render(root: "w", source: FakeAX(nodes: nodes), clip: frame, maxBytes: 8192, maxDepth: 40, options: o) { $0 }
+    }
+    XCTAssertEqual(read().webAreas, 1)
+    XCTAssertEqual(read(AXTree.Options(query: "back")).webAreas, 1, "a search walks the window all the same")
+    XCTAssertEqual(read(AXTree.Options(webOnly: true)).webAreas, 1)
+    // A page below the window's edge is a page.
+    nodes["web"]!.0.frame = CGRect(x: 0, y: 700, width: 800, height: 560)
+    XCTAssertEqual(read().webAreas, 1)
+    // The page has left the tree: the toolbar is all a read lists, and it came to no web area.
+    nodes["w"]!.1 = ["bar"]
+    let bare = read()
+    XCTAssertEqual(bare.webAreas, 0)
+    XCTAssertTrue(bare.text.contains("\"Back\""), bare.text)
+    XCTAssertFalse(bare.truncated, "all the tree has is listed: the read is whole")
+    XCTAssertEqual(read(AXTree.Options(webOnly: true)).text, "… no web page in this window\n")
+  }
+}
+
+/// An act looks its target up in the tree: a ref, the element under a point, the field that has the keyboard. In a
+/// Chromium or Electron app whose flag has fallen none of the page is there, so the app is asked first.
+final class WebContentActTests: XCTestCase {
+  var mac: FakeMac!
+  var leases: LeaseTable!
+  var runner: Runner<FakeMac>!
+  let t0 = Date(timeIntervalSince1970: 2_000_000)
+
+  override func setUp() {
+    mac = FakeMac()
+    mac.windows[7] = WindowInfo(id: 7, pid: 200, bundle: "com.example.target", app: "Target", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.nodes["ok"] = NodeInfo(role: "AXButton", label: "OK", actions: ["AXPress"], frame: CGRect(x: 150, y: 150, width: 60, height: 30))
+    leases = LeaseTable()
+    runner = Runner(platform: mac, leases: leases, refs: RefTable<String>())
+    runner.now = { [unowned self] in self.t0 }
+    runner.spawn = { _ in }
+    try! leases.set(Lease(id: "L", agent: Agent(name: "clara", colour: "#0a0"), window: 7, expires: t0.addingTimeInterval(60)))
+  }
+
+  func act(_ op: ActOp, _ target: Target?, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
+    var a = ActRequest(op: op, window: 7); a.lease = "L"; a.target = target; edit(&a)
+    return try runner.act(a)
+  }
+  func error(_ f: () throws -> Any) -> ScreenError? {
+    do { _ = try f(); return nil } catch { return error as? ScreenError }
+  }
+  func click() throws -> JSON { try act(.click, .point(CGPoint(x: 60, y: 60))) { $0.method = .event } }
+
+  func testAPointClickSeesThePasswordFieldOfAPageThatCameBack() {
+    // With the page out of the tree nothing under the point says it is a password field. Asked first, the page is
+    // back and the field is seen, so the click is refused as it would have been.
+    let pw = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", frame: CGRect(x: 150, y: 150, width: 200, height: 24))
+    mac.onWebContent = { [unowned self] _ in mac.candidates = [("pw", pw, false, true, 7)] }
+    let e = error { try self.click() }
+    XCTAssertEqual(e?.extra["reason"] as? String, "secure_field")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.webContentAsks, [7])
+  }
+
+  func testTypingSeesThePasswordFieldOfAPageThatCameBack() {
+    var back = false
+    mac.onWebContent = { _ in back = true }
+    mac.focusedSecure = { back }
+    let e = error { try self.act(.type, nil) { $0.text = "hunter2" } }
+    XCTAssertEqual(e?.extra["reason"] as? String, "secure_field")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testARefIsLookedUpAfterTheAppWasAsked() throws {
+    // The order alone: what the look brings into the tree is there when the ref is resolved.
+    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+    let ok = Target.ref(runner.refs.ref(for: "ok", window: 7))
+    let node = mac.nodes["ok"]
+    mac.nodes["ok"] = nil
+    mac.onWebContent = { [unowned self] _ in mac.nodes["ok"] = node }
+    let r = try act(.click, ok)
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertTrue(mac.log.contains("perform ok AXPress"))
+  }
+
+  func testAnActAsksOnceAndARefusedOneAsksNothing() throws {
+    _ = try click()
+    XCTAssertEqual(mac.webContentAsks, [7])
+    mac.webContentAsks = []
+    // No lease, a hidden app, a minimized window, a locked screen, a stop: the app is not touched.
+    XCTAssertEqual(error { var a = ActRequest(op: .click, window: 7); a.target = .point(.zero); return try self.runner.act(a) }?.code, .notLeased)
+    mac.hidden.insert("com.example.target")
+    XCTAssertEqual(error { try self.click() }?.code, .hiddenApp)
+    mac.hidden.remove("com.example.target")
+    mac.windows[7]!.minimized = true
+    XCTAssertEqual(error { try self.click() }?.code, .minimized)
+    mac.windows[7]!.minimized = false
+    mac.locked = true
+    XCTAssertEqual(error { try self.click() }?.code, .locked)
+    mac.locked = false
+    _ = leases.stop()
+    XCTAssertEqual(error { try self.click() }?.code, .stopped)
+    XCTAssertEqual(mac.webContentAsks, [])
+  }
+
+  func testAfterAWaitForThePageAnActLooksAtItsWindowAgain() throws {
+    // Seconds can pass while a page is waited for, and what the act read about its window before does not stand.
+    mac.webContentWaits = true
+    // The window was minimized meanwhile.
+    mac.onWebContent = { [unowned self] _ in mac.windows[7]!.minimized = true }
+    XCTAssertEqual(error { try self.click() }?.code, .minimized)
+    mac.windows[7]!.minimized = false
+    // Its app was hidden from agents.
+    mac.onWebContent = { [unowned self] _ in mac.hidden.insert("com.example.target") }
+    XCTAssertEqual(error { try self.click() }?.code, .hiddenApp)
+    mac.hidden.remove("com.example.target")
+    // The screen was locked.
+    mac.onWebContent = { [unowned self] _ in mac.locked = true }
+    XCTAssertEqual(error { try self.click() }?.code, .locked)
+    mac.locked = false
+    XCTAssertTrue(mac.posted.isEmpty)
+    // The window moved: the click goes where it is now.
+    mac.onWebContent = { [unowned self] _ in mac.windows[7]!.frame.origin = CGPoint(x: 300, y: 300) }
+    _ = try click()
+    guard case let .mouse(_, _, global, local, _, _)? = mac.posted.first else { return XCTFail("no click") }
+    XCTAssertEqual(global, CGPoint(x: 360, y: 360))
+    XCTAssertEqual(local, CGPoint(x: 60, y: 60))
+    // The person stopped the agent.
+    mac.posted = []
+    mac.onWebContent = { [unowned self] _ in _ = leases.stop() }
+    XCTAssertEqual(error { try self.click() }?.code, .stopped)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+}

@@ -355,6 +355,10 @@ final class Helper {
     if r.bool("annotate") == true, let wid = shot.window, AXIsProcessTrusted(),
        let w = Windows.info(wid), let root = AX.root(window: w) {
       // Set-of-Marks: the same refs an ax_tree read gives, drawn where their elements are. Without AX the plain shot stands.
+      // The marks of a page need the page in the tree, so its app is asked for it as before an ax_tree read. The
+      // picture is taken already, and marks read seconds after it could lie beside what it shows: nothing is waited
+      // for here, and the marks of a page that had to be asked for come with the next shot.
+      AX.askForWebContent(w, awaitPage: false)
       _ = refs.observe(wid, size: w.frame.size)
       // Each ref records the role and label drawn, for the live identity check before an act.
       let source = RecordingSource(LiveAX(focused: AX.focusedElement(pid: w.pid)))
@@ -474,7 +478,11 @@ final class Helper {
       return reply
     }
     let t0 = Date()
-    if AX.enableWebAccessibility(pid: w.pid) { Thread.sleep(forTimeInterval: 0.4) }
+    // A Chromium or Electron app is asked for its pages before every read that was not cached, since it can stop
+    // giving them while it runs, and after a write the page is waited for. A menu bar and system chrome hold no
+    // page: the app is asked all the same, and nothing is waited for.
+    let wantsPage = !wantsMenubar && !w.systemChrome
+    let web = AX.askForWebContent(w, awaitPage: wantsPage)
     let root: AXUIElement?
     if let ref {
       let e = try refs.resolve(ref, window: wid)
@@ -574,16 +582,32 @@ final class Helper {
     let fullRead = role == nil && query == nil && exactName == nil && !skeleton
     let checkParent = res.refs == 0 && ref == nil && !menubar && (fullRead || res.truncated || res.visited == 1)
     let parent = checkParent && !res.timedOut ? AX.sheetParent(of: w, popoverOnly: !fullRead) : nil
-    // A fresh miss also replaces a previous hit. Exact-name reads have no cache key of their own.
+    // A whole-window read of a Chromium or Electron app's window that has no page says so in a closing line and in
+    // `no_page`, with the reason as far as it can be known here: the app was just asked for its pages, so the same
+    // read may find one, or the window is not showing, where such an app builds no page. The window's own tree is
+    // looked through for a page only when the read came to none. The line is left out where it would take the text
+    // past the bytes asked for, and `no_page` says why all the same.
+    var covers: [UInt32] = []
+    let noPage = wantsPage && ref == nil
+      ? WebContent.missing(look: web, metPage: res.webAreas > 0, onscreen: w.onscreen, probe: { AX.webContent.host.page(in: w) },
+                           covered: { covers = Windows.occludedBy(wid, region: w.frame); return !covers.isEmpty })
+      : nil
+    // A fresh miss also replaces a previous hit. Exact-name reads have no cache key of their own. A read without its
+    // page is not kept: the next one may have it.
     if cacheTree {
       cacheLock.withLock {
-        axCache[key] = !checkParent && res.cacheable && (status?.skipped ?? 0) == 0
+        axCache[key] = !checkParent && noPage == nil && res.cacheable && (status?.skipped ?? 0) == 0
           ? Cached(text: res.text, refs: res.refs, truncated: res.truncated, omitted: res.omitted, clipped: res.clipped,
                    offscreen: res.offscreen, element: element, at: Date()) : nil
       }
     }
-    var reply: JSON = ["text": res.text, "refs": res.refs, "generation": gen, "truncated": res.truncated, "clipped": res.clipped,
-                       "cached": false, "window": Int(wid), "ms": Int(Date().timeIntervalSince(t0) * 1000)]
+    var reply: JSON = ["text": noPage?.closing(res.text, app: w.app, maxBytes: maxBytes) ?? res.text, "refs": res.refs, "generation": gen, "truncated": res.truncated,
+                       "clipped": res.clipped, "cached": false, "window": Int(wid), "ms": Int(Date().timeIntervalSince(t0) * 1000)]
+    if let noPage {
+      var why = noPage.json
+      if !covers.isEmpty { why["occluded_by"] = covers.map(Int.init) }
+      reply["no_page"] = why
+    }
     if let parent { reply["sheet_in_parent_window"] = Int(parent); reply["truncated"] = true }
     if let element { reply["element"] = element }
     if let uniqueRef = res.uniqueRef { reply["unique_ref"] = uniqueRef }

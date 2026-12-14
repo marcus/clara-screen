@@ -18,6 +18,7 @@ import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
 import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
 import type { AxTreeOptions, AxTreeReply, FrontTaken, HelperReadTextReply, OpenUrlReply, TextRow } from '../capabilities/helper-port.ts'
+import type { NoPage } from '../capabilities/helper-port.ts'
 import { CONNECTION_LOST, HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
@@ -503,6 +504,16 @@ export interface AxResult {
    * have moved out of view.
    */
   offscreen?: number
+  /**
+   * The window is a Chromium browser's or an Electron app's, and its page is not in this read. `reason` says why:
+   * `page_asked` (`retryable: true`): the app had stopped giving its pages to accessibility and was asked again, so
+   * read again. `page_hidden`: the window is covered by the windows in `occludedBy`, or not on screen, and such an
+   * app builds no page for a window that is not showing, so show part of it (a `window` move is enough) or read
+   * the page over DevTools. The text ends with a line that says the same, where it fits in `maxBytes`. Not
+   * `truncated`: what the read lists is all the tree has, and a name on the page that it does not find is not
+   * shown to be absent.
+   */
+  noPage?: NoPage
   /** The element `ref` names, or the one match of a query, role or exactName whose line is cut (at most 512 bytes of each of its texts). */
   element?: AxElement
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number
@@ -2827,7 +2838,8 @@ export class DesktopSession {
     return {
       ...(Number.isInteger(parent) && parent > 0 && parent !== options.window ? { sheetInParentWindow: parent } : {}),
       window: options.window, text: reply.text, refs: reply.refs, truncated: reply.truncated,
-      ...(clipped > 0 ? { clipped } : {}), ...(reply.offscreen ? { offscreen: reply.offscreen } : {}), ...(element ? { element } : {}),
+      ...(clipped > 0 ? { clipped } : {}), ...(reply.offscreen ? { offscreen: reply.offscreen } : {}), ...(reply.noPage ? { noPage: reply.noPage } : {}),
+      ...(element ? { element } : {}),
       ...(typeof reply.raw.cached === 'boolean' ? { cached: reply.raw.cached } : {}),
       ...(reply.raw.timed_out === true ? { timedOut: true } : {}),
       ...(Number(reply.raw.omitted) > 0 ? { omitted: Number(reply.raw.omitted) } : {}),

@@ -200,6 +200,10 @@ public protocol Platform: AnyObject {
   func isFocusedSecure(pid: Int32) -> Bool
   /// True when the element sits inside a browser's web area, where AXShowMenu opens the page's context menu.
   func isInsideWebArea(_ e: Element) -> Bool
+  /// Before an act looks its target up in `w`: a Chromium or Electron app is asked for its pages again when it has
+  /// stopped giving them to accessibility, and the page is waited for within a bound (WebContentGate.look). Any
+  /// other app is left alone. True when a page was waited for, so that the act looks at its window again.
+  func askForWebContent(in w: WindowInfo) -> Bool
   /// True when the element names `attribute` among its own. Asked for AXExpanded outright, WebKit answers "not
   /// expanded" for any element, so only one that lists it says whether it is open.
   func listsAttribute(_ e: Element, _ attribute: String) -> Bool
@@ -338,6 +342,7 @@ public extension Platform {
   }
   func isFocusedSecure(pid: Int32) -> Bool { false }
   func isInsideWebArea(_ e: Element) -> Bool { false }
+  func askForWebContent(in w: WindowInfo) -> Bool { false }
   func listsAttribute(_ e: Element, _ attribute: String) -> Bool { false }
   func setValue(_ e: Element, _ s: String, otherKind: Bool) -> AXOutcome {
     otherKind ? .unsupported("the element takes one kind of value") : setValue(e, s)
@@ -623,22 +628,12 @@ public final class Runner<P: Platform> {
 
     let l = lock(for: w.pid); l.lock(); defer { l.unlock() }
     // Waiting for another action in this app may have taken a while: nothing read before the wait still stands.
-    try checkCancelled(start, a, foreground)
-    if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
-    guard let fresh = platform.window(a.window), fresh.pid == w.pid else { throw ScreenError(.noWindow, "window \(a.window) is gone") }
-    if fresh.minimized { throw ScreenError(.minimized, "window \(a.window) is minimized; restore it first") }
-    if platform.isHidden(bundle: fresh.bundle) { throw ScreenError(.hiddenApp, "\(fresh.app) is hidden from agents") }
-    w = fresh
-    let genNow = refs.observe(a.window, size: w.frame.size).generation
-    if let g = a.generation, g != genNow {
-      throw ScreenError(.staleGeneration, "window \(a.window) is at generation \(genNow), not \(g); look again")
-    }
-
-    if let expected = a.expectedFacts {
-      guard expected["pid"] as? Int == Int(w.pid), expected["bundle"] as? String == w.bundle else {
-        throw ScreenError(.staleGeneration, "window owner changed")
-      }
-    }
+    w = try afterWait(a, w, start, foreground)
+    // A Chromium or Electron app can have stopped giving its pages to accessibility since the read this act follows.
+    // Its page is then out of the tree, where a ref is looked up, a point is hit-tested and the field that has the
+    // keyboard is checked for a password. So the app is asked again first, and the page waited for within a bound.
+    // That is a wait like the one for the lock, and the window is looked at again after it.
+    if platform.askForWebContent(in: w) { w = try afterWait(a, w, start, foreground) }
     let (element, elementInfo, targetWindows) = try resolveTarget(a.target, window: w, generation: a.generation)
     // A disabled control takes nothing: say so plainly rather than an uncertain failure. Scrolling over one still
     // scrolls what contains it. Follows vercel-labs/agent-desktop (Apache-2.0), core/actionability/gates.rs.
@@ -3740,6 +3735,27 @@ public final class Runner<P: Platform> {
   /// a list (a page's option is static text) or a menu item. A button, a checkbox, a link or a field is not.
   static func selectsInAPage(_ i: NodeInfo) -> Bool {
     ["AXRadioButton", "AXRow", "AXCell", "AXStaticText"].contains(i.role) || i.role.hasPrefix("AXMenuItem")
+  }
+
+  /// What an act read about its window before a wait does not stand after it. The stop, the lease and the user's own
+  /// input, the lock, the window and whether its app is hidden, the generation and the owner the caller expects are
+  /// looked at again. Answers the window as it is now.
+  private func afterWait(_ a: ActRequest, _ w: WindowInfo, _ start: Date, _ foreground: Bool) throws -> WindowInfo {
+    try checkCancelled(start, a, foreground)
+    if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
+    guard let fresh = platform.window(a.window), fresh.pid == w.pid else { throw ScreenError(.noWindow, "window \(a.window) is gone") }
+    if fresh.minimized { throw ScreenError(.minimized, "window \(a.window) is minimized; restore it first") }
+    if platform.isHidden(bundle: fresh.bundle) { throw ScreenError(.hiddenApp, "\(fresh.app) is hidden from agents") }
+    let genNow = refs.observe(a.window, size: fresh.frame.size).generation
+    if let g = a.generation, g != genNow {
+      throw ScreenError(.staleGeneration, "window \(a.window) is at generation \(genNow), not \(g); look again")
+    }
+    if let expected = a.expectedFacts {
+      guard expected["pid"] as? Int == Int(fresh.pid), expected["bundle"] as? String == fresh.bundle else {
+        throw ScreenError(.staleGeneration, "window owner changed")
+      }
+    }
+    return fresh
   }
 
   private func checkCancelled(_ start: Date, _ a: ActRequest, _ foreground: Bool) throws {

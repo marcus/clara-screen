@@ -3784,6 +3784,31 @@ test('a hidden app is refused everywhere and never reaches the helper', async ()
   assert.deepEqual([refused.ok, refused.error?.code, refused.triedBackends], [false, 'hidden_app', []])
 })
 
+test('a read of a browser window without its page says why in its result, and is not cut short', async () => {
+  const { desktop, session } = sessionFor()
+  const toolbar = 'e2 AXButton "Back" press @6,46 34×34\n'
+  const note = '… no page in this read: Ferry Desk was not giving its pages to accessibility and has been asked for them; read again\n'
+  // The helper's reply, with what it says of the page beside the text.
+  let noPage: Record<string, unknown> | undefined = { reason: 'page_asked', retryable: true }
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    const reply = await request(op, fields)
+    return op === 'ax_tree' && noPage ? { ...reply, no_page: noPage } : reply
+  }
+  desktop.tree = toolbar + note
+  const read = await session.ax(alice, { window: MAIL })
+  assert.deepEqual(read.noPage, { reason: 'page_asked', retryable: true })
+  assert.equal(read.truncated, false, 'what it lists is all the tree has')
+  assert.ok(read.text.endsWith(note), 'and the text says the same to a reader of the text alone')
+  // A window that other windows cover: they are named, as a look names them.
+  noPage = { reason: 'page_hidden', retryable: false, occluded_by: [NOTES] }
+  assert.deepEqual((await session.ax(alice, { window: MAIL, fresh: true })).noPage, { reason: 'page_hidden', retryable: false, occludedBy: [NOTES] })
+  // The page is there, or the helper is one from before it said: the result has no such field.
+  noPage = undefined
+  desktop.tree = toolbar
+  assert.equal('noPage' in await session.ax(alice, { window: MAIL, fresh: true }), false)
+})
+
 test('the readonly profile observes but denies every act', async () => {
   const { desktop, session } = sessionFor({ config: { defaultProfile: 'readonly' } })
   assert.equal((await session.windows(alice)).length, 4)

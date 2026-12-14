@@ -189,6 +189,9 @@ public enum AXTree {
     /// Elements that did not answer when asked for their children (the app was busy), so what they hold is unread.
     /// Such a read is `truncated`.
     public var unanswered: Int = 0
+    /// Web areas the walk came to, in view or not. Zero does not say the window has no page: a skeleton does not
+    /// count them, and a walk that a limit stopped, or one kept to a few levels, may not have come to it.
+    public var webAreas: Int = 0
     /// A window that is still loading can have a root but no children. Never keep that miss for the cache TTL, nor a
     /// read the app did not finish answering.
     public var cacheable: Bool { refs > 0 && surfaces.isEmpty && !timedOut && unanswered == 0 }
@@ -1311,7 +1314,8 @@ public enum AXTree {
     // A table that said how many rows its share of the bytes left out is not a whole read either.
     return Result(text: end.text, refs: refs, truncated: truncated || menuTruncated || capNoted, visited: visited + menuVisited, uniqueRef: uniqueRef,
                   marks: marks, omitted: omitted + menuOmitted, omittedAtLeast: atLeast, timedOut: timedOut, surfaces: surfaceList,
-                  clipped: end.clipped, soleRef: end.sole ? lastRef : nil, offscreen: outsideTotal, unanswered: unanswered)
+                  clipped: end.clipped, soleRef: end.sole ? lastRef : nil, offscreen: outsideTotal, unanswered: unanswered,
+                  webAreas: webAreas)
   }
 
   /// Whether a read is kept to the web page in its window, from the request's `in` field: only `web` is a scope.
