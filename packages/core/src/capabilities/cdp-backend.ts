@@ -79,11 +79,19 @@ export async function listCdpTargets(httpUrl: string, timeoutMs = 2_000): Promis
   return Array.isArray(list) ? list.filter(t => t.type === 'page' && t.webSocketDebuggerUrl) : []
 }
 
+/**
+ * A field whose value is a credential: a password box, or a field the page marks (autocomplete) for a current or new
+ * password, a one-time code, a card number or a card security code. A page script says that such a field holds a
+ * value and never copies the value out, however the field is shown on screen.
+ */
+const SECRET_FIELD = `(e => e.type === 'password' || /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || ''))`
+
 /** Finds an element in the page and returns the centre of its box in viewport CSS pixels, scrolled into view. */
 const LOCATE = `(q => {
+  const secret = ${SECRET_FIELD};
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   const visible = el => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
-  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('alt'), el.value, el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
+  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('alt'), secret(el) ? null : el.value, el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
   let el = null;
   if (q.selector) el = document.querySelector(q.selector);
   else {
@@ -102,8 +110,11 @@ const LOCATE = `(q => {
   if (!el) return null;
   let r = el.getBoundingClientRect();
   if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) { el.scrollIntoView({ block: 'center', inline: 'center' }); r = el.getBoundingClientRect(); }
-  return { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || el.value || '').slice(0, 120) };
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : el.value) || '').slice(0, 120) };
 })`
+
+/** Interactive elements of a page, one per line, in the shape of an AX read. A credential field is `secure filled` or `secure empty`, never its value. */
+const OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const secret = ${SECRET_FIELD}(e); const label = (e.getAttribute('aria-label') || e.innerText || (secret ? '' : e.value) || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 80); return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + (secret ? e.value ? 'secure filled ' : 'secure empty ' : '') + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
 
 /** Whether text is on the page and inside the viewport, and how far the nearest scroller has scrolled. */
 const TEXT_STATE = `((want, selector) => {
@@ -341,6 +352,9 @@ export class CdpBackend implements CapabilityBackend {
     }
     return query.point ? { x: query.point.x, y: query.point.y, frame: { x: query.point.x, y: query.point.y, width: 0, height: 0 } } : undefined
   }
+
+  /** The page's interactive elements, one per line. */
+  async outline(): Promise<string> { return String(await this.evaluate(OUTLINE) ?? '') }
 
   textState(text: string, containerSelector?: string): Promise<{ present: boolean; visible: boolean; scrollTop: number; scrollLeft: number; x: number; y: number }> {
     return this.evaluate(`${TEXT_STATE}(${JSON.stringify(text)}, ${JSON.stringify(containerSelector ?? null)})`)
