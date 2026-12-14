@@ -274,6 +274,7 @@ export class IntentRouter {
       ...(result.restoration ? { restoration: result.restoration } : {}),
       ...(result.clipboardChanged ? { clipboardChanged: true } : {}),
       ...(result.acted ? { acted: result.acted } : {}),
+      ...(result.tried ? { tried: result.tried } : {}),
       ...(result.tookFocus !== undefined ? { tookFocus: result.tookFocus } : {}),
       ...(result.targetAlreadyFront ? { targetAlreadyFront: true } : {}),
       ...(result.tookFocus && result.methodUsed !== 'foreground' && result.focusRestored !== undefined ? { focusRestored: result.focusRestored } : {}),

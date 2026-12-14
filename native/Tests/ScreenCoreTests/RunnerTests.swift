@@ -170,6 +170,9 @@ final class FakeMac: Platform {
   func isFocusedSecure(pid: Int32) -> Bool { log.append("secure?"); return focusedSecure() }
   var webArea: Set<String> = []
   func isInsideWebArea(_ e: String) -> Bool { webArea.contains(e) }
+  /// The attributes an element names as its own, whatever a read of their value answers.
+  var listed: [String: Set<String>] = [:]
+  func listsAttribute(_ e: String, _ attribute: String) -> Bool { listed[e]?.contains(attribute) == true }
   var onPaste: ((String) -> String?)?
   func pasteText(_ text: String, pid: Int32) -> String? {
     log.append("paste \(text)")

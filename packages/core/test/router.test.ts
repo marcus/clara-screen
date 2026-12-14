@@ -12,6 +12,7 @@ import { PolicyEngine } from '../src/policy/index.ts'
 import type { PolicyConfig } from '../src/policy/index.ts'
 import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarget } from '../src/router/index.ts'
 import type { SessionOptions } from '../src/router/index.ts'
+import { refusalFromHelper } from '../src/capabilities/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { ApprovalRequest, AuditEntry, Caller } from '../src/types.ts'
 
@@ -176,6 +177,45 @@ test('click takes the first route that works: accessibility when the element is 
   assert.equal(result.detail?.ref, 'e3')
   assert.ok(result.elapsedMs >= 0)
   assert.equal(model.connections, 0, 'the pointer model is not even asked when an earlier route works')
+})
+
+test('a click that tried more than one way says which, and one that left the control closed goes on to the next route', async () => {
+  const { desktop, router } = setup()
+  // The helper pressed the control, saw it still closed, and opened it with focus plus its key.
+  desktop.onAct = () => ({ method_used: 'ax_focus_key', effect: 'changed', tried: [{ method: 'ax', result: 'still_closed' }] })
+  const keyed = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([keyed.ok, keyed.backendUsed, keyed.detail?.methodUsed, keyed.detail?.effect, keyed.detail?.tried], [true, 'ax', 'ax_focus_key', 'changed', [{ method: 'ax', result: 'still_closed' }]])
+  assert.deepEqual(desktop.acts(), ['press:ax'])
+
+  // Nothing opened it through accessibility, nor by a background pointer event. Each refusal is a known miss, so
+  // the next route gets its turn, and the real pointer opens it.
+  const closed = (error: string, tried: { method: string; result: string }[]) =>
+    refusalFromHelper({ error, detail: 'button "Save" still reads closed', retryable: false, reason: 'still_closed', tried })
+  const b = setup()
+  b.desktop.onAct = f => {
+    if (f.method === 'ax') throw closed('failed', [{ method: 'ax', result: 'still_closed' }, { method: 'ax_focus_key', result: 'still_closed' }])
+    if (f.method === 'event') throw closed('needs_foreground', [{ method: 'event', result: 'still_closed' }])
+    return { method_used: 'foreground', effect: 'changed' }
+  }
+  const front = await b.router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([front.ok, front.backendUsed, front.triedBackends], [true, 'foreground', ['ax', 'window_event', 'foreground']])
+  assert.deepEqual(front.attempts.map(a => a.code ?? 'ok'), ['unavailable', 'needs_foreground', 'ok'])
+  assert.deepEqual(b.desktop.acts(), ['press:ax', 'click:event', 'click:foreground'])
+
+  // With only the background allowed, the intent ends on the last refusal, which still names what was tried.
+  const c = setup()
+  c.desktop.onAct = b.desktop.onAct
+  const stuck = await c.router.click(MAIL, { name: 'Save', role: 'button' }, { strategy: 'event' })
+  assert.deepEqual([stuck.ok, stuck.error?.code, stuck.error?.retryable, stuck.error?.detail?.reason, stuck.error?.detail?.tried],
+    [false, 'needs_foreground', false, 'still_closed', [{ method: 'event', result: 'still_closed' }]])
+
+  // With a postcondition the intent checks it and stops, as after any input that was delivered.
+  const d = sessionFor()
+  d.desktop.onAct = b.desktop.onAct
+  const checked = await d.session.intent(alice, { window: MAIL, verb: 'click', target: 'Save', expect: { ax: { role: 'button', exactName: 'Save', focused: true }, waitMs: 0 } })
+  assert.deepEqual([checked.ok, checked.triedBackends, checked.verification?.outcome, checked.error?.detail?.reason, d.desktop.acts()],
+    [false, ['ax'], 'failed', 'still_closed', ['press:ax']])
+  await d.session.close()
 })
 
 test('click with Dexter healthy falls back ax > cdp > vla, and past it to events and the foreground when the model fails too', async () => {

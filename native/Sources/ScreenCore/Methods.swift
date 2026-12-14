@@ -118,6 +118,8 @@ public struct ActRequest {
 public enum Plan: Equatable {
   case axPress, axShowMenu, axAction, axSetValue, axFocus, axInsertText, axCancelMenu
   case pickThenEvents, events, focusThenEvents, foreground
+  /// A plain left click on a ref inside web content: the runner walks ClickLadder's rungs instead of one method.
+  case webClick
 }
 
 public enum Methods {

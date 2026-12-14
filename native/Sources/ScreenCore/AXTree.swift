@@ -866,18 +866,24 @@ public enum AXTree {
   }
 
   /// Picks the element a point click means, from the hit element, its descendants and ancestors (each with a frame
-  /// containing the point). First match wins: something pressable that is not a container, a selectable row,
-  /// then a text field to focus. Follows Peekaboo's BackgroundInputDriver (MIT, Peter Steinberger).
+  /// containing the point). First match wins: something pressable that is neither a container nor a page's canvas,
+  /// a selectable row, then a text field to focus. Follows Peekaboo's BackgroundInputDriver (MIT, Peter Steinberger).
   public enum PointPick: Equatable { case press, showMenu, select, focus }
   static let containerRoles: Set<String> = ["AXApplication", "AXGroup", "AXLayoutArea", "AXRadioGroup", "AXScrollArea", "AXWebArea", "AXWindow"]
+  /// Where the point is the message: a page's canvas (a spreadsheet grid, a drawing) is an AXImage, and a press on
+  /// it carries no coordinates. A click by point on one goes as a pointer event at that point.
+  static let canvasRoles: Set<String> = ["AXImage"]
 
   /// A right click picks an element only with `showMenu` (method ax): AXShowMenu opened a modal context menu that
-  /// stole focus in TextEdit, while a window-targeted right-click event works in the background.
-  public static func pick(_ candidates: [(info: NodeInfo, selectable: Bool, focusable: Bool)], right: Bool, showMenu: Bool = false) -> (index: Int, how: PointPick)? {
+  /// stole focus in TextEdit, while a window-targeted right-click event works in the background. `inPage` says
+  /// whether a candidate sits in web content, where an image is never pressed for a point on it.
+  public static func pick(_ candidates: [(info: NodeInfo, selectable: Bool, focusable: Bool)], right: Bool, showMenu: Bool = false,
+                          inPage: (Int) -> Bool = { _ in false }) -> (index: Int, how: PointPick)? {
     if right, !showMenu { return nil }
     for (i, c) in candidates.enumerated() where c.info.enabled {
       if right, c.info.actions.contains("AXShowMenu") { return (i, .showMenu) }
-      if !right, c.info.actions.contains("AXPress"), !containerRoles.contains(c.info.role) { return (i, .press) }
+      if !right, c.info.actions.contains("AXPress"), !containerRoles.contains(c.info.role),
+         !(canvasRoles.contains(c.info.role) && inPage(i)) { return (i, .press) }
     }
     if right { return nil }
     for (i, c) in candidates.enumerated() where c.info.enabled && c.info.role == "AXRow" && c.selectable { return (i, .select) }

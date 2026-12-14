@@ -172,6 +172,12 @@ export interface ActResult {
   /** A window in front that took the input instead. */
   blockedBy?: BlockedBy
   acted?: { role?: string; label?: string }
+  /**
+   * For a click on a ref inside web content, the ways tried before the one in `methodUsed`, in order: `ax` (a
+   * press), `ax_focus_key` (keyboard focus, then the role's key) or `event` (a pointer event), each with what came
+   * of it, such as `still_closed`, `refused` or `not_key_window`. Absent when the first way answered.
+   */
+  tried?: { method: string; result: string }[]
   /** The backend's reply as it came. */
   raw: Record<string, unknown>
 }
