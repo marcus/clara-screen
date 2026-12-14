@@ -2552,9 +2552,10 @@ public final class Runner<P: Platform> {
 
   /// The keyboard way of a set_value, once the keyboard is on the field and what the field held is selected
   /// (selectField): Edit > Paste where the method uses the pasteboard, else the keys, and the field read
-  /// back. A paste that does not show is followed by the keys only after selecting again, so a paste that lands late
-  /// is replaced and never added to. Text that is not in the field afterwards is a refusal, since nothing may send
-  /// it again. `held` is what the field read just before; `repair` is whether accessibility writes went first.
+  /// back. A paste that was pressed is the last thing sent, whatever the field reads then: keys after it would go
+  /// where the paste went, and on top of a paste that shows late. Text that is not in the field afterwards is a
+  /// refusal, since nothing may send it again. `held` is what the field read just before; `repair` is whether
+  /// accessibility writes went first.
   private func replaceByKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, held: String?, at point: CGPoint?,
                              start: Date, _ d: Delivery, _ extra: inout JSON, repair: Bool) throws -> (method: String, verdict: ValueVerdict) {
     let text = a.text ?? "", foreground = a.method == .foreground
@@ -2575,9 +2576,14 @@ public final class Runner<P: Platform> {
       if let strayed = d.strayed { throw Self.valueMismatch(expected: text, actual: now, .differs, app: w.app, strayedTo: strayed) }
       throw Self.valueMismatch(expected: text, actual: now)
     }
-    /// Keys went and the field reads as before. A one-line field shows what is typed into it, so that is a miss;
-    /// a text view or a stepper's field need not, so there it is only not known.
-    func unseen() -> ScreenError { mirrorsTyping(e, info) ? Self.typedNowhere(pasted: false) : Self.keysUnseen(info) }
+    /// Keys or a paste went and the field reads as before. A one-line field shows what goes into it, so that is a
+    /// miss; a text view or a stepper's field need not, so there it is only not known. The refusal names all that
+    /// was sent: what the field held was selected first, unless it read empty (setValue).
+    func unseen(pasted: Bool = false) -> ScreenError {
+      let selectedFirst = held?.isEmpty != true
+      return mirrorsTyping(e, info) ? Self.typedNowhere(pasted: pasted, selectedFirst: selectedFirst)
+                                    : Self.keysUnseen(info, pasted: pasted, selectedFirst: selectedFirst)
+    }
 
     if text.isEmpty {
       guard let delete = (try? Keys.parseSequence("delete"))?.first else { return (plain, .ignored) }
@@ -2591,7 +2597,6 @@ public final class Runner<P: Platform> {
     }
 
     let movesFocus = text.contains(where: Self.movesFocus)
-    var pasted = false
     // The pasteboard is used where it was before: as the repair of method auto, and in front for the text a `type`
     // there would paste (an address, a letter outside ASCII). Never under event.
     let pastes = a.method == .auto || (foreground && text.count > 1 && text.contains(where: { $0 == "@" || !$0.isASCII }))
@@ -2599,24 +2604,19 @@ public final class Runner<P: Platform> {
       try checkCancelled(start, a, foreground)
       if let path = platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 }) {
         d.left = true
-        pasted = true
         extra["fallback"] = "paste"; extra["menu_item"] = path
+        // No key follows a paste that was pressed, as for a `type`. One that does not show went to whatever has
+        // the keyboard, or nowhere, or shows late, and the caller reads the window before anything more is sent.
         let verdict = readValue(e, info, wanted: text, since: held, looks: 10)
-        // A paste that cannot be read back is never typed on top of.
-        if verdict != .ignored { return try settle(verdict, method: foreground ? plain : "ax_menu") }
+        if verdict == .ignored { throw unseen(pasted: true) }
+        return try settle(verdict, method: foreground ? plain : "ax_menu")
       }
     }
-    // The paste was not taken, or not yet: whatever the field holds then is selected before the keys, under the
-    // same rule as the first time.
-    if pasted {
-      do { try selectField(a, w, e, info, at: point, start: start, clicked: extra["focus_click"] != nil, d) }
-      catch let refused as ScreenError where refused.code == .needsForeground || refused.code == .failed { throw Self.typedNowhere(pasted: true) }
-    }
+    // No paste was pressed: the keys carry the text.
     var typed = a; typed.op = .type
     try sendEvents(typed, w, element: e, globalPoint: point, start: start, foreground: foreground, d)
     platform.pause(a.settle)
-    extra["menu_item"] = nil
-    extra["fallback"] = repair || pasted ? "events" : nil
+    extra["fallback"] = repair ? "events" : nil
     // A Tab or a Return moves on from the field, so its value says nothing then.
     if movesFocus { return (plain, .unreadable) }
     let verdict = readValue(e, info, wanted: text, since: held, looks: 10)

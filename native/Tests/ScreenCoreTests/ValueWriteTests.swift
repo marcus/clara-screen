@@ -561,6 +561,7 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
     XCTAssertEqual(e?.extra["typed_chars"] as? Int, 6)
     XCTAssertFalse(e?.detail.contains("Pier 9") ?? true)
+    XCTAssertTrue(e?.detail.hasSuffix("; Select All was pressed first, and what it selected may still be selected") == true, "the refusal names all that was sent: \(e?.detail ?? "")")
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection") || $0.hasPrefix("set ") }, "event sends nothing through accessibility")
   }
 
@@ -574,6 +575,7 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
     XCTAssertEqual(e?.extra["typed_chars"] as? Int, 16)
     XCTAssertTrue(e?.detail.contains("not every control shows what is typed into it") == true, e?.detail ?? "")
+    XCTAssertTrue(e?.detail.hasSuffix("; Select All was pressed first, and what it selected may still be selected") == true, e?.detail ?? "")
     XCTAssertFalse(e?.detail.contains("Boarding") ?? true)
   }
 
@@ -737,22 +739,94 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(mac.values["field"], "Pier")
   }
 
-  func testAPasteThatDoesNotShowIsTypedOverOnlyAfterSelectingTheFieldAgain() {
+  func testAPasteThatDoesNotShowIsAMissAndNoKeyFollowsIt() {
     mac.ignoreSetValue = true
-    mac.values = ["field": "Ferry ticket", "other": "Ada"]
+    mac.values = ["field": "Ferry ticket", "area": "Draft"]
+    mac.webArea = ["area"]   // a text area in a page gets the write first, then the keyboard
     selectAllInTheMenu()
     mac.onPaste = { _ in "Edit > Paste" }   // pressed, and the field does not show it
-    keysLand { "other" }
-    // The first Select All shows in the field; by the second the keyboard has gone elsewhere and nothing says where.
-    var asked = 0
-    mac.selectionCovered = { _ in asked += 1; return asked == 1 }
+    keysLand { "field" }                    // keys would land, if any were sent
     let e = error { try self.set("field", "Pier 9") }
     XCTAssertEqual(e?.code, .failed)
     XCTAssertEqual(e?.retryable, false)
     XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
     XCTAssertEqual(e?.extra["fallback"] as? String, "paste")
+    XCTAssertNil(e?.extra["typed_chars"])
+    XCTAssertTrue(e?.detail.hasPrefix("Edit > Paste was pressed and the field reads as it did before") == true, e?.detail ?? "")
+    XCTAssertTrue(e?.detail.contains("method event") == true, "the reply names the way that does not paste: \(e?.detail ?? "")")
+    XCTAssertTrue(e?.detail.hasSuffix("; Select All was pressed first, and what it selected may still be selected") == true, "and the Select All that went before it: \(e?.detail ?? "")")
+    XCTAssertFalse(e?.detail.contains("Pier 9") ?? true)
     XCTAssertTrue(mac.posted.isEmpty, "no key followed the paste")
-    XCTAssertEqual(mac.values["other"], "Ada")
+    XCTAssertEqual(mac.values["field"], "Ferry ticket")
+    XCTAssertEqual(mac.log.filter { $0 == "menu Edit > Select All" }.count, 1, "nothing was selected again for keys")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("paste ") }.count, 1)
+    // A text view need not show what is pasted into it: the text may be there, and the reply says only that.
+    mac.log = []
+    keysLand { "area" }
+    let view = error { try self.set("area", "Boarding at nine") }
+    XCTAssertEqual(view?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(view?.extra["fallback"] as? String, "paste")
+    XCTAssertEqual(view?.retryable, false)
+    XCTAssertTrue(view?.detail.contains("not every control shows what is pasted into it") == true, view?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+    // No paste was pressed (the pasteboard was busy, or the app has no Paste to press): the keys carry the text.
+    mac.onPaste = { _ in nil }
+    mac.log = []
+    keysLand { "field" }
+    let typed = try? set("field", "Pier 9")
+    XCTAssertEqual(typed?["method_used"] as? String, "event")
+    XCTAssertEqual(typed?["fallback"] as? String, "events")
+    XCTAssertNil(typed?["menu_item"])
+    XCTAssertEqual(mac.values["field"], "Pier 9")
+    XCTAssertEqual(keysPosted, "Pier 9")
+  }
+
+  /// A code editor's text area can keep its text out of its accessibility value: the value reads empty whatever
+  /// the document holds, and a value write is acknowledged and shows nowhere. Nothing is selected for a field that
+  /// reads empty, so the paste goes in beside what is there, and it is the last thing sent. A Select All and the
+  /// keys after it would replace the document, and a Select All alone would leave all of it selected for whatever
+  /// key comes next.
+  func testAPasteIntoAnEditorThatShowsNothingIsTheLastThingSent() {
+    let shapes: [(named: String?, inPage: Bool)] = [("area", true), ("web", true), (nil, true), ("area", false)]
+    for shape in shapes {
+      setUp()
+      // What the editor really holds, and whether all of it is selected. A key or a paste replaces what is selected.
+      // The only menu item here is Select All, so one pressed since the last look has selected the document.
+      var document = "let a = 1; let b = 2", selected = false, seen = 0
+      func look() { if mac.menuPresses > seen { selected = true; seen = mac.menuPresses } }
+      func put(_ s: String) { look(); if selected { document = "" }; selected = false; document += s }
+      mac.nodes["web"] = NodeInfo(role: "AXWebArea", label: "Editor")
+      mac.parents = ["area": "web"]
+      if shape.inPage { mac.webArea = ["area"]; mac.elementWindows = ["area": 7, "web": 7] }
+      mac.values["area"] = ""
+      mac.ignoreSetValue = true
+      mac.focused = shape.named
+      if shape.named == "area" { mac.states["area"] = AXState(focused: true) }
+      selectAllInTheMenu()
+      mac.onPaste = { text in put(text); return "Edit > Paste" }
+      mac.onPost = { e in
+        guard case .key(let k) = e, k.down else { return }
+        if k.flags.contains(.maskCommand) { if k.keyCode == 0 { selected = true }; return }
+        if let s = k.unicode { put(s) }
+      }
+      let what = "the app names \(shape.named ?? "nothing"), \(shape.inPage ? "in a page" : "outside web content")"
+      let e = error { try self.set("area", "Pier 9") }
+      XCTAssertEqual(e?.code, .failed, what)
+      XCTAssertEqual(e?.retryable, false, what)
+      XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown", what)
+      XCTAssertEqual(e?.extra["fallback"] as? String, "paste", "the refusal names the paste: \(what)")
+      XCTAssertEqual(e?.detail, "Edit > Paste was pressed and \(AXTree.shortRole("AXTextArea")) \"Notes\" reads as it did before; not every control shows what is pasted into it, so read the window before sending anything more", what)
+      XCTAssertTrue(mac.posted.isEmpty, "no key follows the paste: \(what)")
+      XCTAssertFalse(mac.log.contains("menu Edit > Select All"), "and no Select All: \(what)")
+      look()
+      XCTAssertFalse(selected, "nothing is left selected: \(what)")
+      XCTAssertEqual(document, "let a = 1; let b = 2Pier 9", "the paste went in once, beside what was there: \(what)")
+      // The caller reads the window, finds nothing it can read there, and sends the value by keys. Nothing was left
+      // selected for them to replace.
+      let again = error { try self.set("area", "Pier 9", .event) }
+      XCTAssertEqual(again?.extra["reason"] as? String, "delivery_unknown", what)
+      XCTAssertTrue(document.hasPrefix("let a = 1; let b = 2"), "the document keeps its own text (\(document)): \(what)")
+    }
   }
 
   func testAnAppThatDoesNotSayWhichWindowHasItsKeyboardGetsNoClickForAValueByKeys() {

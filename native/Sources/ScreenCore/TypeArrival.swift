@@ -416,15 +416,23 @@ extension Runner {
 
   /// Text that went out and does not show in the one-line field it was meant for. It may have happened somewhere,
   /// so nothing sends it again by another path, and the caller reads the window first. After a paste the reply
-  /// names the one route that does not paste, for a field that takes keys and no paste.
-  static func typedNowhere(pasted: Bool) -> ScreenError {
+  /// names the one route that does not paste, for a field that takes keys and no paste. `selectedFirst`: a Select
+  /// All went before it, as for a value that replaces what the field holds (selectedFirst).
+  static func typedNowhere(pasted: Bool, selectedFirst: Bool = false) -> ScreenError {
     let what = pasted ? "Edit > Paste was pressed and the field reads as it did before: the text went somewhere else or was not taken"
                       : "the keys were sent and the field reads as it did before: the text went somewhere else or was dropped"
     let next = pasted ? "read the window, and send it again with method event only if the text is nowhere in it"
                       : "read the window before typing again"
     var extra: JSON = ["reason": "delivery_unknown"]
     if pasted { extra["fallback"] = "paste" }
-    return ScreenError(.failed, "\(what); \(next)", retryable: false, extra: extra)
+    return ScreenError(.failed, "\(what); \(next)\(Self.selectedFirst(selectedFirst))", retryable: false, extra: extra)
+  }
+
+  /// What a refusal for input that does not show adds when a Select All went before that input, so that it names
+  /// everything that was sent. What the Select All selected may still be selected, and the next key would replace
+  /// it.
+  static func selectedFirst(_ went: Bool) -> String {
+    went ? "; Select All was pressed first, and what it selected may still be selected" : ""
   }
 
   /// The failure for a field that changed and does not hold what was typed. Lengths only, never the text. In the

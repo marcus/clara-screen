@@ -119,26 +119,32 @@ final class TextReplacementTests: XCTestCase {
     XCTAssertEqual(mac.values["field"], synthetic)
   }
 
-  func testSetValuePasteIgnoredFallsBackToEventsAndVerifiesExactReadback() throws {
+  func testSetValuePasteIgnoredIsAMissAndNoKeysFollowIt() throws {
+    // A paste that was pressed is the only thing that carries the text. The field reads as before: the paste was not
+    // taken, or not yet, or it went elsewhere. Keys after it would put the text there a second time, so none go.
     let synthetic = "abc@example.test"
     mac.values["field"] = "old"
     mac.ignoreSetValue = true
     mac.menu = [(MenuShortcut(char: "A"), "Edit > Select All")]
     mac.onPaste = { _ in "Edit > Paste" }   // ignored: leaves value as "old"
-    var replaced = false
     mac.onPost = { [unowned self] ev in
       guard case .key(let k) = ev, k.down, let s = k.unicode else { return }
-      if !replaced { self.mac.values["field"] = s; replaced = true }
-      else { self.mac.values["field", default: ""] += s }
+      self.mac.values["field", default: ""] += s   // keys would land, if any were sent
     }
 
-    let r = try act(.setValue, ref("field")) { $0.text = synthetic }
-    XCTAssertEqual(r["method_used"] as? String, "event")
-    XCTAssertEqual(r["fallback"] as? String, "events")
-    XCTAssertNil(r["menu_item"], "stale paste menu_item must be cleared on fallback")
-    XCTAssertEqual(r["effect"] as? String, "changed")
-    XCTAssertEqual(mac.values["field"], synthetic)
-    XCTAssertEqual(mac.log.filter { $0 == "menu Edit > Select All" }.count, 2, "re-selects before typing after ignored paste")
+    let e = error { try self.act(.setValue, self.ref("field")) { $0.text = synthetic } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(e?.extra["fallback"] as? String, "paste")
+    XCTAssertNil(e?.extra["typed_chars"])
+    XCTAssertTrue(e?.detail.contains("Edit > Paste was pressed") == true, e?.detail ?? "")
+    XCTAssertTrue(e?.detail.contains("method event") == true, "the reply names the way that does not paste: \(e?.detail ?? "")")
+    XCTAssertFalse(e?.detail.contains(synthetic) ?? true)
+    XCTAssertTrue(mac.posted.isEmpty, "no key followed the paste")
+    XCTAssertEqual(mac.values["field"], "old")
+    XCTAssertEqual(mac.log.filter { $0 == "menu Edit > Select All" }.count, 1, "and nothing was selected a second time")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("paste ") }.count, 1)
   }
 
   func testSetValuePastePartialMismatchDoesNotAppendEventsAndFailsHonestly() throws {

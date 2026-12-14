@@ -160,11 +160,15 @@ extension Runner {
                        retryable: false, extra: ["reason": "value_mismatch"])
   }
 
-  /// The refusal for keys that went to a text view or a stepper's field which reads as it did before. Such a
-  /// control need not show what is typed into it, so the text may be there; nothing may send it again.
-  static func keysUnseen(_ info: NodeInfo) -> ScreenError {
-    ScreenError(.failed, "the keys were sent and \(called(info)) reads as it did before; not every control shows what is typed into it, so read the window before sending anything more",
-                retryable: false, extra: ["reason": "delivery_unknown"])
+  /// The refusal for keys, or a paste, that went to a text view or a stepper's field which reads as it did before.
+  /// Such a control need not show what goes into it, so the text may be there; nothing may send it again. It names
+  /// what was sent: the paste where one was pressed (never keys after it), and a Select All that went first.
+  static func keysUnseen(_ info: NodeInfo, pasted: Bool = false, selectedFirst: Bool = false) -> ScreenError {
+    var extra: JSON = ["reason": "delivery_unknown"]
+    if pasted { extra["fallback"] = "paste" }
+    let what = pasted ? "Edit > Paste was pressed and \(called(info)) reads as it did before; not every control shows what is pasted into it"
+                      : "the keys were sent and \(called(info)) reads as it did before; not every control shows what is typed into it"
+    return ScreenError(.failed, "\(what), so read the window before sending anything more\(Self.selectedFirst(selectedFirst))", retryable: false, extra: extra)
   }
 
   /// The refusal for a value that went into another field of a web page than the one it was written to. Nothing
