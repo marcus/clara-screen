@@ -4242,6 +4242,52 @@ test('a hold is for a caller that could act in the window: one that policy lets 
   await session.close()
 })
 
+test('a lost lease_set reply clears a possible grant after the last local claim', async () => {
+  for (const shared of [false, true]) {
+    const { desktop, session } = sessionFor()
+    const installed = Promise.withResolvers<void>(), lost = Promise.withResolvers<void>()
+    const request = desktop.request.bind(desktop)
+    let owner: unknown
+    desktop.request = async (op, fields = {}) => {
+      const result = await request(op, fields)
+      if (op === 'lease_set') {
+        assert.ok(!owner || owner === fields.lease, 'another lease is still installed')
+        owner = fields.lease
+        if (desktop.of(op).length === 1) {
+          installed.resolve()
+          await lost.promise
+          throw new ScreenRefusal('timeout', 'lease_set did not answer', { retryable: true })
+        }
+      }
+      if (op === 'lease_clear' && owner === fields.lease) owner = undefined
+      return result
+    }
+    const waiting = assert.rejects(session.hold(alice, MAIL), refusal('timeout'))
+    await installed.promise
+    const other = shared ? await session.hold(alice, MAIL) : undefined
+    lost.resolve()
+    await waiting
+    assert.equal(owner, other?.id)
+    if (other) {
+      assert.equal(session.leases.get(MAIL), other)
+      assert.equal(desktop.of('lease_clear').length, 0)
+      await session.release(alice, MAIL)
+    }
+    assert.deepEqual(desktop.of('lease_clear').map(c => c.lease), [desktop.of('lease_set')[0]!.lease])
+    assert.equal(desktop.of('act').length, 0)
+    assert.equal((await session.hold(bob, MAIL)).id, owner)
+    await session.close()
+  }
+})
+
+test('a definite lease refusal sends no clear for the rejected ID', async () => {
+  const { desktop, session } = sessionFor()
+  desktop.onLease = () => { throw refusalFromHelper({ ok: false, error: 'user_denied', detail: 'Denied', retryable: false }) }
+  await assert.rejects(session.hold(alice, MAIL), refusal('user_denied'))
+  assert.equal(desktop.of('lease_clear').length, 0)
+  await session.close()
+})
+
 test('an unused lease is returned only when every overlapping acquisition sent nothing', async () => {
   for (const order of ['refusal first', 'typing first', 'both refused'] as const) {
     const { session, desktop } = sessionFor()
