@@ -206,20 +206,20 @@ export interface LookResult {
 }
 export interface ReadTextOptions {
   window: number
-  /** Only this part of the window: window points from its top left, or pixels of `shot` when one is given. */
-  crop?: Frame
-  /** A shot of this window. `crop` is then in that image's pixels and defaults to all of it, and so are the boxes that come back. */
-  shot?: string
+  /** Only this part of the window: in window points from its top left, or, with a shot id, in the pixels of that earlier look. The boxes come back in the space the crop was given in. */
+  crop?: Frame | ShotRegion
 }
 /** What each entry of `lines` holds, in order. */
 export const TEXT_COLUMNS = ['text', 'x', 'y', 'width', 'height', 'confidence'] as const
 export interface ReadTextResult {
   window: number
-  /** Set when a shot was given: `region` and the boxes are in that image's pixels, usable as `{shot, x, y}` targets. */
+  /** Set when the crop was in a shot's pixels: `region` and the boxes are in that image's pixels, usable as `{shot, x, y}` targets. */
   shot?: string
   /** What was read: window points from the window's top left, usable as `{point: {x, y}}` targets, unless `shot` says otherwise. */
   region: Frame
-  /** Pixels per point of the picture the text was read from. */
+  /** Set when a crop given in a shot's pixels ran past that image: `region` is the part of it inside the image. */
+  cut?: true
+  /** Pixels per point: of the picture the text was read from, or of the shot when `region` and the boxes are in its pixels. */
   scale: number
   columns: typeof TEXT_COLUMNS
   /** In reading order: rows from the top, and from the left within a row. Confidence is the recognizer's own, from 0 to 1. */
@@ -1005,14 +1005,17 @@ export class DesktopSession {
    */
   async readText(caller: Caller, options: ReadTextOptions): Promise<ReadTextResult> {
     const info = await this.windowInfo(options.window)
-    await this.authorize(caller, 'observe.pixels', info)
+    const region = () => options.crop ? this.cropRegion(options.crop, info) : undefined
+    // As for a look: a crop that cannot be taken is refused before anyone is asked to allow the read.
+    await this.authorize(caller, 'observe.pixels', info, undefined, undefined, region)
     if (options.window < 0) throw new ScreenRefusal('unavailable', 'text is recognized in native windows only; read a page attached over CDP with desktop_ax or desktop_cdp')
     const helper = this.requireHelper()
-    const shot = options.shot !== undefined ? this.shots.get(options.shot) : undefined
-    const rect = shot ? windowRegion(shot, { shot: shot.id, ...(options.crop ?? { x: 0, y: 0, ...shot.size }) }, info, 0, info.generation) : options.crop
+    const crop = region()
+    // Read through a look's pixels, the answer goes back into them.
+    const shot = options.crop && 'shot' in options.crop ? this.shots.get(options.crop.shot) : undefined
     let reply: HelperReadTextReply
     try {
-      reply = await helper.readText({ window: options.window, agent: caller, ...(rect ? { rect } : {}) })
+      reply = await helper.readText({ window: options.window, agent: caller, ...(crop ? { rect: crop.rect } : {}) })
     } catch (error) {
       if (!isUnknownOp(error)) throw error
       throw new ScreenRefusal('unavailable', 'the Clara Screen helper that is running is older than this command and cannot read text; update the app, then try again', { detail: { reason: 'read_text_unsupported' } })
@@ -1022,7 +1025,8 @@ export class DesktopSession {
       ? reply.lines.map(([text, x, y, width, height, confidence]): TextRow => { const b = box({ x, y, width, height }); return [text, b.x, b.y, b.width, b.height, confidence] })
       : reply.lines
     const result: ReadTextResult = {
-      window: options.window, ...(shot ? { shot: shot.id } : {}), region: box(reply.rect), scale: reply.scale, columns: TEXT_COLUMNS, lines,
+      window: options.window, ...(shot ? { shot: shot.id } : {}), region: box(reply.rect), ...(crop?.cut ? { cut: true } : {}),
+      scale: shot ? shot.scale : reply.scale, columns: TEXT_COLUMNS, lines,
       ...(reply.generation !== undefined ? { generation: reply.generation } : {}),
     }
     if (reply.raw.occluded === true) {

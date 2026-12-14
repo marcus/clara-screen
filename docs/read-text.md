@@ -6,7 +6,7 @@ Use `desktop_read_text` for text that accessibility does not expose: a spreadshe
 | --- | --- |
 | `clara-screen read-text --window 123` | `{"window":123}` |
 | `clara-screen read-text --window 123 --crop 0,60,640,290` | `{"window":123,"crop":{"x":0,"y":60,"width":640,"height":290}}` |
-| `clara-screen read-text --window 123 --shot shot_ab12cd34ef56 --crop 40,80,600,300` | `{"window":123,"shot":"shot_ab12cd34ef56","crop":"40,80,600,300"}` |
+| `clara-screen read-text --window 123 --crop shot:shot_ab12cd34ef56:40,80,600,300` | `{"window":123,"crop":{"shot":"shot_ab12cd34ef56","x":40,"y":80,"width":600,"height":300}}` |
 
 Replace 123 with a native app window from `clara-screen windows`. The TypeScript API takes the same object as `session.readText(caller, options)`. The tool also runs as a `desktop_batch` step.
 
@@ -21,7 +21,7 @@ Replace 123 with a native app window from `clara-screen windows`. The TypeScript
 
 `lines` are in reading order: rows from the top, and from the left within a row. Each line has its text, its box and the recognizer's confidence from 0 to 1. Boxes are whole window points from the window's top left, the same space as `crop` and as a `point:x,y` target, so the middle of a box is a place to click. `region` is the part of the window that was read and `scale` is the picture's pixels per point. `generation` works as it does for `desktop_ax` and `desktop_look`. `occluded: true` means other windows cover the region and the text may be what was last drawn.
 
-With `shot`, the id of a `desktop_look` image of the same window, `crop` is in that image's pixels and defaults to the whole image, and `region` and the boxes come back in its pixels too, ready for `shot:<id>:x,y` targets. The text is read from a new picture, not from the stored image. A shot of another window, or one taken before the window was resized, is refused as it is for a target.
+A `crop` is spelled as `desktop_look` takes it. Besides window points it can be a rectangle in the pixels of an earlier `desktop_look` image of the same window: `{shot, x, y, width, height}` or `"shot:<id>:x,y,w,h"`. Then `region` and the boxes come back in that image's pixels too, under its `shot` id, ready for `shot:<id>:x,y` targets, and `scale` is that image's pixels per point. A rectangle that runs past the image is cut at its edge. The text is read from a new picture, not from the stored image. A shot of another window, or one taken before the window was resized, is refused as it is for a target.
 
 A grid costs about 27 bytes a cell: a 1400 point wide window of one, about 125 cells with their row and column headers, came back as 162 lines in 4.3 KB.
 

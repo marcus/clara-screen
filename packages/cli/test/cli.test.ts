@@ -713,12 +713,17 @@ const TIMETABLE = [['Harbour', 20, 30, 64, 16, 1], ['07:40', 120, 30, 40, 16, 0.
 
 test('read-text gives the CLI, MCP, the API and a batch step the same lines, and the audit trail never holds the text', async t => {
   assert.deepEqual(toolCall(['read-text'], { window: '11', crop: '10,20,300,40' }), { name: 'desktop_read_text', args: { window: 11, crop: { x: 10, y: 20, width: 300, height: 40 } } })
-  assert.deepEqual(toolCall(['read-text'], { window: '11', shot: 'shot_a1', crop: '{"x":1,"y":2,"w":30,"h":4}' }).args, { window: 11, crop: { x: 1, y: 2, width: 30, height: 4 }, shot: 'shot_a1' })
+  // A crop is spelled as a look's is, in window points or with the id of the shot whose pixels it is in.
+  assert.deepEqual(toolCall(['read-text'], { window: '11', crop: '{"x":1,"y":2,"w":30,"h":4}' }).args, { window: 11, crop: { x: 1, y: 2, width: 30, height: 4 } })
+  assert.deepEqual(toolCall(['read-text'], { window: '11', crop: 'shot:shot_a1:1,2,30,4' }).args, { window: 11, crop: { shot: 'shot_a1', x: 1, y: 2, width: 30, height: 4 } })
+  assert.deepEqual(toolCall(['read-text'], { window: '11', crop: '{"shot":"shot_a1","x":1,"y":2,"width":30,"height":4}' }).args, toolCall(['look'], { window: '11', crop: 'shot:shot_a1:1,2,30,4' }).args)
   const wrong = await run('read-text', '--window', '11', '--crop', '1,2,3', ...OFF)
-  assert.deepEqual([wrong.code, /--crop is \{x, y, width, height\} or "x,y,w,h" in window points/.test(wrong.err)], [2, true])
-  const inShot = await run('read-text', '--window', '11', '--shot', 'shot_a1', '--crop', '1,2,0,4', ...OFF)
-  assert.deepEqual([inShot.code, /in the pixels of the shot/.test(inShot.err)], [2, true])
-  assert.ok((await run('help')).out.includes('read-text --window N [--crop x,y,w,h] [--shot id]'))
+  assert.deepEqual([wrong.code, /--crop is \{x, y, width, height\} or "x,y,w,h" in window points, or \{shot, x, y, width, height\} or "shot:<id>:x,y,w,h" in the pixels of an earlier look/.test(wrong.err)], [2, true])
+  for (const crop of ['shot:shot_a1:1,2,0,4', 'shot::1,2,3,4', '{"shot":"","x":1,"y":2,"width":3,"height":4}']) assert.equal((await run('read-text', '--window', '11', '--crop', crop, ...OFF)).code, 2, crop)
+  // The shot rides in the crop: there is no flag or argument of its own to forget or to give without one.
+  const flag = await run('read-text', '--window', '11', '--shot', 'shot_a1', ...OFF)
+  assert.deepEqual([flag.code, /--shot/.test(flag.err)], [2, true])
+  assert.ok((await run('help')).out.includes('read-text --window N [--crop x,y,w,h]\n'))
 
   const auditPath = join(scratch, 'read-text-audit')
   const { helper, rt } = await runtime({ auditPath })
@@ -737,8 +742,10 @@ test('read-text gives the CLI, MCP, the API and a batch step the same lines, and
   assert.deepEqual([batch.ok, batch.results[0]!.result.lines], [true, TIMETABLE])
   assert.deepEqual([helper.of('read_text').length, helper.of('capture').length], [4, 0])
 
-  for (const bad of [{ crop: [1, 2, 3, 4] }, { crop: { x: 0, y: 0, width: 0, height: 5 } }, { shot: 7 }]) await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, ...bad }), refusedAs('bad_request'), JSON.stringify(bad))
-  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, shot: 'shot_none' }), refusedAs('no_shot'))
+  for (const bad of [{ crop: [1, 2, 3, 4] }, { crop: { x: 0, y: 0, width: 0, height: 5 } }, { shot: 'shot_a1' }, { crop: { shot: '', x: 0, y: 0, width: 5, height: 5 } }, { crop: { shot: 7, x: 0, y: 0, width: 5, height: 5 } }]) {
+    await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, ...bad }), refusedAs('bad_request'), JSON.stringify(bad))
+  }
+  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, crop: 'shot:shot_none:0,0,5,5' }), refusedAs('no_shot'))
   assert.equal(helper.of('read_text').length, 4)
 
   const audit = readFileSync(auditPath, 'utf8')
@@ -747,7 +754,7 @@ test('read-text gives the CLI, MCP, the API and a batch step the same lines, and
   assert.doesNotMatch(audit, /Harbour|07:40/)
 })
 
-test('read-text with a shot takes its crop, and gives its boxes, in the pixels of that image', async t => {
+test('read-text takes a crop in the pixels of an earlier look, as a look does, and gives its boxes in them', async t => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
   t.after(() => rt.session.close())
@@ -759,26 +766,33 @@ test('read-text with a shot takes its crop, and gives its boxes, in the pixels o
     const reply = await original(op, fields)
     return op === 'read_text' ? { ...reply, lines: [['Harbour', 140, 90, 64, 16, 1], ['07:40', 301, 91, 39, 15, 0.5]] } : reply
   }
-  const read = await callTool(rt, 'desktop_read_text', { window: 11, shot: look.shot, crop: { x: 10, y: 10, width: 200, height: 100 } }) as { shot: string; region: unknown; lines: unknown[][] }
+  const read = await callTool(rt, 'desktop_read_text', { window: 11, crop: { shot: look.shot, x: 10, y: 10, width: 200, height: 100 } }) as { shot: string; region: unknown; scale: number; lines: unknown[][] }
   assert.deepEqual(helper.of('read_text').at(-1)!.rect, { x: 120, y: 70, width: 400, height: 200 })
   assert.deepEqual([read.shot, read.region, read.lines], [look.shot, { x: 10, y: 10, width: 200, height: 100 }, [['Harbour', 20, 20, 32, 8, 1], ['07:40', 101, 21, 19, 7, 0.5]]])
+  // The scale goes with the boxes: the look's half pixel a point, not the two of the picture the text was read from.
+  assert.equal(read.scale, 0.5)
+  assert.equal('cut' in read, false, 'the picture\'s edge cut nothing')
   // The middle of a box, as a target in the same shot, lands on the word.
   await callTool(rt, 'desktop_act', { act: 'click', window: 11, target: { shot: look.shot, x: 36, y: 24 } })
   assert.deepEqual(helper.of('act').at(-1)!.target, { point: { x: 172, y: 98 } })
-  // No crop: everything the image shows.
-  const all = await callTool(rt, 'desktop_read_text', { window: 11, shot: look.shot }) as { region: unknown }
-  assert.deepEqual([helper.of('read_text').at(-1)!.rect, all.region], [{ x: 100, y: 50, width: 600, height: 400 }, { x: 0, y: 0, width: 300, height: 200 }])
+  // The whole image, in the other spelling and as a batch step: all the look showed.
+  const all = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_read_text', args: { window: 11, crop: `shot:${look.shot}:0,0,300,200` } }] }) as { results: { result: { shot: string; region: unknown } }[] }
+  assert.deepEqual([helper.of('read_text').at(-1)!.rect, all.results[0]!.result.shot, all.results[0]!.result.region], [{ x: 100, y: 50, width: 600, height: 400 }, look.shot, { x: 0, y: 0, width: 300, height: 200 }])
   // A crop that runs past the image is cut at its edge, as a look's is.
-  const past = await callTool(rt, 'desktop_read_text', { window: 11, shot: look.shot, crop: '250,10,100,50' }) as { region: unknown }
-  assert.deepEqual([helper.of('read_text').at(-1)!.rect, past.region], [{ x: 600, y: 70, width: 100, height: 100 }, { x: 250, y: 10, width: 50, height: 50 }])
+  const past = await callTool(rt, 'desktop_read_text', { window: 11, crop: `shot:${look.shot}:250,10,100,50` }) as { region: unknown; cut?: boolean }
+  assert.deepEqual([helper.of('read_text').at(-1)!.rect, past.region, past.cut], [{ x: 600, y: 70, width: 100, height: 100 }, { x: 250, y: 10, width: 50, height: 50 }, true])
   // A crop with nothing in the image, a shot of another window, and a window resized since the shot are refused before the helper is asked.
   const before = helper.of('read_text').length
-  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, shot: look.shot, crop: '300,10,100,50' }), refusedAs('bad_point'))
-  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 12, shot: look.shot }), refusedAs('bad_point'))
+  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, crop: `shot:${look.shot}:300,10,100,50` }), refusedAs('bad_point'))
+  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 12, crop: `shot:${look.shot}:0,0,10,10` }), refusedAs('bad_point'))
+  // So is a crop of less than a point each way, in the words a look gets, in either space.
+  const sliver = (e: unknown): boolean => e instanceof ScreenRefusal && e.code === 'bad_request' && e.message === `crop is 0.8x0.8 points inside window 11: it needs at least 1 point each way, which is 0.5 px in shot ${look.shot}`
+  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, crop: `shot:${look.shot}:10,10,0.4,0.4` }), sliver)
+  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, crop: '10,10,0.5,0.5' }), refusedAs('bad_request'))
   helper.extraWindows = [{ window: 11, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 900, height: 600 }, onscreen: true }]
   const later = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
   later.session.shots.add(rt.session.shots.get(look.shot))
-  await assert.rejects(callTool(later, 'desktop_read_text', { window: 11, shot: look.shot }), refusedAs('stale_shot'))
+  await assert.rejects(callTool(later, 'desktop_read_text', { window: 11, crop: `shot:${look.shot}:0,0,10,10` }), refusedAs('stale_shot'))
   assert.equal(helper.of('read_text').length, before)
   later.session.close()
 })

@@ -221,8 +221,8 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_read_text',
-    description: 'Read text drawn in a window that desktop_ax cannot see (canvas grid, chart, terminal, remote view), recognized on the Mac. Returns lines in reading order as [text, x, y, width, height, confidence], boxes in window points for point targets. With shot, crop and boxes are in that desktop_look image\'s pixels. Look-alike characters (0 and O, 1 and l) can be misread at full confidence. Read small text in a wide window from a crop.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: { type: 'integer', minimum: 1, description: 'Native app window number from desktop_windows.' }, crop: { description: 'Part to read: {x, y, width, height} or "x,y,w,h" in window points from the top left, or in shot pixels.', anyOf: [{ type: 'object' }, { type: 'string' }] }, shot: { type: 'string', description: 'A desktop_look shot id for this window.' } } },
+    description: 'Read text drawn in a window that desktop_ax cannot see (canvas grid, chart, terminal, remote view), recognized on the Mac. Returns lines in reading order as [text, x, y, width, height, confidence], boxes in window points for point targets. With a crop in a look\'s pixels the boxes are in them too, for shot targets. Look-alike characters (0 and O, 1 and l) can be misread at full confidence. Read small text in a wide window from a crop.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: { type: 'integer', minimum: 1, description: 'Native app window number from desktop_windows.' }, crop: { description: 'Part to read, as desktop_look takes it: in window points, or in an earlier look\'s pixels with its shot id.', anyOf: [{ type: 'object' }, { type: 'string' }] } } },
   },
   {
     name: 'desktop_ax',
@@ -669,11 +669,9 @@ type Region = { x: number; y: number; width: number; height: number }
  */
 export function cropOf(value: unknown, name?: 'crop'): Region | (Region & { shot: string })
 export function cropOf(value: unknown, name: 'roi'): Region
-export function cropOf(value: unknown, name: 'crop', unit: string | undefined): Region
-export function cropOf(value: unknown, name: 'crop' | 'roi' = 'crop', unit?: string): Region | (Region & { shot: string }) {
-  // With a unit the rectangle is in that unit alone: desktop_read_text names its shot beside the crop.
-  const byShot = name === 'crop' && unit === undefined
-  const wrong = (): ScreenRefusal => bad(`${name} is {x, y, width, height} or "x,y,w,h" in ${unit ?? 'window points'}${byShot ? ', or {shot, x, y, width, height} or "shot:<id>:x,y,w,h" in the pixels of an earlier look' : ''}, with a width and height above zero`)
+export function cropOf(value: unknown, name: 'crop' | 'roi' = 'crop'): Region | (Region & { shot: string }) {
+  const byShot = name === 'crop'
+  const wrong = (): ScreenRefusal => bad(`${name} is {x, y, width, height} or "x,y,w,h" in window points${byShot ? ', or {shot, x, y, width, height} or "shot:<id>:x,y,w,h" in the pixels of an earlier look' : ''}, with a width and height above zero`)
   let n: unknown[], shot: unknown
   if (typeof value === 'string') {
     let numbers = value
@@ -776,10 +774,8 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       return session.look(caller, { window: windowOf(args), ...pick(args, ['out', 'edge', 'quality', 'annotate']), ...(crop ? { crop } : {}) })
     }
     case 'desktop_read_text': {
-      if (args.shot !== undefined && args.shot !== null && typeof args.shot !== 'string') throw bad('shot is the shot id a desktop_look returned')
-      const shot = typeof args.shot === 'string' ? args.shot : undefined
-      const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop, 'crop', shot ? 'the pixels of the shot' : 'window points') : undefined
-      return session.readText(caller, { window: windowOf(args), ...(crop ? { crop } : {}), ...(shot ? { shot } : {}) })
+      const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined
+      return session.readText(caller, { window: windowOf(args), ...(crop ? { crop } : {}) })
     }
     case 'desktop_ax': args = axArgs(args); return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'fresh', 'waitMs', 'maxBytes']) })
     case 'desktop_act': {
