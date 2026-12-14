@@ -25,6 +25,12 @@ export interface AxQuery { ref?: string; role?: string; name?: string; text?: st
 export interface AxMatchOptions {
   /** Put what is in an open surface first. Off for a menu-bar read, where every item is in a menu. Default true. */
   surfaces?: boolean
+  /**
+   * The roles a write means: a field where a value is being set, what holds options where one is being chosen. The
+   * title bar's own buttons are neither, so they give way to a match of one of these roles (see matchAxNodes), and
+   * bestAxNodes looks among these roles first.
+   */
+  prefer?: readonly string[]
 }
 export interface AxFindOptions {
   menubar?: boolean
@@ -166,7 +172,9 @@ export function countCutTexts(text: string): number {
  *
  * That is so for the button's whole label. Letters inside it are no name for it: `Min` is in `minimize`, `OS` in
  * `close` and `Screen` in `full screen`. A title bar button that only holds the words gives way to whatever else
- * matches, a text, a cell or a row too, and is the match only where nothing else is.
+ * matches, a text, a cell or a row too, and is the match only where nothing else is. And where a value is being
+ * written or an option chosen (`prefer`), it gives way to a match of a role that takes one, also to one that only
+ * holds the words: `Zoom` is then the field `Zoom level`, since the window's zoom button takes no value.
  */
 export function matchAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchOptions = {}): AxNode[] {
   return rankAxNodes(nodes, query, options).map(r => r.node)
@@ -188,7 +196,7 @@ export const axLine = (node: AxNode): string => `${node.ref} ${node.role} "${nod
  * Scroll areas asked for by role alone are the panes of a window, and the one meant is the biggest, when one is:
  * the content, not the sidebar beside it. The helper lists a split view's panes by size for the same reason.
  */
-export function bestAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchOptions & { prefer?: readonly string[] } = {}): AxNode[] {
+export function bestAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchOptions = {}): AxNode[] {
   const ranked = rankAxNodes(nodes, query, options)
   const best = (options.prefer ? ranked.find(r => options.prefer!.includes(normaliseRole(r.node.role))) : undefined) ?? ranked[0]
   if (!best) return []
@@ -276,10 +284,11 @@ function rankAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchO
   const order = (a: Ranked, b: Ranked): number => standing(a, b) || a.index - b.index
   // What matched in the window itself, and the title bar's own buttons where nothing there sets them aside. A match
   // as good as the button does. Any match does where the button only holds the words, which are then letters inside
-  // its label and no name for it.
+  // its label and no name for it. And for a write, a match of a role the write means does: the button is not one.
   const inWindow = (matched: Ranked[]): Ranked[] => {
     const inside = matched.filter(r => !r.node.titleBar)
-    return matched.filter(r => !r.node.titleBar || !inside.some(other => !r.exact || standing(other, r) <= 0))
+    const written = inside.some(r => options.prefer?.includes(normaliseRole(r.node.role)))
+    return matched.filter(r => !r.node.titleBar || !(written || inside.some(other => !r.exact || standing(other, r) <= 0)))
   }
   if (!want) return role ? inWindow(pool.map((n, i) => rank(n, i, true))).sort(order) : []
   const ranked = inWindow(pool.flatMap((n, i) => has(n, s => s === want) ? [rank(n, i, true)] : has(n, s => s.includes(want)) ? [rank(n, i, false)] : [])).sort(order)
@@ -536,14 +545,17 @@ export class AxBackend implements CapabilityBackend {
    * `truncated`: the read that listed them was cut at its byte budget or ran out of time. What it lists is then
    * some of what matches, and a count of it is a floor.
    */
-  private async search(window: number, query: AxQuery, options: AxFindOptions): Promise<AxSearch & { past?: () => Promise<AxSearch> }> {
+  private async search(window: number, query: AxQuery, options: AxFindOptions & Pick<AxMatchOptions, 'prefer'>): Promise<AxSearch & { past?: () => Promise<AxSearch> }> {
     const words = query.name ?? query.text
     if (!words && !query.role) return { found: [], truncated: false }
     const read = (offscreen: boolean) => this.helper.axTree({
       window, ...(words ? { query: words } : {}), ...(query.role ? { role: query.role } : {}),
       ...(options.menubar ? { menubar: true } : {}), ...(options.fresh ? { fresh: true } : {}), ...(offscreen ? { offscreen: true } : {}), maxBytes: 16 * 1024,
     })
-    const match = (reply: AxTreeReply): AxSearch => ({ found: matchAxNodes(parseAxText(reply.text), query, options.menubar ? { surfaces: false } : {}), truncated: reply.truncated || reply.raw.timed_out === true })
+    // What a write prefers is told to the order here too: it leaves out what only holds the words beside an exact
+    // match, and the title bar's button must not be that exact match where a field holds them.
+    const how: AxMatchOptions = { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}) }
+    const match = (reply: AxTreeReply): AxSearch => ({ found: matchAxNodes(parseAxText(reply.text), query, how), truncated: reply.truncated || reply.raw.timed_out === true })
     const reply = await read(false)
     return { ...match(reply), ...(reply.offscreen ? { past: async () => match(await read(true)) } : {}) }
   }
@@ -597,15 +609,19 @@ export class AxBackend implements CapabilityBackend {
    * there is ranked together with them, since a read that was cut may not list them, and takes their place by the
    * rule above, where it has that very name. A link below the fold that only holds the word does not, and neither
    * does a text of that name beside the button of that very name. Where the button itself only holds the words, a
-   * text or a heading of that name there is what they mean.
+   * text or a heading of that name there is what they mean. And for a write (`prefer`), a match there of a role the
+   * write means takes the button's place whether it has the name whole or only holds it: a field below the fold
+   * named `Zoom level` is what `Zoom` is written to, and the window's zoom button is not.
    *
    * A read that was cut at its byte budget, or ran out of time, lists some of what matches: the count of several
    * alike says `or more`, and `truncated` is set.
    */
-  async only(window: number, query: AxQuery, options: AxFindOptions & { prefer?: readonly string[] } = {}): Promise<AxFound | AxUnresolved | undefined> {
+  async only(window: number, query: AxQuery, options: AxFindOptions & Pick<AxMatchOptions, 'prefer'> = {}): Promise<AxFound | AxUnresolved | undefined> {
     if (query.ref) return { ref: query.ref }
     const best = (nodes: readonly AxNode[]) => bestAxNodes(nodes, query, { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}) })
     const exact = (nodes: readonly AxNode[]) => nodes.length > 0 && isExactAxMatch(nodes[0]!, query)
+    // What a write means among what was found: a match of a role in `prefer`, which a title bar button never is.
+    const written = (nodes: readonly AxNode[]) => nodes.length > 0 && options.prefer?.includes(normaliseRole(nodes[0]!.role)) === true
     const inView = await this.search(window, query, options)
     let alike = best(inView.found), truncated = inView.truncated
     const titleBar = alike.length > 0 && alike.every(n => n.titleBar)
@@ -614,7 +630,7 @@ export class AxBackend implements CapabilityBackend {
       // A read past the view lists the title bar last, and one that was cut may not have got as far. Its buttons
       // that matched in view are ranked with what was found there, whether or not that read lists them.
       const there = best(titleBar ? [...past.found, ...alike] : past.found)
-      if (!alike.length || exact(there)) { alike = there; truncated = past.truncated }
+      if (!alike.length || exact(there) || (titleBar && written(there))) { alike = there; truncated = past.truncated }
     }
     const first = alike[0], words = query.name ?? query.text
     if (!first) return undefined
