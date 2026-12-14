@@ -178,8 +178,9 @@ Commands
          --keys takes combinations separated by commas or spaces. A comma straight after a plus is the comma key: "cmd+,"
          use space for the space bar. Page scroll requires a point and accepts --mods shift
          native scroll with no --target scrolls at the middle of the window
-         --settle-ms n waits that long before the effect is read (0 to 2000, default 200), for a page that is slow to show it
-         it is refused over DevTools (--method cdp, or a headless page), where no effect is read
+         --settle-ms n waits that long before the effect is read (0 to 2000, default 200), for a window that is slow
+         to show a change, such as a browser window. Over DevTools (--method cdp, or a headless page) no effect is
+         read, so a wait is refused there: wait with --expect and its waitMs, or with ax --wait-ms afterwards
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again, and focusNote beside a false says why not: an
          app the user went to or clicked in, or a window the app opened or the user chose, is left alone on purpose

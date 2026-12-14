@@ -6594,7 +6594,8 @@ test('the table of kinds can give a key to a kind on one route: read on a page a
 test('settleMs is refused for an act on a page, where no effect is read: it is not checked for its range and then dropped', async () => {
   const { helper, rt } = await runtime({ ...noApps, profile: 'unattended' })
   const sent: unknown[] = [], page = recordingPage(rt, sent)
-  const said = 'an act on a page over DevTools (method cdp, or a headless page) reads no effect, so it takes no settleMs'
+  // The refusal names the ways to wait that work on a page.
+  const said = 'an act on a page over DevTools (method cdp, or a headless page) reads no effect, so it takes no settleMs: to wait for a slow page, give the act an expect with waitMs or read the page afterwards with waitMs'
   const at = (x: number, y: number) => ({ point: { x, y } })
   // Each kind that has a page form, as a request that reaches the page, and the same with a wait before the effect is read.
   const calls: Record<string, Record<string, unknown>> = { press: { target: at(4, 5) }, click: { target: at(4, 5) }, drag: { target: at(4, 5), to: at(40, 50) }, scroll: { target: at(4, 5), dy: 3 }, type: { text: 'Harbour' }, keys: { keys: ['Enter'] } }
@@ -6602,10 +6603,18 @@ test('settleMs is refused for an act on a page, where no effect is read: it is n
     sent.length = 0
     await callTool(rt, 'desktop_act', { act: kind, window: page, ...call })
     assert.ok(sent.length > 0, `act ${kind} reached the page`)
-    for (const settleMs of [900, 200, 0]) {
+    const plain = sent.map(s => (s as [string, unknown])[0])
+    for (const settleMs of [900, 1, 2000]) {
       sent.length = 0
       const refused = await refusal(callTool(rt, 'desktop_act', { act: kind, window: page, ...call, settleMs }))
       assert.deepEqual([refused.code, refused.message, sent], ['bad_request', said, []], `act ${kind} with settleMs ${settleMs}`)
+    }
+    // No wait at all, and the 200 a window gets when the key is left out, ask a page for nothing it does not do. A
+    // client that writes every key out sends them, and the act goes as it does without.
+    for (const settleMs of [0, 200]) {
+      sent.length = 0
+      await callTool(rt, 'desktop_act', { act: kind, window: page, ...call, settleMs })
+      assert.deepEqual(sent.map(s => (s as [string, unknown])[0]), plain, `act ${kind} with settleMs ${settleMs}`)
     }
   }
   // Method cdp is the page's route whatever the window, and a dialog is answered on a page.
@@ -6615,6 +6624,15 @@ test('settleMs is refused for an act on a page, where no effect is read: it is n
   assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'dialog', window: page, name: 'accept', settleMs: 900 }))).message, said)
   assert.equal((await refusal(rt.session.act(rt.caller, { act: 'dialog', window: page, name: 'accept', settleMs: 900 }))).message, said)
   assert.deepEqual(answers, [], 'the dialog was not answered')
+  // A dialog is answered on a page whatever window it names, so one on a window's own number is refused where the
+  // others are: before a batch's first step, with the text that comes first not typed.
+  assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'dialog', window: 11, name: 'accept', settleMs: 900 }))).message, said)
+  const typed = helper.of('act').length
+  const own = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }, { tool: 'desktop_act', args: { act: 'dialog', window: 11, name: 'accept', settleMs: 900 } }] }))
+  assert.deepEqual([own.code, own.message, helper.of('act').length, answers], ['bad_request', `steps[1]: ${said}`, typed, []])
+  // At 0 or 200 it is answered as it is without.
+  await callTool(rt, 'desktop_act', { act: 'dialog', window: page, name: 'accept', settleMs: 200 })
+  assert.deepEqual(answers.splice(0), [[true, undefined]])
   // A value out of range is still that, and one that is not given is not refused: a client that writes every key out sends null.
   assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'click', window: page, target: at(4, 5), settleMs: 5000 }))).message, 'settleMs must be an integer from 0 to 2000')
   sent.length = 0
@@ -6647,8 +6665,9 @@ test('settleMs is refused for an act on a page, where no effect is read: it is n
   assert.deepEqual([(await takes({ act: 'click', window: paged, target: at(4, 5), name: 'Save' })).includes('settleMs'), (await takes({ act: 'click', window: 11, target: 'ref:e3', name: 'Save' })).includes('settleMs')], [false, true])
   await rt3.session.close()
   // Where an agent reads it: the argument's description and the help.
-  assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.settleMs as { description: string }).description, / Refused over DevTools \(method cdp, or a headless page\), where no effect is read\.$/)
-  assert.match((await run('help')).out, /--settle-ms n waits[^\n]*\n +it is refused over DevTools \(--method cdp, or a headless page\), where no effect is read\n/)
+  // Both say which windows the wait is for, so that "a slow page" is not read as a page over DevTools, and what to do there.
+  assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.settleMs as { description: string }).description, /such as a browser window, reads no_effect\. Over DevTools \(method cdp, or a headless page\) no effect is read, so a wait is refused there: use expect with waitMs\.$/)
+  assert.match((await run('help')).out, /--settle-ms n waits[^\n]*\n +to show a change, such as a browser window\. Over DevTools \(--method cdp, or a headless page\) no effect is\n +read, so a wait is refused there: wait with --expect and its waitMs, or with ax --wait-ms afterwards\n/)
 })
 
 test('a key that changes what a page is sent is one its kind takes for a page: the table refuses nothing the page route reads', async () => {

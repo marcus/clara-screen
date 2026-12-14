@@ -69,6 +69,8 @@ class Desktop implements HelperPort {
   /** Decides each lease the helper is told about: return a reply, or throw a refusal (a person saying no to the foreground). */
   onLease: (fields: Record<string, any>) => HelperReply = () => ({})
   actDelayMs = 0
+  /** Whether the helper takes a new connection, for a port that is asked. Left out, the port has no such call. */
+  connect?: () => Promise<boolean>
   running = new Map<number, number>()
   maxTogether = 0
   maxPerWindow = 0
@@ -4009,6 +4011,39 @@ test('an intent asks a person once per kind of action, and a no ends it', async 
   const secure = await twoChecks.session.intent(alice, { verb: 'click', window: MAIL, target: { ref: 'e3' } })
   assert.deepEqual([secure.ok, secure.error?.code, secure.triedBackends, asked.map(r => r.actionClass)], [false, 'approval_denied', ['ax'], ['act.background', 'act.sensitive']])
   assert.equal(twoChecks.desktop.of('act').length, 0)
+})
+
+test('a route that takes the front is not asked for while the helper is still away', async () => {
+  const asked: string[] = []
+  const prompting = () => sessionFor({ config: { bundles: { 'com.apple.Mail': 'prompt' } }, approvals: { requestApproval: async request => { asked.push(request.actionClass); return { approved: true, by: 'reviewer' } } } })
+  // The port's own refusal for an act it never wrote: the helper had gone before the line went out.
+  const unsent = () => new ScreenRefusal('unavailable', 'Clara Screen is not running (ENOENT) at /tmp/screen.sock', { retryable: true, detail: { reason: 'not_sent' } })
+  for (const expect of [undefined, { ax: { exactName: 'Save', exists: true }, waitMs: 20 }]) {
+    asked.length = 0
+    const away = prompting()
+    away.desktop.onAct = () => { throw unsent() }
+    away.desktop.connect = async () => false
+    const refused = await away.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', ...(expect ? { expect } : {}) })
+    // One question, for the routes that stay in the background. Nobody is asked to let the app come forward for a
+    // click that cannot be sent, and the error is the port's own, safe to send again.
+    assert.deepEqual([refused.ok, refused.triedBackends, refused.error?.retryable, refused.error?.detail?.reason, refused.verification, asked],
+      [false, ['ax', 'window_event'], true, 'not_sent', undefined, ['act.background']], JSON.stringify(expect) ?? 'no expect')
+    assert.deepEqual(refused.skipped.filter(s => s.backend === 'foreground'), [{ backend: 'foreground', reason: 'Clara Screen is still not running, so the front was not asked for' }])
+  }
+  // A helper that is back by then takes the click in front, and the question is asked as before.
+  asked.length = 0
+  const back = prompting()
+  back.desktop.onAct = f => { if (f.method !== 'foreground') throw unsent(); return { method_used: 'foreground' } }
+  back.desktop.connect = async () => true
+  const sent = await back.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([sent.ok, sent.backendUsed, sent.triedBackends, asked], [true, 'foreground', ['ax', 'window_event', 'foreground'], ['act.background', 'act.foreground']])
+  // A refusal of any other kind leaves the route as it was: the helper answered, and the window is wanted in front.
+  asked.length = 0
+  const covered = prompting()
+  covered.desktop.only('foreground')
+  covered.desktop.connect = async () => false
+  const front = await covered.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([front.ok, front.backendUsed, asked], [true, 'foreground', ['act.background', 'act.foreground']])
 })
 
 test('sensitive apps, look-only apps and profile bindings are honoured per call', async () => {
