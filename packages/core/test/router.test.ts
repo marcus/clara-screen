@@ -7,6 +7,7 @@ import { test } from 'node:test'
 import { CapabilityRegistry, CdpBackend, VlaBackend } from '../src/capabilities/index.ts'
 import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState } from '../src/capabilities/index.ts'
 import { pointerModel } from './pointer-model.ts'
+import { refusalFromHelper } from '../src/capabilities/helper-port.ts'
 import { Leases } from '../src/leases.ts'
 import { PolicyEngine } from '../src/policy/index.ts'
 import type { PolicyConfig } from '../src/policy/index.ts'
@@ -1582,17 +1583,23 @@ test('partial typing, a secure field and takeover refusals never fall through to
 
 test('a read-only value refused before anything was written lets set_field go on to typing under a postcondition', async () => {
   const verified = { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} }
-  // The helper now answers retryable: true for it. With false, as before, the intent stopped at the first route.
-  for (const [retryable, ok, acts] of [[true, true, ['set_value:ax', 'type:event']], [false, false, ['set_value:ax']]] as const) {
+  // The helper's own line for a value macOS says is read-only, as it is now and as it was before it said `retryable`
+  // and gave a reason. The router sees what `refusalFromHelper` makes of each.
+  const now = { error: 'failed', detail: 'the element refused the value (AXValue is not settable); nothing was written', retryable: true, reason: 'not_settable' }
+  const was = { error: 'failed', detail: 'the element refused the value (AXValue is not settable)', retryable: false }
+  for (const [line, ok, acts, said] of [
+    [now, true, ['set_value', 'type'], 'not_settable: the element refused the value (AXValue is not settable); nothing was written'],
+    [was, false, ['set_value'], 'the element refused the value (AXValue is not settable)'],
+  ] as const) {
     const { router, desktop } = setup()
-    desktop.onAct = f => {
-      if (f.act !== 'set_value') return { method_used: f.method }
-      throw new ScreenRefusal('unavailable', 'not_settable: the element refused the value (AXValue is not settable); nothing was written',
-        { retryable, detail: { reason: 'not_settable', helper: true, helperCode: 'failed' } })
-    }
+    desktop.onAct = f => { if (f.act !== 'set_value') return { method_used: f.method }; throw refusalFromHelper(line) }
     let checks = 0
     const result = await router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Hello' }, { verify: async () => { checks++; return verified } })
-    assert.deepEqual([result.ok, result.error?.detail?.reason, desktop.acts(), checks], [ok, ok ? undefined : 'not_settable', acts, 1])
+    // Which acts went out, whatever method each was sent with.
+    assert.deepEqual([result.ok, result.backendUsed, desktop.of('act').map(a => a.act), checks], [ok, ok ? 'window_event' : undefined, acts, 1])
+    // The trace says why the accessibility route was refused: `unavailable` alone would read as an outage there too.
+    const first = result.attempts[0]!
+    assert.deepEqual([first.backend, first.ok, first.code, first.message], ['ax', false, 'unavailable', said])
   }
 })
 
