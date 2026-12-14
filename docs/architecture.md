@@ -52,7 +52,7 @@ Use `--strategy ax`, `cdp`, `event`, `vla` or `foreground` to constrain an inten
 
 Run `node packages/cli/src/cli.ts tools` for the current schemas. The app handles macOS permission setup and visible handoff. Native socket operations are a lower-level interface for trusted hosts. They do not run the TypeScript policy engine.
 
-Each schema is the full list of what its tool takes. A key outside it is refused as `bad_request` before anything reaches the desktop. The error names the key, the accepted key it plainly meant if there is one, and the keys the tool takes, with the same in `error.detail` as `unknown`, `suggestions` and `accepted`. Targets, `crop` and `roi` regions and batch steps are held to their own keys the same way, and a batch checks every step before it runs the first. On the command line, an option the command does not take exits with status 2.
+Each schema is the full list of what its tool takes. A key outside it is refused as `bad_request` before anything reaches the desktop. The error names the key, the accepted key it plainly meant if there is one, and the keys the tool takes. `error.detail` has `unknown` and `suggestions` as data. Targets, `crop` and `roi` regions and batch steps are held to their own keys the same way, and a batch checks the keys of every step before it runs the first. A wrong value still fails its own step when that step runs. On the command line, an option the command does not take exits with status 2.
 
 ## State and verification
 

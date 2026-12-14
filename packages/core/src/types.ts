@@ -71,23 +71,35 @@ export function nearestKey(key: string, accepted: readonly string[]): string | u
   // A snake_case alias comes last, so the suggestion is the spelling the schema documents.
   const keys = [...accepted].sort((a, b) => Number(a.includes('_')) - Number(b.includes('_')))
   const same = keys.find(k => fold(k) === given)
-  if (same || given.length < 3) return same
+  // A key far longer than any accepted one is no slip of the hand, and measuring it costs its length.
+  if (same || given.length < 3 || given.length > Math.max(0, ...keys.map(k => k.length)) + 2) return same
   let best: string | undefined, least = given.length < 6 ? 2 : 3
   for (const k of keys) { const d = edits(given, fold(k)); if (d < least) { best = k; least = d } }
   return best
 }
 
 /**
- * Refuses a request that carries a key it does not take: names the key, the accepted one plainly meant (`meant`
- * for what spelling cannot tell, then `nearestKey`) and the keys it does take, with the same in `detail`.
+ * The given keys that are not accepted, each with the accepted key plainly meant: `meant` for what spelling cannot
+ * tell, then the nearest of `near`. A caller's keys are echoed back, and there can be thousands of any length, so
+ * eight are kept, each cut to forty letters, with a count of the rest.
  */
-export function refuseUnknownKeys(what: string, value: Record<string, unknown>, accepted: readonly string[], meant: Readonly<Record<string, string>> = {}): void {
-  const unknown = Object.keys(value).filter(key => !accepted.includes(key))
-  if (!unknown.length) return
-  const near = unknown.map(key => [key, Object.hasOwn(meant, key) ? meant[key] : nearestKey(key, accepted)] as const)
-  const named = near.map(([key, suggestion]) => suggestion ? `${key} (did you mean ${suggestion}?)` : key).join(', ')
-  throw new ScreenRefusal('bad_request', `${what} does not take ${named}. It takes ${accepted.join(', ')}`, {
-    detail: { unknown, accepted: [...accepted], suggestions: Object.fromEntries(near.filter(([, suggestion]) => suggestion)) },
+export function strayKeys(given: readonly string[], accepted: readonly string[], meant: Readonly<Record<string, string>> = {}, near: readonly string[] = accepted): { stray: (readonly [key: string, meant: string | undefined])[]; more: number } {
+  const unknown = given.filter(key => !accepted.includes(key))
+  const stray = unknown.slice(0, 8).map(key => [key.length > 40 ? `${key.slice(0, 40)}...` : key, Object.hasOwn(meant, key) ? meant[key] : nearestKey(key, near)] as const)
+  return { stray, more: unknown.length - stray.length }
+}
+
+/**
+ * Refuses a request that carries a key it does not take: names the key, the accepted one plainly meant and the
+ * keys it does take. `detail` has the keys and the suggestions as data. `near` keeps a suggestion to the keys
+ * that would make sense beside what the request already has.
+ */
+export function refuseUnknownKeys(what: string, value: Record<string, unknown>, accepted: readonly string[], meant: Readonly<Record<string, string>> = {}, near: readonly string[] = accepted): void {
+  const { stray, more } = strayKeys(Object.keys(value), accepted, meant, near)
+  if (!stray.length) return
+  const named = stray.map(([key, suggestion]) => suggestion ? `${key} (did you mean ${suggestion}?)` : key).join(', ')
+  throw new ScreenRefusal('bad_request', `${what} does not take ${named}${more ? ` and ${more} more` : ''}. It takes ${accepted.join(', ')}`, {
+    detail: { unknown: stray.map(([key]) => key), ...(more ? { more } : {}), suggestions: Object.fromEntries(stray.filter(([, suggestion]) => suggestion)) },
   })
 }
 

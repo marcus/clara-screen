@@ -4,7 +4,7 @@
  * server exposes (`call <tool>` reaches any of them directly). Exit status: 0 done, 1 refused or failed (the JSON
  * says why), 2 the command line itself was wrong.
  */
-import { BACKEND_IDS, ScreenRefusal, VlaBackend, nearestKey } from '../../core/src/index.ts'
+import { BACKEND_IDS, ScreenRefusal, VlaBackend, strayKeys } from '../../core/src/index.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
@@ -117,6 +117,8 @@ const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
 const EVERYWHERE = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'surface', 'audit', 'shots-file', 'compact', 'help']
 const POINTER_MODEL = ['roi', 'trace', 'no-progress-ms', 'no-progress-calls']
+/** An aim given as an option of its own. On act and intent it goes in --target. */
+const AIMS = Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'exact-name', 'name', 'role', 'selector', 'description'].map(name => [name, 'target']))
 /** The options each command reads, beside those. install-skill checks its own. */
 export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: [],
@@ -164,10 +166,10 @@ function parse(argv: readonly string[]): Parsed {
 function strayOption(command: string, flags: Parsed['flags']): string | undefined {
   if (!Object.hasOwn(COMMAND_OPTIONS, command)) return undefined
   const takes = COMMAND_OPTIONS[command]!
-  const stray = Object.keys(flags).filter(name => !takes.includes(name) && !EVERYWHERE.includes(name))
+  const { stray, more } = strayKeys(Object.keys(flags), [...takes, ...EVERYWHERE], command === 'act' || command === 'intent' ? AIMS : {})
   if (!stray.length) return undefined
-  const named = stray.map(name => { const near = nearestKey(name, [...takes, ...EVERYWHERE]); return near ? `--${name} (did you mean --${near}?)` : `--${name}` })
-  return `${command} does not take ${named.join(', ')}. It takes ${takes.length ? takes.map(name => `--${name}`).join(', ') + ' and' : 'only'} the options every command does`
+  const named = stray.map(([name, near]) => near ? `--${name} (did you mean --${near}?)` : `--${name}`).join(', ')
+  return `${command} does not take ${named}${more ? ` and ${more} more` : ''}. It takes ${takes.length ? takes.map(name => `--${name}`).join(', ') + ' and' : 'only'} the options every command does`
 }
 
 const text = (flags: Parsed['flags'], name: string): string | undefined => typeof flags[name] === 'string' ? flags[name] : undefined

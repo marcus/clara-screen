@@ -2135,12 +2135,19 @@ test('a key a request does not take is refused by name, with the one plainly mea
   const typo = refused(() => refuseUnknownKeys('lookup', { apps: 'Timetable', onScreenOnly: true }, ['app', 'onScreenOnly']))
   assert.deepEqual(typo.toJSON(), {
     code: 'bad_request', message: 'lookup does not take apps (did you mean app?). It takes app, onScreenOnly',
-    detail: { unknown: ['apps'], accepted: ['app', 'onScreenOnly'], suggestions: { apps: 'app' } },
+    detail: { unknown: ['apps'], suggestions: { apps: 'app' } },
   })
   // What spelling cannot tell is given: a ref beside target is the target. Several keys are all named.
   const several = refused(() => refuseUnknownKeys('press', { ref: 'e5', methd: 'ax', colour: null }, ['target', 'method'], { ref: 'target' }))
   assert.equal(several.message, 'press does not take ref (did you mean target?), methd (did you mean method?), colour. It takes target, method')
-  assert.deepEqual(several.detail, { unknown: ['ref', 'methd', 'colour'], accepted: ['target', 'method'], suggestions: { ref: 'target', methd: 'method' } })
+  assert.deepEqual(several.detail, { unknown: ['ref', 'methd', 'colour'], suggestions: { ref: 'target', methd: 'method' } })
+  // A suggestion can be kept to some of the keys: the ones that would make sense beside what is already there.
+  assert.equal(refused(() => refuseUnknownKeys('aim', { ref: 'e5', rol: 'button' }, ['ref', 'role'], {}, ['ref'])).message, 'aim does not take rol. It takes ref, role')
+  // The caller's keys are echoed, and there can be thousands of any length: eight are named, each cut short.
+  const many = refused(() => refuseUnknownKeys('lookup', Object.fromEntries([['apps', 1], ['q'.repeat(5000), 2], ...Array.from({ length: 4998 }, (_, i) => [`stray${i}`, i])]), ['app']))
+  assert.equal(many.message, `lookup does not take apps (did you mean app?), ${'q'.repeat(40)}..., stray0, stray1, stray2, stray3, stray4, stray5 and 4992 more. It takes app`)
+  assert.deepEqual(many.detail, { unknown: ['apps', `${'q'.repeat(40)}...`, 'stray0', 'stray1', 'stray2', 'stray3', 'stray4', 'stray5'], more: 4992, suggestions: { apps: 'app' } })
+  assert.equal(nearestKey('app' + 'x'.repeat(100000), ['app']), undefined)
   // A key that is also a name every object has is still only a key.
   const inherited = refused(() => refuseUnknownKeys('lookup', JSON.parse('{"constructor":1,"__proto__":2,"toString":3}'), ['app'], {}))
   assert.deepEqual([inherited.detail!.unknown, inherited.detail!.suggestions], [['constructor', '__proto__', 'toString'], {}])

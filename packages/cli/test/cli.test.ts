@@ -1834,7 +1834,7 @@ for (const tool of TOOLS) test(`${tool.name} refuses a key its schema does not l
   assert.ok(PLAIN[tool.name], 'a new tool needs an ordinary call above')
   const args = { ...PLAIN[tool.name], colour: 'red' }
   const refused = await refusal(callTool(rt, tool.name, args))
-  assert.deepEqual(refused.toJSON(), { code: 'bad_request', message: `${tool.name} does not take colour. It takes ${accepted.join(', ')}`, detail: { unknown: ['colour'], accepted, suggestions: {} } })
+  assert.deepEqual(refused.toJSON(), { code: 'bad_request', message: `${tool.name} does not take colour. It takes ${accepted.join(', ')}`, detail: { unknown: ['colour'], suggestions: {} } })
   const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool.name, arguments: args } })
   assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent.error], [true, refused.toJSON()])
   assert.deepEqual([helper.calls, rt.session.leases.all()], [[], []])
@@ -1889,18 +1889,24 @@ test('targets, points and regions refuse a key of their own that they do not tak
   const { helper, rt } = await runtime(noApps)
   const said = async (tool: string, args: Record<string, unknown>) => { const e = await refusal(callTool(rt, tool, args)); assert.equal(e.code, 'bad_request'); return e.message }
   const act = (args: Record<string, unknown>) => said('desktop_act', { act: 'drag', window: 11, ...args })
-  const takes = 'It takes ref, point, shot, x, y, shotPoint, exactName, role'
-  assert.equal(await act({ target: { ref: 'e3', rol: 'button' } }), `target does not take rol (did you mean role?). ${takes}`)
+  const point = 'It takes ref, point, shot, x, y, shotPoint', takes = `${point}, exactName, role`
   assert.equal(await act({ target: { exactName: 'Save', rol: 'button' } }), `target does not take rol (did you mean role?). ${takes}`)
   assert.equal(await act({ target: { name: 'Save' } }), `target does not take name (did you mean exactName?). ${takes}`)
-  assert.equal(await act({ target: 'e3', to: { point: { x: 1, y: 2 }, shot_point: 'shot_ab12:1,2' } }), `to does not take shot_point (did you mean shotPoint?). ${takes}`)
-  assert.equal(await act({ target: 'e3', path: ['point:1,2', { pont: { x: 1, y: 2 } }] }), `path[1] does not take pont (did you mean point?). ${takes}`)
+  assert.equal(await act({ target: 'e3', path: ['point:1,2', { pont: { x: 1, y: 2 } }] }), `path[1] does not take pont (did you mean point?). ${point}`)
+  // A suggestion is made only where taking it gives a target. Beside a ref or a point nothing else belongs, and
+  // only the target can be a name.
+  assert.equal(await act({ target: { ref: 'e3', rol: 'button' } }), `target does not take rol. ${takes}`)
+  assert.equal(await act({ target: { ref: 'e2', role: 'AXTextArea', name: '' } }), `target does not take name. ${takes}`)
+  assert.equal(await act({ target: 'e3', to: { point: { x: 1, y: 2 }, shot_point: 'shot_ab12:1,2' } }), `to does not take shot_point. ${point}`)
+  assert.equal(await act({ target: 'e3', to: { name: 'Done' } }), `to does not take name. ${point}`)
+  assert.equal(await act({ target: 'e3', to: { exactName: 'Done' } }), `to does not take exactName. ${point}`)
   assert.equal(await act({ target: { point: { x: 1, y: 2, screen: true } } }), 'target.point does not take screen. It takes x, y')
   assert.equal(await act({ target: { shotPoint: { shot: 'shot_ab12', x: 1, y: 2, scale: 2 } } }), 'target.shotPoint does not take scale. It takes shot, x, y')
   const intent = (args: Record<string, unknown>) => said('desktop_intent', { verb: 'drag', window: 11, ...args })
   const spec = 'It takes ref, role, name, text, selector, point, shotPoint, description, shot, x, y'
   assert.equal(await intent({ from: { name: 'Card', rle: 'row' }, to: 'Done' }), `from does not take rle (did you mean role?). ${spec}`)
-  assert.equal(await intent({ from: 'Card', to: { exactName: 'Done' } }), `to does not take exactName (did you mean name?). ${spec}`)
+  // An intent's name also matches a label that only holds the words, so it is not offered for an exact name.
+  assert.equal(await intent({ from: 'Card', to: { exactName: 'Done', role: 'button' } }), `to does not take exactName. ${spec}`)
   assert.equal(await intent({ verb: 'scroll_until', targetText: 'Sailing 9', container: { ref: 'e7', point: { x: 1, y: 2, z: 3 } } }), 'container.point does not take z. It takes x, y')
   const region = 'It takes x, y, width, height, w, h'
   assert.equal(await said('desktop_look', { window: 11, crop: { x: 0, y: 0, widht: 100, height: 50 } }), `crop does not take widht (did you mean width?). ${region}`)
@@ -1914,7 +1920,8 @@ test('targets, points and regions refuse a key of their own that they do not tak
 
   // The command line reads the same objects: the stray key is named after its option, and the exit is 2.
   for (const [argv, said] of [
-    [['act', 'press', '--window', '11', '--target', '{"ref":"e3","rol":"button"}'], /--target does not take rol \(did you mean role\?\)/],
+    [['act', 'press', '--window', '11', '--target', '{"exactName":"Save","rol":"button"}'], /--target does not take rol \(did you mean role\?\)/],
+    [['act', 'press', '--window', '11', '--target', '{"ref":"e3","name":""}'], /--target does not take name\. It takes ref, /],
     [['intent', 'click', '--window', '11', '--target', '{"name":"Save","rle":"button"}'], /--target does not take rle \(did you mean role\?\)/],
     [['look', '--window', '11', '--crop', '{"x":0,"y":0,"width":9,"height":9,"scale":2}'], /--crop does not take scale/],
     [['vla', '--window', '11', '--instruction', 'Click Save', '--roi', '{"x":0,"y":0,"width":9,"hight":9}'], /--roi does not take hight \(did you mean height\?\)/],
@@ -1961,7 +1968,7 @@ test('a batch checks the keys of every step before step one: a typo in a later s
   // A reading that lost its filter would have been every window.
   assert.match((await said(type('Harbour'), { tool: 'desktop_windows', args: { apps: 'Timetable' } })).message, /^steps\[1\]: desktop_windows does not take apps \(did you mean app\?\)\. It takes app, onScreenOnly$/)
   // Keys inside a target or a region, and the step's own.
-  assert.match((await said(type('Harbour'), { tool: 'desktop_act', args: { act: 'press', window: 11, target: { ref: 'e3', rol: 'button' } } })).message, /^steps\[1\]: target does not take rol \(did you mean role\?\)/)
+  assert.match((await said(type('Harbour'), { tool: 'desktop_act', args: { act: 'press', window: 11, target: { exactName: 'Save', rol: 'button' } } })).message, /^steps\[1\]: target does not take rol \(did you mean role\?\)/)
   assert.match((await said(type('Harbour'), { tool: 'desktop_act', args: { act: 'drag', window: 11, target: 'e3', path: [{ point: { x: 1, y: 2, z: 3 } }] } })).message, /^steps\[1\]: path\[0\]\.point does not take z\. It takes x, y$/)
   assert.match((await said(type('Harbour'), { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: { name: 'Save', rle: 'button' } } })).message, /^steps\[1\]: target does not take rle \(did you mean role\?\)/)
   assert.match((await said(type('Harbour'), { tool: 'desktop_look', args: { window: 11, crop: { x: 0, y: 0, width: 9, height: 9, scale: 2 } } })).message, /^steps\[1\]: crop does not take scale\./)
@@ -1969,8 +1976,13 @@ test('a batch checks the keys of every step before step one: a typo in a later s
   const step = await said(type('Harbour'), { name: 'desktop_act', arguments: { act: 'type', window: 11, text: 'Island' } })
   assert.equal(step.message, 'steps[1] does not take name (did you mean tool?), arguments (did you mean args?). It takes tool, args, waitMs, expect, requireEffect, expectChanged')
   assert.match((await said(type('Harbour'), { ...type('Island'), wait_ms: 50, require_effect: true })).message, /^steps\[1\] does not take wait_ms \(did you mean waitMs\?\), require_effect \(did you mean requireEffect\?\)/)
+  // What is the step's is said to be: the tool's list of keys would not tell where it goes.
+  const press = (extra: object) => said(type('Harbour'), { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'e3', ...extra } })
+  assert.equal((await press({ requireEffect: true })).message, 'steps[1]: requireEffect goes on the step, beside tool and args, not in args')
+  assert.equal((await press({ expectChanged: 'changed', requireEffect: false })).message, 'steps[1]: requireEffect, expectChanged go on the step, beside tool and args, not in args')
+  assert.deepEqual((await press({ requireEffect: true, colour: 'red' })).detail, { unknown: ['requireEffect'], suggestions: {} })
   // A new window's wait may ride in the arguments of the step that waits for it, and nowhere else.
-  assert.match((await said(type('Harbour'), { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Island', waitMs: 50 } })).message, /^steps\[1\]: desktop_act does not take waitMs\./)
+  assert.equal((await press({ waitMs: 50 })).message, 'steps[1]: waitMs is the wait for window "$new", or for a desktop_ax match: this step has neither')
   assert.deepEqual(helper.calls, [], 'no step of any of them ran')
   assert.deepEqual(rt.session.leases.all(), [])
   // The same over MCP and from the command line, where the tool refuses and the exit is 1.
@@ -1991,7 +2003,10 @@ test('a command refuses an option it does not take, with the nearest it does, an
   assert.equal(await stray('windows', '--apps', 'Timetable'), 'clara-screen: windows does not take --apps (did you mean --app?). It takes --app, --on-screen-only and the options every command does\nRun clara-screen help for the commands.')
   assert.match(await stray('ax', '--window', '11', '--exact_name', 'Save'), /ax does not take --exact_name \(did you mean --exact-name\?\)\. It takes --window, --query, /)
   assert.match(await stray('ax', '--window', '11', '--exactName', 'Save', '--refresh', '1'), /--exactName \(did you mean --exact-name\?\), --refresh \(did you mean --fresh\?\)/)
-  assert.match(await stray('act', 'type', '--window', '11', '--text', 'Harbour', '--ref', 'e5'), /act does not take --ref\. It takes --window, --target, --from, --to, /)
+  // An aim spelt as its own option is the target.
+  assert.match(await stray('act', 'type', '--window', '11', '--text', 'Harbour', '--ref', 'e5'), /act does not take --ref \(did you mean --target\?\)\. It takes --window, --target, --from, --to, /)
+  assert.match(await stray('intent', 'click', '--window', '11', '--name', 'Save', '--role', 'button'), /intent does not take --name \(did you mean --target\?\), --role \(did you mean --target\?\)\. It takes /)
+  assert.match(await stray('look', '--window', '11', '--ref', 'e5'), /look does not take --ref\. It takes --window, --out, /)
   assert.match(await stray('look', '--window', '11', '--querry', 'Save'), /look does not take --querry\. It takes --window, --out, /)
   assert.match(await stray('health', '--window', '11'), /health does not take --window\. It takes --force and the options every command does/)
   assert.match(await stray('open', '--app', 'Timetable', '--timeout', '500'), /open does not take --timeout \(did you mean --timeout-ms\?\)/)

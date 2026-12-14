@@ -525,15 +525,23 @@ const pointOf = (value: unknown, what: string): { x: number; y: number } => {
 
 // The keys an object takes in each place one is read. The schemas say them in prose: listing them there too would
 // cost every client the bytes on every connection.
-const ACT_TARGET = ['ref', 'point', 'shot', 'x', 'y', 'shotPoint', 'exactName', 'role']
+const POINT_AIM = ['ref', 'point', 'shot', 'x', 'y', 'shotPoint']
+const ACT_TARGET = [...POINT_AIM, 'exactName', 'role']
+/** The keys of each way to aim an act, in the order actTargetOf reads them: the first a target has is its aim. */
+const ACT_AIMS = [['exactName', 'role'], ['ref'], ['point'], ['shotPoint'], ['shot', 'x', 'y'], ['x', 'y']]
 const INTENT_TARGET = ['ref', 'role', 'name', 'text', 'selector', 'point', 'shotPoint', 'description', 'shot', 'x', 'y']
 const REGION = ['x', 'y', 'width', 'height', 'w', 'h']
 const NO_PROGRESS = Object.keys(VLA_CONTROLS.noProgress.properties)
 
-/** Refuses a key a target does not take, in it and in the point or shot point it holds. Each tool's target is told the other's word for a name. */
+/**
+ * Refuses a key a target does not take, in it and in the point or shot point it holds. A suggestion is made only
+ * where taking it gives a target: beside an aim, only that aim's own keys. An intent's name is not offered for an
+ * exact name: it also matches a label that only holds the words.
+ */
 function targetKeys(value: unknown, what: string, accepted: readonly string[]): void {
   if (!isObject(value)) return
-  refuseUnknownKeys(what, value, accepted, accepted === ACT_TARGET ? { name: 'exactName' } : { exactName: 'name' })
+  const aim = accepted === INTENT_TARGET ? undefined : ACT_AIMS.find(keys => accepted.includes(keys[0]!) && value[keys[0]!] !== undefined)
+  refuseUnknownKeys(what, value, accepted, accepted === ACT_TARGET && !aim ? { name: 'exactName' } : {}, aim ?? accepted)
   if (isObject(value.point)) refuseUnknownKeys(`${what}.point`, value.point, ['x', 'y'])
   if (isObject(value.shotPoint)) refuseUnknownKeys(`${what}.shotPoint`, value.shotPoint, ['shot', 'x', 'y'])
 }
@@ -544,7 +552,7 @@ function targetKeys(value: unknown, what: string, accepted: readonly string[]): 
  */
 export function actTargetOf(value: unknown, what = 'target'): Record<string, unknown> {
   const wrong = (): ScreenRefusal => bad(`${what} is {ref}, {point: {x, y}} or {shot, x, y}, or a string: "ref:e12", "point:120,40", "shot:<id>:x,y"`)
-  targetKeys(value, what, ACT_TARGET)
+  targetKeys(value, what, what === 'target' ? ACT_TARGET : POINT_AIM)
   if (what === 'target' && (typeof value === 'string' && value.startsWith('name:') || isObject(value) && 'exactName' in value)) {
     const named = typeof value === 'string' ? { exactName: value.slice(5).trim() } : value
     if (typeof named.exactName !== 'string' || !named.exactName.trim() || Object.keys(named).some(k => k !== 'exactName' && k !== 'role')) throw wrong()
@@ -641,7 +649,14 @@ function strictArgs(tool: string, args: unknown, at = ''): void {
   const schema = TOOLS.find(t => t.name === tool)?.inputSchema
   if (!schema) return
   if (!isObject(args)) throw bad(`${at}${tool} takes its arguments as an object`)
-  refuseUnknownKeys(at + tool, args, Object.keys(schema.properties), MEANT[tool])
+  const accepted = Object.keys(schema.properties)
+  if (at) {
+    // In a batch, what is the step's is said to be: the tool's list of keys would not tell where it goes.
+    const own = ['requireEffect', 'expectChanged'].filter(key => key in args)
+    if (own.length) throw new ScreenRefusal('bad_request', `${at}${own.join(', ')} ${own.length > 1 ? 'go' : 'goes'} on the step, beside tool and args, not in args`, { detail: { unknown: own, suggestions: {} } })
+    if ('waitMs' in args && !accepted.includes('waitMs')) throw new ScreenRefusal('bad_request', `${at}waitMs is the wait for window "$new", or for a desktop_ax match: this step has neither`, { detail: { unknown: ['waitMs'], suggestions: {} } })
+  }
+  refuseUnknownKeys(at + tool, args, accepted, MEANT[tool])
 }
 
 /**
@@ -650,9 +665,9 @@ function strictArgs(tool: string, args: unknown, at = ''): void {
  * strictArgs has refused them on one that does not.
  */
 function nestedKeys(tool: string, args: Args, at = ''): void {
-  const targets = tool === 'desktop_act' ? ACT_TARGET : INTENT_TARGET
-  for (const key of ['target', 'from', 'to', 'container']) targetKeys(args[key], at + key, targets)
-  if (tool === 'desktop_act' && Array.isArray(args.path)) args.path.forEach((p, i) => targetKeys(p, `${at}path[${i}]`, targets))
+  const act = tool === 'desktop_act'
+  for (const key of ['target', 'from', 'to', 'container']) targetKeys(args[key], at + key, !act ? INTENT_TARGET : key === 'target' ? ACT_TARGET : POINT_AIM)
+  if (act && Array.isArray(args.path)) args.path.forEach((p, i) => targetKeys(p, `${at}path[${i}]`, POINT_AIM))
   for (const key of ['crop', 'roi']) if (isObject(args[key])) refuseUnknownKeys(at + key, args[key], REGION)
   if (isObject(args.noProgress)) refuseUnknownKeys(`${at}noProgress`, args.noProgress, NO_PROGRESS)
 }
