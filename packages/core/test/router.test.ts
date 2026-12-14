@@ -179,6 +179,43 @@ test('click takes the first route that works: accessibility when the element is 
   assert.equal(model.connections, 0, 'the pointer model is not even asked when an earlier route works')
 })
 
+test('a changed title or a window above the app only unsettles a click whose verdict rests on nothing nearer', async () => {
+  const { session, desktop } = sessionFor()
+  const click = async (reply: HelperReply, button?: 'right') => {
+    desktop.onAct = () => ({ method_used: 'event', effect: 'changed', ...reply })
+    return session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 3, y: 5 } }, method: 'event', ...(button ? { button } : {}) })
+  }
+  const told = (r: { effect?: string; incidentalChange?: true; basis?: string[] }) => [r.effect, r.incidentalChange ?? false, r.basis ?? null]
+  // A helper that names nothing is doubted as before.
+  assert.deepEqual(told(await click({ chrome_opened: [92] })), ['unknown', true, null])
+  assert.deepEqual(told(await click({ window_title: '* Timetable' })), ['unknown', true, null])
+  // The picture around the point changed too, or the keyboard moved: the click reached something.
+  assert.deepEqual(told(await click({ chrome_opened: [92], basis: ['pixels', 'chrome'] })), ['changed', false, ['pixels', 'chrome']])
+  assert.deepEqual(told(await click({ window_title: '* Timetable', basis: ['pixels'] })), ['changed', false, ['pixels']])
+  assert.deepEqual(told(await click({ chrome_closed: [92], basis: ['chrome', 'focus'] })), ['changed', false, ['chrome', 'focus']])
+  assert.deepEqual(told(await click({ window_title: '* Timetable', basis: ['title'] })), ['changed', false, ['title']])
+  // A dialog of the app's own is a window above the app layer and one of its windows: the click raised it.
+  assert.deepEqual(told(await click({ chrome_opened: [92], basis: ['chrome', 'windows'] })), ['changed', false, ['chrome', 'windows']])
+  // Only a window above the app, or only the picture away from the point beside a new title: still elsewhere.
+  assert.deepEqual(told(await click({ chrome_opened: [92], basis: ['chrome'] })), ['unknown', true, ['chrome']])
+  assert.deepEqual(told(await click({ window_title: '* Timetable', basis: ['window_pixels'] })), ['unknown', true, ['window_pixels']])
+  assert.deepEqual(told(await click({ chrome_opened: [92], basis: ['window_pixels', 'chrome'] })), ['unknown', true, ['window_pixels', 'chrome']])
+  // Without a title or a window above the app in play, the picture of the window stands, as it always has.
+  assert.deepEqual(told(await click({ basis: ['window_pixels'] })), ['changed', false, ['window_pixels']])
+  // A right click is for the menu it opens.
+  assert.deepEqual(told(await click({ chrome_opened: [92], basis: ['chrome'] }, 'right')), ['changed', false, ['chrome']])
+  await session.close()
+
+  // An intent carries the basis in its detail, and the same rule.
+  const { desktop: d, router } = setup()
+  d.onAct = () => ({ method_used: 'ax', effect: 'changed', window_title: 'Fares', basis: ['state'] })
+  const pressed = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([pressed.ok, pressed.detail?.effect, pressed.detail?.basis, pressed.detail?.incidentalChange], [true, 'changed', ['state'], undefined])
+  d.onAct = () => ({ method_used: 'ax', effect: 'changed', chrome_opened: [92], basis: ['chrome'] })
+  const elsewhere = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([elsewhere.detail?.effect, elsewhere.detail?.basis, elsewhere.detail?.incidentalChange], ['unknown', ['chrome'], true])
+})
+
 test('a click that tried more than one way says which, and one that left the control closed goes on to the next route', async () => {
   const { desktop, router } = setup()
   // The helper pressed the control, saw it still closed, and opened it with focus plus its key.

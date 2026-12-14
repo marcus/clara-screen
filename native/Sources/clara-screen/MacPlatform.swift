@@ -51,6 +51,7 @@ final class MacPlatform: Platform {
   func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> { Windows.overlapping(w, behind: behind) }
   func blockers(_ w: WindowInfo) -> [Blocker] { Windows.blockers(w) }
   func chromeWindows() -> Set<UInt32> { Windows.chromeWindows() }
+  func appWindows(pid: Int32) -> Set<UInt32> { Windows.appWindows(pid: pid) }
   func keyboardFocusPid() -> Int32? { Focus.keyboardPid() }
   func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision {
     overlay.requestForegroundApproval(agent: agent, reason: reason, timeout: timeout)

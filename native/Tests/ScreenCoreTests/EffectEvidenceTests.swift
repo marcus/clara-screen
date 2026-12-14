@@ -1,0 +1,573 @@
+import CoreGraphics
+import XCTest
+@testable import ScreenCore
+
+/// What an effect verdict rests on: the rules, without a runner.
+final class EffectEvidenceTests: XCTestCase {
+  func testAnyChangeIsChangedAndNamesWhatChanged() {
+    var e = Evidence()
+    e.same(.pixels)
+    e.changed(.focus); e.changed(.chrome); e.changed(.focus)
+    XCTAssertEqual(e.effect, .changed)
+    XCTAssertEqual(e.basis, [.focus, .chrome], "in the order found, each once, and not what stayed the same")
+  }
+
+  func testAComparisonThatStayedTheSameIsNoEffectAndNamesWhatWasCompared() {
+    var e = Evidence()
+    e.same(.pixels); e.same(.pixels)
+    XCTAssertEqual(e.effect, .noEffect)
+    XCTAssertEqual(e.basis, [.pixels])
+  }
+
+  func testAChangeThatDoesNotSettleItIsUnknownEvenBesideSomethingThatStayedTheSame() {
+    var e = Evidence()
+    e.unsettled(.pixels)
+    XCTAssertEqual(e.effect, .unknown)
+    XCTAssertEqual(e.basis, [.pixels])
+    e.same(.state)
+    XCTAssertEqual(e.effect, .unknown, "something did change, so it is not no_effect")
+    XCTAssertEqual(e.basis, [.pixels])
+    e.changed(.windowFrame)
+    XCTAssertEqual(e.effect, .changed)
+    XCTAssertEqual(e.basis, [.windowFrame])
+  }
+
+  func testNothingComparedIsUnknownWithNoBasis() {
+    var e = Evidence()
+    XCTAssertEqual(e.effect, .unknown)
+    XCTAssertEqual(e.basis, [])
+    e.add(.unknown, .state)
+    XCTAssertEqual(e.basis, [], "a reading that could not tell adds nothing")
+    e.add(.noEffect, .state)
+    XCTAssertEqual(e.effect, .noEffect)
+    e.add(.changed, .label)
+    XCTAssertEqual(e.effect, .changed)
+    XCTAssertEqual(e.basis, [.label])
+  }
+
+  func testAWindowAboveTheAppLayerAndThePictureAwayFromThePointAreNotAtTheTarget() {
+    XCTAssertEqual(Basis.allCases.filter { !$0.atTarget }, [.windowPixels, .chrome])
+    var e = Evidence()
+    e.changed(.chrome); e.changed(.windowPixels)
+    XCTAssertFalse(e.changedAtTarget)
+    e.changed(.focus)
+    XCTAssertTrue(e.changedAtTarget)
+  }
+
+  func testTheNamesAReplyUses() {
+    XCTAssertEqual(Basis.allCases.map(\.rawValue), ["state", "label", "gone", "pixels", "window_pixels", "focus", "chrome", "menu", "windows",
+                                                    "window_closed", "window_minimized", "window_frame", "title", "sort"])
+  }
+
+  func testThePictureNearThePointCountsBeforeThePictureOfTheWindow() {
+    let flat = [UInt8](repeating: 50, count: 400)
+    var corner = flat; for i in 0..<50 { corner[i] = 250 }
+    XCTAssertEqual(Effect.picture(before: (flat, flat), after: (corner, corner)), .near)
+    XCTAssertEqual(Effect.picture(before: (flat, flat), after: (flat, corner)), .near)
+    XCTAssertEqual(Effect.picture(before: (flat, flat), after: (corner, flat)), .window)
+    XCTAssertEqual(Effect.picture(before: (flat, flat), after: (flat, flat)), .same)
+    XCTAssertEqual(Effect.picture(before: (flat, flat), after: ([], [])), .unreadable)
+    XCTAssertEqual(Effect.picture(before: (flat, []), after: (flat, [])), .same, "one comparison that could be made is enough")
+    // A region the size of a colour capture is compared as colour: a thin outline's hue shows.
+    let gray = [UInt8](repeating: 100, count: Effect.rgbRegionBytes)
+    var outlined = gray; for p in 0..<12 { outlined[p * 3 + 2] = 120 }
+    XCTAssertEqual(Effect.picture(before: (flat, gray), after: (flat, outlined)), .near)
+  }
+
+  func testAFocusActIsNoEffectOnlyWhenTheElementAlreadyHadTheFocus() {
+    func verdict(_ flag: Effect, had: Bool, moved: Bool) -> String {
+      let v = Effect.focusAct(flag: flag, hadFocus: had, appFocusMoved: moved)
+      return v.effect.rawValue + (v.basis.map { " " + $0.rawValue } ?? "")
+    }
+    XCTAssertEqual(verdict(.changed, had: false, moved: false), "changed state")
+    XCTAssertEqual(verdict(.changed, had: false, moved: true), "changed state")
+    XCTAssertEqual(verdict(.noEffect, had: false, moved: true), "changed focus", "the element does not say it has the focus, the app does")
+    XCTAssertEqual(verdict(.unknown, had: false, moved: true), "changed focus")
+    XCTAssertEqual(verdict(.noEffect, had: true, moved: false), "no_effect state", "it had the focus already")
+    XCTAssertEqual(verdict(.noEffect, had: false, moved: false), "unknown", "a flag that stayed off proves nothing")
+    XCTAssertEqual(verdict(.unknown, had: true, moved: false), "unknown")
+  }
+
+  // MARK: the menu bar's status windows
+
+  private let displays = [CGRect(x: 0, y: 0, width: 1512, height: 982), CGRect(x: 1512, y: 0, width: 1920, height: 1080)]
+  private func window(_ id: UInt32, _ app: String, _ title: String = "", _ frame: CGRect) -> WindowInfo {
+    WindowInfo(id: id, pid: Int32(id), bundle: "", app: app, title: title, frame: frame, systemChrome: true)
+  }
+  private var bar: WindowInfo { window(1, "Window Server", "Menubar", CGRect(x: 0, y: 0, width: 1512, height: 37)) }
+
+  func testAStatusWindowInTheMenuBarIsNotChrome() {
+    let clock = window(2, "Harbour Clock", "", CGRect(x: 1380, y: 0, width: 120, height: 37))
+    let mark = window(3, "Window Server", "StatusIndicator", CGRect(x: 1340, y: 4, width: 28, height: 28))
+    let meter = window(4, "Tide Meter", "", CGRect(x: 1200, y: 6, width: 90, height: 24))
+    XCTAssertEqual(StatusBar.chrome([bar, clock, mark, meter], displays: displays), [1], "the bar stays, its status windows do not")
+    // A capture mark that comes and goes around a click is no change at all.
+    XCTAssertNil(StatusBar.changes(before: StatusBar.chrome([bar, clock], displays: displays),
+                                   after: StatusBar.chrome([bar, clock, mark, window(5, "Window Server", "StatusIndicator", CGRect(x: 1308, y: 4, width: 28, height: 28))], displays: displays)))
+  }
+
+  func testAPanelOrAMenuBelowTheBarIsStillChrome() {
+    let menu = window(6, "Bakery", "", CGRect(x: 40, y: 37, width: 220, height: 30))
+    let panel = window(7, "Control Centre", "", CGRect(x: 1180, y: 41, width: 320, height: 400))
+    let overBar = window(8, "Bakery", "", CGRect(x: 1180, y: 10, width: 320, height: 400))
+    XCTAssertEqual(StatusBar.chrome([bar, menu, panel, overBar], displays: displays), [1, 6, 7, 8])
+    let opened = StatusBar.changes(before: StatusBar.chrome([bar], displays: displays), after: StatusBar.chrome([bar, panel], displays: displays))
+    XCTAssertEqual(opened?.opened, [7])
+  }
+
+  func testAStatusItemTallerThanAThinBarIsStillAStatusWindow() {
+    let thin = window(1, "Window Server", "Menubar", CGRect(x: 0, y: 0, width: 1512, height: 24))
+    let item = window(2, "Harbour Clock", "", CGRect(x: 1400, y: 0, width: 28, height: 28))
+    let tall = window(3, "Harbour Clock", "", CGRect(x: 1300, y: 0, width: 80, height: 40))
+    XCTAssertEqual(StatusBar.chrome([thin, item, tall], displays: displays), [1, 3], "a few points over the bar is a status item; more is a panel")
+  }
+
+  func testEachDisplaysBarHoldsItsOwnStatusWindows() {
+    let second = window(9, "Window Server", "", CGRect(x: 1512, y: 0, width: 1920, height: 25))   // an untitled strip is a bar too
+    let item = window(10, "Harbour Clock", "", CGRect(x: 3300, y: 0, width: 60, height: 25))
+    XCTAssertEqual(StatusBar.chrome([bar, second, item], displays: displays), [1, 9])
+  }
+
+  func testWhereTheBarIsHiddenOnlyTheWindowServersOwnMarksAreStatusWindows() {
+    let mark = window(3, "Window Server", "StatusIndicator", CGRect(x: 1470, y: 4, width: 28, height: 28))
+    let banner = window(11, "Bakery", "", CGRect(x: 656, y: 0, width: 200, height: 30))
+    let backstop = window(12, "Window Server", "", CGRect(x: 0, y: 300, width: 40, height: 40))
+    XCTAssertEqual(StatusBar.chrome([mark, banner, backstop], displays: displays), [11, 12])
+    XCTAssertTrue(StatusBar.isStatusWindow(mark, bars: [], displays: displays))
+    XCTAssertFalse(StatusBar.isStatusWindow(bar, bars: [bar.frame], displays: displays), "the bar itself is not a status window")
+  }
+}
+
+extension FakeMac {
+  /// The app's windows on screen: every window the fake holds for that process.
+  func appWindows(pid: Int32) -> Set<UInt32> { Set(windows.values.filter { $0.pid == pid }.map(\.id)) }
+}
+
+/// The runner gathering that evidence, on a Mac in memory: a bakery's order window.
+final class EffectEvidenceRunnerTests: XCTestCase {
+  var mac: FakeMac!
+  var leases: LeaseTable!
+  var runner: Runner<FakeMac>!
+  let t0 = Date(timeIntervalSince1970: 2_000_000)
+  let still = [UInt8](repeating: 50, count: 400)
+  /// An eighth of the picture changed: the area around the point.
+  var painted: [UInt8] { var p = still; for i in 0..<50 { p[i] = 250 }; return p }
+  /// Half a percent changed: enough for the picture of the window, too little for the area around the point.
+  var faint: [UInt8] { var p = still; for i in 0..<2 { p[i] = 250 }; return p }
+  let at = Target.point(CGPoint(x: 50, y: 50))
+
+  override func setUp() {
+    mac = FakeMac()
+    mac.windows[7] = WindowInfo(id: 7, pid: 200, bundle: "com.example.bakery", app: "Bakery", title: "Orders", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.nodes["bake"] = NodeInfo(role: "AXButton", label: "Bake", actions: ["AXPress"], frame: CGRect(x: 150, y: 150, width: 60, height: 30))
+    mac.nodes["loaf"] = NodeInfo(role: "AXStaticText", label: "Rye loaf", frame: CGRect(x: 150, y: 200, width: 120, height: 20))
+    mac.nodes["glaze"] = NodeInfo(role: "AXCheckBox", label: "Glaze", value: "0", actions: ["AXPress"], frame: CGRect(x: 150, y: 240, width: 80, height: 20))
+    mac.nodes["name"] = NodeInfo(role: "AXTextField", label: "Name", value: "", frame: CGRect(x: 150, y: 280, width: 200, height: 24))
+    mac.values["glaze"] = "0"
+    leases = LeaseTable()
+    runner = Runner(platform: mac, leases: leases, refs: RefTable<String>())
+    runner.now = { [unowned self] in self.t0 }
+    runner.spawn = { _ in }
+    try! leases.set(Lease(id: "L", agent: Agent(name: "clara", colour: "#0a0"), window: 7, expires: t0.addingTimeInterval(60)))
+  }
+  /// The foreground lease, for the acts that use the real pointer: `lease: "F"`.
+  private func foregroundLease() throws {
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+  }
+
+  private func act(_ op: ActOp, _ target: Target?, lease: String = "L", _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
+    var a = ActRequest(op: op, window: 7); a.lease = lease; a.target = target; edit(&a)
+    return try runner.act(a)
+  }
+  private func ref(_ e: String) -> Target {
+    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+    return .ref(runner.refs.ref(for: e, window: 7))
+  }
+  private func onUp(_ f: @escaping () -> Void) { mac.onPost = { e in if case .mouse(.up, _, _, _, _, _) = e { f() } } }
+  /// The verdict and what it rests on, as one line: `changed pixels`, `no_effect state`, `unknown`.
+  private func verdict(_ r: JSON) -> String {
+    ([r["effect"] as? String ?? "?"] + (r["basis"] as? [String] ?? [])).joined(separator: " ")
+  }
+
+  // MARK: a click by point
+
+  func testAPointClickSaysWhatItsVerdictRestsOn() throws {
+    mac.probes = [still, painted]
+    XCTAssertEqual(verdict(try act(.click, at)), "changed pixels")
+    mac.probes = [still, faint]
+    XCTAssertEqual(verdict(try act(.click, at)), "changed window_pixels", "the window changed, away from the point")
+    mac.probes = [still, still]
+    XCTAssertEqual(verdict(try act(.click, at)), "no_effect pixels")
+    mac.probes = []
+    let blind = try act(.click, at)
+    XCTAssertEqual(verdict(blind), "unknown")
+    XCTAssertNil(blind["basis"], "nothing was compared, so nothing is named")
+  }
+
+  func testFocusChromeAMenuAndAClosedWindowAreNamed() throws {
+    mac.focused = "cell-a1"
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.focused = "cell-d2" }
+    XCTAssertEqual(verdict(try act(.click, at)), "changed focus")
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.chrome.insert(4242) }
+    XCTAssertEqual(verdict(try act(.click, at)), "changed chrome")
+    // Focus is still read when all that changed is a window above the app layer, so the verdict names both.
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.chrome.insert(4343); mac.focused = "cell-b7" }
+    XCTAssertEqual(verdict(try act(.click, at)), "changed chrome focus")
+    mac.nodes["menu"] = NodeInfo(role: "AXMenu")
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.openMenuElement = "menu" }
+    XCTAssertEqual(verdict(try act(.click, at) { $0.button = .right }), "changed menu")
+    mac.openMenuElement = nil
+    mac.probes = [still]
+    onUp { [unowned self] in mac.windows[7] = nil }
+    XCTAssertEqual(verdict(try act(.click, at)), "changed window_closed")
+  }
+
+  func testAPictureThatReadsTheSameIsLookedAtTwiceMoreBeforeItCountsAsNoEffect() throws {
+    // The view painted its answer after the settle time: the second look sees it.
+    mac.probes = [still, still, painted]
+    XCTAssertEqual(verdict(try act(.click, at)), "changed pixels")
+    XCTAssertTrue(mac.probes.isEmpty)
+    // One that never changes is looked at three times in all, and no more.
+    mac.probes = [still, still, still, still, still]
+    XCTAssertEqual(verdict(try act(.click, at)), "no_effect pixels")
+    XCTAssertEqual(mac.probes.count, 1, "one look before, three after")
+    // A picture that changed at once is not looked at again.
+    mac.probes = [still, painted, still]
+    XCTAssertEqual(verdict(try act(.click, at)), "changed pixels")
+    XCTAssertEqual(mac.probes.count, 1)
+  }
+
+  func testAPointClickAccessibilityPressedIsReadAtWhatItPressed() throws {
+    mac.candidates = [("glaze", mac.nodes["glaze"]!, false, false, 7)]
+    mac.onPress = { [unowned self] e in mac.values[e] = "1" }
+    let ticked = try act(.click, at)
+    XCTAssertEqual(ticked["method_used"] as? String, "ax")
+    XCTAssertEqual(ticked["picked"] as? String, "checkBox \"Glaze\"")
+    XCTAssertEqual(verdict(ticked), "changed state")
+    // One that reads the same afterwards says nothing: never no_effect, which would stop the typing that follows a
+    // click into a field that has the keyboard already.
+    mac.onPress = nil
+    XCTAssertEqual(verdict(try act(.click, at)), "unknown")
+    mac.candidates = [("name", mac.nodes["name"]!, false, true, 7)]
+    mac.states["name"] = AXState(focused: true)
+    let again = try act(.click, at)
+    XCTAssertEqual(again["picked"] as? String, "textField \"Name\"")
+    XCTAssertTrue(mac.log.contains("focus name"))
+    XCTAssertEqual(verdict(again), "unknown")
+    // The field taking the keyboard is a change.
+    mac.states["name"] = AXState(focused: false)
+    mac.onFocus = { [unowned self] e in mac.states[e] = AXState(focused: true) }
+    XCTAssertEqual(verdict(try act(.click, at)), "changed state")
+  }
+
+  // MARK: a click by ref that goes as pointer events
+
+  func testAClickByRefSentAsPointerEventsIsJudgedByThePicture() throws {
+    // A text offers no press, so its click is a pointer event at its middle.
+    mac.probes = [still, painted]
+    let seen = try act(.click, ref("loaf"))
+    XCTAssertEqual(seen["method_used"] as? String, "event")
+    XCTAssertEqual(verdict(seen), "changed pixels")
+    // The view dropped it: nothing changed, and the reply says so instead of unknown.
+    mac.probes = [still, still]
+    XCTAssertEqual(verdict(try act(.click, ref("loaf"))), "no_effect pixels")
+    // With no capture there is nothing to compare.
+    mac.probes = []
+    XCTAssertEqual(verdict(try act(.click, ref("loaf"))), "unknown")
+  }
+
+  func testAClickByRefSentAsPointerEventsAlsoShowsInFocusAndInWindowsAboveTheApp() throws {
+    mac.focused = "name"
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.focused = "loaf" }
+    XCTAssertEqual(verdict(try act(.click, ref("loaf"))), "changed focus")
+    // A right click by ref opens its context menu as a window of its own: the picture of the window stays as it was.
+    mac.probes = [still, still]; mac.log = []
+    onUp { [unowned self] in mac.chrome.insert(5151) }
+    let menu = try act(.click, ref("loaf")) { $0.button = .right }
+    XCTAssertEqual(verdict(menu), "changed chrome")
+    XCTAssertEqual(menu["chrome_opened"] as? [Int], [5151])
+    XCTAssertTrue(mac.log.contains("open-menu?"), "a context click by ref reads the menu as one by point does")
+    // The real pointer's click on a ref is judged the same way.
+    mac.chrome = []; mac.onPost = nil
+    mac.probes = [still, still]
+    try foregroundLease()
+    let front = try act(.click, ref("loaf"), lease: "F") { $0.method = .foreground }
+    XCTAssertEqual(front["method_used"] as? String, "foreground")
+    XCTAssertEqual(verdict(front), "no_effect pixels")
+  }
+
+  func testAPressRefusedOutrightIsJudgedAsThePointerClickItBecomes() throws {
+    mac.performResults["AXPress"] = .unsupported("AXError -25206")
+    mac.probes = [still, painted]
+    let seen = try act(.click, ref("bake"))
+    XCTAssertEqual(seen["method_used"] as? String, "event")
+    XCTAssertEqual(seen["fallback"] as? String, "event")
+    XCTAssertEqual(verdict(seen), "changed pixels")
+    mac.probes = [still, still]
+    XCTAssertEqual(verdict(try act(.click, ref("bake"))), "no_effect pixels")
+    // A press that was delivered spends no capture.
+    mac.performResults = [:]
+    mac.probes = [still, painted]
+    XCTAssertEqual(try act(.click, ref("bake"))["method_used"] as? String, "ax")
+    XCTAssertEqual(mac.probes.count, 2)
+  }
+
+  // MARK: the ladder's pointer rung, in web content
+
+  private func page() {
+    mac.nodes["page"] = NodeInfo(role: "AXWebArea", actions: ["AXPress"], frame: CGRect(x: 100, y: 150, width: 600, height: 350))
+    mac.nodes["fares"] = NodeInfo(role: "AXLink", label: "Prices", actions: ["AXPress"], frame: CGRect(x: 150, y: 330, width: 60, height: 20))
+    mac.nodes["order"] = NodeInfo(role: "AXButton", label: "Order", actions: ["AXPress"], frame: CGRect(x: 150, y: 370, width: 80, height: 24))
+    mac.nodes["ink"] = NodeInfo(role: "AXGroup", frame: CGRect(x: 154, y: 372, width: 72, height: 20))
+    mac.parents = ["fares": "page", "order": "page", "ink": "order"]
+    mac.webArea = ["fares", "order", "ink"]
+    for e in ["fares", "order", "ink"] { mac.states[e] = AXState(expanded: false) }
+  }
+
+  func testAWebClickSentAsAPointerEventSaysWhenThePageDroppedIt() throws {
+    page()
+    mac.probes = [still, still]
+    let dropped = try act(.click, ref("fares")) { $0.method = .event }
+    XCTAssertEqual(dropped["method_used"] as? String, "event")
+    XCTAssertEqual(verdict(dropped), "no_effect pixels")
+    mac.probes = [still, painted]
+    XCTAssertEqual(verdict(try act(.click, ref("fares")) { $0.method = .event }), "changed pixels")
+  }
+
+  func testFocusTheLadderMovedItselfIsNotEvidenceForItsPointerEvent() throws {
+    page()
+    // The press is refused outright. Focus lands on something inside the button that takes no key, so the click
+    // goes on as a pointer event, which the page drops.
+    mac.performResults["AXPress"] = .unsupported("AXError -25206")
+    mac.onFocus = { [unowned self] _ in mac.focused = "ink" }
+    mac.probes = [still, still]
+    let r = try act(.click, ref("order"))
+    XCTAssertEqual(r["method_used"] as? String, "event")
+    XCTAssertEqual((r["tried"] as? [JSON])?.map { "\($0["method"] ?? "") \($0["result"] ?? "")" }, ["ax refused", "ax_focus_key no_key"])
+    XCTAssertEqual(verdict(r), "no_effect pixels", "the keyboard was on the button before the pointer event and still is")
+  }
+
+  func testAControlTheLadderSawOpenNamesWhatSaidSo() throws {
+    page()
+    mac.nodes["size"] = NodeInfo(role: "AXComboBox", label: "Size", actions: ["AXPress"], frame: CGRect(x: 150, y: 410, width: 160, height: 24))
+    mac.parents["size"] = "page"
+    mac.webArea.insert("size")
+    mac.listed["size"] = ["AXExpanded"]
+    mac.states["size"] = AXState(expanded: false)
+    // Its own state says it opened.
+    mac.onPress = { [unowned self] e in mac.states[e]!.expanded = true }
+    XCTAssertEqual(verdict(try act(.click, ref("size"))), "changed state")
+    // It still reads closed and a menu of the app's is open: a pop-up whose list is a menu.
+    mac.states["size"] = AXState(expanded: false)
+    mac.nodes["menu"] = NodeInfo(role: "AXMenu")
+    mac.onPress = { [unowned self] _ in mac.openMenuElement = "menu" }
+    XCTAssertEqual(verdict(try act(.click, ref("size"))), "changed menu")
+    // It opened while the ladder looked and reads closed again once things settled: what was seen stands.
+    mac.openMenuElement = nil
+    var pauses = 0
+    mac.onPress = { [unowned self] e in mac.states[e]!.expanded = true; pauses = 0 }
+    mac.onPause = { [unowned self] in pauses += 1; if pauses >= 2 { mac.states["size"]!.expanded = false } }
+    let r = try act(.click, ref("size"))
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(verdict(r), "changed state")
+  }
+
+  // MARK: an accessibility press by ref
+
+  func testAPressByRefLooksAtWhatItPressedAndItsWindowOnceMore() throws {
+    // A plain button's own state says nothing.
+    XCTAssertEqual(verdict(try act(.click, ref("bake"))), "unknown")
+    mac.onPress = { [unowned self] _ in mac.nodes["bake"]!.label = "Stop" }
+    XCTAssertEqual(verdict(try act(.click, ref("bake"))), "changed label")
+    mac.onPress = { [unowned self] _ in mac.windows[7]!.title = "Orders: baking" }
+    let retitled = try act(.click, ref("bake"))
+    XCTAssertEqual(verdict(retitled), "changed title")
+    XCTAssertEqual(retitled["window_title"] as? String, "Orders: baking")
+    mac.onPress = { [unowned self] _ in mac.windows[7]!.frame.size.height = 300 }
+    XCTAssertEqual(verdict(try act(.click, ref("bake"))), "changed window_frame")
+    mac.onPress = { [unowned self] _ in mac.windows[7]!.minimized = true }
+    XCTAssertEqual(verdict(try act(.click, ref("bake"))), "changed window_minimized")
+    mac.windows[7]!.minimized = false
+    mac.onPress = { [unowned self] _ in mac.nodes["bake"] = nil }
+    XCTAssertEqual(verdict(try act(.click, ref("bake"))), "changed gone")
+  }
+
+  func testAPressThatClosedItsWindowSaysSo() throws {
+    mac.onPress = { [unowned self] _ in mac.windows[7] = nil; mac.nodes["bake"] = nil }
+    XCTAssertEqual(verdict(try act(.click, ref("bake"))), "changed window_closed")
+  }
+
+  func testAWindowThatOpenedAsTheTargetClosedDoesNotHideThatItClosed() throws {
+    mac.onPress = { [unowned self] _ in
+      mac.windows[7] = nil
+      mac.windows[8] = WindowInfo(id: 8, pid: 200, bundle: "com.example.bakery", app: "Bakery", title: "Receipt", frame: CGRect(x: 200, y: 160, width: 300, height: 200))
+    }
+    XCTAssertEqual(verdict(try act(.click, ref("bake"))), "changed window_closed")
+  }
+
+  func testKeyboardFocusThatWentElsewhereAfterAPressIsAChange() throws {
+    mac.nodes["shelf"] = NodeInfo(role: "AXGroup")
+    mac.nodes["icon"] = NodeInfo(role: "AXImage")
+    mac.parents = ["bake": "shelf", "icon": "bake"]
+    mac.focused = "name"
+    mac.onPress = { [unowned self] _ in mac.focused = "loaf" }
+    XCTAssertEqual(verdict(try act(.click, ref("bake"))), "changed focus")
+    // Focus on what was pressed, inside it or around it is the press itself.
+    for own in ["bake", "icon", "shelf"] {
+      mac.focused = "name"
+      mac.onPress = { [unowned self] _ in mac.focused = own }
+      XCTAssertEqual(verdict(try act(.click, ref("bake"))), "unknown", own)
+    }
+    // A read that failed before and worked after proves nothing.
+    mac.focused = nil
+    mac.onPress = { [unowned self] _ in mac.focused = "loaf" }
+    XCTAssertEqual(verdict(try act(.click, ref("bake"))), "unknown")
+  }
+
+  func testAStateThatAnsweredIsNotLookedPast() throws {
+    // A checkbox that did not flip is no_effect whatever else moved.
+    mac.focused = "name"
+    mac.onPress = { [unowned self] _ in mac.focused = "loaf"; mac.windows[7]!.title = "Orders: glazed" }
+    XCTAssertEqual(verdict(try act(.click, ref("glaze"))), "no_effect state")
+    mac.onPress = { [unowned self] e in mac.values[e] = "1" }
+    XCTAssertEqual(verdict(try act(.click, ref("glaze"))), "changed state")
+    XCTAssertEqual(verdict(try act(.setValue, ref("name")) { $0.text = "Rye" }), "changed state")
+    XCTAssertEqual(verdict(try act(.setValue, ref("name")) { $0.text = "Rye" }), "no_effect state")
+  }
+
+  func testAnElementThatNeverAnsweredIsNotCalledGone() throws {
+    // The element under the point answers the pick and nothing after it.
+    mac.candidates = [("ghost", NodeInfo(role: "AXButton", label: "Ghost", actions: ["AXPress"]), false, false, 7)]
+    let r = try act(.click, at)
+    XCTAssertEqual(r["picked"] as? String, "button \"Ghost\"")
+    XCTAssertEqual(verdict(r), "unknown")
+  }
+
+  // MARK: another window of the app
+
+  func testAnotherWindowOfTheAppThatOpenedOrClosedIsAChange() throws {
+    let slip = WindowInfo(id: 8, pid: 200, bundle: "com.example.bakery", app: "Bakery", title: "Packing slip", frame: CGRect(x: 200, y: 160, width: 300, height: 200))
+    // A double click on a row that was selected already: the picture stays as it was, and a window opens.
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.windows[8] = slip }
+    XCTAssertEqual(verdict(try act(.click, ref("loaf")) { $0.count = 2 }), "changed windows")
+    // It is there before and after: nothing came or went.
+    mac.probes = [still, still]; mac.onPost = nil
+    XCTAssertEqual(verdict(try act(.click, ref("loaf"))), "no_effect pixels")
+    // A press by ref that closes it, and one that raises it.
+    mac.onPress = { [unowned self] _ in mac.windows[8] = nil }
+    XCTAssertEqual(verdict(try act(.click, ref("bake"))), "changed windows")
+    mac.onPress = { [unowned self] _ in mac.windows[8] = slip }
+    XCTAssertEqual(verdict(try act(.click, ref("bake"))), "changed windows")
+    // A checkbox that raised a question before it flips: not no_effect.
+    mac.windows[8] = nil
+    XCTAssertEqual(verdict(try act(.click, ref("glaze"))), "changed windows")
+    // Another app's window is not this app's.
+    mac.windows[8] = nil
+    mac.onPress = { [unowned self] _ in mac.windows[9] = WindowInfo(id: 9, pid: 300, bundle: "com.example.mill", app: "Mill", frame: slip.frame) }
+    XCTAssertEqual(verdict(try act(.click, ref("bake"))), "unknown")
+  }
+
+  func testAChangeAtTheTargetIsNotLookedPastForOtherWindows() throws {
+    // The picture near the point changed: that settles it, and the app's windows are not read again.
+    mac.probes = [still, painted]
+    onUp { [unowned self] in mac.windows[8] = WindowInfo(id: 8, pid: 200, bundle: "com.example.bakery", app: "Bakery", frame: CGRect(x: 200, y: 160, width: 300, height: 200)) }
+    XCTAssertEqual(verdict(try act(.click, at)), "changed pixels")
+  }
+
+  // MARK: focus
+
+  func testAFocusActIsJudgedByWhereTheKeyboardEndedUp() throws {
+    // The field says it took the focus.
+    mac.onFocus = { [unowned self] e in mac.states[e] = AXState(focused: true) }
+    XCTAssertEqual(verdict(try act(.focus, ref("name"))), "changed state")
+    // It had it already.
+    XCTAssertEqual(verdict(try act(.focus, ref("name"))), "no_effect state")
+    // An element that never says it has the focus, in an app whose focused element moved to it.
+    mac.states["name"] = nil
+    mac.focused = "loaf"
+    mac.onFocus = { [unowned self] e in mac.focused = e }
+    XCTAssertEqual(verdict(try act(.focus, ref("name"))), "changed focus")
+    // The app could not say where its focus was before; now it is on the element asked for.
+    mac.focused = nil
+    XCTAssertEqual(verdict(try act(.focus, ref("name"))), "changed focus")
+    // Nothing says the keyboard moved, and nothing says it did not: unknown, where it used to be no_effect.
+    mac.focused = "loaf"; mac.onFocus = nil
+    XCTAssertEqual(verdict(try act(.focus, ref("name"))), "unknown")
+  }
+
+  func testBringingAWindowForwardAndClosingAMenuNameTheirEvidence() throws {
+    mac.nodes["menu"] = NodeInfo(role: "AXMenu", actions: ["AXCancel"])
+    mac.openMenuElement = "menu"
+    let closed = try act(.keys, nil) { $0.keys = [try! Keys.parseCombo("escape")] }
+    XCTAssertEqual(closed["method_used"] as? String, "ax_cancel")
+    XCTAssertEqual(verdict(closed), "changed menu")
+    try foregroundLease()
+    XCTAssertEqual(verdict(try act(.focus, nil, lease: "F") { $0.method = .foreground }), "changed focus")
+  }
+
+  func testAColumnHeadersVerdictRestsOnTheSort() throws {
+    mac.nodes["header"] = NodeInfo(role: "AXColumnHeader", label: "Loaf", actions: ["AXPress"])
+    mac.headers["header"] = ColumnHeaderState(direction: "AXAscendingSortDirection")
+    XCTAssertEqual(verdict(try act(.press, ref("header")) { $0.method = .ax }), "no_effect sort")
+    mac.onPress = { [unowned self] e in mac.headers[e] = ColumnHeaderState(direction: "AXDescendingSortDirection") }
+    XCTAssertEqual(verdict(try act(.press, ref("header")) { $0.method = .ax }), "changed sort")
+    mac.headers["header"] = ColumnHeaderState(direction: "AXUnknownSortDirection"); mac.onPress = nil
+    XCTAssertEqual(verdict(try act(.press, ref("header")) { $0.method = .ax }), "unknown")
+  }
+
+  // MARK: drags
+
+  private let from = Target.point(CGPoint(x: 50, y: 50)), to = Target.point(CGPoint(x: 50, y: 250))
+
+  func testADragSentAsWindowEventsIsNotChangedOnThePictureAlone() throws {
+    // The page took the press and showed the card lifted; the release never came.
+    mac.probes = [still, painted]
+    let started = try act(.drag, from) { $0.method = .event; $0.to = self.to }
+    XCTAssertEqual(started["method_used"] as? String, "event")
+    XCTAssertEqual(verdict(started), "unknown pixels", "the picture changed, which does not show a drop")
+    mac.probes = [still, faint]
+    XCTAssertEqual(verdict(try act(.drag, from) { $0.method = .event; $0.to = self.to }), "unknown window_pixels")
+    // Nothing changed at all.
+    mac.probes = [still, still]
+    XCTAssertEqual(verdict(try act(.drag, from) { $0.method = .event; $0.to = self.to }), "no_effect pixels")
+  }
+
+  func testADragWithTheRealPointerIsJudgedByThePictureAsBefore() throws {
+    try foregroundLease()
+    mac.probes = [still, painted]
+    let seen = try act(.drag, from, lease: "F") { $0.method = .foreground; $0.to = self.to }
+    XCTAssertEqual(seen["method_used"] as? String, "foreground")
+    XCTAssertEqual(verdict(seen), "changed pixels", "the real pointer's release always arrives")
+    mac.probes = [still, still, still, painted]
+    XCTAssertEqual(verdict(try act(.drag, from, lease: "F") { $0.method = .foreground; $0.to = self.to }), "changed pixels", "a list that redraws late")
+    mac.probes = [still, still]
+    XCTAssertEqual(verdict(try act(.drag, from, lease: "F") { $0.method = .foreground; $0.to = self.to }), "no_effect pixels")
+  }
+
+  func testADragThatMovedItsWindowSaysSo() throws {
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.windows[7]!.frame.origin.x = 180 }
+    XCTAssertEqual(verdict(try act(.drag, from) { $0.method = .event; $0.to = self.to }), "changed window_frame")
+    // The frame settles it even where the picture changed too and would not.
+    mac.windows[7]!.frame.origin.x = 100
+    mac.probes = [still, painted]
+    XCTAssertEqual(verdict(try act(.drag, from) { $0.method = .event; $0.to = self.to }), "changed window_frame")
+  }
+
+  func testADragByRefIsJudgedToo() throws {
+    mac.nodes["card"] = NodeInfo(role: "AXGroup", label: "Rye loaf", frame: CGRect(x: 120, y: 140, width: 200, height: 40))
+    try foregroundLease()
+    mac.probes = [still, painted]
+    let r = try act(.drag, ref("card"), lease: "F") { $0.method = .foreground; $0.to = .point(CGPoint(x: 120, y: 250)) }
+    XCTAssertEqual(verdict(r), "changed pixels")
+    XCTAssertTrue(mac.probes.isEmpty, "the picture at the ref's middle was compared")
+    mac.probes = [still, painted]
+    XCTAssertEqual(verdict(try act(.drag, ref("card")) { $0.method = .event; $0.to = .point(CGPoint(x: 120, y: 250)) }), "unknown pixels")
+  }
+}

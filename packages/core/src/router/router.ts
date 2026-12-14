@@ -90,10 +90,19 @@ export function describeTarget(target: TargetInput): string | undefined {
   return role ? `the "${label}" ${role}` : `"${label}"`
 }
 
-/** A change elsewhere in the window cannot establish that a left click reached its target. */
+/** Evidence that is not at the click's target: a window above the app layer, and the picture of the window away from the point. */
+const ELSEWHERE: ReadonlySet<string> = new Set(['chrome', 'window_pixels'])
+
+/**
+ * A change elsewhere in the window cannot establish that a left click reached its target: a new title, or a window
+ * above the app layer that came or went. A helper that says what its verdict rests on (`basis`) is taken at its
+ * word, so the verdict stands when anything at the target changed too (the picture around the point, the element's
+ * own state, keyboard focus). One that says nothing is doubted as before.
+ */
 export function clickEvidence(result: ActResult, button?: string, systemChrome?: boolean): ActResult & { incidentalChange?: true } {
   if (button === 'right' || systemChrome || result.effect !== 'changed') return result
   if (result.raw.window_title === undefined && !result.chromeOpened && !result.chromeClosed) return result
+  if (result.basis?.some(kind => !ELSEWHERE.has(kind))) return result
   return { ...result, effect: 'unknown', incidentalChange: true }
 }
 
@@ -279,6 +288,7 @@ export class IntentRouter {
       ...(result.targetAlreadyFront ? { targetAlreadyFront: true } : {}),
       ...(result.tookFocus && result.methodUsed !== 'foreground' && result.focusRestored !== undefined ? { focusRestored: result.focusRestored } : {}),
       ...(result.effect ? { effect: result.effect } : {}),
+      ...(result.basis ? { basis: result.basis } : {}),
       ...(result.chromeOpened ? { chromeOpened: result.chromeOpened } : {}),
       ...(result.chromeClosed ? { chromeClosed: result.chromeClosed } : {}),
       ...extra,

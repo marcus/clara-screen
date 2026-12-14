@@ -1381,6 +1381,28 @@ test('incidental title or chrome changes cannot carry a click or double click th
   await rt.session.close()
 })
 
+test('a click the helper saw change at its target carries a batch on, whatever else changed', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const keys = { tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['tab'] } }
+  const click = { tool: 'desktop_act', args: { window: 11, act: 'click', target: 'point:10,20' } }
+  const run = async (reply: Record<string, unknown>) => {
+    helper.act = f => f.act === 'click' ? { method_used: 'event', effect: 'changed', ...reply } : { method_used: 'event' }
+    return await callTool(rt, 'desktop_batch', { steps: [click, keys] }) as any
+  }
+  // The menu bar's capture mark used to come back as chrome_opened on every background click. With the picture
+  // around the point changed too, the keys follow.
+  const seen = await run({ chrome_opened: [92, 93], basis: ['pixels', 'chrome'] })
+  assert.deepEqual([seen.ok, seen.completed, seen.results[0].result.effect, seen.results[0].result.basis], [true, 2, 'changed', ['pixels', 'chrome']])
+  const retitled = await run({ window_title: '* Budget', basis: ['focus'] })
+  assert.deepEqual([retitled.ok, retitled.completed], [true, 2])
+  // A verdict that rests on a window above the app alone still stops them.
+  const elsewhere = await run({ chrome_opened: [92], basis: ['chrome'] })
+  assert.deepEqual([elsewhere.failedAt, elsewhere.results[0].error.code, elsewhere.results[0].error.detail.incidentalChange], [0, 'no_effect', true])
+  assert.equal(helper.of('act').filter(f => f.act === 'keys').length, 2)
+  await rt.session.close()
+})
+
 test('batch AX snake case filters, waits and byte limits reach the helper and timeouts stop the batch', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })

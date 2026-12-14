@@ -178,6 +178,16 @@ export interface ActResult {
    * of it, such as `still_closed`, `refused` or `not_key_window`. Absent when the first way answered.
    */
   tried?: { method: string; result: string }[]
+  /**
+   * What `effect` rests on. For `changed`, the kinds of evidence that changed; for `no_effect`, the kinds that
+   * stayed the same where a change was due (the picture around a pointer click, the state the act was aimed at);
+   * for `unknown`, kinds that changed without settling it (after a drag sent as window events, whose release may
+   * not have arrived). Absent when nothing could be compared. The kinds: `state`, `label` and `gone` (the element
+   * acted on), `pixels` (the picture around the point), `window_pixels` (the picture of the window away from it),
+   * `focus`, `chrome` (a window above the app layer), `menu`, `windows` (another window of the app came or went),
+   * `window_closed`, `window_minimized`, `window_frame`, `title` and `sort`.
+   */
+  basis?: string[]
   /** The backend's reply as it came. */
   raw: Record<string, unknown>
 }
