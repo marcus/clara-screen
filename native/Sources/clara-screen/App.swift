@@ -637,13 +637,14 @@ final class Helper {
 
   func stop(reason: String) {
     FileManager.default.createFile(atPath: stoppedFlag, contents: Data(reason.utf8))
-    let gone = leases.stop()
+    // Every client is told before the leases end, as for a stop on one agent: the input that ends with them is
+    // refused after that on the same connection, so its client can say why.
+    let gone = leases.stop { server.broadcast(["event": "stop_key", "reason": reason]) }
     overlay.stopped(true)
     runner.foregroundStopped()
     streams.stopAll(ScreenError(.stopped, "screen control is stopped"))
     trackLock.withLock { tracked = [:] }
     log("stopped (\(reason)); ended \(gone.count) leases")
-    server.broadcast(["event": "stop_key", "reason": reason])
   }
 
   func arm() {
