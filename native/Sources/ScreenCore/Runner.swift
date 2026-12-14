@@ -3674,13 +3674,17 @@ public final class Runner<P: Platform> {
     /// Keys as their own acts, through the same guards. They go to whatever holds the keyboard in the window, so
     /// they are sent as keys with no target are: the sender then refuses text where a password field has the
     /// focus. An Escape is no text to the sender, so the driver asks that itself before it sends one. The counts
-    /// of a type or keys act are not this verb's to report: its reply says how the option was chosen.
-    func send(_ edit: (inout ActRequest) throws -> Void) throws {
+    /// of a type or keys act are not this verb's to report: its reply says how the option was chosen. `went` is
+    /// called where a key of a typed text went down, whether the rest followed it or was refused.
+    func send(_ edit: (inout ActRequest) throws -> Void, went: () -> Void = {}) throws {
       var c = a
       c.target = nil; c.mods = []; c.confirm = false
       try edit(&c)
       let typed = d.typed, combos = d.combosSent
-      defer { d.typed = typed; d.combosSent = combos }
+      defer {
+        if d.typed > typed { went() }
+        d.typed = typed; d.combosSent = combos
+      }
       _ = try sendEvents(c, w, element: nil, globalPoint: nil, start: start, foreground: foreground, d)
     }
     let hooks = AXOptionDriver<P>.Hooks(
@@ -3709,7 +3713,7 @@ public final class Runner<P: Platform> {
           throw ScreenError(.failed, "keyboard focus left window \(w.id) during input, so no more keys were sent", extra: ["reason": "focus_changed"])
         }
       },
-      type: { text in try send { $0.op = .type; $0.text = text } },
+      type: { text, went in try send({ $0.op = .type; $0.text = text }, went: went) },
       key: { name in
         let combo = try Keys.parseCombo(name)
         try send { $0.op = .keys; $0.keys = [combo] }

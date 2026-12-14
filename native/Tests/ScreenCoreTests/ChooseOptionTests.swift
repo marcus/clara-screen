@@ -26,6 +26,11 @@ final class FakeDropdown: OptionDriver {
   var failAfterSending: ScreenError?    // something went wrong once the step that may have chosen was out
   var putsBack = true                   // text typed into the field can be taken out again
   var disabled: Set<Int> = []           // entries that cannot be chosen: a disabled option, a group's title
+  var leaves = false                    // the control goes away with the choice, as a select does that leaves its page
+  var spent = false                     // once pressed, the option's row can say nothing more: a menu item, or a row whose list is gone
+  private var pauses = 0, pausesAtChoice: Int?
+  /// How often the flow waited after the option was sent.
+  var waitsAfterChoice: Int { pausesAtChoice.map { pauses - $0 } ?? 0 }
   private(set) var chose: Int?          // the place in the list of the option that was sent
   var isOpen = false
   var filterText: String?
@@ -50,6 +55,8 @@ final class FakeDropdown: OptionDriver {
     return cutAt.map { Array(all.prefix($0)) } ?? all
   }
   func isChosen(_ index: Int) -> Bool { chosenRow == index }
+  func isSpent(_ index: Int) -> Bool { spent && sent }
+  var gone: Bool { leaves && sent }
   func isDisabled(_ index: Int) -> Bool { disabled.contains(index) }
   func open() throws -> Bool {
     log.append("open")
@@ -75,8 +82,10 @@ final class FakeDropdown: OptionDriver {
     log.append("choose:\(label)")
     if let failChoosing { throw failChoosing }
     sent = true; touched = true; chose = index
+    pausesAtChoice = pauses
     if let failAfterSending { throw failAfterSending }
     if choosingSetsValue { value = writes ?? label }
+    if leaves { value = "" }
     if selectsRow { chosenRow = index }
     if !staysListed { isOpen = false; listsWhileClosed = false }
     return "ax_press"
@@ -88,7 +97,7 @@ final class FakeDropdown: OptionDriver {
     if !staysOpen { isOpen = false }
     return !isOpen
   }
-  func pause(_ ms: Int) {}
+  func pause(_ ms: Int) { pauses += 1 }
 }
 
 final class ChooseOptionTests: XCTestCase {
@@ -700,6 +709,61 @@ final class ChooseOptionTests: XCTestCase {
     XCTAssertFalse(out.verified)
     XCTAssertEqual(out.effect, .noEffect, "pressed, and what it shows did not move")
     XCTAssertEqual(out.valueAfter, "Night boat")
+  }
+
+  func testTheReadBackWaitsOnlyWhileSomethingCouldStillReadAsChosen() throws {
+    let crossings = ["Day crossing", "Night crossing"]
+    // A select that leaves its page with the choice: the control is gone, and a menu item has no chosen state of
+    // its own. Nothing is left to wait for. The choice is not read back, and that is said at once.
+    let left = FakeDropdown(value: "Day crossing", options: crossings); left.leaves = true; left.spent = true
+    var out = try OptionFlow.run(left, want: "Night crossing", waitMs: 100)
+    XCTAssertEqual(left.waitsAfterChoice, 0)
+    XCTAssertFalse(out.verified)
+    XCTAssertEqual(out.effect, .changed)
+    XCTAssertEqual(out.valueAfter, "")
+
+    // Gone, and the option was a row of a list that still stands: the row may yet read chosen, so it has its time.
+    let row = FakeDropdown(value: "Day crossing", options: crossings); row.leaves = true
+    out = try OptionFlow.run(row, want: "Night crossing", waitMs: 100)
+    XCTAssertEqual(row.waitsAfterChoice, 8)
+    XCTAssertFalse(out.verified)
+
+    // A control that is still there and shows nothing new yet may be slow to say: it has its time too.
+    let slow = FakeDropdown(value: "Day crossing", options: crossings); slow.choosingSetsValue = false; slow.spent = true
+    out = try OptionFlow.run(slow, want: "Night crossing", waitMs: 100)
+    XCTAssertEqual(slow.waitsAfterChoice, 8)
+    XCTAssertFalse(out.verified)
+
+    func combo(_ shows: String = "") -> FakeDropdown {
+      let d = FakeDropdown(value: shows, options: ["Inside cabin", "Suite"]); d.field = true; d.searchable = true
+      return d
+    }
+    // A combo box whose field shows the option's own name because this call typed it there, and whose list went
+    // away with the press: neither the field nor the row can say more.
+    let typed = combo(); typed.spent = true
+    out = try OptionFlow.run(typed, want: "Suite", waitMs: 100)
+    XCTAssertEqual(typed.waitsAfterChoice, 0)
+    XCTAssertFalse(out.verified)
+    XCTAssertEqual(out.effect, .changed, "the list closed on the press")
+    XCTAssertEqual(out.valueAfter, "Suite")
+
+    // The same while the list still stands: its row may yet read chosen.
+    let up = combo()
+    out = try OptionFlow.run(up, want: "Suite", waitMs: 100)
+    XCTAssertEqual(up.waitsAfterChoice, 8)
+    XCTAssertFalse(out.verified)
+
+    // Part of the name was typed and the control has not written the name: it may still do so.
+    let part = combo(); part.spent = true; part.choosingSetsValue = false
+    out = try OptionFlow.run(part, want: "sui", waitMs: 100)
+    XCTAssertEqual(part.waitsAfterChoice, 8)
+    XCTAssertFalse(out.verified)
+
+    // A field that showed the name before the call, and shows it after: nothing new can come of that either.
+    let held = FakeDropdown(value: "Suite", options: ["Inside cabin", "Suite"]); held.field = true; held.spent = true
+    out = try OptionFlow.run(held, want: "Suite", waitMs: 100)
+    XCTAssertEqual(held.waitsAfterChoice, 0)
+    XCTAssertFalse(out.verified)
   }
 
   func testAValueThatOnlyHoldsTheOptionCountsOnceItChanged() throws {

@@ -84,6 +84,12 @@ public protocol OptionDriver: AnyObject {
   var truncated: Bool { get }
   /// Whether the option at `index` of the last `options()` reads as chosen.
   func isChosen(_ index: Int) -> Bool
+  /// Whether the option at `index` of the last `options()` can no longer come to read as chosen: it has no chosen
+  /// state of its own, as a menu item has none, or the list it was read from is gone.
+  func isSpent(_ index: Int) -> Bool
+  /// Whether the control is no longer there to be read. A choice can take it away, as a select does that leaves
+  /// its page. Not so while its app is only slow to answer.
+  var gone: Bool { get }
   /// Whether the entry at `index` of the last `options()` is disabled: an option that cannot be chosen now, or the
   /// title of a group of options, which an open menu lists in the same way.
   func isDisabled(_ index: Int) -> Bool
@@ -127,6 +133,8 @@ public extension OptionDriver {
   var unlisted: ScreenError? { nil }
   var listedNothing: ScreenError? { nil }
   func isDisabled(_ index: Int) -> Bool { false }
+  func isSpent(_ index: Int) -> Bool { false }
+  var gone: Bool { false }
 }
 
 public enum OptionFlow {
@@ -421,6 +429,11 @@ public enum OptionFlow {
           break
         }
         if waited >= 800 { break }
+        // Nothing is left that could come to read as chosen, so nothing more is waited for. The option's row
+        // cannot. And the control cannot either: it does not say what it is on and its field shows the option's
+        // own name to the letter, which is no word of the control's here (this call typed it, or the field showed
+        // it before); or the control went away with the choice, as a select does that leaves its page.
+        if d.isSpent(i), (now.isEmpty && text == label) || d.gone { break }
         d.pause(100); waited += 100
       }
       if !out.verified {
@@ -462,7 +475,9 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     var refuseDenied: (AXOutcome) throws -> Void
     /// Throws when keys sent now would not reach this window, or this call sends none.
     var keysReach: () throws -> Void
-    var type: (String) throws -> Void
+    /// Types the text into whatever holds the keyboard. `went` is called once a key of it went down, also where
+    /// the rest is then refused. A refusal before the first key leaves it uncalled.
+    var type: (_ text: String, _ went: () -> Void) throws -> Void
     /// One key by name. Only Escape is ever sent, to close a list this call opened.
     var key: (String) throws -> Void
     /// A left click at a global point, only when `element` is what the click lands on in this window. False when it
@@ -627,6 +642,13 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
                 extra: ["reason": "opens_menu"])
   }
 
+  /// Whether `e` is taken for an element of a page of a browser on WebKit: it is in a web area and does not list
+  /// ChromeAXNodeId among its attributes, as every element of a Chromium page does.
+  private func inWebKitPage(_ e: P.Element) -> Bool {
+    let inPage = e == element ? inWeb : Self.isInPage(platform, e)
+    return inPage && !platform.listsAttribute(e, "ChromeAXNodeId")
+  }
+
   /// Whether a keyboard focus written to `e` now would bring its app to the front. A browser on WebKit activates
   /// itself when a field of its page is given the focus through accessibility, so in the background such a field
   /// is left without it. A field is one of a WebKit page where it is in a web area and does not list ChromeAXNodeId
@@ -635,8 +657,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   private func focusTakesFront(_ e: P.Element) -> Bool {
     guard !foreground else { return false }
     if platform.focusedPid() == w.pid, platform.focusedWindow(pid: w.pid) == w.id { return false }
-    let inPage = e == element ? inWeb : Self.isInPage(platform, e)
-    return inPage && !platform.listsAttribute(e, "ChromeAXNodeId")
+    return inWebKitPage(e)
   }
 
   /// The refusal for a list that did not come up without the keyboard focus, where that focus was not written. It
@@ -654,8 +675,15 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   /// into the one that has it, or nowhere. A Chromium page sets the value and reports a finished change with it,
   /// as when a field is left, and a page may act on that: its field is typed into by keys instead.
   private func entersValueAsTyping(_ e: P.Element) -> Bool {
-    let inPage = e == element ? inWeb : Self.isInPage(platform, e)
-    return inPage && !platform.listsAttribute(e, "ChromeAXNodeId") && platform.state(e)?.focused == true
+    inWebKitPage(e) && platform.state(e)?.focused == true
+  }
+
+  /// Whether a write through the selection of `e` is one its browser answers and does nothing with, as a browser
+  /// on WebKit does for a field of its page. For this a page has to be known as one of WebKit, and not only as no
+  /// Chromium page: WebKit lists AXBlockQuoteLevel for every element of a page. A field of a page that is neither
+  /// kind is sent the write as before, since its browser may take it, as one on Gecko does.
+  private func ignoresSelectionWrite(_ e: P.Element) -> Bool {
+    inWebKitPage(e) && platform.listsAttribute(e, "AXBlockQuoteLevel")
   }
 
   /// Whether the options were read from rows that have a selected state of their own. A menu item's is only the
@@ -707,6 +735,25 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     let shown = shownNow()
     if OptionMatch.isCurrent(shown, label) { return true }
     return !found.contains { OptionMatch.isCurrent(shown, $0.label) }
+  }
+
+  /// A menu item has no chosen state of its own. A row of a list that came up for this call has none once that
+  /// list is gone: a browser may go on answering for the row, with what it read when the list was up. A row of a
+  /// list that is the control stays.
+  func isSpent(_ index: Int) -> Bool {
+    guard rowsSelect, found.indices.contains(index) else { return true }
+    return source != .ownList && !listShowing()
+  }
+
+  /// The control's app says that the element is gone, or what answers in its place is no longer the control: an
+  /// element of another role, as is left of one whose page went away with the choice. An app that does not answer
+  /// in time still has the control, and so does one that answers for it as before.
+  var gone: Bool {
+    switch platform.liveInfo(element) {
+    case .gone: return true
+    case .ok(let now): return now.role != role
+    case .denied, .unresponsive: return false
+    }
   }
 
   /// The menu items under an element, in the menu's order: an open menu's choices, or the ones a pop-up button
@@ -1068,11 +1115,17 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       }
     }
     // The field's whole text is replaced through its selection where the field allows it: no key window is needed.
-    try hooks.willSend()
-    let replaced = platform.replaceTextViaSelection(field, text)
-    try checkFilter(replaced)
-    if case .unsupported = replaced {} else { left(); typedInto = (field, before) }
-    if replaced == .ok, settle(300, holdsText) { return written(asTyping: false) }
+    // A browser on WebKit answers that write for a field of its page and leaves the field as it was. So there it
+    // is not sent: nothing waits for it, and a reply that came late cannot end the choice as a write that may
+    // have reached the field. A field that holds the text already keeps the write: nothing shows there in any
+    // browser, and the refusal for such a field is made ready by it.
+    if held || !ignoresSelectionWrite(field) {
+      try hooks.willSend()
+      let replaced = platform.replaceTextViaSelection(field, text)
+      try checkFilter(replaced)
+      if case .unsupported = replaced {} else { left(); typedInto = (field, before) }
+      if replaced == .ok, settle(300, holdsText) { return written(asTyping: false) }
+    }
     // Keys, where they reach this window, and only into a field that is empty. What a field holds is replaced,
     // never added to, and nothing here selects it all: an app's Select All shortcut may be another command.
     guard (platform.value(field) ?? "").isEmpty else {
@@ -1095,9 +1148,11 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       guard settle(250, { self.focusIsOn(field) }) else { return nil }
     }
     // The sender asks once more whether a password field holds the keyboard, and refuses the text if one does.
+    // A key that went down was sent, also where the rest of the text is then refused: only a refusal before the
+    // first key still says that nothing was.
     sentEvents = true
     typedInto = (field, before)   // before the keys: text that stopped halfway is taken out again too
-    try hooks.type(text)
+    try hooks.type(text, { self.touched = true })
     heard = (field, text)
     stirredPage()
     return "typed"
@@ -1150,7 +1205,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     func took(_ way: String) {
       left()
       sent = true; how = way
-      _ = settle(500, chosen)
+      _ = settle(500, { chosen() || self.gone })
     }
     func press(_ target: P.Element) throws {
       try hooks.willSend()
