@@ -192,13 +192,13 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_windows',
-    description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive). waitMs waits for a window that fits app and titleContains, or with gone until none is left: the reply adds waitedMs. A timeout fails the call, with the windows as they stand in error.detail.windows.',
+    description: 'List windows: number, app, bundle, title, frame. Start here. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
       app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' },
-      titleContains: { type: 'string', description: 'Only windows whose title contains this, in any case.' },
+      titleContains: { type: 'string', description: 'Only titles containing this, in any case.' },
       onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' },
-      waitMs: { ...WAIT, description: 'How long to wait, in ms. Needs app or titleContains.' },
-      gone: { type: 'boolean', description: 'With waitMs: wait until no window matches. neverSeen in the reply: none ever did.' },
+      waitMs: { ...WAIT, description: 'Wait this long for a window that fits app or titleContains. A timeout fails the call.' },
+      gone: { type: 'boolean', description: 'With waitMs: wait until none fits. neverSeen: none ever did.' },
     } },
   },
   {
