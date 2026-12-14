@@ -204,7 +204,10 @@ export async function listCdpTargets(httpUrl: string, timeoutMs = 2_000): Promis
 /**
  * A field whose value is a credential: a password box, or a field the page marks (autocomplete) for a current or new
  * password, a one-time code, a card number or a card security code. A page script says that such a field holds a
- * value and never copies the value out, however the field is shown on screen.
+ * value and never copies the value out, however the field is shown on screen, and does not find the field by the
+ * text it began with, which a text area's markup carries. The attribute marks a field, which has a value of its
+ * own: an input, a text area, a control the page builds. Editable text that carries it has none, and what it holds
+ * is text on the page.
  *
  * A switch that shows the password makes a password box a text box, and nothing in the markup then says what it
  * holds. So a box that was a password box stays a credential field for the life of its document: each read notes the
@@ -228,7 +231,7 @@ const SECRET_FIELD = `(() => {
     } catch (_) { /* a document that takes no new property, or has nothing to watch with, is read by what this read finds */ }
   }
   for (const e of document.querySelectorAll('input')) if (e.type === 'password') kept.see(e);
-  return e => kept.has(e) || e.type === 'password' || /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || '');
+  return e => kept.has(e) || e.type === 'password' || (typeof e.value === 'string' && /(^|\\s)(current-password|new-password|one-time-code|cc-number|cc-csc)(\\s|$)/i.test(e.getAttribute('autocomplete') || ''));
 })()`
 
 /** What a role names in a page, as a selector: the accessibility role with or without its AX prefix, in lower case. */
@@ -248,7 +251,7 @@ const LOCATE = `(q => {
     const role = q.role ? q.role.replace(/^AX/, '').toLowerCase() : '';
     const tags = ${ROLE_TAGS};
     const pool = Array.from(document.querySelectorAll(role && tags[role] ? tags[role] : role ? '[role=' + role + ']' : '*')).filter(visible);
-    const own = e => norm(Array.from(e.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join(' '));
+    const own = e => secret(e) ? '' : norm(Array.from(e.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join(' '));
     const tests = [e => label(e).some(v => norm(v) === want), e => own(e) === want, e => norm(e.innerText) === want, e => label(e).some(v => norm(v).includes(want)), e => own(e).includes(want), e => norm(e.innerText).includes(want)];
     for (const t of tests) {
       const hits = pool.filter(t);

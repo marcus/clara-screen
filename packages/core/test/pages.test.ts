@@ -167,6 +167,25 @@ test('a credential field that only a label names is read by the label\'s text', 
   assert.deepEqual([(await page.outline({ query: 'from the desk' })).total, (await page.outline({ query: 'harbour' })).total], [1, 0])
 })
 
+test('autocomplete marks a field with a value of its own and not editable text, and a credential field is not found by the text it began with', async () => {
+  // Editable text that carries the attribute is not a field: it has no value, no browser fills it, and what it
+  // holds is text on the page. A control the page builds has a value, and is a field like an input.
+  const editable = Object.assign(field({ autocomplete: 'current-password' }), { tagName: 'DIV', value: undefined, innerText: 'quiet words' })
+  const built = Object.assign(field({ autocomplete: 'current-password', role: 'textbox', placeholder: 'Desk word' }, 'tide-4-kelp'), { tagName: 'FERRY-FIELD' })
+  // A text area's first text is in the markup, where a page script reads it as the element's own text.
+  const area = Object.assign(field({ autocomplete: 'one-time-code', placeholder: 'Code' }, '162342'), { tagName: 'TEXTAREA', childNodes: [{ nodeType: 3, textContent: '481516' }] })
+  const page = formPage([editable, built, area, field({ placeholder: 'Passenger' }, 'Ada Lark')])
+  assert.deepEqual((await page.outline()).text.split('\n'), [
+    'div "quiet words" 10,10 200x24', 'textbox "Desk word" secure filled 10,40 200x24', 'textarea "Code" secure filled 10,70 200x24', 'input "Ada Lark" 10,100 200x24',
+  ])
+  assert.deepEqual([(await page.locate({ text: 'quiet words' }))?.tag, (await page.locate({ text: 'quiet words' }))?.text], ['div', 'quiet words'])
+  assert.equal(await page.locate({ text: 'tide-4-kelp' }), undefined)
+  assert.equal(await page.locate({ text: '481516' }), undefined, 'the text a credential field began with does not find it')
+  assert.equal(await page.locate({ text: '162342' }), undefined)
+  assert.equal((await page.outline({ query: '481516' })).text, '')
+  assert.deepEqual([(await page.locate({ name: 'Code' }))?.tag, (await page.locate({ name: 'Code' }))?.text], ['textarea', ''])
+})
+
 test('a real page keeps a typed passphrase, one-time code and card number out of the outline and out of a search by name', needsChrome, async () => {
   const chrome = await headlessChrome()
   try {
@@ -239,10 +258,18 @@ test('a real page keeps a typed passphrase, one-time code and card number out of
     // A password box that only a label names is read by the label's text. A field that is not one reads as before.
     const odd = await chrome.open(`<!doctype html><title>Ferry booking</title><form>
       <label for="pw">Passphrase</label><input id="pw" type="password">
-      <label for="who">Passenger</label><input id="who"></form>`)
+      <label for="who">Passenger</label><input id="who">
+      <div id="note" contenteditable="true" autocomplete="current-password" style="width:200px;height:24px">quiet words</div>
+      <textarea id="code" autocomplete="one-time-code" placeholder="Code">481516</textarea></form>`)
     await odd.evaluate('document.getElementById("pw").value = "harbour-9-gull"')
     const named = (await odd.outline()).text.split('\n').map(line => line.replace(/ \d+,\d+ \d+x\d+$/, ''))
     assert.deepEqual(named.slice(0, 4), ['label "Passphrase"', 'input "Passphrase" secure filled', 'label "Passenger"', 'input ""'])
+    // Editable text that carries autocomplete is text on the page, not a field: it reads and is found as such.
+    // A text area that carries it is a credential field, and the text it began with does not find it.
+    assert.deepEqual(named.slice(4), ['div "quiet words"', 'textarea "Code" secure filled'])
+    assert.deepEqual([(await odd.locate({ text: 'quiet words' }))?.tag, (await odd.locate({ text: 'quiet words' }))?.text], ['div', 'quiet words'])
+    assert.equal(await odd.locate({ text: '481516' }), undefined)
+    assert.deepEqual([(await odd.locate({ name: 'Code' }))?.tag, (await odd.locate({ name: 'Code' }))?.text], ['textarea', ''])
   } finally {
     await chrome.stop()
   }
