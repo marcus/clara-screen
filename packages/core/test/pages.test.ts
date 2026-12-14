@@ -1281,6 +1281,35 @@ test('a cancelled direct page input stops after connection and before writing', 
   } finally { await session.close() }
 })
 
+test('typed text on a page has the native route\'s limit, counted as it counts, and is refused before the click that aims it', async () => {
+  const input = (calls: string[]) => calls.filter(call => /^(mouse|down |up |insert )/.test(call))
+  // What a type of a text says, and how many pieces of input the page heard for it.
+  const typed = async (text: string) => {
+    const { page, heard } = scriptedPage(() => ({}))
+    const refused = await page.type(text).then(() => undefined, (error: unknown) => error as ScreenRefusal)
+    return { refused, said: [refused?.code, refused?.retryable, refused?.detail, input(heard().flat()).length] }
+  }
+  const over = ['bad_request', false, { reason: 'text_too_long', limit: 10_000 }, 0], whole = (heard: number) => [undefined, undefined, undefined, heard]
+  const long = 'a'.repeat(10_001)
+  const refused = await typed(long)
+  assert.deepEqual(refused.said, over)
+  assert.equal(refused.refused!.message, 'text is at most 10000 characters in one act, on a page as in a window; send a longer text in parts, each a type of its own, or whole with intent set_field and strategy cdp, which puts it in place of what the field holds and presses no key')
+  assert.deepEqual((await typed('a'.repeat(10_000))).said, whole(20_000))
+  // A line break written as two is one character, and so is a family of four, which goes in as one insert.
+  const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}'
+  assert.deepEqual([(await typed('\r\n'.repeat(10_000))).said, (await typed('\r\n'.repeat(10_001))).said], [whole(20_000), over])
+  assert.deepEqual([(await typed(family.repeat(10_000))).said, (await typed(family.repeat(10_001))).said], [whole(1), over])
+  // An act that aims its text with a click is refused before the click: nothing went to the page.
+  const aimed = scriptedPage(onePage)
+  const registry = new CapabilityRegistry()
+  const window = registry.attachCdp(aimed.page)
+  const session = new DesktopSession({ registry })
+  try {
+    const held = await session.act(agent, { act: 'type', window, target: { point: { x: 60, y: 22 } }, text: long }).then(() => undefined, (error: unknown) => error as ScreenRefusal)
+    assert.deepEqual([held?.code, held?.retryable, held?.sent, held?.detail?.reason, input(aimed.heard().flat()).length], ['bad_request', false, false, 'text_too_long', 0])
+  } finally { await session.close() }
+})
+
 test('a stop reaches input in flight on a page: text ends at its next character and a click before its press, for Stop on the agent, the stop key and a cancel', async () => {
   const kinds = [['Stop on the agent', 'agent_stopped', false], ['the stop key', 'all_stopped', false], ['a cancel', 'cancelled', true]] as const
   for (const [how, reason] of kinds) {
