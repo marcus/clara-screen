@@ -14,6 +14,22 @@ function field(value: unknown): string {
   return value
 }
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+
+/**
+ * The option of a choose, as the host is shown it: the caller's own words. They are not read from the screen, so
+ * nothing in them is taken for a URL or a path, and nothing is split: "a.m./p.m." is an option like any other. One
+ * line, no longer than the helper takes.
+ */
+function optionText(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim()) throw new ScreenRefusal('bad_request', 'choose needs text: the option to choose, as the list writes it')
+  const long = new TextEncoder().encode(value).length > 800 || [...graphemes.segment(value)].length > 200
+  if (long || /[\n\r\t\v\f\x85\p{Zl}\p{Zp}]/u.test(value)) {
+    throw new ScreenRefusal('bad_request', "choose takes one option's text: one line, at most 200 characters and 800 bytes")
+  }
+  return value
+}
+
 /** The helper's own spelling of an action name, so `Choose` and `choose` are one verb here as they are there. */
 const chooses = (request: ActRequest): boolean => request.act === 'action' && typeof request.name === 'string' && request.name.toLowerCase().replace(/[- ]/g, '_') === 'choose'
 
@@ -78,8 +94,7 @@ async function read(helper: HelperClient, info: WindowInfo, request: ActRequest)
 export async function pinAction(helper: HelperClient, info: WindowInfo, request: ActRequest, authorize: (facts: TargetFacts) => Promise<void>) {
   const { act, text, name, method } = request
   // What a dropdown is brought to is the act, the way a menu path is: the host sees it, and nothing is read for a request without one.
-  if (chooses(request) && (typeof text !== 'string' || !text.trim())) throw new ScreenRefusal('bad_request', 'choose needs text: the option to choose')
-  const option = chooses(request) ? field(text) : undefined
+  const option = chooses(request) ? optionText(text) : undefined
   const before = await read(helper, info, request)
   const { pid, ...target } = before
   await authorize(Object.freeze({

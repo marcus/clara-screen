@@ -98,7 +98,7 @@ Options are read through the groups that hold them. A select's `<optgroup>` and 
 
 A list that a page draws somewhere else, and that the control does not name, is taken to be the list that came up when the control was opened. All of its options are read, so a miss names them. Where what came up is not a list, only elements that carry the wanted text can be found. A miss there is `options_unread`, because what the control offers was never read. Many lists mark the row that typed text highlights as selected. A selected row therefore counts as already chosen in a list that is the control itself. In a list that opened for the call it counts only while the call has typed nothing, and the control does not show another of its options.
 
-Under a policy that asks, one approval covers one route. The host is shown the control and the option, and its answer covers everything the helper sends to carry that one choice out: a focus, the option's text typed as a filter, the presses that open the control and take the option, a click and the Escape. The route that brings the window forward is a second question.
+Under a policy that asks, one approval covers one route. The host is shown the control and the option, and its answer covers everything the helper sends to carry that one choice out: a focus, the option's text typed as a filter, the presses that open the control and take the option, a click and the Escape. The route that brings the window forward is a second question. The option's text is the caller's own word. It is shown as written, whatever characters it holds, and nothing in it is split or read as a path.
 
 ## Interfaces
 

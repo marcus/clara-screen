@@ -64,8 +64,10 @@ the presses, a click and the Escape that closes a list the call opened are
 all part of the one act the host saw.
 
 Secure labels are blank. The description omits typed content and AX values.
-An option text that looks like a URL or a path, or is longer than 512 units,
-is refused as `policy_denied` before anything is read.
+An option text is the caller's own word and is shown as written, whatever
+characters it holds: nothing in it is read as a URL or a path, and nothing is
+split. It has to be one line of at most 200 characters and 800 bytes.
+Anything else is a `bad_request` before anything is read.
 An HTTP or HTTPS window document contributes only its host when available.
 URL-like titles and labels are suppressed. Other visible labels or titles
 can still be private. Keep the facts ephemeral. Core omits them, custom

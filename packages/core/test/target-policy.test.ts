@@ -69,7 +69,7 @@ test('Send by exact name in a batch exposes only facts to approval and pins deli
   await f.session.close()
 })
 
-test('choose shows the host the control and the option, and no option text that is not one line of words', async () => {
+test('choose shows the host the control and the option as the caller wrote it, and takes no option text that is not one line', async () => {
   const choose = { window: 1, act: 'action', name: 'choose', target: { ref: 'e1' }, text: 'Delete account' } as const
   const f = fixture('prompt')
   await f.session.act(caller, choose)
@@ -92,10 +92,21 @@ test('choose shows the host the control and the option, and no option text that 
   await other.session.act(caller, { ...choose, name: 'Choose' })
   assert.equal(other.classified[1]?.option, 'Delete account')
 
-  for (const [text, code] of [[undefined, 'bad_request'], ['', 'bad_request'], ['ferry.example/timetable', 'policy_denied'], ['x'.repeat(513), 'policy_denied']] as const) {
+  // Option text is text, whatever characters it holds. It is the caller's own word and not read from the screen, so
+  // nothing in it is taken for a URL or a path, and nothing in it is split.
+  const accented = String.fromCharCode(0xe9)
+  for (const text of ['a.m./p.m.', 'ferry.example/timetable', 'https://ferry.example/timetable', '/dev/disk1', 'Decks > Upper', 'C:\\Decks\\Upper', '50% / half', 'x'.repeat(200), accented.repeat(200)]) {
+    const fine = fixture('allow')
+    await fine.session.act(caller, { ...choose, text })
+    assert.deepEqual([fine.classified[0]?.option, fine.acts[0]?.text, fine.reads[0]?.text], [text, text, text], text.slice(0, 30))
+    await fine.session.close()
+  }
+  // One line, and no longer than the helper takes: 200 characters, 800 bytes. Refused before anything is read.
+  const stacked = ('e' + String.fromCharCode(0x301).repeat(5)).repeat(100)   // 100 characters, 1,100 bytes
+  for (const text of [undefined, '', '   ', 'two\nlines', 'two\rlines', 'a\ttab', 'x'.repeat(201), accented.repeat(401), stacked, 7]) {
     const bad = fixture('allow')
-    await assert.rejects(bad.session.act(caller, { ...choose, text } as never), { code }, String(text).slice(0, 30))
-    assert.deepEqual([bad.acts.length, bad.classified.length], [0, 0])
+    await assert.rejects(bad.session.act(caller, { ...choose, text } as never), { code: 'bad_request' }, String(text).slice(0, 30))
+    assert.deepEqual([bad.acts.length, bad.classified.length, bad.reads.length], [0, 0, 0])
     await bad.session.close()
   }
   await Promise.all([f, intent, other].map(x => x.session.close()))
