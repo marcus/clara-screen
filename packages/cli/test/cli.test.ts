@@ -948,20 +948,23 @@ test('a batch over MCP attaches the image of each look step, as a look alone doe
   // Like the real helper, this one writes each picture to a file of its own, of the size the test sets.
   class PictureHelper extends MemoryHelper {
     bytes: number[] = []
+    missing: number[] = []
     private taken = 0
     override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
       const reply = await super.request(op, fields)
       if (op !== 'capture') return reply
       const n = this.taken++
       const path = typeof fields.out === 'string' ? fields.out : join(scratch, `picture-${n}.jpg`)
-      writeFileSync(path, Buffer.alloc(this.bytes[n] ?? 4, n + 1))
+      if (this.missing.includes(n)) rmSync(path, { force: true })
+      else writeFileSync(path, Buffer.alloc(this.bytes[n] ?? 4, n + 1))
       return { ...reply, path }
     }
   }
-  const batch = async (steps: object[], extra: { bytes?: number[]; windows?: number; continueOnError?: boolean } = {}) => {
+  const batch = async (steps: object[], extra: { bytes?: number[]; missing?: number[]; windows?: number; continueOnError?: boolean } = {}) => {
     const helper = new PictureHelper()
     helper.allowEvents = true
     helper.bytes = extra.bytes ?? []
+    helper.missing = extra.missing ?? []
     helper.extraWindows = Array.from({ length: extra.windows ?? 0 }, (_, i) => ({ window: 100 + i, bundle: 'com.example.timetable', app: 'Timetable', title: `Harbour ferry, sailing ${i} `.padEnd(120, '.'), frame: { x: 0, y: 0, width: 640, height: 480 }, onscreen: true }))
     const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
     const args = { steps, ...(extra.continueOnError ? { continueOnError: true } : {}) }
@@ -1024,6 +1027,9 @@ test('a batch over MCP attaches the image of each look step, as a look alone doe
   assert.deepEqual([silent.kinds, silent.structuredContent.imagesOmitted], [['text'], [0]])
   const respelled = await batch([look({ out }), look({ out: `${scratch}/./same-out.jpg` })])
   assert.deepEqual([respelled.labels, respelled.images.map(i => i[0]), respelled.structuredContent.imagesOmitted], [[`steps[1] ${respelled.shot(1)}`], [2], [0]])
+  // A picture whose file cannot be read is listed too, unless its step asked for none.
+  const lost = await batch([look(), look(), look({ image: false })], { missing: [1, 2] })
+  assert.deepEqual([lost.isError, lost.labels, lost.images.map(i => i[0]), lost.structuredContent.imagesOmitted], [false, [`steps[0] ${lost.shot(0)}`], [1], [1]])
 
   // The command line prints paths, as before: nothing is added to its reply.
   for (const run of [one, ten, same]) assert.equal('imagesOmitted' in run.cli, false)
