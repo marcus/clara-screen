@@ -151,12 +151,22 @@ export interface Caller {
 export interface AuditEntry {
   at: number
   event: string
+  /** Who asked, without the cursor colour: see auditCaller. */
   caller?: Caller
   actionClass?: string
   bundle?: string
   effect?: string
   reason?: string
   detail?: Record<string, unknown>
+}
+
+/**
+ * A caller as an audit entry names it. The id says who asked and the tier says why policy decided as it did. The
+ * colour is how their cursor is drawn: it is the helper's to know, and would only repeat itself on every line.
+ */
+export function auditCaller(caller: Caller): Caller {
+  const { colour: _colour, ...who } = caller
+  return who
 }
 
 export interface AuditSink { record(entry: AuditEntry): void | Promise<void> }

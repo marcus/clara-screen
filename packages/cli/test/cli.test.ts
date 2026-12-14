@@ -768,11 +768,15 @@ test('an act reports its effect at the top level, and a batch step that requires
 
 test('an audit file gets a line per decision', async () => {
   const auditPath = join(scratch, 'audit.jsonl')
-  const { rt } = await runtime({ auditPath })
+  const { helper, rt } = await runtime({ auditPath })
   await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' })
   const lines = readFileSync(auditPath, 'utf8').trim().split('\n').map(l => JSON.parse(l))
   assert.deepEqual(lines.map(l => l.event), ['policy.decision', 'policy.decision', 'intent.result'])
   assert.ok(lines.every(l => l.caller.id === 'tester'))
+  // A line says who asked. The colour their cursor is drawn in goes to the helper and stays out of the file.
+  assert.deepEqual(lines.map(l => l.caller), lines.map(() => ({ id: 'tester', name: 'tester' })))
+  assert.doesNotMatch(readFileSync(auditPath, 'utf8'), /colour|#[0-9a-f]{6}/)
+  assert.deepEqual([...new Set(helper.calls.filter(c => c.fields.agent).map(c => c.fields.agent.colour))], [callerColour('tester')])
 })
 
 // vla-check

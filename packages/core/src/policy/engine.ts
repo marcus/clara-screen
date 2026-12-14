@@ -7,7 +7,7 @@
  *   4. an app's `prompt` rule, which turns an allowed act into one that needs approval
  * Bundle ids compare case-insensitively, as macOS does.
  */
-import { ScreenRefusal } from '../types.ts'
+import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, ApprovalResponse, AuditSink, Caller, ScreenErrorCode } from '../types.ts'
 import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS, HIDDEN_DEFAULTS, isActClass } from './profiles.ts'
 import type { BundleAccess, PolicyConfig, PolicyDecision, PolicyRequest, RiskProfile } from './types.ts'
@@ -186,7 +186,7 @@ export class PolicyEngine {
     if (!this.ports.audit) return
     try {
       const done = this.ports.audit.record({
-        at: this.ports.now?.() ?? Date.now(), event: 'policy.decision', caller: request.caller, actionClass: decision.classifiedAs ?? request.actionClass,
+        at: this.ports.now?.() ?? Date.now(), event: 'policy.decision', caller: auditCaller(request.caller), actionClass: decision.classifiedAs ?? request.actionClass,
         effect: decision.effect, reason: decision.reason,
         ...(request.bundle ? { bundle: request.bundle } : {}),
         detail: {
