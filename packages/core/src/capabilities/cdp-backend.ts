@@ -37,6 +37,9 @@ export interface CdpLocated { x: number; y: number; frame: Frame; tag?: string; 
 
 interface Pending { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
 
+/** How long a browser lookup that could not tell stands before a call makes it again. */
+const ASK_AGAIN_MS = 3_000
+
 const defaultFactory: WebSocketFactory = url => new WebSocket(url) as unknown as WebSocketLike
 
 /** Page targets a browser lists at `http://host:port/json`. */
@@ -140,6 +143,8 @@ export class CdpBackend implements CapabilityBackend {
   title: string
   private identify: NonNullable<CdpOptions['identify']>
   private identity?: Promise<BrowserIdentity>
+  /** Set once a lookup has come back unable to tell: from when the next call makes it again. */
+  private askAgainAt?: number
   private socket?: WebSocketLike
   private opening?: Promise<void>
   private next = 0
@@ -220,30 +225,49 @@ export class CdpBackend implements CapabilityBackend {
 
   /**
    * Which app serves this page, for policy: the bundle id the host gave, else what identifyBrowser() finds on this
-   * machine. Asked once, and never of the page itself.
+   * machine. Never asked of the page itself. An answer is kept for the life of this backend. A lookup that could
+   * not tell (`undecided`) is not an answer: it stands for a few seconds, so that a burst of calls does not repeat
+   * a lookup that is failing slowly, and the first call after that makes it again.
    */
   browser(): Promise<BrowserIdentity> {
-    return this.identity ??= (async (): Promise<BrowserIdentity> => {
+    if (this.identity && (this.askAgainAt === undefined || Date.now() < this.askAgainAt)) return this.identity
+    this.askAgainAt = undefined
+    const asked = this.identity = (async (): Promise<BrowserIdentity> => {
       if (this.bundle) return { bundle: this.bundle }
-      try { return await this.identify(this.wsUrl, () => this.browserPid()) } catch (error) { return { reason: error instanceof Error ? error.message : String(error) } }
+      try { return await this.identify(this.wsUrl, () => this.browserPid()) } catch (error) { return { reason: error instanceof Error ? error.message : String(error), undecided: true } }
     })()
+    void asked.then(found => { if (found.undecided && this.identity === asked) this.askAgainAt = Date.now() + ASK_AGAIN_MS })
+    return asked
   }
 
-  /** The browser's own process id, from the browser target next to this page. Undefined when it will not say. */
+  /**
+   * The browser's own process id, from the browser target next to this page. Undefined when the browser answers
+   * and does not say. Throws when it could not be asked, which says nothing about it either way.
+   */
   private async browserPid(): Promise<number | undefined> {
+    const at = new URL(this.wsUrl)
+    let version: { webSocketDebuggerUrl?: unknown } | undefined
     try {
-      const at = new URL(this.wsUrl)
       const response = await fetch(`${at.protocol === 'wss:' ? 'https:' : 'http:'}//${at.host}/json/version`, { signal: AbortSignal.timeout(2_000) })
-      const version = response.ok ? await response.json() as { webSocketDebuggerUrl?: string } : undefined
-      if (!version?.webSocketDebuggerUrl) return undefined
-      // Its path on our own host: a reply never chooses where this connects.
-      const browser = new CdpBackend({ wsUrl: `${at.protocol}//${at.host}${new URL(version.webSocketDebuggerUrl).pathname}`, webSocket: this.factory, timeoutMs: 2_000, connectTimeoutMs: 2_000 })
-      try {
-        const reply = await browser.send<{ processInfo?: { type?: string; id?: number }[] }>('SystemInfo.getProcessInfo')
-        const pid = reply.processInfo?.find(p => p.type === 'browser')?.id
-        return Number.isInteger(pid) ? pid : undefined
-      } finally { browser.close() }
-    } catch { return undefined }
+      const text = await response.text()
+      try { version = response.ok ? JSON.parse(text) : undefined } catch { /* an answer, and not one that names a browser target */ }
+    } catch (error) {
+      const cause = (error as { cause?: { code?: string } })?.cause?.code ?? (error instanceof Error ? error.name : String(error))
+      throw new Error(`the DevTools endpoint did not answer (${cause})`)
+    }
+    let path: string
+    try { path = new URL(String(version?.webSocketDebuggerUrl ?? '')).pathname } catch { return undefined }
+    // Its path on our own host: a reply never chooses where this connects.
+    const browser = new CdpBackend({ wsUrl: `${at.protocol}//${at.host}${path}`, webSocket: this.factory, timeoutMs: 2_000, connectTimeoutMs: 2_000 })
+    try {
+      const reply = await browser.send<{ processInfo?: { type?: string; id?: number }[] }>('SystemInfo.getProcessInfo')
+      const pid = Array.isArray(reply.processInfo) ? reply.processInfo.find(p => p?.type === 'browser')?.id : undefined
+      return Number.isInteger(pid) ? pid : undefined
+    } catch (error) {
+      // A browser that has no such method has answered.
+      if (error instanceof ScreenRefusal && error.code === 'bad_request') return undefined
+      throw error
+    } finally { browser.close() }
   }
 
   async health(): Promise<BackendHealth> {
@@ -251,7 +275,8 @@ export class CdpBackend implements CapabilityBackend {
     try {
       await this.connect()
       const browser = await this.browser()
-      return { ...base, available: true, detail: { wsUrl: this.wsUrl, ...(browser.bundle ? { bundle: browser.bundle } : { unidentified: browser.reason ?? 'unknown' }) } }
+      const identity = browser.bundle ? { bundle: browser.bundle } : { unidentified: browser.reason ?? 'unknown', ...(browser.undecided ? { undecided: true } : {}) }
+      return { ...base, available: true, detail: { wsUrl: this.wsUrl, ...identity } }
     } catch (error) {
       return { ...base, available: false, reason: this.lastError ?? (error instanceof Error ? error.message : String(error)), detail: { wsUrl: this.wsUrl } }
     }

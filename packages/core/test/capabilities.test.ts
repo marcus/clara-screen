@@ -14,7 +14,7 @@ import {
 } from '../src/capabilities/index.ts'
 import type { CaptureRect, VlaObs, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
 import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
-import { identifyBrowser, localProbe } from '../src/capabilities/cdp-browser.ts'
+import { identifyBrowser, localProbe, machineProbe } from '../src/capabilities/cdp-browser.ts'
 import type { BrowserProbe } from '../src/capabilities/cdp-browser.ts'
 import { DesktopSession, IntentRouter } from '../src/router/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
@@ -1113,9 +1113,20 @@ test('the browser behind a local DevTools endpoint is the app whose process list
   }
   assert.deepEqual([asked, browserAsked], [['resolve build-box.example', 'resolve 127.0.0.1.example'], 0])
   assert.deepEqual(await identifyBrowser('not a url', says(4242), machine()), { reason: 'the endpoint is not a URL' })
-  // What cannot be read is a reason, never an exception and never an identity.
+  // What could not be found out is a reason, never an exception and never an identity. It is not an answer either:
+  // `undecided` says to ask again, which none of the settled answers above does.
   const broken = { ...machine(), listeners: async () => { throw new Error('lsof is missing') } }
-  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(4242), broken), { reason: 'the listening process could not be read: lsof is missing' })
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(4242), broken), { reason: 'the listening process could not be read: lsof is missing', undecided: true })
+  for (const part of ['executable', 'bundleId'] as const) {
+    const slow = { ...machine(), [part]: async () => { throw new Error('ps did not answer in time') } }
+    assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), says(4242), slow), { reason: 'the listening process could not be read: ps did not answer in time', undecided: true })
+    assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9333), says(12), slow), { reason: 'the listening process could not be read: ps did not answer in time', undecided: true })
+  }
+  // A browser that could not be asked may still be the one that listens: its app stays held against the page, and the question stays open.
+  const unasked = async () => { throw new Error('the DevTools endpoint did not answer (ECONNRESET)') }
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9222), unasked, machine()), { listener: 'com.example.harbor', reason: 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)', undecided: true })
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9444), unasked, machine()), { reason: 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)', undecided: true })
+  assert.deepEqual(await identifyBrowser(endpoint('127.0.0.1', 9666), unasked, machine()), { reason: 'no process of this user listens on the port' })
 })
 
 test('an endpoint on this machine is on this machine however its address is written, and a name is judged by every address it leads to', async () => {
@@ -1153,8 +1164,8 @@ test('an endpoint on this machine is on this machine however its address is writ
   assert.deepEqual(await identifyBrowser(at('two-homes.example', 9666), browser, machine()), { reason: 'no process of this user listens on the port' })
   assert.equal(browserAsked, 0)
   // A name that leads nowhere says nothing about where the endpoint is.
-  assert.deepEqual(await identifyBrowser(at('adrift.example', 9222), browser, machine()), { reason: 'where the endpoint is could not be told: getaddrinfo ENOTFOUND adrift.example' })
-  assert.deepEqual(await identifyBrowser(at('empty.example', 9222), browser, machine()), { reason: 'where the endpoint is could not be told: empty.example has no address' })
+  assert.deepEqual(await identifyBrowser(at('adrift.example', 9222), browser, machine()), { reason: 'where the endpoint is could not be told: getaddrinfo ENOTFOUND adrift.example', undecided: true })
+  assert.deepEqual(await identifyBrowser(at('empty.example', 9222), browser, machine()), { reason: 'where the endpoint is could not be told: empty.example has no address', undecided: true })
   assert.equal(browserAsked, 0)
 })
 
@@ -1205,6 +1216,77 @@ test('this machine says who listens on a port, where that process runs from, and
   assert.deepEqual(await localProbe.listeners(port), [], 'nothing listens once it is closed')
 })
 
+test('a tool that is missing, slow or broken has not answered, where one that finds nothing has', { skip: process.platform === 'darwin' ? false : 'runs macOS tools' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'clara-cdp-tools-'))
+  const tool = (name: string, script: string): string => { const file = join(dir, name); writeFileSync(file, `#!/bin/sh\n${script}\n`, { mode: 0o755 }); return file }
+  const real = { lsof: '/usr/sbin/lsof', ps: '/bin/ps', plutil: '/usr/bin/plutil' }
+  try {
+    // Exit status 1 is how each of the three says there is none, whatever it prints beside.
+    const none = machineProbe({ lsof: tool('none-lsof', 'exit 1'), ps: tool('none-ps', 'exit 1'), plutil: tool('none-plutil', 'echo "No value at that key path"; exit 1') })
+    assert.deepEqual([await none.listeners(9222), await none.executable(1), await none.bundleId('/Applications/Harbor Browser.app')], [[], undefined, undefined])
+    const absent = join(dir, 'absent')
+    await assert.rejects(machineProbe({ ...real, lsof: absent }).listeners(9222), { message: `${absent} is missing` })
+    await assert.rejects(machineProbe({ ...real, lsof: tool('broken', 'echo p4242; exit 2') }).listeners(9222), { message: `${join(dir, 'broken')} failed with status 2` })
+    await assert.rejects(machineProbe({ ...real, ps: tool('slow', 'exec sleep 5') }, 150).executable(1), { message: `${join(dir, 'slow')} did not answer in time` })
+    await assert.rejects(machineProbe({ ...real, plutil: absent }).bundleId('/Applications/Harbor Browser.app'), { message: `${absent} is missing` })
+    // Through the whole lookup that is "could not tell", to be asked again. It used to be "nobody listens", for good.
+    assert.deepEqual(await identifyBrowser('ws://127.0.0.1:9222/devtools/page/A', async () => 4242, machineProbe({ ...real, lsof: absent })), { reason: `the listening process could not be read: ${absent} is missing`, undecided: true })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a lookup that could not tell is made again a few seconds on, and one that could is kept', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
+  const answers = [
+    { reason: 'the listening process could not be read: /usr/sbin/lsof did not answer in time', undecided: true as const },
+    { listener: 'com.example.tunnel', reason: 'the browser could not be asked which process it is: the DevTools endpoint did not answer (ECONNRESET)', undecided: true as const },
+    { bundle: 'com.example.harbor' },
+  ]
+  let asked = 0
+  const cdp = page(new FakeSocket(), { identify: async () => answers[Math.min(asked++, answers.length - 1)]! })
+  // One lookup, however many callers wait on it, and however often they ask in the seconds after.
+  assert.deepEqual(await Promise.all([cdp.browser(), cdp.browser()]), [answers[0], answers[0]])
+  t.mock.timers.tick(2_999)
+  assert.deepEqual([await cdp.browser(), asked], [answers[0], 1])
+  assert.deepEqual((await cdp.health()).detail, { wsUrl: 'ws://page/1', unidentified: answers[0]!.reason, undecided: true })
+  // Then the next call asks again, and again while the answer is still that nobody could tell.
+  t.mock.timers.tick(1)
+  assert.deepEqual([await cdp.browser(), asked], [answers[1], 2])
+  t.mock.timers.tick(2_999)
+  assert.deepEqual([await cdp.browser(), asked], [answers[1], 2])
+  t.mock.timers.tick(1)
+  assert.deepEqual([await cdp.browser(), asked], [answers[2], 3])
+  // An answer is an answer: it is not asked for again.
+  t.mock.timers.tick(3_600_000)
+  assert.deepEqual([await cdp.browser(), asked], [answers[2], 3])
+  assert.deepEqual((await cdp.health()).detail, { wsUrl: 'ws://page/1', bundle: 'com.example.harbor' })
+  // "Not on this machine" is an answer too, and so is every other settled reason.
+  let remote = 0
+  const elsewhere = page(new FakeSocket(), { identify: async () => { remote += 1; return { reason: 'the endpoint is on another machine' } } })
+  await elsewhere.browser()
+  t.mock.timers.tick(3_600_000)
+  assert.deepEqual([await elsewhere.browser(), remote, (await elsewhere.health()).detail], [{ reason: 'the endpoint is on another machine' }, 1, { wsUrl: 'ws://page/1', unidentified: 'the endpoint is on another machine' }])
+})
+
+test('a page whose lookup failed is not passed for the rest of the session: asked again, it comes under the rule it had missed', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
+  const socket = new FakeSocket()
+  socket.respond = m => m.method === 'Runtime.evaluate' ? { result: { value: m.params.expression.includes('document.title, location.href') ? ['Timetable', 'https://ferry.example/'] : [1280, 800, 1] } } : {}
+  const failed = { reason: 'the listening process could not be read: /usr/sbin/lsof did not answer in time', undecided: true as const }
+  let failing = true
+  const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
+  const window = registry.attachCdp(page(socket, { identify: async () => failing ? failed : { listener: 'com.example.tunnel', reason: 'the process that listens on the port is not the browser' } }))
+  const session = new DesktopSession({ registry, policy: { bundles: { 'com.example.tunnel': 'hidden' } } })
+  const caller = { id: 'agent-1', name: 'Agent One' }
+  const raw = () => session.cdp(caller, { window, method: 'Runtime.evaluate', params: { expression: 'document.title' } })
+  // Nobody could say who listens, so the app that does is not held against the page yet, and the listing says why.
+  assert.deepEqual((await session.windows(caller)).map(w => [w.bundle, w.detail]), [['org.chromium.Chromium', { heldAs: 'org.chromium.Chromium', unidentified: failed.reason }]])
+  await raw()
+  failing = false
+  t.mock.timers.tick(3_000)
+  assert.deepEqual(await session.windows(caller), [])
+  await assert.rejects(raw(), refusal('hidden_app'))
+})
+
 test('a page backend asks once who serves it, of the browser target on its own host, and a bundle id from the host needs no asking', async () => {
   const version: { status: number; body: unknown } = { status: 200, body: { Browser: 'Harbor/1.0', webSocketDebuggerUrl: 'ws://elsewhere.example:1/devtools/browser/B' } }
   const server = createHttpServer((req, res) => {
@@ -1218,12 +1300,12 @@ test('a page backend asks once who serves it, of the browser target on its own h
   const opened: string[] = []
   const sockets: FakeSocket[] = []
   let closed = 0
-  const backend = (processInfo: unknown) => new CdpBackend({
+  const backend = (processInfo: unknown, reply: unknown = { processInfo }) => new CdpBackend({
     wsUrl, identify: (endpoint, browserPid) => identifyBrowser(endpoint, browserPid, local),
     webSocket: url => {
       opened.push(url)
       const socket = new FakeSocket()
-      socket.respond = m => m.method === 'SystemInfo.getProcessInfo' ? { processInfo } : {}
+      socket.respond = m => m.method === 'SystemInfo.getProcessInfo' ? reply : {}
       const close = socket.close.bind(socket)
       socket.close = () => { closed += 1; close() }
       sockets.push(socket)
@@ -1247,11 +1329,25 @@ test('a page backend asks once who serves it, of the browser target on its own h
     version.body = { webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/B' }
     const silent = backend([{ type: 'browser', id: 4242 }])
     assert.deepEqual((await silent.health()).detail, { wsUrl, unidentified: 'the browser did not say which process it is' })
+    // A browser that answers and has nothing to say has answered: no such method, or a reply that is not what was asked for.
+    version.status = 200
+    version.body = { webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/B' }
+    assert.deepEqual(await backend(undefined, { error: { code: -32601, message: "'SystemInfo.getProcessInfo' wasn't found" } }).browser(), { listener: 'com.example.harbor', reason: 'the browser did not say which process it is' })
+    version.body = 'not what was asked for'
+    assert.deepEqual(await backend([{ type: 'browser', id: 4242 }]).browser(), { listener: 'com.example.harbor', reason: 'the browser did not say which process it is' })
+    // One that could not be reached has not: its socket fails, or nothing answers at its address.
+    version.body = { webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/browser/B' }
+    const unreachable = new CdpBackend({ wsUrl, identify: (endpoint, browserPid) => identifyBrowser(endpoint, browserPid, local), webSocket: () => { const dead = new FakeSocket(false); queueMicrotask(() => dead.emit('error', { message: 'ECONNRESET' })); return dead } })
+    assert.deepEqual(await unreachable.browser(), { listener: 'com.example.harbor', reason: `the browser could not be asked which process it is: the DevTools target at ${wsUrl.replace('/page/A', '/browser/B')} is not reachable: ECONNRESET`, undecided: true })
+    assert.deepEqual((await unreachable.health()).available, false)
   } finally { await new Promise(r => server.close(r)) }
+  const gone = await new CdpBackend({ wsUrl, identify: (endpoint, browserPid) => identifyBrowser(endpoint, browserPid, local), webSocket: () => new FakeSocket() }).browser()
+  assert.deepEqual([gone.listener, gone.undecided], ['com.example.harbor', true])
+  assert.match(gone.reason!, /^the browser could not be asked which process it is: the DevTools endpoint did not answer \(\w+\)$/)
 
   const never = async () => { throw new Error('never asked') }
   assert.deepEqual(await page(new FakeSocket(), { bundle: 'com.example.ferry', identify: never }).browser(), { bundle: 'com.example.ferry' })
-  assert.deepEqual(await page(new FakeSocket(), { identify: never }).browser(), { reason: 'never asked' })
+  assert.deepEqual(await page(new FakeSocket(), { identify: never }).browser(), { reason: 'never asked', undecided: true })
   // An address that is not this machine's is settled without a single probe.
   assert.deepEqual((await new CdpBackend({ wsUrl: 'ws://192.0.2.7/1', webSocket: () => new FakeSocket() }).health()).detail, { wsUrl: 'ws://192.0.2.7/1', unidentified: 'the endpoint is on another machine' })
 })

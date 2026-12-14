@@ -24,4 +24,4 @@ export { VLA_CLOSE_REFUSED, VLA_PACKAGE_VERSION, VLA_PROTOCOL_VERSION, VlaBacken
 export type { HealthReport, PageGovernor, RegistryOptions } from './registry.ts'
 export { CapabilityRegistry } from './registry.ts'
 export type { BrowserIdentity, BrowserProbe } from './cdp-browser.ts'
-export { identifyBrowser, localProbe } from './cdp-browser.ts'
+export { identifyBrowser, localProbe, machineProbe } from './cdp-browser.ts'
