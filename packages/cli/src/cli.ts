@@ -4,7 +4,7 @@
  * server exposes (`call <tool>` reaches any of them directly). Exit status: 0 done, 1 refused or failed (the JSON
  * says why), 2 the command line itself was wrong.
  */
-import { BACKEND_IDS, ScreenRefusal, VlaBackend, strayKeys } from '../../core/src/index.ts'
+import { BACKEND_IDS, ScreenRefusal, VlaBackend, hexColour, strayKeys } from '../../core/src/index.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
@@ -106,16 +106,19 @@ Options
   --policy <file>         policy file (CLARA_SCREEN_POLICY, else ~/.config/clara-screen/policy.json)
   --profile <name>        override the default profile: readonly, supervised, concurrent, unattended
   --caller <id>           who is asking (CLARA_SCREEN_CALLER)
+  --colour <#rrggbb>      this caller's cursor colour (--color, CLARA_SCREEN_COLOUR); otherwise one of twelve,
+                          fixed by the caller id, so agents sharing a screen are told apart
   --audit <file>          append the audit trail as JSON lines (CLARA_SCREEN_AUDIT)
   --shots-file <file|off> where shot ids are kept between commands (CLARA_SCREEN_SHOTS_FILE,
                           else ~/Library/Caches/clara-screen/shots.json); off keeps them in memory only
-  --compact               one-line JSON
+  --compact               one-line JSON, which is the default unless stdout is a terminal
+  --pretty                indented JSON, which is the default when stdout is a terminal
 `
 
-const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
+const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
-const EVERYWHERE = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'surface', 'audit', 'shots-file', 'compact', 'help']
+const EVERYWHERE = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'colour', 'color', 'surface', 'audit', 'shots-file', 'compact', 'pretty', 'help']
 const POINTER_MODEL = ['roi', 'trace', 'no-progress-ms', 'no-progress-calls']
 /** An aim given as an option of its own. On act and intent it goes in --target. */
 const AIMS = Object.fromEntries(['ref', 'point', 'shot', 'shot-point', 'exact-name', 'name', 'role', 'selector', 'description'].map(name => [name, 'target']))
@@ -177,7 +180,7 @@ const text = (flags: Parsed['flags'], name: string): string | undefined => typeo
 function installOptions({ positional, flags }: Parsed) {
   if (positional.length !== 1) throw new UsageError('install-skill takes options only')
   for (const name of Object.keys(flags)) {
-    if (!['home', 'harness', 'all', 'list', 'dry-run', 'force', 'compact', 'json', 'socket'].includes(name)) {
+    if (!['home', 'harness', 'all', 'list', 'dry-run', 'force', 'compact', 'pretty', 'json', 'socket'].includes(name)) {
       throw new UsageError(`unknown install-skill option --${name}`)
     }
   }
@@ -323,16 +326,23 @@ async function vlaCheck(urls: string[]): Promise<{ report: unknown; available: b
   }
 }
 
-export async function main(argv: readonly string[], out: (line: string) => void = line => process.stdout.write(line + '\n'), err: (line: string) => void = line => process.stderr.write(line + '\n'),
-                           locations = { system: '/Applications', user: join(homedir(), 'Applications') }): Promise<number> {
+const toStdout = (line: string): void => { process.stdout.write(line + '\n') }
+
+/** `terminal` says a person is reading the output. Default: this process writes to stdout and stdout is a terminal. */
+export async function main(argv: readonly string[], out: (line: string) => void = toStdout, err: (line: string) => void = line => process.stderr.write(line + '\n'),
+                           locations = { system: '/Applications', user: join(homedir(), 'Applications') }, terminal: boolean = out === toStdout && process.stdout.isTTY === true): Promise<number> {
   let parsed: Parsed
   try { parsed = parse(argv) } catch (error) { err(`clara-screen: ${(error as Error).message}`); return 2 }
   const { positional, flags } = parsed
-  const print = (value: unknown): void => out(flags.compact ? JSON.stringify(value) : JSON.stringify(value, null, 2))
+  // One line for a program, indented for a person. --compact and --pretty say which. Unsaid, a terminal is a person.
+  const indented = flags.pretty === true || flags.compact === false || (flags.pretty === undefined && flags.compact === undefined && terminal)
+  const print = (value: unknown): void => out(indented ? JSON.stringify(value, null, 2) : JSON.stringify(value))
   const command = positional[0]
   if (flags.help || !command || command === 'help') { (command || flags.help ? out : err)(USAGE); return command || flags.help ? 0 : 2 }
   const stray = strayOption(command, flags)
-  if (stray) { err(`clara-screen: ${stray}`); err('Run clara-screen help for the commands.'); return 2 }
+  const wrong = stray ?? (typeof flags.compact === 'boolean' && flags.compact === flags.pretty ? 'choose --compact or --pretty'
+    : [text(flags, 'colour'), text(flags, 'color')].some(value => value !== undefined && !hexColour(value)) ? '--colour takes a hex colour such as #2f6fd0' : undefined)
+  if (wrong) { err(`clara-screen: ${wrong}`); err('Run clara-screen help for the commands.'); return 2 }
   if (command === 'setup' || command === 'launch-at-login') {
     const executable = 'Clara Screen.app/Contents/MacOS/clara-screen'
     const native = [locations.system, locations.user].map(dir => join(dir, executable)).find(existsSync)

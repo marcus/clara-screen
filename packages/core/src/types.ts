@@ -140,7 +140,7 @@ export interface DisplayInfo { display: number; frame: Frame; scale: number; mai
 export interface Caller {
   id: string
   name: string
-  /** Overlay cursor colour. */
+  /** Overlay cursor colour as `#rrggbb`. The helper draws anything else in pink: see hexColour and callerColour. */
   colour?: string
   /** Free-form tier a host assigns (for example a model family); policy can bind a profile to it. */
   trustTier?: string

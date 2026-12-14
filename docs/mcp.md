@@ -39,6 +39,14 @@ Merge the entry into `mcpServers` in [Cursor’s MCP configuration](https://curs
 
 For a **source checkout**, run `npm ci` first. Use the absolute path from `node -p 'process.execPath'` as the executable and replace the leading `mcp` argument with the absolute path to `packages/cli/src/mcp.ts`. GUI clients may have a different PATH from Terminal. Keep the checkout in place.
 
+## Tell agents apart
+
+Each caller’s cursor, action pill and window outline share one colour. A caller that names none gets one of twelve, fixed by its `--caller` name, so `claude-code` and `codex` keep their own from one session to the next. Two names can land on the same colour.
+
+Sessions that share a name share a colour and a cursor. To tell two sessions of one client apart, give each its own `--caller`. A policy file that binds a caller by name covers only that name, so bind the new one too. A server started without `--caller` or `CLARA_SCREEN_CALLER` is named after its client and its process number, so its colour changes with each start.
+
+To choose a colour, add `--colour` with a hex value such as `#2f6fd0` to the arguments, or set `CLARA_SCREEN_COLOUR`. The spellings `--color` and `CLARA_SCREEN_COLOR` work too. A value that is not a hex colour is refused on the command line. From the environment it is ignored, and `desktop_health` and `desktop_policy` list a warning.
+
 ## Verify the connection
 
 Restart the client or reload its MCP configuration. In a new session ask it to perform these steps in order.

@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, ScreenRefusal,
-  SocketHelperPort, VlaBackend, parsePolicyConfig, refuseUnknownKeys,
+  SocketHelperPort, VlaBackend, callerColour, hexColour, parsePolicyConfig, refuseUnknownKeys,
 } from '../../core/src/index.ts'
 import { InitialFocusRefusal, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { vlaFocus } from '../../core/src/router/router.ts'
@@ -37,6 +37,11 @@ export interface RuntimeOptions {
   /** Overrides the policy file's default profile. */
   profile?: string
   caller?: string
+  /**
+   * The caller's cursor colour, as hex (`#2f6fd0`, CLARA_SCREEN_COLOUR or CLARA_SCREEN_COLOR). Default: one of
+   * CALLER_COLOURS, fixed by the caller id, so two agents on one screen are told apart without being told to.
+   */
+  colour?: string
   surface?: SurfaceTarget
   /** Append the audit trail here as JSON lines. */
   auditPath?: string
@@ -57,7 +62,11 @@ export interface RuntimeOptions {
 /** Where shots are kept between CLI invocations unless told otherwise. */
 export const defaultShotsPath = (): string => join(homedir(), 'Library/Caches/clara-screen/shots.json')
 
-export interface Runtime { session: DesktopSession; registry: CapabilityRegistry; caller: Caller; warnings: string[]; policyPath?: string }
+export interface Runtime {
+  session: DesktopSession; registry: CapabilityRegistry; caller: Caller; warnings: string[]; policyPath?: string
+  /** The cursor colour that was asked for, when one was: a caller that changes its id then keeps it. */
+  colour?: string
+}
 
 const env = (name: string): string | undefined => process.env[name] || undefined
 const list = (value: string | undefined): string[] => (value ?? '').split(',').map(s => s.trim()).filter(Boolean)
@@ -91,13 +100,17 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
   const auditPath = options.auditPath ?? env('CLARA_SCREEN_AUDIT')
   const audit: AuditSink | undefined = auditPath ? { record: entry => appendFileSync(auditPath, JSON.stringify(entry) + '\n') } : undefined
   const id = options.caller ?? env('CLARA_SCREEN_CALLER') ?? `cli-${userInfo().username}`
+  const asked = options.colour ?? env('CLARA_SCREEN_COLOUR') ?? env('CLARA_SCREEN_COLOR')
+  const colour = hexColour(asked)
+  // The helper draws a colour it cannot read in pink and says nothing, so say it here and keep the caller's own.
+  if (asked !== undefined && !colour) warnings.push(`colour: ${String(asked).slice(0, 40)} is not a hex colour such as #2f6fd0; using the one for this caller id`)
   const shotsGiven = options.shotsPath ?? env('CLARA_SCREEN_SHOTS_FILE') ?? (options.helper ? 'off' : defaultShotsPath())
   const shotsPath = shotsGiven === 'off' ? undefined : shotsGiven
   const session = new DesktopSession({
     registry, policy: new PolicyEngine(config, audit ? { audit } : {}), ...(audit ? { audit } : {}), ...(options.launcher ? { launcher: options.launcher } : {}),
     ...(shotsPath ? { shotsPath } : {}), ...(options.openSettleMs !== undefined ? { openSettleMs: options.openSettleMs } : {}),
   })
-  return { session, registry, caller: { id, name: id }, warnings, ...(policyPath ? { policyPath } : {}) }
+  return { session, registry, caller: { id, name: id, colour: colour ?? callerColour(id) }, warnings, ...(policyPath ? { policyPath } : {}), ...(colour ? { colour } : {}) }
 }
 
 // Tools
@@ -781,7 +794,10 @@ export class McpServer {
         const asked = params?.protocolVersion
         // A client that names itself is the caller, unless the host already said who it is.
         const client = params?.clientInfo?.name
-        if (typeof client === 'string' && client && !process.env.CLARA_SCREEN_CALLER && this.runtime.caller.id.startsWith('cli-')) this.runtime.caller = { id: `mcp-${client}-${process.pid}`, name: client }
+        if (typeof client === 'string' && client && !process.env.CLARA_SCREEN_CALLER && this.runtime.caller.id.startsWith('cli-')) {
+          const id = `mcp-${client}-${process.pid}`
+          this.runtime.caller = { id, name: client, colour: this.runtime.colour ?? callerColour(id) }
+        }
         return reply({
           protocolVersion: MCP_PROTOCOL_VERSIONS.includes(asked) ? asked : MCP_PROTOCOL_VERSIONS[0],
           capabilities: { tools: { listChanged: false } },
@@ -891,6 +907,7 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
       case 'policy': options.policyPath = value; used(); break
       case 'profile': options.profile = value; used(); break
       case 'caller': options.caller = value; used(); break
+      case 'colour': case 'color': options.colour = value; used(); break
       case 'surface': options.surface = value as SurfaceTarget; used(); break
       case 'audit': options.auditPath = value; used(); break
       case 'shots-file': options.shotsPath = value; used(); break
