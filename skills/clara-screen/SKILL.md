@@ -47,6 +47,7 @@ A wait is one call with one answer. Give `waitMs` (CLI `--wait-ms`), up to 30000
 As a `desktop_batch` step a wait holds back the steps after it: they do not run when it times out. Its `waitMs` goes in the step's `args`. Beside `tool` and `args` it is the wait for `"$new"` only, and is refused on any other step. They do run after a wait that answered `neverSeen`, and the batch lists that step in `unverified`. A locked screen ends any wait at once with `locked`.
 
 A `stale_shot` refusal means that after that look the window changed, you scrolled it, or its owner was seen using it. Look again and aim at the new image. No refusal does not mean the picture is current: the owner is seen only in a window you hold, for under a minute after your last act there, and never between two CLI commands. A picture is a moment: after a pause, or on content that moves by itself such as a live table or a feed, look again or target by name or ref. A bare `point:x,y` is in window points, never image pixels. One that fits only the image is refused as `bad_point` with the `shot:` spelling to send. When a result carries a `hint`, read it before the next act.
+
 ## Choose in a dropdown
 
 Use `desktop_intent` with `verb: "choose"`, the control as `target` and the option as `text` for a pop-up button, a page select, a combo box or a list. `set_field` does not set a pop-up, and pressing one in the background can open a menu that takes the keyboard of the whole desktop.
@@ -135,15 +136,15 @@ For `desktop_vla` (Dexter), pass a tight `roi` in window points with `x`, `y`, `
 
 Clara Screen pads with opaque black instead of expanding outside the ROI and blocks presses outside `effectiveRoi`. Check the returned view. Describe visible landmarks in plain language, for example “Drag the blue tab onto the folder below it.” Never put raw coordinates in the instruction.
 
+
 ## Read the verdict
 
 An `expect` answers three ways. `verified` is `ok: true`. `failed` is error `no_effect` and names the checks that did not hold. `inconclusive` is error `inconclusive`: the check could not be made, `verification.reason` says why (`omitted`, `truncated`, `ambiguous`, `window_closed`, a refused read), and the act may have worked, so read before sending it again. `expect` reads the act's own window: one that closed verifies `window.closed` and `ax.exists: false`, and nothing else. `set_field` with `submit` and no `expect` looks for a sign that the submit was taken (`detail.submitted`, `detail.sign`) and is `inconclusive` when nothing shows, so give it an `expect` when the app shows the result somewhere else. `already: true` on a press or a write that reported `no_effect` means nothing needed doing. When `desktop_windows` returns `nativeError`, the list holds attached pages only: the helper could not list native windows, and the error says why.
 
 ## Verify and finish
 
-Delivery, batch `ok` and `effect: "unknown"` do not prove success. Check the rendered result with a fresh `desktop_ax` or unoccluded `desktop_look` before reporting success or retrying. Inspect batch `unverified` steps.
+Delivery, batch `ok` and `effect: "unknown"` do not prove success. Check the rendered result with a fresh `desktop_ax` or unoccluded `desktop_look` before reporting success or retrying. Over MCP a `desktop_look` step in a batch attaches its image, so an act and the look that checks it fit in one call. Inspect batch `unverified` steps.
 
-`basis` names what an act's `effect` rests on, such as `pixels`, `state`, `focus`, `title` or `chrome`. `no_effect` with `basis: ["pixels"]` after a click means nothing changed in the picture: read the target before retrying with `method: "foreground"`. A drag sent with `method: "event"` that answers `unknown` with `basis: ["pixels"]` started and may never have dropped. Look, then drag with `method: "foreground"`. Close only test windows you created and release your window and foreground leases with `desktop_lease` and `action: "release"`, including after failure.
-Delivery, batch `ok` and `effect: "unknown"` do not prove success. Check the rendered result with a fresh `desktop_ax` or unoccluded `desktop_look` before reporting success or retrying. Over MCP a `desktop_look` step in a batch attaches its image, so an act and the look that checks it fit in one call. Inspect batch `unverified` steps. Close only test windows you created and release your window and foreground leases with `desktop_lease` and `action: "release"`, including after failure.
+`basis` names what an act's `effect` rests on, such as `pixels`, `state`, `focus`, `title` or `chrome`. `no_effect` with `basis: ["pixels"]` after a click means nothing changed in the picture: read the target before retrying with `method: "foreground"`. A drag sent with `method: "event"` that answers `unknown` with `basis: ["pixels"]` started and may never have dropped. Look, then drag with `method: "foreground"`.
 
 Close only test windows you created, with `desktop_window` and `action: "close"` (CLI `window <id> --action close`). If `closed` is false the app asked first, usually about unsaved changes: answer the sheet listed in `windows`, then check that the window is gone. Release your window and foreground leases with `desktop_lease` and `action: "release"`, including after failure.
