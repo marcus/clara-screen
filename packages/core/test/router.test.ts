@@ -7,7 +7,6 @@ import { test } from 'node:test'
 import { CapabilityRegistry, CdpBackend, VlaBackend } from '../src/capabilities/index.ts'
 import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState, PageLayout } from '../src/capabilities/index.ts'
 import { pointerModel } from './pointer-model.ts'
-import { refusalFromHelper } from '../src/capabilities/helper-port.ts'
 import { Leases } from '../src/leases.ts'
 import { SHOT_KEEP_MS } from '../src/shots.ts'
 import { PolicyEngine } from '../src/policy/index.ts'
@@ -1011,6 +1010,8 @@ test('a page whose browser lookup has not told is listed unread and refused ever
       assert.deepEqual(await refusedAs(open.session.cdp(alice, { window: open.window, method: 'Runtime.evaluate', params: { expression: '1' } })), ['unavailable', true, floor, waiting('undecided:default:hidden')])
       const routed = await open.session.intent(alice, { verb: 'click', window: open.window, target: { selector: '#save' } })
       assert.deepEqual([routed.error?.code, routed.error?.retryable, routed.error?.message, routed.error?.detail, routed.blocker, routed.attempts], ['unavailable', true, floor, waiting('undecided:default:hidden'), undefined, []])
+      await assert.rejects(open.session.hold(alice, open.window), (error: unknown) =>
+        error instanceof ScreenRefusal && error.code === 'unavailable' && error.detail?.reason === 'browser_undecided')
       assert.equal(await open.session.blocker(open.window), undefined)
       assert.deepEqual([open.reads, open.log], [[], []])
       assert.ok(trail.some(entry => entry.event === 'policy.decision' && entry.effect === 'deny' && entry.detail?.code === 'unavailable' && entry.detail?.undecided === true), 'the audit trail says what was waited for')
@@ -2166,6 +2167,10 @@ test('a stale picture is refused before anyone is asked to approve its click, an
   await assert.rejects(session.act(alice, { act: 'drag', window: MAIL, target: { ref: 'e3' }, to: { shot: look.shot, x: 400, y: 300 } }), refusal('stale_shot'))
   // What else needs no person to refuse: a picture nobody took, a pixel outside it.
   await assert.rejects(click(alice, 'shot_nope'), refusal('no_shot'))
+  const oversized = 'shot_' + 'x'.repeat(100)
+  await assert.rejects(click(alice, oversized), refusal('no_shot'))
+  assert.equal(audit.at(-1)?.reason?.includes(oversized), false)
+  assert.deepEqual(audit.at(-1)?.detail?.target, { shot: oversized.slice(0, 64) + '…', x: 400, y: 300 })
   await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { shot: look.shot, x: 9999, y: 1 } }), refusal('bad_point'))
   assert.deepEqual([asked.length, desktop.of('act').length], [1, 1], 'nobody was asked about a click that could not be sent')
   // A caller the policy refuses hears that, whatever its picture.

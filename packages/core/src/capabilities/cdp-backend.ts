@@ -124,7 +124,11 @@ const LOOKUP_WAIT_MS = 3_000
 const unwritten = new WeakSet<ScreenRefusal>()
 
 /** Whether a call that failed may have reached the page. Not one that was never written, and not one the browser answered by refusing it. */
-const mayHaveArrived = (error: unknown): boolean => !(error instanceof ScreenRefusal && (unwritten.has(error) || error.code === 'bad_request'))
+function mayHaveArrived(error: unknown): boolean {
+  if (!(error instanceof ScreenRefusal)) return true
+  if (error.code === 'dialog_open') return raisedDialog(error)
+  return !unwritten.has(error) && error.code !== 'bad_request' && error.detail?.reason !== 'page_not_answering'
+}
 
 /**
  * The refusal of an act on a page that stopped after some of its input was written. The page may have taken what
@@ -441,7 +445,9 @@ export class CdpBackend implements CapabilityBackend {
    */
   async send<T = any>(method: string, params: Record<string, unknown> = {}, reply = true): Promise<T> {
     await this.connect()
-    if (method !== 'Page.handleJavaScriptDialog') {
+    // A failed chord may owe key releases even while a dialog holds the page.
+    const releasing = !reply && method === 'Input.dispatchKeyEvent' && params.type === 'keyUp'
+    if (!releasing && method !== 'Page.handleJavaScriptDialog') {
       if (this.openDialog) throw dialogOpen(this.openDialog, false)
       if (!this.answers) {
         if (!this.answering && this.socket) this.watch(this.socket)
@@ -450,6 +456,7 @@ export class CdpBackend implements CapabilityBackend {
     }
     if (!this.socket) throw new ScreenRefusal('unavailable', 'the DevTools connection closed', { retryable: true })
     const socket = this.socket
+    if (!reply) { socket.send(JSON.stringify({ id: ++this.next, method, params })); return undefined as T }
     const id = ++this.next
     return new Promise<T>((resolve, reject) => {
       const settle = () => { this.pending.delete(id); clearTimeout(timer) }

@@ -252,10 +252,15 @@ export class CapabilityRegistry {
       ...pages.map(([, page]) => page.health()),
     ])
     const up = cdp.filter(h => h.available).length
+    // Health is available without a window read. Dialog text belongs to the policy-checked window listing.
+    const targets = pages.map(([window], i) => {
+      const { dialog, ...detail } = cdp[i]!.detail ?? {}
+      return { window, available: cdp[i]!.available, ...detail }
+    })
     const report: HealthReport = {
       ax: ax!, window_event: windowEvent!, foreground_event: foreground!,
       cdp: cdp.length
-        ? { id: 'cdp', available: up > 0, surface: cdp[0]!.surface, checkedAt: this.now(), ...(up ? {} : { reason: cdp[0]!.reason ?? 'unreachable' }), detail: { targets: pages.map(([window], i) => ({ window, available: cdp[i]!.available, ...cdp[i]!.detail })) } }
+        ? { id: 'cdp', available: up > 0, surface: cdp[0]!.surface, checkedAt: this.now(), ...(up ? {} : { reason: cdp[0]!.reason ?? 'unreachable' }), detail: { targets } }
         : missing('cdp'),
       vla: vla!,
     }

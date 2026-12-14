@@ -1120,7 +1120,7 @@ export class DesktopSession {
     if (window !== 'foreground') {
       const info = await this.windowInfo(window)
       const classes: ActionClass[] = this.actClass(info, false) === 'act.sensitive' ? ['act.sensitive'] : ['act.background', 'act.foreground']
-      const asked = (actionClass: ActionClass) => ({ caller, actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false })
+      const asked = (actionClass: ActionClass) => ({ caller, actionClass, ...unidentified(info), ...(info.bundle ? { bundle: info.bundle } : {}), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false })
       if (classes.every(actionClass => this.policy.evaluate(asked(actionClass)).effect === 'deny')) {
         // Authorizing what is denied asks nobody: it records the decision and gives the reason an act would get.
         const denied = refusalFor(await this.policy.authorize(asked(classes[0]!)))
@@ -1796,7 +1796,7 @@ export class DesktopSession {
         try {
           stillGood()
         } catch (error) {
-          this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: error instanceof Error ? error.message : String(error), detail: { window: request.window, act: request.act } })
+          this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: actRefusal(request, error), detail: actAudit(request, guarded) })
           throw error
         }
       })

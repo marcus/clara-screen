@@ -266,6 +266,7 @@ class PageSocket implements WebSocketLike {
   emit(type: string, event: unknown = {}): void { for (const l of this.listeners[type] ?? []) l(event) }
   send(data: string): void {
     const call = JSON.parse(data) as PageCall
+    if (call.method === 'Page.enable') { queueMicrotask(() => this.emit('message', { data: JSON.stringify({ id: call.id, result: {} }) })); return }
     this.sent.push(call)
     const answer = this.answer(call, this.sent.length, this)
     if (answer === 'close') queueMicrotask(() => this.emit('close'))
@@ -556,7 +557,7 @@ test('a real page gets real keys: Return submits, arrows move a list, shortcuts 
 type Sent = { id: number; method: string; params: Record<string, any> }
 
 /** A DevTools socket that is not there: replies are scripted, events are pushed, and everything sent is remembered. */
-class PageSocket implements WebSocketLike {
+class DialogSocket implements WebSocketLike {
   sent: Sent[] = []
   /** What to answer a call with. Undefined leaves it unanswered, as a page held by a dialog does. */
   respond: (message: Sent) => unknown = () => ({})
@@ -585,7 +586,7 @@ class PageSocket implements WebSocketLike {
 
 /** A page whose button raises a dialog when the mouse comes up on it, and goes on when the dialog is answered. */
 function dialogPage(dialog: Record<string, unknown> = { type: 'confirm', message: 'Cancel the booking?' }, options: { then?: Record<string, unknown> } = {}) {
-  const socket = new PageSocket()
+  const socket = new DialogSocket()
   let open = false
   let next = options.then
   socket.respond = m => {
@@ -643,6 +644,21 @@ test('a dialog ends the act that raised it, holds everything else off the page, 
   assert.equal(page.dialog, undefined)
 })
 
+test('a dialog raised by a chord releases the held keys and ends the sequence', async () => {
+  const { socket, page } = dialogPage()
+  socket.respond = m => {
+    if (m.params.key === 's' && m.params.type !== 'keyUp') {
+      queueMicrotask(() => socket.event('Page.javascriptDialogOpening', { type: 'alert', message: 'Saved' }))
+      return undefined
+    }
+    return {}
+  }
+  await page.keys('cmd+s, return')
+  assert.equal(page.dialog?.message, 'Saved')
+  assert.deepEqual(brief(socket.sent), ['Page.enable', 'down Meta', 'down s', 'up s', 'up Meta'])
+  page.close()
+})
+
 test('a prompt is accepted with the text given, or with what it held, and one dialog can follow another', async () => {
   const prompt = { type: 'prompt', message: 'Passenger name', defaultPrompt: 'Ada' }
   const answer = async (accept: boolean, text?: string) => {
@@ -666,7 +682,7 @@ test('a prompt is accepted with the text given, or with what it held, and one di
 })
 
 test('a page held since before the connection says so in under two seconds, and takes what the browser itself answers', async () => {
-  const socket = new PageSocket()
+  const socket = new DialogSocket()
   // A dialog was already open: the page answers nothing of its own, the enabling of its events included.
   socket.respond = m => m.method === 'Page.reload' ? {} : undefined
   const page = new CdpBackend({ wsUrl: 'ws://page/1', webSocket: () => socket, stallMs: 40, timeoutMs: 5_000 })
@@ -678,6 +694,8 @@ test('a page held since before the connection says so in under two seconds, and 
   assert.deepEqual(socket.calls(), ['Page.enable'], 'the call itself was not sent')
   // Still held, the next call is refused again, and sooner: the page was asked once more and given a moment.
   await assert.rejects(page.evaluate('1'), refusal('timeout'))
+  assert.deepEqual(socket.calls(), ['Page.enable'])
+  await assert.rejects(page.keys('cmd+s'), (error: unknown) => error instanceof ScreenRefusal && error.code === 'timeout' && error.retryable === true && error.detail?.reason === 'page_not_answering')
   assert.deepEqual(socket.calls(), ['Page.enable'])
   await page.send('Page.reload')
   assert.deepEqual(socket.calls(), ['Page.enable', 'Page.reload'], 'what the browser answers is sent without waiting on the page')
@@ -728,6 +746,7 @@ test('the session reports a dialog on the act that raised it, lists it, refuses 
   // Answering is input: a rule that keeps hands off the browser keeps them off its dialogs.
   for (const [rule, expected] of [['look', 'look_only'], ['prompt', 'approval_unavailable'], ['hidden', 'hidden_app']] as const) {
     const strict = new DesktopSession({ registry, policy: { bundles: { 'com.example.harbor': rule } } })
+    assert.equal(JSON.stringify(await strict.health()).includes(dialog.message), false)
     assert.equal(await code(strict.act(agent, { act: 'dialog', window, name: 'accept' })), expected, rule)
   }
   assert.equal(await code(session.act(agent, { act: 'dialog', window, name: 'yes' })), 'bad_request')
