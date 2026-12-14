@@ -510,6 +510,7 @@ public final class Runner<P: Platform> {
     if let info = elementInfo, info.role == "AXMenuItem", let combo = info.shortcut?.combo {
       try Keys.refuseBlocked(combo)
     }
+    if let element, let info = elementInfo { try checkMenuBarItem(element, info, a, w, foreground: foreground) }
     if a.confirm, !AXTree.confirmRoles.contains(elementInfo?.role ?? "") {
       throw ScreenError(.badRequest, "confirm needs a text field, combo box or stepper")
     }
@@ -2065,18 +2066,60 @@ public final class Runner<P: Platform> {
   }
 
   /// Key events posted to a process go to its key window. Refuse when that is not the leased window, so an agent's
-  /// typing never lands in another window of the same app, perhaps the one the user is typing in.
-  private func checkKeyWindow(_ w: WindowInfo) throws {
+  /// typing never lands in another window of the same app, perhaps the one the user is typing in. A command of the
+  /// app's menu bar acts on the key window too (`menu`), and is refused the same way. A press on its item cannot
+  /// bring the window forward by itself, so that refusal says to do it first.
+  private func checkKeyWindow(_ w: WindowInfo, menu: Bool = false) throws {
     guard let k = platform.focusedWindow(pid: w.pid) else {
-      throw ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so keys could go elsewhere; retry with foreground: true")
+      throw ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so \(menu ? "a menu command could act on another window; bring this one forward first" : "keys could go elsewhere; retry with foreground: true")")
     }
     if k != w.id, !platform.ownsFocusedWindow(w) {
       if let b = Blocker.holdingKeys(platform.blockers(w), keyWindow: k) {
         throw ScreenError(.needsForeground, "\(b.phrase) is in front of window \(w.id) and has its keyboard; act in window \(b.window.id) instead",
                           extra: ["blocked_by": b.json])
       }
-      throw ScreenError(.needsForeground, "\(w.app)'s key window is another window, so keys would go there; retry with foreground: true")
+      throw ScreenError(.needsForeground, "\(w.app)'s key window is another window, so \(menu ? "a menu command would act there; bring this one forward first" : "keys would go there; retry with foreground: true")")
     }
+  }
+
+  /// The menu items a menu item hangs from, outermost first: the menu bar item, then the item of each submenu on the
+  /// way down. Read off the element's own ancestors, so it is the path that is there, whatever names led to the
+  /// element. `describe` gives it to a classifier as `menuPath`, and `checkMenuBarItem` refuses by it, so the two
+  /// cannot name different menus. `step` runs before each read.
+  func menuItemsAbove(_ e: P.Element, step: () throws -> Void = {}) throws -> [NodeInfo] {
+    var above: [NodeInfo] = [], current = e
+    for _ in 0..<15 {
+      try step()
+      guard let parent = platform.parent(current) else { break }
+      guard let item = platform.info(parent) else { throw ScreenError(.staleRef, "the menu above the target could not be read; look again") }
+      if item.role == "AXMenuItem" || item.role == "AXMenuBarItem" { above.insert(item, at: 0) }
+      else if item.role != "AXMenu" { break }
+      current = parent
+    }
+    return above
+  }
+
+  /// An item of an app's menu bar is not a control of the window this act names. Two checks follow from where it
+  /// sits. Only a menu that hangs from a menu bar item counts: a context menu or a pop-up button's menu is the
+  /// window's own.
+  ///  - The Apple menu is the Mac's, not the app's. Restart, Shut Down and Sleep carry no shortcut for the session
+  ///    shortcut check to catch, so the menu and everything in it is refused by where it sits, whatever the method.
+  ///  - A command acts on the app's key window, which can be another document than this one, so Close, Save or
+  ///    Export would land there. The key window is checked as it is for keys and for a shortcut's menu item, unless
+  ///    the act itself brings the window forward. What acts on no window is let through: opening a menu from the
+  ///    bar, opening a submenu, and cancelling.
+  private func checkMenuBarItem(_ e: P.Element, _ info: NodeInfo, _ a: ActRequest, _ w: WindowInfo, foreground: Bool) throws {
+    guard info.role == "AXMenuItem" || info.role == "AXMenuBarItem" else { return }
+    guard let top = try menuItemsAbove(e).first ?? (info.role == "AXMenuBarItem" ? info : nil), top.role == "AXMenuBarItem" else { return }
+    if AXTree.isAppleMenu(top) {
+      throw ScreenError(.badRequest, "the Apple menu is the Mac's, not \(w.app)'s (Restart, Shut Down, Log Out); nothing in it is pressed",
+                        retryable: false, extra: ["reason": "apple_menu"])
+    }
+    // A status item's menu is reached through the menu bar's own window, which is nobody's key window.
+    guard !w.systemChrome, info.role == "AXMenuItem", !foreground, [.press, .click, .action].contains(a.op) else { return }
+    if a.op == .action, a.action.flatMap({ AXTree.resolveAction($0, in: info.actions) }) == "AXCancel" { return }
+    if platform.children(e).contains(where: { platform.info($0)?.role == "AXMenu" }) { return }
+    try checkKeyWindow(w, menu: true)
   }
 
   private func inWindow(_ p: CGPoint, _ w: WindowInfo) -> Bool {

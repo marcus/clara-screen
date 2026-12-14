@@ -563,6 +563,49 @@ test('a menu item disabled in the background is recovered by bringing the app fo
   assert.equal(same.detail?.focusRestored, undefined)
 })
 
+test('a menu command the helper refuses while another window of its app is the key window is chosen with this one brought forward', async () => {
+  // Two documents of one app. A command of the menu bar acts on the app's key window, so while the other document
+  // is key the helper refuses the press rather than close the wrong one. Brought forward, this window is the key one.
+  const refusal = 'Mail\'s key window is another window, so a menu command would act there; bring this one forward first'
+  const script = (desktop: Desktop) => {
+    const state = { key: false }
+    desktop.windows.find(w => w.window === NOTES)!.front = true
+    desktop.menubar = 'm1 AXMenuBarItem "File"\n  m2 AXMenu "File"\n    m5 AXMenuItem "Close" [cmd+w] press'
+    desktop.onAct = f => {
+      if (f.act === 'focus' && f.method === 'foreground') { state.key = f.window === MAIL; return { method_used: 'foreground', took_focus: true } }
+      if (f.act === 'press' && !state.key) throw new ScreenRefusal('needs_foreground', refusal, { retryable: true, detail: { helper: true, helperCode: 'needs_foreground' } })
+      return { method_used: f.method }
+    }
+    return () => desktop.of('act').map(a => `${a.act}:${a.method}:${a.target?.ref ?? a.window}`)
+  }
+  const path = ['File', 'Close']
+
+  const a = sessionFor({ vla: pointerModel().vla })
+  const acts = script(a.desktop)
+  const closed = await a.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.equal(closed.error, undefined)
+  assert.deepEqual([closed.ok, closed.backendUsed, closed.triedBackends], [true, 'foreground', ['ax', 'foreground']])
+  assert.deepEqual([closed.attempts[0]!.code, closed.attempts[0]!.message], ['needs_foreground', refusal])
+  assert.deepEqual(acts(), ['press:ax:m5', `focus:foreground:${MAIL}`, 'press:ax:m5', `focus:foreground:${NOTES}`],
+    'the press the helper refused went nowhere; the one that counts is sent with this window in front, and focus goes back')
+  assert.equal(closed.detail?.focusRestored, true)
+
+  // Pinned to accessibility the refusal is the answer: the command is not sent to the other document.
+  const b = sessionFor()
+  const pinnedActs = script(b.desktop)
+  const pinned = await b.session.intent(alice, { verb: 'menu', window: MAIL, path, strategy: 'ax' })
+  assert.deepEqual([pinned.ok, pinned.error?.code, pinned.error?.retryable, pinned.error?.message], [false, 'needs_foreground', true, refusal])
+  assert.deepEqual(pinnedActs(), ['press:ax:m5'])
+
+  // A refused press delivered nothing: a postcondition is checked once, after the press that was sent.
+  const c = setup()
+  script(c.desktop)
+  let checks = 0
+  const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+  const checked = await c.router.run({ verb: 'menu', window: MAIL, path }, { verify })
+  assert.deepEqual([checked.ok, checked.backendUsed, checks], [true, 'foreground', 1])
+})
+
 test('scroll_until scrolls a step, checks for the text itself, and stops at the end of the content', async () => {
   // A page: wheel until the text is in view.
   const page = fakePage({ visibleAfter: 3 })

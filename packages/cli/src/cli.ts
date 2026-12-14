@@ -61,6 +61,8 @@ Commands
          [--target P] [--to P] [--method auto|ax|event|foreground|cdp] [--text s] [--keys cmd+s,return] [--name action]
          [--dx n] [--dy n] [--button right] [--count 2] [--confirm]
          native drag needs --method foreground. drag also takes --from P for --target. intent drag routes automatically
+         a menu bar command by ref is needs_foreground while another window of its app is the key window;
+         nothing in the Apple menu is pressed
          for cells, one untargeted type sends real Tab and Return keys on macOS, e.g. --text $'Drink\\tPrice\\n'
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again

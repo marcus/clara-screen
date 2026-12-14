@@ -1899,6 +1899,113 @@ final class AuditActionTests: XCTestCase {
     XCTAssertFalse(mac.log.contains("perform logout AXPress"))
   }
 
+  // MARK: Items of the app's menu bar
+
+  /// The target app's menu bar (the Apple menu, and File with Close and an Export submenu in it) and a context menu,
+  /// which hangs from the window and not from the bar.
+  private func menuBar() {
+    func add(_ e: String, _ role: String, _ label: String = "", under parent: String? = nil, actions: [String] = ["AXPress", "AXCancel"]) {
+      mac.nodes[e] = NodeInfo(role: role, label: label, actions: actions, frame: f)
+      mac.parents[e] = parent
+    }
+    add("bar", "AXMenuBar", actions: [])
+    add("apple", "AXMenuBarItem", "Apple", under: "bar")
+    add("appleMenu", "AXMenu", "Apple", under: "apple", actions: ["AXCancel"])
+    add("restart", "AXMenuItem", "Restart…", under: "appleMenu")
+    add("recent", "AXMenuItem", "Recent Items", under: "appleMenu")
+    add("recentMenu", "AXMenu", "Recent Items", under: "recent", actions: ["AXCancel"])
+    add("clear", "AXMenuItem", "Clear Menu", under: "recentMenu")
+    add("file", "AXMenuBarItem", "File", under: "bar")
+    add("fileMenu", "AXMenu", "File", under: "file", actions: ["AXCancel"])
+    add("close", "AXMenuItem", "Close", under: "fileMenu")
+    add("export", "AXMenuItem", "Export", under: "fileMenu")
+    add("exportMenu", "AXMenu", "Export", under: "export", actions: ["AXCancel"])
+    add("png", "AXMenuItem", "PNG", under: "exportMenu")
+    add("text", "AXTextArea", actions: [])
+    add("context", "AXMenu", under: "text", actions: ["AXCancel"])
+    add("paste", "AXMenuItem", "Paste", under: "context")
+  }
+
+  func testAMenuBarCommandNeedsItsWindowToBeTheKeyWindow() throws {
+    menuBar()
+    _ = try act(.press, ref("close"))
+    XCTAssertTrue(mac.log.contains("perform close AXPress"), "the target is its app's key window, so the command is its own")
+    mac.log = []
+    mac.keyWindow = 8   // another document is key: Close would close that one
+    for op in [ActOp.press, .click, .action] {
+      let e = error { try self.act(op, self.ref("close")) { $0.action = "press" } }
+      XCTAssertEqual(e?.code, .needsForeground, op.rawValue)
+      XCTAssertEqual(e?.retryable, true, "nothing left the helper")
+      XCTAssertTrue(e?.detail.contains("a menu command would act there") == true, e?.detail ?? "no refusal")
+    }
+    // The command at the end of a submenu is a command like any other.
+    XCTAssertEqual(error { try self.act(.press, self.ref("png")) }?.code, .needsForeground)
+    mac.keyWindow = nil   // the app does not say which window is key
+    let unknown = error { try self.act(.press, self.ref("close")) }
+    XCTAssertEqual(unknown?.code, .needsForeground)
+    XCTAssertTrue(unknown?.detail.contains("a menu command could act on another window") == true, unknown?.detail ?? "no refusal")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
+  }
+
+  func testTheKeyWindowCheckIsForCommandsOfTheMenuBarOnly() throws {
+    menuBar()
+    mac.keyWindow = 8
+    // Opening a menu from the bar acts on no document. Neither does opening a submenu, or cancelling.
+    _ = try act(.press, ref("file"))
+    XCTAssertTrue(mac.log.contains("perform file AXPress"))
+    _ = try act(.press, ref("export"))
+    XCTAssertTrue(mac.log.contains("perform export AXPress"))
+    _ = try verb("close", "cancel")
+    XCTAssertTrue(mac.log.contains("perform close AXCancel"))
+    // A context menu is the window's own.
+    _ = try act(.press, ref("paste"))
+    XCTAssertTrue(mac.log.contains("perform paste AXPress"))
+    // A foreground act brings the window forward itself, which makes it the key window.
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    XCTAssertEqual(try act(.click, ref("close")) { $0.method = .foreground }["method_used"] as? String, "foreground")
+  }
+
+  func testNothingInTheAppleMenuIsPressedByRef() throws {
+    menuBar()
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    // Restart has no shortcut for the session shortcut check to catch. Where it sits is what refuses it.
+    let presses: [(String, ActOp, InputMethod)] = [
+      ("restart", .press, .auto), ("restart", .click, .ax), ("restart", .action, .auto), ("restart", .click, .foreground),
+      ("clear", .press, .auto), ("apple", .press, .auto),
+    ]
+    for (element, op, method) in presses {
+      let e = error { try self.act(op, self.ref(element)) { $0.action = "press"; $0.method = method } }
+      XCTAssertEqual(e?.code, .badRequest, "\(element) \(op.rawValue) \(method.rawValue)")
+      XCTAssertEqual(e?.extra["reason"] as? String, "apple_menu", element)
+      XCTAssertEqual(e?.retryable, false)
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasSuffix("event") || $0.hasPrefix("activate") }, mac.log.joined(separator: ", "))
+    // Closing it is always allowed: cancel is on the menu, not on an item.
+    _ = try verb("appleMenu", "cancel")
+    XCTAssertTrue(mac.log.contains("perform appleMenu AXCancel"))
+  }
+
+  func testTheAppleMenuIsRefusedExactlyWhereDescribeNamesIt() throws {
+    menuBar()
+    // What a classifier is shown as menuPath and what the press is refused by are one read of the item's ancestors.
+    for element in ["apple", "restart", "clear", "file", "close", "png", "paste"] {
+      var request = ActRequest(op: .press, window: 7)
+      request.target = ref(element)
+      request.lease = "L"
+      let path = try XCTUnwrap(try runner.describe(request)["menuPath"] as? [String], element)
+      let refused = error { try self.runner.act(request) }?.extra["reason"] as? String == "apple_menu"
+      XCTAssertEqual(refused, path.first == "Apple", "\(element): \(path.joined(separator: " > "))")
+    }
+    var request = ActRequest(op: .press, window: 7)
+    request.target = ref("clear")
+    XCTAssertEqual(try runner.describe(request)["menuPath"] as? [String], ["Apple", "Recent Items", "Clear Menu"])
+    // An item whose menu cannot be read is not pressed on the chance that it is some other menu.
+    mac.nodes["recentMenu"] = nil
+    let e = error { try self.act(.press, self.ref("clear")) }
+    XCTAssertEqual(e?.code, .staleRef)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform clear") })
+  }
+
   func testUntargetedPrintableKeysStopInPasswordFieldWhileEscapeWorks() throws {
     mac.focusedSecure = { true }
     let e = error { try self.act(.keys, nil) { $0.keys = [try! Keys.parseCombo("a")] } }
