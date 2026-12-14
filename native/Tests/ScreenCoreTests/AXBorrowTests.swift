@@ -1548,9 +1548,9 @@ final class AXBorrowRunnerTests: XCTestCase {
       let e = error { try self.choose("combo", "Suite") }
       XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
       XCTAssertEqual(e?.retryable, false)
-      XCTAssertEqual(mac.log.filter { $0.hasPrefix("set ") || $0.hasPrefix("replace-selection ") },
-                     [selection ? "replace-selection combo Suite" : "set combo Suite"])
-      XCTAssertFalse(mac.log.contains("focus combo"))
+      // Chromium can focus the field to expose its list before filtering. No focus or write follows the failure.
+      let actions = mac.log.filter { $0 == "focus combo" || $0.hasPrefix("set ") || $0.hasPrefix("replace-selection ") }
+      XCTAssertEqual(actions, selection ? ["focus combo", "replace-selection combo Suite"] : ["set combo Suite"])
       XCTAssertEqual(typed(), "")
     }
   }
