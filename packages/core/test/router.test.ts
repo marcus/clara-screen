@@ -762,6 +762,58 @@ test('open waits out a splash screen and says what is in front, apart from what 
   assert.equal(steady.desktop.of('windows').length, lists + 2, 'one list before the launch and one after: no settle read')
 })
 
+test('open on a window list that never holds still answers when its settle time is used up, and says so', async () => {
+  const app = { pid: 9, bundle: 'org.example.reel', app: 'Reel', frame: { x: 0, y: 0, width: 500, height: 400 }, onscreen: true }
+  // `launch` puts the first window up, and `onList` runs before every window list after it.
+  const scripted = (first: number, onList: (desktop: Desktop, lists: number) => void, openSettleLimitMs = 150) => {
+    const made = sessionFor({ openSettleMs: 40, openSettleLimitMs, launcher: { bundleOf: async () => app.bundle, launch: async () => {
+      made.desktop.windows.push({ ...app, window: first, title: 'Reel' })
+      const request = made.desktop.request.bind(made.desktop)
+      let lists = 0
+      made.desktop.request = async (op, fields) => {
+        if (op === 'windows') onList(made.desktop, ++lists)
+        return request(op, fields)
+      }
+    } } })
+    return made.session.open(alice, { app: 'Reel', timeoutMs: 4_000 })
+  }
+  const without = (desktop: Desktop, window: number): void => { desktop.windows = desktop.windows.filter(w => w.window !== window) }
+
+  // A window that is a different size at every look: the looks stop, and the answer is the last one, marked.
+  let looks = 0
+  const moving = await scripted(71, (desktop, lists) => { looks = lists; desktop.windows.find(w => w.window === 71)!.frame = { ...app.frame, width: 500 + lists } })
+  assert.deepEqual([moving.windows.map(w => w.window), moving.settling, moving.settled, moving.timedOut], [[71], true, undefined, undefined])
+  assert.ok(looks > 2 && moving.waitedMs < 2_000, `${looks} looks in ${moving.waitedMs} ms, of the 4,000 it may wait for a window`)
+  assert.equal(moving.windows[0]!.frame.width, 500 + looks, 'what the last look showed')
+
+  // Windows that keep coming, one more at every look: all that are listed, and not called settled.
+  const more = await scripted(71, (desktop, lists) => { desktop.windows.push({ ...app, window: 71 + lists, title: `Reel ${lists}` }) })
+  assert.deepEqual([more.windows[0]!.window, more.windows.length > 2, more.settling, more.settled], [71, true, true, undefined])
+  assert.ok(more.waitedMs < 2_000, `answered after ${more.waitedMs} ms`)
+
+  // A window that is there at one look and gone at the next, again and again, uses the settle time up too.
+  const blinking = await scripted(71, (desktop, lists) => {
+    without(desktop, 71)
+    if (lists % 2 === 0) desktop.windows.push({ ...app, window: 71, title: 'Reel' })
+  })
+  assert.deepEqual([blinking.windows.map(w => w.window), blinking.settling, blinking.settled, blinking.timedOut], [[71], true, undefined, undefined])
+  assert.ok(blinking.waitedMs < 3_000, `answered after ${blinking.waitedMs} ms`)
+
+  // A list that changes and then holds still inside that time is an answer like any other.
+  const twice = await scripted(71, (desktop, lists) => { if (lists <= 2) desktop.windows.find(w => w.window === 71)!.frame = { ...app.frame, width: 500 + lists } }, 2_000)
+  assert.deepEqual([twice.windows.map(w => w.window), twice.windows[0]!.frame.width, twice.settling, twice.settled], [[71], 502, undefined, undefined])
+
+  // The time with no window listed is the wait for a window, not settle time: after a splash screen went, a main
+  // window that comes later than the settle time is long is still looked at twice.
+  const late = await scripted(70, (desktop, lists) => {
+    if (lists !== 2) return
+    without(desktop, 70)
+    setTimeout(() => desktop.windows.push({ ...app, window: 71, title: 'Reel' }), 700)
+  }, 400)
+  assert.deepEqual([late.windows.map(w => w.window), late.settled, late.settling], [[71], true, undefined])
+  assert.ok(late.waitedMs >= 700, `the main window came 700 ms after the splash went (${late.waitedMs})`)
+})
+
 test('an act says what it did apart from how it was delivered, and a look says when its edge was clamped or its crop applied', async () => {
   const { desktop, session } = sessionFor()
   desktop.onAct = f => ({ method_used: f.method ?? 'auto', effect: f.act === 'click' ? 'no_effect' : f.act === 'type' ? 'changed' : 'odd', took_focus: true, focus_restored: f.act === 'type' })

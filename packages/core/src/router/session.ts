@@ -67,6 +67,11 @@ export interface SessionOptions {
    * handed back, and a window still growing is looked at again. Default 350; 0 answers with the first window listed.
    */
   openSettleMs?: number
+  /**
+   * How long `open` goes on looking at a window list that is different at every look, before it answers with the
+   * last look and `settling: true`. Default 1,500. The window a batch binds to `"$new"` has its `waitMs` instead.
+   */
+  openSettleLimitMs?: number
   /** Where page screenshots go. Helper shots go where the helper puts them. */
   shotDir?: string
   /** How `open` and `quit` find, start and stop apps. Default: Launch Services on this Mac (`osascript`, `/usr/bin/open`). */
@@ -171,8 +176,13 @@ interface Staying {
  *
  * `waitMs` limits the wait for a window and starting another look: the look that settles the list may end after
  * it. A `settleMs` of 0 answers with the first list that has a window.
+ *
+ * `settleLimitMs` is for a list that never holds still (a window that keeps changing size, windows that keep
+ * coming). It limits the looks that settle the list, added up: when another one would pass it, what is listed is
+ * the answer and `steady` is false. The first of those looks is always made, and the time with nothing listed is
+ * not counted, being the wait for a window.
  */
-async function windowsThatStay(read: () => Promise<WindowInfo[]>, waitMs: number, settleMs: number, restMs: number): Promise<Staying> {
+async function windowsThatStay(read: () => Promise<WindowInfo[]>, waitMs: number, settleMs: number, restMs: number, settleLimitMs = Infinity): Promise<Staying> {
   const start = performance.now()
   const left = (): number => waitMs - (performance.now() - start)
   const seen = new Set<number>()
@@ -184,6 +194,7 @@ async function windowsThatStay(read: () => Promise<WindowInfo[]>, waitMs: number
   let windows = await look()
   let first: number[] | undefined
   let steady = true
+  let settling = 0
   for (;;) {
     while (!windows.length && left() > 0) {
       await sleep(Math.min(restMs, Math.max(1, left())))
@@ -191,9 +202,11 @@ async function windowsThatStay(read: () => Promise<WindowInfo[]>, waitMs: number
     }
     if (!windows.length || settleMs <= 0) break
     first ??= windows.map(w => w.window)
-    const before = windows
+    if (settling > 0 && settling + settleMs > settleLimitMs) { steady = false; break }
+    const before = windows, from = performance.now()
     await sleep(settleMs)
     windows = await look()
+    settling += performance.now() - from
     steady = windows.every(w => before.some(b => b.window === w.window && b.frame.width === w.frame.width && b.frame.height === w.frame.height))
     if (windows.length && (steady || left() <= 0)) break
   }
@@ -299,6 +312,8 @@ export interface OpenResult {
   running?: boolean
   /** True when the first window listed (a splash screen) was gone or joined by another by the time the list settled; `windows` is what stayed. */
   settled?: boolean
+  /** Set when the window list was still changing at the last look (windows coming, going or changing size) and `open` stopped looking: `windows` is that look, and a later listing may differ. Never with `settled`. */
+  settling?: true
 }
 export interface QuitRequest {
   /** The app's name as Launch Services knows it (`TextEdit`), or a path to its bundle. */
@@ -334,6 +349,8 @@ export interface SessionHealth { surface: SurfaceTarget; backends: HealthReport;
  */
 export const SENSITIVE_BUNDLES: readonly string[] = ['com.apple.SecurityAgent', 'com.apple.LocalAuthentication.UIAgent']
 const OPEN_SETTLE_MS = 350
+/** How long `open` goes on looking at a window list that is different at every look. */
+const OPEN_SETTLE_LIMIT_MS = 1_500
 const OPEN_TIMEOUT_MS = 8_000
 const QUIT_TIMEOUT_MS = 3_000
 const APP_POLL_MS = 150
@@ -715,8 +732,9 @@ export class DesktopSession {
    *
    * An app that was not showing a window gets `openSettleMs` after its first one appears, and the list is read
    * again, until nothing in it is new or a different size: a splash screen that closed is replaced by the window
-   * that followed it (`windowsThatStay`). `activated` is what was asked; `front` is what the window list shows
-   * afterwards.
+   * that followed it (`windowsThatStay`). A list that is still changing after `openSettleLimitMs` of that is
+   * returned as it is, with `settling: true`, instead of being watched until `timeoutMs`. `activated` is what was
+   * asked; `front` is what the window list shows afterwards.
    */
   async open(caller: Caller, request: OpenRequest): Promise<OpenResult> {
     const app = typeof request.app === 'string' ? request.app.trim() : ''
@@ -746,13 +764,16 @@ export class DesktopSession {
     // The first window of a starting app may be its splash screen: the answer is what stays, by the rule a batch
     // binds "$new" with. If nothing does, the wait for a window goes on until the deadline.
     const settleMs = fresh ? Math.max(0, this.options.openSettleMs ?? OPEN_SETTLE_MS) : 0
-    const stay = await windowsThatStay(matching, Math.max(0, request.timeoutMs ?? OPEN_TIMEOUT_MS), settleMs, APP_POLL_MS)
+    const stay = await windowsThatStay(matching, Math.max(0, request.timeoutMs ?? OPEN_TIMEOUT_MS), settleMs, APP_POLL_MS,
+      Math.max(0, this.options.openSettleLimitMs ?? OPEN_SETTLE_LIMIT_MS))
     let windows = stay.windows
     const first = stay.first
     const running = windows.length || !launcher.isRunning ? undefined : await launcher.isRunning(bundle).catch(() => undefined)
     const restored = await watch?.check()
     if (restored && windows.some(w => w.front)) windows = await matching()
-    const changed = first !== undefined && (first.length !== windows.length || windows.some(w => !first.includes(w.window)))
+    // A list that was still changing when the looks stopped is not what stayed: it says so instead.
+    const settling = !stay.steady && windows.length > 0
+    const changed = !settling && first !== undefined && (first.length !== windows.length || windows.some(w => !first.includes(w.window)))
     const front = windows.some(w => typeof w.front === 'boolean') ? windows.some(w => w.front === true) : undefined
     const activation = {
       ...(front !== undefined ? { front } : {}),
@@ -762,7 +783,8 @@ export class DesktopSession {
     this.record('screen.open', caller, { actionClass, bundle, effect: 'ok', detail: { app, activate, windows: windows.map(w => w.window), ...activation } })
     return {
       app, bundle, activated: activate, ...activation, windows, waitedMs: this.now() - started,
-      ...(windows.length ? {} : { timedOut: true }), ...(running !== undefined ? { running } : {}), ...(changed ? { settled: true } : {}),
+      ...(windows.length ? {} : { timedOut: true }), ...(running !== undefined ? { running } : {}),
+      ...(changed ? { settled: true } : {}), ...(settling ? { settling: true as const } : {}),
     }
   }
 

@@ -44,6 +44,8 @@ In a `desktop_batch`, put `window: "$new"` on the steps after the act or intent 
 
 When two or more new windows stay, the `"$new"` step is refused as `stale_ref` with nothing sent to either, and `error.detail.candidates` lists each one's `window`, `title`, `width` and `height`: use the number you mean in your next call. A `timeout` means none stayed (`error.detail.gone` lists what showed and went) or they were still changing when the wait ended.
 
+`desktop_open` waits out a starting app's first windows by the same rule, for a second and a half at most. `settling: true` in its reply means they were still changing then: list them again with `desktop_windows` before you choose one.
+
 ## Guide the optional visual pointer
 
 For `desktop_vla` (Dexter), pass a tight `roi` in window points with `x`, `y`, `width` and `height`. Aim for at least 2x magnification. Keep nearby landmarks and both drag endpoints visible. Exclude every forbidden control. If that is impossible, choose another method.

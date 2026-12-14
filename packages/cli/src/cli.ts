@@ -34,6 +34,8 @@ Commands
   open --app "Numbers" [--activate] [--timeout-ms n]
                                         start an app behind what is in front and wait for its window; a splash
                                         screen is waited out. activated is what was asked, front what happened
+                                        settling: true means its windows were still changing when the wait for them to
+                                        hold still ended: list them again before choosing one
                                         unexpectedActivation flags a background launch that came forward. Check focusRestored
   quit --app "TextEdit" [--timeout-ms n]
                                         ask an app to quit and wait for it to go. quit: false with timedOut means it
