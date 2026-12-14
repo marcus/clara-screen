@@ -97,7 +97,7 @@ public final class LeaseTable {
     try lock.withLock {
       guard _armed else { throw ScreenError(.stopped, "Screen control is stopped. The user can re-arm it") }
       if let client, !connected(client) { throw Self.clientGone }
-      if l.foreground, let other = standingForeground(against: l.id, now: now, connected: connected) { throw Self.foregroundHeld(by: other) }
+      if l.foreground, let refusal = heldForeground(against: l.id, client: client, now: now, connected: connected) { throw refusal }
       if let w = l.window, let other = leases.values.first(where: {
         guard $0.window == w, $0.id != l.id, let holder = clients[$0.id], holder.until > now else { return false }
         return holder.id != client && connected(holder.id)
@@ -123,10 +123,14 @@ public final class LeaseTable {
     }
   }
 
-  /// The foreground lease that keeps a request for the lease `id` out, when one does (see `set`). The runner asks
-  /// before it asks a person about a request that cannot stand.
+  /// The foreground lease that keeps a request for the lease `id` out, when one does (see `set`).
   public func foregroundHolder(against id: String, now: Date, connected: (String) -> Bool = { _ in true }) -> Lease? {
     lock.withLock { standingForeground(against: id, now: now, connected: connected) }
+  }
+  /// The refusal that a request by `client` for the foreground lease `id` meets while another holder keeps it, when
+  /// one does. The runner asks before it asks a person about a request that cannot stand.
+  public func foregroundRefusal(against id: String, client: String? = nil, now: Date, connected: (String) -> Bool = { _ in true }) -> ScreenError? {
+    lock.withLock { heldForeground(against: id, client: client, now: now, connected: connected) }
   }
   /// Under the lock.
   private func standingForeground(against id: String, now: Date, connected: (String) -> Bool) -> Lease? {
@@ -134,14 +138,23 @@ public final class LeaseTable {
     guard let holder = clients[other.id] else { return other }
     return holder.until > now && connected(holder.id) ? other : nil
   }
+  /// Under the lock. The refusal for a foreground lease that another holder keeps. Its name is data from that
+  /// holder's client. One that another client holds is refused as a window it holds is: the request can be made
+  /// again, and the refusal says who holds the foreground and when the hold lapses unless it is renewed. A lease
+  /// whose client nobody named, or that this client set under another id, says only who holds it.
+  private func heldForeground(against id: String, client: String?, now: Date, connected: (String) -> Bool) -> ScreenError? {
+    guard let other = standingForeground(against: id, now: now, connected: connected) else { return nil }
+    let name = other.agent.shownName
+    guard let holder = clients[other.id], holder.id != client else {
+      return ScreenError(.notLeased, "foreground lease held by \"\(name)\"")
+    }
+    let ms = Int((holder.until.timeIntervalSince(now) * 1000).rounded(.up))
+    return ScreenError(.notLeased, "foreground lease held by \"\(name)\" through another client. The hold lapses in \((ms + 999) / 1000) s unless it is renewed",
+                       retryable: true, extra: ["held_by": Agent.shown(other.agent.id), "held_by_name": name, "expires_in_ms": ms])
+  }
 
   /// The refusal for a lease whose client went away while it was asked for. Nobody is there to read it.
   public static var clientGone: ScreenError { ScreenError(.notLeased, "the client that asked for this lease has gone") }
-
-  /// The refusal for a foreground lease that another holder keeps. Its name is data from that holder's client.
-  public static func foregroundHeld(by other: Lease) -> ScreenError {
-    ScreenError(.notLeased, "foreground lease held by \"\(other.agent.shownName)\"")
-  }
 
   /// Who holds a window, as a list of windows names it: the holder's id as `shown`, or its name when the id shows
   /// nothing. The id is free text from the holder's client and is read by every agent that lists windows.

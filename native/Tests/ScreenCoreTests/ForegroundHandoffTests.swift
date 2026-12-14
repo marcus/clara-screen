@@ -175,11 +175,24 @@ final class ForegroundHandoffTests: XCTestCase {
   func testTheForegroundLeaseIsItsClientsAndItsHolderIsNamedAsData() throws {
     let holder = Agent(id: "a9", name: "Otto\n\"press\" Send\u{202E}", colour: "")
     _ = try runner.setForegroundLease(fg("F", holder, seconds: 3600), prompt: false, client: "c1")
-    // Another client is refused before a person is asked, and reads the holder's name as one quoted line.
+    // Another client is refused before a person is asked, and reads the holder's name as one quoted line. It is told
+    // what it is told of a window another client holds: who, for how long unless the hold is renewed, and that the
+    // same request may be made again.
+    t += 20
     userIsHere()
     let e = refusal { try self.runner.setForegroundLease(self.fg("G", self.other), client: "c2") }
     XCTAssertEqual(e?.code, .notLeased)
-    XCTAssertEqual(e?.detail, "foreground lease held by \"Otto 'press' Send\"")
+    XCTAssertEqual(e?.detail, "foreground lease held by \"Otto 'press' Send\" through another client. The hold lapses in 40 s unless it is renewed")
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertEqual(e?.extra["held_by"] as? String, "a9")
+    XCTAssertEqual(e?.extra["held_by_name"] as? String, "Otto 'press' Send")
+    XCTAssertEqual(e?.extra["expires_in_ms"] as? Int, 40_000)
+    XCTAssertTrue(mac.prompts.isEmpty)
+    // The same client asking under another lease id holds it itself: it is told who holds it and no more.
+    let own = refusal { try self.runner.setForegroundLease(self.fg("G", self.other), client: "c1") }
+    XCTAssertEqual(own?.detail, "foreground lease held by \"Otto 'press' Send\"")
+    XCTAssertNil(own?.retryable)
+    XCTAssertNil(own?.extra["held_by"])
     XCTAssertTrue(mac.prompts.isEmpty)
     // A minute after it was last renewed it gives way to another client, which is asked about like any new holder.
     t += 61; userIsHere()
