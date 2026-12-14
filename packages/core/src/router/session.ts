@@ -742,6 +742,26 @@ function axElement(raw: unknown, limit: number): AxElement | undefined {
   }
 }
 
+/**
+ * The most bytes of the label of the element an act says it acted on, in what a caller is sent: the limit of a
+ * search's only match. The helper names the element whole, however long its label is, and a megabyte of label was a
+ * megabyte of answer. An act's answer says what was acted on. It is not where a document is read.
+ */
+const ACTED_LABEL_BYTES = AX_ONLY_MATCH_BYTES
+
+/**
+ * The element an act says it acted on, as a caller is sent it: its label held to ACTED_LABEL_BYTES, cut between
+ * characters, with `labelLeft` for the bytes that leaves out, as the element of a read says it (axElement). An
+ * element whose label fits is returned as it is, with no new key. This is done where an answer leaves the session
+ * and not where the helper's reply is read: core itself uses the whole label, for the audit line's check that a
+ * label does not show the text that was typed, and to find a field again by its name.
+ */
+function heldActed<T>(acted: T): T {
+  if (!isObject(acted) || typeof acted.label !== 'string') return acted
+  const { text, left } = bounded(acted.label, ACTED_LABEL_BYTES)
+  return left ? { ...acted, label: text, labelLeft: left } : acted
+}
+
 /** How a command went: whether it ended well, what it printed, and whether it was stopped for taking too long. */
 export interface Ran { ok: boolean; stdout: string; stderr: string; timedOut?: true }
 export type Run = (file: string, args: string[]) => Promise<Ran>
@@ -3479,6 +3499,10 @@ export class DesktopSession {
           result.raw = raw
         }
       }
+      // The audit line was written from the whole label of what was acted on. The answer holds it to its limit, in
+      // the helper's own reply too.
+      const acted = heldActed(result?.acted)
+      if (result && acted !== result.acted) { result.acted = acted; result.raw = { ...result.raw, acted } }
     }
   }
 
@@ -3876,6 +3900,11 @@ export class DesktopSession {
         ...shotAudit(result.afterShot),
       },
     })
+    // What the intent's act said it acted on is held to the same limit, wherever the answer has it: in its detail,
+    // and in the detail of the error of an act that was delivered and failed. The routes read it whole.
+    const acted = heldActed(result.detail?.acted), failed = heldActed(result.error?.detail?.acted)
+    if (result.detail && acted !== result.detail.acted) result.detail = { ...result.detail, acted }
+    if (result.error?.detail && failed !== result.error.detail.acted) result.error = { ...result.error, detail: { ...result.error.detail, acted: failed } }
     return result
   }
 
