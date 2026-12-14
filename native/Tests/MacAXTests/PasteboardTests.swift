@@ -18,7 +18,7 @@ final class PasteboardTests: XCTestCase {
       }
       XCTAssertTrue(attempted)
       XCTAssertEqual(result, path)
-      XCTAssertTrue(board.settledItems()?.isEmpty ?? true)
+      XCTAssertTrue(board.pasteboardItems?.isEmpty ?? true)
       XCTAssertNil(board.string(forType: .string))
     }
   }
@@ -29,7 +29,7 @@ final class PasteboardTests: XCTestCase {
     board.clearContents()
     board.setString("previous copy", forType: .string)
     _ = AX.pasteText("abc@example.test", on: board) { "Edit > Paste" }
-    XCTAssertEqual(board.settledString("previous copy"), "previous copy")
+    XCTAssertEqual(board.string(forType: .string), "previous copy")
   }
 
   func testCleanupPreservesANewerCopy() {

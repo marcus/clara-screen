@@ -26,12 +26,13 @@ final class ClipboardTests: XCTestCase {
     put(1, .rtf, [1, 2])
     put(1, .html, [3, 4])
     put(2, .png, [5, 6])
-    // Written past AppKit: let it see both items before a test reads the board through it.
-    _ = board.settledItems { $0.count == 2 }
+    // Written past AppKit, which hears of it a moment late: let it see both items before a test reads the board.
+    let deadline = Date().addingTimeInterval(2)
+    while board.pasteboardItems?.count != 2, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
   }
 
   private func checkSeed(_ board: NSPasteboard) throws {
-    let items = try XCTUnwrap(board.settledItems { $0.count == 2 })
+    let items = try XCTUnwrap(board.pasteboardItems)
     XCTAssertEqual(items.count, 2)
     XCTAssertEqual(items.first?.types, [.rtf, .html])
     XCTAssertEqual(items.first?.data(forType: .rtf), Data([1, 2]))
@@ -92,7 +93,7 @@ final class ClipboardTests: XCTestCase {
       XCTAssertEqual(result.text, "delayed")
       XCTAssertEqual(result.restoration, .restored)
       XCTAssertEqual(calls, 1)
-      XCTAssertTrue(board.settledItems()?.isEmpty == true)
+      XCTAssertTrue(board.pasteboardItems?.isEmpty == true)
     }
   }
 
@@ -150,7 +151,7 @@ final class ClipboardTests: XCTestCase {
       guard case .failure(let failure) = result else { return XCTFail() }
       XCTAssertEqual(failure.code, .tooLarge)
       XCTAssertEqual(failure.restoration, .restored)
-      XCTAssertTrue(board.settledItems()?.isEmpty == true)
+      XCTAssertTrue(board.pasteboardItems?.isEmpty == true)
     }
   }
 
@@ -183,6 +184,36 @@ final class ClipboardTests: XCTestCase {
       XCTAssertEqual(failure.code, .changed)
       XCTAssertEqual(failure.restoration, .skippedChanged)
       XCTAssertEqual(board.string(forType: .string), "later")
+    }
+  }
+
+  // A restore goes through Pasteboard Manager, and AppKit hears of that a moment late. Until it has, the next
+  // operation reads the board as it was staged. When restore returns before then, the second of these two fails
+  // within a few rounds and the first in most runs.
+  func testPastesBackToBackKeepTheOwnersText() throws {
+    continueAfterFailure = false
+    try withBoard { board in
+      board.setString("the owner's text", forType: .string)
+      let clipboard = Clipboard(on: board)
+      for round in 0..<300 {
+        let paste = try clipboard.paste("staged \(round)") { nil }.get()
+        XCTAssertEqual(paste.restoration, .restored, "round \(round)")
+      }
+      XCTAssertEqual(board.string(forType: .string), "the owner's text")
+    }
+  }
+
+  func testAppKitHasSeenARestoreWhenItReturns() throws {
+    continueAfterFailure = false
+    try withBoard { board in
+      let clipboard = Clipboard(on: board)
+      for round in 0..<200 {
+        var staged = 0
+        let paste = try clipboard.paste("staged \(round)") { staged = board.changeCount; return nil }.get()
+        XCTAssertEqual(paste.restoration, .restored, "round \(round)")
+        XCTAssertNotEqual(board.changeCount, staged, "round \(round): AppKit still shows the staged board")
+        XCTAssertTrue(board.pasteboardItems?.isEmpty == true, "round \(round): the board was empty before the paste")
+      }
     }
   }
 

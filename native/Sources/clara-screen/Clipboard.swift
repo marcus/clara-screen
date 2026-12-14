@@ -209,7 +209,19 @@ struct Clipboard {
         else { return .failed }
       }
     }
-    return PasteboardSynchronize(handle).contains(.clientIsOwner) ? .restored : .skippedChanged
+    guard PasteboardSynchronize(handle).contains(.clientIsOwner) else { return .skippedChanged }
+    awaitAppKit(past: count)
+    return .restored
+  }
+
+  /// AppKit hears of a write it did not make itself a moment late: well under a millisecond on a quiet Mac, a few
+  /// under load. Until it does, this process still reads the board that the restore just replaced, at its old count.
+  /// An operation that starts in that moment saves the staged text as the owner's and later puts that back, and a
+  /// read returns it. The count moving is the sign that AppKit has caught up, and what it shows from then on is whole.
+  /// The board itself is right either way, so a wait that runs out leaves the restore as it was reported.
+  private func awaitAppKit(past count: Int) {
+    let deadline = ContinuousClock.now + .milliseconds(250)
+    while board.changeCount == count && ContinuousClock.now < deadline { Thread.sleep(forTimeInterval: 0.0005) }
   }
 }
 
