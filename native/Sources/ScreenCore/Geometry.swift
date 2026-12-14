@@ -139,10 +139,19 @@ public enum Shot {
     return (max(1, Int((pw * s).rounded())), max(1, Int((ph * s).rounded())))
   }
 
-  /// A sheet sits over another window of its app. With no accessibility answer, only infer the
-  /// attachment for an untitled panel centered over its parent, never for the parent itself.
-  public static func isolateSheet(window: WindowInfo, behind: [CGRect], isSheet: () -> Bool?) -> Bool {
-    guard !window.systemChrome, !behind.isEmpty else { return false }
+  /// A sheet or its popover can cause a whole window group to be squeezed into one frame,
+  /// even with an exact filter rect. An untitled app panel crossing an edge is ambiguous
+  /// from either side, regardless of whether AX identifies the target as a sheet.
+  public static func isolateSheet(window: WindowInfo, behind: [CGRect], untitledAbove: [CGRect] = [],
+                                  isSheet: () -> Bool?) -> Bool {
+    guard !window.systemChrome else { return false }
+    func crossesEdge(_ other: CGRect) -> Bool {
+      !window.frame.intersection(other).isEmpty && !window.frame.contains(other) && !other.contains(window.frame)
+    }
+    if untitledAbove.contains(where: crossesEdge) || (window.title.isEmpty && behind.contains(where: crossesEdge)) {
+      return true
+    }
+    guard !behind.isEmpty else { return false }
     if let known = isSheet() { return known }
     return window.title.isEmpty && behind.contains { parent in
       abs(parent.midX - window.frame.midX) <= 1 && parent.contains(window.frame)
@@ -155,12 +164,14 @@ public enum Shot {
   public enum WindowFit: Equatable {
     case exact                 // content is the window: map pixels with the window frame
     case crop(CGRect)          // crop these pixels (top-left origin) out of a capture of the whole content
-    case unknown               // wider content at an unknown place: capture the window's screen region instead
+    case unknown               // wider content at an unknown place: isolate the target or fail
   }
 
   /// `content` is the filter's content rect in points, `window` the window's global frame, `scale` output pixels per
   /// point. Content in global coordinates that holds the window is cropped; content of the window's own size is exact.
-  public static func windowFit(content: CGRect, window: CGRect, scale: CGFloat) -> WindowFit {
+  /// When isolating an attachment the filter can still report the whole group's original bounds.
+  public static func windowFit(content: CGRect, window: CGRect, scale: CGFloat, isolated: Bool = false) -> WindowFit {
+    if isolated { return .exact }
     let tol: CGFloat = 1
     if content.isEmpty || (abs(content.width - window.width) <= tol && abs(content.height - window.height) <= tol) { return .exact }
     let grown = content.insetBy(dx: -tol, dy: -tol)

@@ -58,7 +58,13 @@ final class WindowStream: NSObject, SCStreamDelegate, SCStreamOutput {
     fullSize = Shot.outputSize(points: window.frame.size, scale: CGFloat(filter.pointPixelScale), edge: config.maxEdge)
     let size = region?.outputSize(edge: config.maxEdge) ?? fullSize
     guard size.width > 0, size.height > 0 else { throw ScreenError(.noWindow, "window has no capture area") }
-    switch Shot.windowFit(content: filter.contentRect, window: window.frame, scale: 1) {
+    let isolate = Capture.needsIsolation(window, content: content)
+    if #available(macOS 14.2, *) {
+      c.includeChildWindows = false
+    } else if isolate {
+      throw ScreenError(.failed, "cannot isolate an attached window on this macOS version")
+    }
+    switch Shot.windowFit(content: filter.contentRect, window: window.frame, scale: 1, isolated: isolate) {
     case .exact:
       if let region { c.sourceRect = region.local }
     case .crop(let rect): c.sourceRect = region?.sourceRect(windowOriginInContent: rect.origin) ?? rect
@@ -71,7 +77,6 @@ final class WindowStream: NSObject, SCStreamDelegate, SCStreamOutput {
     if region != nil { c.preservesAspectRatio = false } // fill both rounded output dimensions
     c.ignoreShadowsSingleWindow = true
     c.ignoreGlobalClipSingleWindow = true
-    if #available(macOS 14.2, *) { c.includeChildWindows = false }
     c.minimumFrameInterval = CMTime(value: 1, timescale: Int32(config.fps))
     c.pixelFormat = kCVPixelFormatType_32BGRA
     c.queueDepth = 2
