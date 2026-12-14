@@ -236,7 +236,7 @@ export const TOOLS: readonly ToolDef[] = [
     inputSchema: {
       type: 'object', required: ['steps'],
       properties: {
-        steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, or desktop_vla with instruction. Put roi and trace in args as on the individual tools. Verify with desktop_ax or desktop_look.' }, args: { type: 'object' }, waitMs: WAIT, expect: EXPECT, requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. A state verb that says already: true passes both: nothing needed doing. expectChanged: true is the same as true.', anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }] } } } },
+        steps: { type: 'array', minItems: 1, items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, or desktop_vla with instruction. Put roi and trace in args as on the individual tools. Verify with desktop_ax or desktop_look.' }, args: { type: 'object' }, waitMs: WAIT, expect: EXPECT, requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. A state verb that says already: true passes both: nothing needed doing. One that read back the other state than it names (checked: false after check) fails both. expectChanged: true is the same as true.', anyOf: [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }] } } } },
         holdForeground: { type: 'boolean', description: 'Focus the first native target before step one and hold through reads and input. Keys and type on that target default to foreground. Hand back once at the end unless already held.' },
         expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean' },
       },
@@ -285,7 +285,7 @@ export interface BatchResult {
   failedAt?: number
   /** True when steps after the failure were not run. */
   stopped?: boolean
-  /** Delivered acts and intents with no observed change, including unknown effects. */
+  /** Delivered acts and intents with no observed change, including unknown effects, and a state verb that read back the other state. */
   unverified?: number[]
   /** The initial focus act changed focus, or null if the helper did not say. */
   tookFocus?: boolean | null
@@ -427,11 +427,12 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
         if (entry.ok && isMutation(call.tool)) {
           const verified = isObject(result) && isObject(result.verification) && result.verification.outcome === 'verified'
           const intercepted = call.tool === 'desktop_act' && isObject(result) && result.blockedBy
+          const state = stateRead(call.tool, call.args, result)
           const missed = intercepted
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
-            : call.requireEffect ? effectMissed(i, result, call.requireEffect) : undefined
+            : call.requireEffect ? effectMissed(i, result, call.requireEffect, state) : undefined
           if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
-          else if (!verified && effectOf(result) !== 'changed' && !saidAlready(result)) unverified.push(i)
+          else if (!verified && (state?.reached === false || (effectOf(result) !== 'changed' && !saidAlready(result)))) unverified.push(i)
           if (entry.ok && args.compact === true && call.tool === 'desktop_act' && isObject(result)) {
             const { raw, ...receipt } = result
             entry.result = receipt
@@ -468,20 +469,42 @@ export function effectOf(result: unknown): string | undefined {
 }
 /** A state verb (check, expand, select and the rest) found its target already so: `no_effect`, because nothing needed doing. */
 const saidAlready = (result: unknown): boolean => isObject(result) && result.already === true
-function effectMissed(step: number, result: unknown, required: true | 'changed'): ScreenRefusal | undefined {
+/** The state each state verb is for, under the name its reply reads it back by. `clear` reads none back. */
+const VERB_STATE: Record<string, readonly [field: string, want: boolean]> = {
+  check: ['checked', true], uncheck: ['checked', false], expand: ['expanded', true], collapse: ['expanded', false],
+  select: ['selected', true], scroll_to: ['visible', true],
+}
+interface StateRead { verb: string; field: string; got: boolean; reached: boolean }
+/** What a state verb step read back, beside what its verb is for. Nothing for any other step, or a reply with no such state. */
+function stateRead(tool: string, args: Args, result: unknown): StateRead | undefined {
+  if (tool !== 'desktop_act' || args.act !== 'action' || typeof args.name !== 'string' || !isObject(result)) return undefined
+  const verb = args.name.toLowerCase().replace(/[- ]/g, '_')   // as the helper reads the name
+  if (!Object.hasOwn(VERB_STATE, verb)) return undefined
+  const [field, want] = VERB_STATE[verb]!
+  const got = result[field]
+  return typeof got === 'boolean' ? { verb, field, got, reached: got === want } : undefined
+}
+function effectMissed(step: number, result: unknown, required: true | 'changed', state?: StateRead): ScreenRefusal | undefined {
   const effect = effectOf(result) ?? 'unknown'
   const incidental = isObject(result) && (result.incidentalChange || (isObject(result.detail) && result.detail.incidentalChange))
   if (incidental) return new ScreenRefusal('no_effect', `steps[${step}] changed the title or chrome. Verify the target before continuing.`,
     { retryable: false, detail: { step, effect, incidentalChange: true } })
-  // Nothing needed doing, and the helper read the state to know it: that is not a miss.
-  if (saidAlready(result)) return undefined
-  if (effect === 'changed' || (effect !== 'no_effect' && required !== 'changed')) return undefined
+  // A state verb that read back the other state than the one it is for did not do what the step was for, whatever
+  // moved: that is a miss under either form.
+  const other = state?.reached === false
+  if (!other) {
+    // Nothing needed doing, and the helper read the state to know it: that is not a miss.
+    if (saidAlready(result)) return undefined
+    if (effect === 'changed' || (effect !== 'no_effect' && required !== 'changed')) return undefined
+  }
   const r = result as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown }
   const how = typeof r.methodUsed === 'string' ? r.methodUsed : typeof r.backendUsed === 'string' ? r.backendUsed : undefined
-  const message = effect === 'no_effect'
+  const message = other
+    ? `steps[${step}] ran ${state.verb} and read back ${state.field}: ${state.got}. It did not reach the state it is for: look before sending it again.`
+    : effect === 'no_effect'
     ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing visible. Check the target before retrying with method foreground. Set requireEffect false for an already selected target.`
     : `steps[${step}] was delivered${how ? ` by ${how}` : ''} and nothing shows whether it changed anything, which requireEffect "changed" does not accept; look to check, or use requireEffect true to let it pass`
-  return new ScreenRefusal('no_effect', message, { retryable: true, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
+  return new ScreenRefusal('no_effect', message, { retryable: true, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(other ? { [state.field]: state.got } : {}), ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
 }
 const windowOf = (args: Args): number => {
   const w = typeof args.window === 'string' && /^-?\d+$/.test(args.window) ? Number(args.window) : args.window

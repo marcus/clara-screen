@@ -1433,6 +1433,58 @@ test('a state verb that found nothing to do says already with the state it read,
   assert.deepEqual(toolCall(['act', 'action'], { window: '11', target: 'e3', name: 'check' }).args, { act: 'action', window: 11, target: { ref: 'e3' }, name: 'check' })
 })
 
+test('a state verb step that read back the other state does not pass requireEffect, whatever the effect', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  let said: HelperReply = {}
+  helper.act = f => f.act === 'type' ? { method_used: 'event', effect: 'changed' } : { method_used: 'ax', ...said }
+  const verb = (name: string) => ({ tool: 'desktop_act', args: { act: 'action', window: 11, target: 'ref:e3', name } })
+  const type = { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }
+  const typed = (): number => helper.of('act').filter(a => a.act === 'type').length
+  const states: [name: string, field: string, want: boolean][] = [['check', 'checked', true], ['uncheck', 'checked', false],
+    ['expand', 'expanded', true], ['collapse', 'expanded', false], ['select', 'selected', true], ['scroll_to', 'visible', true]]
+  for (const [name, field, want] of states) {
+    for (const effect of ['changed', 'unknown', 'no_effect']) {
+      // Something was sent and the state reads the other way: the step did not do what it was for, whatever moved.
+      said = { effect, [field]: !want }
+      for (const requireEffect of [true, 'changed']) {
+        const label = `${name} ${effect} ${requireEffect}`
+        const before = typed()
+        const batch = await callTool(rt, 'desktop_batch', { steps: [{ ...verb(name), requireEffect }, type] }) as any
+        assert.deepEqual([batch.ok, batch.failedAt, batch.results.length, typed() - before], [false, 0, 1, 0], label)
+        const error = batch.results[0].error
+        assert.deepEqual([error.code, error.retryable, error.detail.step, error.detail.effect, error.detail[field]], ['no_effect', true, 0, effect, !want], label)
+        assert.match(error.message, new RegExp(`^steps\\[0\\] ran ${name} and read back ${field}: ${!want}\\.`), label)
+      }
+      // With no gate the batch goes on and lists the step, also when something changed.
+      const unguarded = await callTool(rt, 'desktop_batch', { steps: [verb(name), type] }) as any
+      assert.deepEqual([unguarded.ok, unguarded.completed, unguarded.unverified], [true, 2, [0]], `${name} ${effect}`)
+    }
+  }
+  // The name is read as the helper reads it.
+  said = { effect: 'changed', visible: false }
+  for (const name of ['Scroll-To', 'SCROLL TO']) {
+    const batch = await callTool(rt, 'desktop_batch', { steps: [{ ...verb(name), requireEffect: 'changed' }, type] }) as any
+    assert.deepEqual([batch.ok, batch.results[0].error?.detail.visible], [false, false], name)
+  }
+  // Only a state verb is judged this way, and only by the state it is for: an action of the element's own, a press,
+  // and a check that carries another verb's field all go by the effect as before.
+  said = { effect: 'changed', checked: false, visible: false }
+  for (const step of [verb('AXPress'), { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' } }]) {
+    const batch = await callTool(rt, 'desktop_batch', { steps: [{ ...step, requireEffect: 'changed' }, type] }) as any
+    assert.deepEqual([batch.ok, batch.completed, batch.unverified], [true, 2, undefined], JSON.stringify(step.args))
+  }
+  said = { effect: 'changed', expanded: false, visible: false }
+  const other = await callTool(rt, 'desktop_batch', { steps: [{ ...verb('check'), requireEffect: 'changed' }, type] }) as any
+  assert.deepEqual([other.ok, other.completed, other.unverified], [true, 2, undefined])
+  await rt.session.close()
+
+  // Said where a batch is written.
+  const gate = ((TOOLS.find(t => t.name === 'desktop_batch')!.inputSchema.properties.steps as { items: { properties: Record<string, { description: string }> } }).items.properties.requireEffect!).description
+  assert.match(gate, /read back the other state than it names \(checked: false after check\) fails both/)
+  assert.match((await run('help')).out, /read back the other state than it names \(checked: false after check\) fails both/)
+})
+
 test('batch AX snake case filters, waits and byte limits reach the helper and timeouts stop the batch', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })
