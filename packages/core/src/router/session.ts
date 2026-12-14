@@ -308,9 +308,6 @@ const HELPER_LEASE_MS = 60_000
 const WINDOW_CACHE_MS = 1_500
 const USED_WINDOWS_MAX = 256
 
-/** Interactive elements of a page, one per line, in the shape of an AX read. */
-const DOM_OUTLINE = `(() => Array.from(document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')).filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 }).slice(0, 400).map(e => { const r = e.getBoundingClientRect(); const label = (e.getAttribute('aria-label') || e.innerText || e.value || e.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 80); return (e.getAttribute('role') || e.tagName.toLowerCase()) + ' "' + label.replace(/"/g, "'") + '" ' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) }).join('\\n'))()`
-
 const isShotPoint = (p: PointInput): p is ShotPoint => 'shot' in p
 /** What a policy request says of a page whose browser is not known: why not, and whether the lookup or the browser may yet tell. */
 const unidentified = (info?: WindowInfo): { unidentified?: string; undecided?: true; unasked?: true } =>
@@ -1466,7 +1463,7 @@ export class DesktopSession {
   private async readAx(options: AxTreeOptions): Promise<AxResult> {
     const page = this.registry.cdpFor(options.window)
     if (page && (options.window < 0 || !this.registry.ax)) {
-      const text = String(await page.evaluate(DOM_OUTLINE) ?? '')
+      const text = await page.outline()
       const lines = options.query ? text.split('\n').filter(l => l.toLowerCase().includes(options.query!.toLowerCase())) : text.split('\n')
       return { window: options.window, text: lines.join('\n'), refs: 0, truncated: false }
     }
