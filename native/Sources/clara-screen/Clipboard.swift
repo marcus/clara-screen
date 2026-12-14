@@ -75,9 +75,9 @@ struct Clipboard {
 
   /// As `onBoard` for a caller that does not hold the gate: nil when an operation keeps the board longer than
   /// `moment`. A section that has already run that long is reading late data and will not end soon, so nothing
-  /// queues behind it: the answer is nil at once.
+  /// queues behind it: the answer is nil at once. The thread that holds that section is not behind it, and gets in.
   static func onBoardIfFree<T>(_ body: () throws -> T) rethrows -> T? {
-    guard !heldLong, boardLock.lock(before: Date().addingTimeInterval(moment)) else { return nil }
+    guard heldLong ? boardLock.try() : boardLock.lock(before: Date().addingTimeInterval(moment)) else { return nil }
     entered()
     defer { left(); boardLock.unlock() }
     return try body()

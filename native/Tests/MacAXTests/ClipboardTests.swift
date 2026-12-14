@@ -341,7 +341,8 @@ final class ClipboardTests: XCTestCase {
   }
 
   // A section that reads late data can hold the board for seconds. Once it has outlasted a moment, nothing queues
-  // behind it: twenty acts beside it take no time at all, where each used to wait a moment twice.
+  // behind it: twenty acts beside it take no time at all, where each used to wait a moment. An act that could not
+  // look at the count before its work does not look again after it, so it waited once.
   func testAnActDoesNotQueueBehindALongClipboardOperation() throws {
     try withBoard { board in
       let clipboard = Clipboard(on: board)
@@ -352,6 +353,16 @@ final class ClipboardTests: XCTestCase {
       for _ in 0..<20 { XCTAssertNil(try clipboard.trackingChanges { [:] }["clipboard_changed"]) }
       XCTAssertLessThan(Date().timeIntervalSince(start), Clipboard.moment * 4)
     }
+  }
+
+  // The thread that holds a long section is not behind it. Its own look at the board gets in, where it was turned
+  // away like everyone else's once the section was a moment old.
+  func testTheHolderOfALongSectionIsNotTurnedAway() {
+    let inside: Int? = Clipboard.onBoard {
+      Thread.sleep(forTimeInterval: Clipboard.moment * 1.5)
+      return Clipboard.onBoardIfFree { 1 }
+    }
+    XCTAssertEqual(inside, 1)
   }
 
   // A Copy that this thread sent changed the board. When it is not put back (the board changed again), the act
