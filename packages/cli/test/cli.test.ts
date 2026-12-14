@@ -1277,6 +1277,70 @@ test('batch guards the next keyboard input in that window through reads, reports
   rt.session.close()
 })
 
+test('batch goes on past a press that had nothing to do, and stops honestly at a check it could not make', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const call = async (...steps: object[]) => (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_batch', arguments: { steps } } }))!.result as { isError: boolean; structuredContent: any }
+  // The tab is the one already showing: pressing it changes nothing, and that is right.
+  let tab: Record<string, unknown> = { role: 'AXRadioButton', value: '1' }
+  let listed: Record<string, unknown> = {}
+  helper.tree = f => f.ref && f.max_depth === 1
+    ? { text: '', refs: 1, truncated: false, window: f.window, generation: 1, element: { ref: f.ref, ...tab } }
+    : { text: 'e3 AXRadioButton "Timetable" press', refs: 1, truncated: false, window: f.window, generation: 1, ...listed }
+  helper.act = f => ({ method_used: f.act === 'press' ? 'ax' : 'event', effect: f.act === 'press' ? 'no_effect' : 'unknown' })
+  const press = { tool: 'desktop_act', args: { window: 11, act: 'press', target: 'ref:e3', method: 'ax' } }
+  const keys = { tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['cmd+comma'] } }
+  const selected = await call(press, keys)
+  assert.deepEqual([selected.isError, selected.structuredContent.ok, selected.structuredContent.completed], [false, true, 2])
+  assert.deepEqual([selected.structuredContent.results[0].result.effect, selected.structuredContent.results[0].result.already, selected.structuredContent.results[0].result.selected], ['no_effect', true, true])
+  // The same through an intent.
+  const routed = await call({ tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'ref:e3', strategy: 'ax' } }, keys)
+  assert.deepEqual([routed.isError, routed.structuredContent.completed, routed.structuredContent.results[0].result.detail.already], [false, 2, true])
+  // A tab that is not showing after the press did not take it: the keys would go somewhere else.
+  tab = { role: 'AXRadioButton', value: '0' }
+  const missed = await call(press, keys)
+  assert.deepEqual([missed.isError, missed.structuredContent.failedAt, missed.structuredContent.results.length, missed.structuredContent.results[0].error.code], [true, 0, 1, 'no_effect'])
+
+  // A check that could not be made stops the batch, and the step says what is known: delivered, not checked, why.
+  listed = { refs: 0, text: '', omitted: 9 }
+  helper.act = () => ({ method_used: 'ax', effect: 'changed' })
+  const unchecked = await call({ ...press, expect: { ax: { exactName: 'Draft', exists: false }, waitMs: 0 } }, keys)
+  const step = unchecked.structuredContent.results[0]
+  assert.deepEqual([unchecked.isError, unchecked.structuredContent.failedAt, unchecked.structuredContent.stopped, step.ok, step.result.error.code, step.result.verification.reason, step.result.effect],
+    [true, 0, true, false, 'inconclusive', 'omitted', 'changed'])
+  assert.equal(helper.of('act').filter(a => a.act === 'keys').length, 2, 'the keys after the unchecked step were not sent')
+  rt.session.close()
+})
+
+test('desktop_windows says why the native windows are missing when only attached pages answered', async () => {
+  const { CdpBackend } = await import('../../core/src/index.ts')
+  class Refusing extends MemoryHelper {
+    refuse?: ScreenRefusal
+    override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+      if (op === 'windows' && this.refuse) { this.calls.push({ op, fields }); throw this.refuse }
+      return super.request(op, fields)
+    }
+  }
+  const helper = new Refusing()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const page = rt.registry.attachCdp(Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.google.Chrome', title: 'Timetable', webSocket: () => { throw new Error('the fake page has no socket') } }), {
+    viewport: async () => ({ width: 1280, height: 800, scale: 1 }), pageInfo: async () => ({ title: 'Timetable', url: 'http://127.0.0.1:8793/' }),
+  }))
+  const list = async () => await callTool(rt, 'desktop_windows', {}) as { windows: { window: number }[]; nativeError?: { code: string; message: string } }
+  const whole = await list()
+  assert.deepEqual([whole.windows.map(w => w.window), 'nativeError' in whole], [[11, 12, page], false])
+  helper.refuse = new ScreenRefusal('locked', 'the screen is locked or asleep')
+  const locked = await list()
+  assert.deepEqual([locked.windows.map(w => w.window), locked.nativeError], [[page], { code: 'locked', message: 'the screen is locked or asleep' }])
+  assert.equal(toolFailed('desktop_windows', locked), false, 'the pages are an answer, so the call is not an error')
+  // A helper that is not running reads the same way, and a listing with no page to show is refused as before.
+  helper.refuse = new ScreenRefusal('unavailable', 'Clara Screen is not running', { retryable: true })
+  assert.deepEqual((await list()).nativeError, { code: 'unavailable', message: 'Clara Screen is not running', retryable: true })
+  rt.registry.detachCdp(page)
+  await assert.rejects(list(), refusedAs('unavailable'))
+  rt.session.close()
+})
+
 test('batch accepts the CLI menu path and refuses ambiguous intent names before acting', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })

@@ -43,6 +43,20 @@ export const AX_CONTAINER_ROLES: ReadonlySet<string> = new Set([
   'row', 'group', 'window', 'statictext', 'list', 'table', 'outline', 'scrollarea', 'webarea', 'sheet', 'dialog', 'toolbar', 'unknown',
 ])
 
+/**
+ * Whether a field holds a text, as the helper decides it before it confirms a write: line ends alike, and a
+ * stepper's number as a number. `element` is the one a read by ref answers with. Undefined when it does not give
+ * its value: a secure field, or a value too long to come whole.
+ */
+export function fieldHolds(element: Record<string, unknown>, text: string): boolean | undefined {
+  const value = element.value
+  if (element.secure || typeof value !== 'string' || element.valueTruncated === true) return undefined
+  const lines = (s: string): string => s.replace(/\r\n?/g, '\n')
+  if (lines(value) === lines(text)) return true
+  const a = value.trim(), b = text.trim()
+  return element.role === 'AXIncrementor' && a !== '' && b !== '' && Number(a) === Number(b)
+}
+
 /** `AXButton`, `button` and `Button` are the same role. */
 export const normaliseRole = (role: string): string => role.replace(/^AX/, '').toLowerCase()
 const fold = (s: string): string => s.trim().replace(/\s+/g, ' ').replace(/…$|\.\.\.$/, '').toLowerCase()
@@ -341,6 +355,24 @@ export class AxBackend implements CapabilityBackend {
 
   press(window: number, ref: string, lease?: string): Promise<ActResult> {
     return this.helper.act({ act: 'press', window, target: { ref }, method: 'ax', ...(lease ? { lease } : {}) })
+  }
+
+  /**
+   * Why an act on an element that changed nothing may have had nothing to do, read off the element now. Without
+   * `text`, for a press: it is the chosen one of its kind (`selected`: a radio button or a tab whose value is 1), or
+   * it is a text field that has the keyboard (`focused`). With `text`, for a write: it holds that text (an empty
+   * answer). Undefined for anything else, and when the element cannot be read: a checkbox or a switch is toggled by
+   * a press, and a button that has the keyboard still does its work when pressed.
+   */
+  async alreadySo(window: number, ref: string, text?: string): Promise<{ selected?: true; focused?: true } | undefined> {
+    const reply = await this.helper.axTree({ window, ref, fresh: true, maxDepth: 1, maxBytes: 4096 })
+    const element = reply.raw.element
+    if (reply.raw.cached || reply.raw.timed_out || reply.window !== window || !element || typeof element !== 'object' || element.ref !== ref) return undefined
+    const role = normaliseRole(String(element.role ?? ''))
+    if (text !== undefined) return fieldHolds(element, text) ? {} : undefined
+    if ((role === 'radiobutton' || role === 'tab') && ['1', 'true', 1, true].includes(element.value)) return { selected: true }
+    if (['textfield', 'textarea', 'searchfield', 'combobox', 'securetextfield'].includes(role) && element.focused === true) return { focused: true }
+    return undefined
   }
 
   /** A named accessibility action: `menu` (AXShowMenu), `scroll_to`, `expand`, `confirm` and the element's own. */
