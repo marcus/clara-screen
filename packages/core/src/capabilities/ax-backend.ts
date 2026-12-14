@@ -651,10 +651,10 @@ export class AxBackend implements CapabilityBackend {
     const words = query.name ?? query.text
     const best = (nodes: readonly AxNode[]) => bestAxNodes(nodes, query, { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}) })
     const exact = (nodes: readonly AxNode[]) => nodes.length > 0 && isExactAxMatch(nodes[0]!, query)
-    // A role alone names nothing more exactly than the element in view that has it.
-    const settled = (nodes: readonly AxNode[]) => exact(nodes) && (!words || tier(nodes[0]!) === 0)
     // What a write means among what was found: a match of a role in `prefer`, which a title bar button never is.
     const written = (nodes: readonly AxNode[]) => nodes.length > 0 && options.prefer?.includes(normaliseRole(nodes[0]!.role)) === true
+    // A role alone names nothing more exactly than the element in view that has it.
+    const settled = (nodes: readonly AxNode[]) => exact(nodes) && (!words || tier(nodes[0]!) === 0)
     const inView = await this.search(window, query, options)
     let alike = best(inView.found), truncated = inView.truncated, cut = false
     const titleBar = alike.length > 0 && alike.every(n => n.titleBar)
@@ -663,7 +663,7 @@ export class AxBackend implements CapabilityBackend {
       // A read past the view lists the title bar last, and one that was cut may not have got as far. Its buttons
       // that matched in view are ranked with what was found there, whether or not that read lists them.
       const there = best(titleBar ? [...past.found, ...alike] : past.found)
-      if (!alike.length || (titleBar && written(there)) || (exact(there) && (!exact(alike) || tier(there[0]!) === 0))) {
+      if (!alike.length || (exact(there) && (!exact(alike) || tier(there[0]!) === 0)) || (titleBar && written(there))) {
         // What a cut read brought may be one of several. Where its best is what matched in view already (the title
         // bar's own button), it brought nothing, and that answer stands as the whole read in view gave it.
         cut = past.truncated && there.some(n => !alike.some(seen => seen.ref === n.ref))
