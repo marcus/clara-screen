@@ -358,7 +358,7 @@ enum AX {
     let role = v[0] as? String ?? "", subrole = v[1] as? String ?? ""
     let secure = NodeInfo.isSecure(role: role, subrole: subrole)
     let value = value(e, role: role, secure: secure)
-    var expanded = (v[3] as? Bool) ?? (v[4] as? Bool)
+    var expanded = AXState.open(disclosing: v[3] as? Bool, expanded: v[4] as? Bool)
     if expanded == nil, role == "AXDisclosureTriangle", let value { expanded = value != "0" }
     return AXState(value: value, selected: v[2] as? Bool, expanded: expanded, focused: v[5] as? Bool, enabled: v[6] as? Bool, secure: secure)
   }

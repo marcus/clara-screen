@@ -118,6 +118,20 @@ final class AXStateMarksTests: XCTestCase {
     XCTAssertNil(AXTree.expandedState(role: "AXRow", disclosing: false, expanded: false) { false })
   }
 
+  /// What a verb acts on is open when either AXDisclosing or AXExpanded says so: a browser answers AXDisclosing
+  /// false for a disclosure of a page whose AXExpanded says it is open, and the first answer alone read it as
+  /// closed. Otherwise it is what the app answered, AXDisclosing first, and nothing where it answered neither.
+  func testAnElementIsOpenForAVerbWhenEitherAttributeSaysSo() {
+    XCTAssertEqual(AXState.open(disclosing: false, expanded: true), true, "a disclosure of a page that is open")
+    XCTAssertEqual(AXState.open(disclosing: true, expanded: false), true)
+    XCTAssertEqual(AXState.open(disclosing: true, expanded: nil), true, "an outline row that is open")
+    XCTAssertEqual(AXState.open(disclosing: nil, expanded: true), true)
+    XCTAssertEqual(AXState.open(disclosing: false, expanded: false), false)
+    XCTAssertEqual(AXState.open(disclosing: false, expanded: nil), false, "an outline row that is closed")
+    XCTAssertEqual(AXState.open(disclosing: nil, expanded: false), false)
+    XCTAssertNil(AXState.open(disclosing: nil, expanded: nil), "an element that answers neither has no such state")
+  }
+
   /// What a read of one element says of its selection: what the app says, and nothing for a toggle. A table keeps
   /// its selection on the row (AppKit), so a cell that does not say it is selected is selected with its row, which
   /// is asked only then.
