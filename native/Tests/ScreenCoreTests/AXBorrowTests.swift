@@ -708,6 +708,141 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertNil(front["opened"])
   }
 
+  /// A page's select "pop" with a group of options (an optgroup), a separator, a disabled option and an option
+  /// without a name. `nested` is the shape with the group as an element around its options; otherwise every entry
+  /// is side by side, the group's title a disabled item among them, as an open menu lists them.
+  private func groupedSelect(nested: Bool) {
+    mac.nodes["pop"] = NodeInfo(role: "AXPopUpButton", label: "Route", value: "Harbor Loop", actions: ["AXPress"], frame: slot)
+    mac.values["pop"] = "Harbor Loop"
+    mac.webArea = ["pop"]
+    mac.nodes["pop.m"] = NodeInfo(role: "AXMenu", actions: ["AXCancel"]); mac.parents["pop.m"] = "pop"
+    func item(_ id: String, _ name: String, under parent: String = "pop.m", enabled: Bool = true) {
+      mac.nodes[id] = NodeInfo(role: "AXMenuItem", label: name, actions: ["AXPress"], enabled: enabled)
+      mac.parents[id] = parent
+    }
+    item("pop.m.0", "Harbor Loop")
+    if nested {
+      mac.nodes["pop.m.g"] = NodeInfo(role: "AXGroup", label: "Islands"); mac.parents["pop.m.g"] = "pop.m"
+      mac.nodes["pop.m.g.t"] = NodeInfo(role: "AXStaticText", label: "Islands"); mac.parents["pop.m.g.t"] = "pop.m.g"
+    } else {
+      item("pop.m.g", "Islands", enabled: false)
+    }
+    item("pop.m.g.0", "Island Express", under: nested ? "pop.m.g" : "pop.m")
+    item("pop.m.g.1", "Island Local", under: nested ? "pop.m.g" : "pop.m")
+    mac.nodes["pop.m.s"] = NodeInfo(role: nested ? "AXSplitter" : "AXMenuItem", enabled: false); mac.parents["pop.m.s"] = "pop.m"
+    item("pop.m.5", "Night Crossing", enabled: false)
+    item("pop.m.6", "")
+    mac.onPress = { [unowned self] e in if let name = mac.nodes[e]?.label, e.hasPrefix("pop.m.") { mac.values["pop"] = name } }
+    mac.onFocus = { [unowned self] e in mac.focused = e }
+  }
+
+  func testOptionsInsideAGroupAreReadInBothShapesAndItsTitleIsNotAnOption() throws {
+    for nested in [true, false] {
+      groupedSelect(nested: nested)
+      mac.log = []; mac.posted = []
+      let r = try choose("pop", "Island Local")
+      XCTAssertEqual(r["chosen"] as? String, "Island Local", "nested \(nested)")
+      XCTAssertEqual(r["delivery"] as? String, "ax_press")
+      XCTAssertEqual(r["verified"] as? Bool, true)
+      XCTAssertEqual(performed("pop.m.g.1"), 1, "the option inside the group is pressed, once")
+      XCTAssertEqual(mac.log.filter { $0.hasPrefix("perform") }.count, 1)
+
+      // What a miss offers: the options, in the menu's order. Not the group's title, the separator, the option
+      // without a name or the disabled one.
+      mac.values["pop"] = "Harbor Loop"; mac.log = []
+      let miss = error { try self.choose("pop", "Hammock") }
+      XCTAssertEqual(miss?.extra["reason"] as? String, "option_not_found")
+      XCTAssertEqual(miss?.extra["options"] as? [String], ["Harbor Loop", "Island Express", "Island Local"], "nested \(nested)")
+      // Words that the title shares with two options mean those two.
+      let two = error { try self.choose("pop", "Island") }
+      XCTAssertEqual(two?.extra["options"] as? [String], ["Island Express", "Island Local"], "nested \(nested)")
+
+      // The title is not an option. Where it is an element around the options it is not read at all; where it is
+      // a disabled item among them it is refused as one. Either way nothing is pressed.
+      let title = error { try self.choose("pop", "Islands") }
+      XCTAssertEqual(title?.extra["reason"] as? String, nested ? "option_not_found" : "disabled", "nested \(nested)")
+      let off = error { try self.choose("pop", "Night Crossing") }
+      XCTAssertEqual(off?.extra["reason"] as? String, "disabled")
+      XCTAssertEqual(off?.detail, "option \"Night Crossing\" is disabled. Nothing was chosen.")
+      XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, mac.log.joined(separator: "; "))
+      XCTAssertTrue(mac.posted.isEmpty)
+      XCTAssertEqual(mac.values["pop"], "Harbor Loop")
+    }
+  }
+
+  func testAListBoxIsReadThroughItsGroupsAndAGroupsTitleIsNeverSelected() throws {
+    // role=listbox with a labelled role=group around two of its options, a heading, and a row that is itself a
+    // group with a name: the words inside that one are its own.
+    mac.nodes["lb"] = NodeInfo(role: "AXList", label: "Extras", frame: slot)
+    func row(_ id: String, _ role: String, _ name: String, under parent: String, enabled: Bool = true, actions: [String] = []) {
+      mac.nodes[id] = NodeInfo(role: role, label: name, actions: actions, frame: slot, enabled: enabled)
+      mac.parents[id] = parent
+      if role == "AXStaticText", parent != "lb.3" { mac.states[id] = AXState(selected: false) }
+    }
+    row("lb.0", "AXStaticText", "Bicycle", under: "lb")
+    row("lb.1", "AXGroup", "Animals", under: "lb", actions: ["AXPress"])
+    row("lb.1.0", "AXStaticText", "Pet", under: "lb.1")
+    row("lb.1.1", "AXStaticText", "Horse", under: "lb.1")
+    row("lb.2", "AXHeading", "Sleeping", under: "lb")
+    row("lb.2.0", "AXStaticText", "Sleeping", under: "lb.2")
+    row("lb.3", "AXGroup", "Suite, 2 berths", under: "lb")
+    row("lb.3.0", "AXStaticText", "Suite", under: "lb.3")
+    row("lb.3.1", "AXStaticText", "2 berths", under: "lb.3")
+    row("lb.4", "AXStaticText", "Cabin", under: "lb", enabled: false)
+    mac.states["lb.3"] = AXState(selected: false)
+
+    let r = try choose("lb", "Horse")
+    XCTAssertEqual(r["delivery"] as? String, "ax_select")
+    XCTAssertEqual(r["verified"] as? Bool, true)
+    XCTAssertEqual(r["value_after"] as? String, "Horse")
+    XCTAssertTrue(mac.log.contains("attr lb.1.1 AXSelected=bool(true)"), mac.log.joined(separator: "; "))
+
+    // The group's own name is not an option: nothing is selected or pressed for it, and a miss names the options
+    // in the list's order, without the title, the heading or the disabled row.
+    mac.log = []
+    let title = error { try self.choose("lb", "Animals") }
+    XCTAssertEqual(title?.extra["reason"] as? String, "option_not_found")
+    XCTAssertEqual(title?.extra["options"] as? [String], ["Bicycle", "Pet", "Horse", "Suite, 2 berths"])
+    XCTAssertEqual(error { try self.choose("lb", "Sleeping") }?.extra["reason"] as? String, "option_not_found", "a heading is a title")
+    XCTAssertEqual(error { try self.choose("lb", "Cabin") }?.extra["reason"] as? String, "disabled")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("attr") || $0.hasPrefix("perform") }, mac.log.joined(separator: "; "))
+
+    // A group that is one row is the option, and the words inside it are not options of their own.
+    XCTAssertEqual(try choose("lb", "suite")["chosen"] as? String, "Suite, 2 berths")
+    XCTAssertTrue(mac.log.contains("attr lb.3 AXSelected=bool(true)"), mac.log.joined(separator: "; "))
+    XCTAssertEqual(performed("lb.1"), 0, "the group around the options is never pressed for one of them")
+  }
+
+  func testAnOptionsRowIsPressedButNeverTheSectionAroundSeveralOptions() throws {
+    // A list the page draws: the options are texts that take no press. One sits in a row of its own that does;
+    // two sit in a section that takes a press too, which would be a command of the page's.
+    pageDropdown(["None"], shows: "Meal plan")
+    let draw = mac.onPress
+    var pressed: [String] = []
+    mac.onPress = { [unowned self] e in
+      pressed.append(e)
+      draw?(e)
+      guard e == "btn" else { return }
+      let below = { (n: Int) in self.slot.offsetBy(dx: 0, dy: CGFloat(30 * n)) }
+      mac.nodes["list.0"] = nil; mac.parents["list.0"] = nil
+      mac.nodes["row"] = NodeInfo(role: "AXGroup", actions: ["AXPress"], frame: below(1)); mac.parents["row"] = "list"
+      mac.nodes["row.t"] = NodeInfo(role: "AXStaticText", label: "None", frame: below(1)); mac.parents["row.t"] = "row"
+      mac.nodes["sec"] = NodeInfo(role: "AXGroup", label: "Boards", actions: ["AXPress"], frame: below(2).union(below(3))); mac.parents["sec"] = "list"
+      mac.nodes["sec.0"] = NodeInfo(role: "AXStaticText", label: "Half board", frame: below(2)); mac.parents["sec.0"] = "sec"
+      mac.nodes["sec.1"] = NodeInfo(role: "AXStaticText", label: "Full board", frame: below(3)); mac.parents["sec.1"] = "sec"
+    }
+    mac.attrResults["AXSelected"] = .unsupported("not settable")
+    _ = try? choose("btn", "Full board") { $0.method = .ax }
+    XCTAssertFalse(pressed.contains("sec"), "\(pressed)")
+    XCTAssertEqual(pressed.filter { $0 != "btn" }, [], "the option takes no press, and nothing else is pressed in its place")
+
+    mac.states["btn"] = AXState(expanded: false); mac.linked["btn"] = nil
+    for e in ["row", "row.t", "sec", "sec.0", "sec.1"] { mac.nodes[e] = nil; mac.parents[e] = nil }
+    pressed = []
+    _ = try? choose("btn", "None") { $0.method = .ax }
+    XCTAssertEqual(pressed.filter { $0 != "btn" }, ["row"], "the row around one option's text is that option")
+  }
+
   func testChoosePressesTheOptionAClosedSelectOfAPageLists() throws {
     popUp(["Harbor Loop", "Island", "Island Express"], value: "Harbor Loop", web: true)
     let r = try choose("pop", "Island")

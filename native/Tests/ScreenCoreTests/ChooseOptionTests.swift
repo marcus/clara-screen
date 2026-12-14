@@ -17,6 +17,8 @@ final class FakeDropdown: OptionDriver {
   var failChoosing: ScreenError?        // the option took nothing: thrown before anything is sent
   var failAfterSending: ScreenError?    // something went wrong once the step that may have chosen was out
   var putsBack = true                   // text typed into the field can be taken out again
+  var disabled: Set<Int> = []           // entries that cannot be chosen: a disabled option, a group's title
+  private(set) var chose: Int?          // the place in the list of the option that was sent
   var isOpen = false
   var filterText: String?
   var log: [String] = []
@@ -37,6 +39,7 @@ final class FakeDropdown: OptionDriver {
     return all
   }
   func isChosen(_ index: Int) -> Bool { chosenRow == index }
+  func isDisabled(_ index: Int) -> Bool { disabled.contains(index) }
   func open() throws -> Bool {
     log.append("open")
     if needsFront {
@@ -57,7 +60,7 @@ final class FakeDropdown: OptionDriver {
     let label = options()[index]
     log.append("choose:\(label)")
     if let failChoosing { throw failChoosing }
-    sent = true
+    sent = true; chose = index
     if let failAfterSending { throw failAfterSending }
     if choosingSetsValue { value = label }
     if !staysListed { isOpen = false; listsWhileClosed = false }
@@ -230,6 +233,49 @@ final class ChooseOptionTests: XCTestCase {
     XCTAssertEqual(early?.code, .needsForeground)
     XCTAssertEqual(early?.extra["reason"] as? String, "opens_menu")
     XCTAssertNil(early?.retryable)
+  }
+
+  func testADisabledEntryIsNotOnOfferAndNeverCompetesWithAnOptionThatFitsAsWell() throws {
+    // An open menu lists the title of a group of options as a disabled item among them.
+    func menu(_ options: [String], off: Set<Int>, shows: String = "Harbor Loop") -> FakeDropdown {
+      let d = FakeDropdown(value: shows, options: options); d.listsWhileClosed = true; d.disabled = off
+      return d
+    }
+    let grouped = ["Harbor Loop", "Islands", "Island Express", "Island Local", "Night Crossing"]
+    // The title starts with the words too. It is not an option: two are, and they are the candidates.
+    let two = refusal { try OptionFlow.run(menu(grouped, off: [1, 4]), want: "Island", waitMs: 0) }
+    XCTAssertEqual(two?.extra["reason"] as? String, "option_ambiguous")
+    XCTAssertEqual(two?.extra["options"] as? [String], ["Island Express", "Island Local"])
+    // With one option left beside the title, that option is what the words mean.
+    let one = menu(["Harbor Loop", "Islands", "Island Express"], off: [1])
+    XCTAssertEqual(try OptionFlow.run(one, want: "island").chosen, "Island Express")
+    XCTAssertEqual(one.chose, 2)
+    // Two entries of one name, one of them disabled: the one that can be chosen.
+    let twins = menu(["Standard", "Standard", "Night boat"], off: [0], shows: "Night boat")
+    XCTAssertEqual(try OptionFlow.run(twins, want: "Standard").chosen, "Standard")
+    XCTAssertEqual(twins.chose, 1)
+
+    // A text that names a disabled option is not moved on to another option that only starts with it.
+    let off = menu(["Standard", "Standard Plus"], off: [0], shows: "")
+    let e = refusal { try OptionFlow.run(off, want: "Standard", waitMs: 0) }
+    XCTAssertEqual(e?.extra["reason"] as? String, "disabled")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.detail, "option \"Standard\" is disabled. Nothing was chosen.")
+    XCTAssertNil(off.chose, "a disabled option is never sent")
+    XCTAssertFalse(off.log.contains { $0.hasPrefix("choose") }, "\(off.log)")
+    // Asked for by its own name, a group's title is refused the same way.
+    let title = menu(grouped, off: [1, 4])
+    XCTAssertEqual(refusal { try OptionFlow.run(title, want: "Islands", waitMs: 0) }?.extra["reason"] as? String, "disabled")
+    XCTAssertNil(title.chose)
+
+    // What a miss offers is what can be chosen.
+    let miss = refusal { try OptionFlow.run(menu(grouped, off: [1, 4]), want: "Hammock", waitMs: 0) }
+    XCTAssertEqual(miss?.extra["options"] as? [String], ["Harbor Loop", "Island Express", "Island Local"])
+    XCTAssertTrue(miss?.detail.contains("it offers Harbor Loop, Island Express, Island Local.") == true, miss?.detail ?? "")
+
+    // A disabled option that the control is on already is still "already": nothing is to be sent.
+    let placeholder = menu(["Choose a route", "Harbor Loop"], off: [0], shows: "Choose a route")
+    XCTAssertTrue(try OptionFlow.run(placeholder, want: "Choose a route").already)
   }
 
   func testAnOptionThatIsNotThereClosesTheListAndSaysWhatIsOffered() {
