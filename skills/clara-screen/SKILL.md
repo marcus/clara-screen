@@ -154,11 +154,12 @@ When two or more new windows stay, the `"$new"` step is refused as `stale_ref` w
 
 Your next page goes into the same window unless you say `reuse: false`. You have three windows at most, and `desktop_windows` marks them `own`: close one you are done with (`desktop_window` with `action: "close"`).
 
-Nothing comes forward. The window opens behind the person's, so read it with `desktop_ax` and work in it in the background like any window. When the reply says `occluded` and has a `note`, the window is wholly covered and a Chromium-family browser gives no page for it: move or resize your window with `desktop_window` so that part of it shows, or open the page with `activate`, before you read.
+The browser is not asked to come forward, so read the window with `desktop_ax` and work in it in the background like any window. A new window can bring a Chromium-family browser forward for a moment all the same: the call waits until the person is idle, and `unexpectedActivation` with `focusRestored` in the reply says when it happened and whether their app has the front again. Your next page goes into the window you have and asks for no new one, so keep the window between pages. `frontRestored: false` means your window is in front of the browser's other windows, and the person sees it first when they come back to that browser. When the reply says `occluded` and has a `note`, the window is wholly covered and a Chromium-family browser gives no page for it: move or resize your window with `desktop_window` so that part of it shows, or open the page with `activate`, before you read.
 
 Read a refusal before you try again:
 
-- `user_active`: the person is using that browser. Nothing was sent. Wait, then send the same call.
+- `user_active`: the person is using that browser, or the Mac at all when the browser is of the Chromium family. Nothing was sent. Send the same call again after five seconds or more, and do other work first if they stay busy.
+- `stopped` or `locked`: a stop or a locked screen came while the call waited. Nothing more was sent. With `error.detail.window` the window was made, is yours and shows no page.
 - `no_grant` with `no_automation`, or `timeout` with `automation_unanswered`: macOS has not allowed Clara Screen to control that browser, and only a person can. Say so. Send the call again once they have answered.
 - `inconclusive` with `open_url_unconfirmed`: a window may have opened, and it is not yours. Do not open the page again and close nothing: list the windows and tell the person.
 - `policy_denied` with `url_host_refused`, or `bad_request` with `url_scheme_refused`: that address is not opened for an agent. Do not look for another way to it.

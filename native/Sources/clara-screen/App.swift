@@ -272,6 +272,7 @@ final class Helper {
   /// a listing gives it, with what a caller needs to know before it reads it: whether it is covered, and whether
   /// the browser's front window is as it was. The log holds the window and the app, never the address.
   func openURL(_ r: Request) throws -> JSON {
+    let began = Date()
     guard leases.armed else { throw ScreenError(.stopped, "screen control is stopped") }
     guard !Session.shared.locked else { throw ScreenError(.locked, "the screen is locked or asleep", retryable: true, extra: ["reason": "locked"]) }
     let agent = try r.require(Agent.parse(r.raw["agent"]), "agent")
@@ -298,7 +299,16 @@ final class Helper {
                         extra: ["reason": "browser_settling", "app": name])
     }
     let target = BrowserOpener.Target(pid: app.processIdentifier, bundle: bundle, name: name, family: family)
-    let opened = try opener.open(BrowserOpener.Request(agent: agent.id, url: url, cap: cap, reuse: reuse, activate: activate), in: target)
+    // The focus watch of this open runs under the token the client watches by, so that what it sees reaches the
+    // caller, and is armed anew right before the browser is asked for a window: the watch a launch gets began with
+    // the call, and is over by the time a browser that was started, is slow or was busy makes its window. A client
+    // that sent no token is watched all the same: the front goes back to the person's app whoever asked.
+    let launch = r.string("launch") ?? UUID().uuidString
+    // What the watch has seen by the time the open ends, refused or not, is said before the reply goes out.
+    defer { if !activate { runner.checkLaunch(token: launch, cancel: false) } }
+    let opened = try opener.open(BrowserOpener.Request(agent: agent.id, url: url, cap: cap, reuse: reuse, activate: activate), in: target,
+                                 halted: { [self] in pageHalt(agent: agent, since: began) },
+                                 watchFront: { [self] in runner.rewatchLaunch(bundle: bundle, token: launch, agent: agent) })
     invalidate(opened.window)
     // The title is the page's once it has one. A moment is given for it; the caller reads the page next in any case.
     var info = Windows.info(opened.window)
@@ -319,6 +329,15 @@ final class Helper {
     if !covers.isEmpty { reply["occluded"] = true; reply["occludedBy"] = covers.map(Int.init) }
     log("open_url: \(agent.name) \(opened.reused ? "sent a page to its window" : "opened window") \(w.id) in \(name)\(covers.isEmpty ? "" : ", covered")")
     return reply
+  }
+
+  /// Why an open that is under way sends nothing more, or nil: everything is stopped or was since the open began,
+  /// its agent was stopped since then, or the screen is locked. The open waits for a person to answer macOS, for
+  /// the open ahead of it and for the browser, so what held on entry is asked again before each request it sends.
+  private func pageHalt(agent: Agent, since began: Date) -> ScreenError? {
+    if let stop = leases.stopSince(began, agent: agent.id, shown: agent.shownName) { return stop }
+    if Session.shared.locked { return ScreenError(.locked, "the screen is locked or asleep", retryable: true, extra: ["reason": "locked"]) }
+    return nil
   }
 
   /// Forgets the windows of the ledger that are gone: one a person closed, or whose browser quit.

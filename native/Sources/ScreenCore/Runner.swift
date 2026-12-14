@@ -1918,6 +1918,17 @@ public final class Runner<P: Platform> {
     watchFocus(.launch(bundle: bundle, token: token, agent: agent), before: before, start: now())
   }
 
+  /// Arm a launch watch anew, right before the app is asked for what may bring it forward (a browser that is
+  /// asked for a window). A launch watch runs for `lateFocusWatch` from when its call began, and is over by the
+  /// time an app that had to be started, a slow one, or one whose turn came late is asked. What a watch under the
+  /// same token has seen is settled first, so an app that is in front by now goes behind the one that had the
+  /// front, and the watch then runs from here.
+  public func rewatchLaunch(bundle: String, token: String, agent: Agent) {
+    checkLaunch(token: token, cancel: false)
+    checkLaunch(token: token, cancel: true)
+    watchLaunch(bundle: bundle, token: token, agent: agent)
+  }
+
   /// Sample before replying to open, even if the first async poll has not run yet.
   public func checkLaunch(token: String, cancel: Bool) {
     let id = watchLock.withLock {

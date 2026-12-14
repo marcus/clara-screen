@@ -192,6 +192,48 @@ extension RunnerTests {
     XCTAssertEqual(late.first?["pid"] as? Int, 200)
   }
 
+  func testLaunchWatchThatHasRunOutIsArmedAnewRightBeforeTheAppIsAskedForAWindow() {
+    // A browser that had to be started, a slow one, or one whose turn came late is asked for a window after the
+    // watch its call began with has run out.
+    watchTimerLaunch()
+    held.removeFirst()()
+    mac.front = 200
+    runner.checkLaunch(token: "request", cancel: false)
+    XCTAssertEqual(mac.front, 200, "nobody is watching by then")
+    XCTAssertTrue(late.isEmpty)
+    // Armed anew under the same token, the app that comes forward goes behind the one that had the front.
+    mac.front = 100
+    runner.rewatchLaunch(bundle: "com.example.timer", token: "request", agent: Agent(name: "test", colour: ""))
+    mac.front = 200
+    runner.checkLaunch(token: "request", cancel: false)
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(late.count, 1)
+    XCTAssertEqual(late.first?["launch"] as? String, "request")
+    XCTAssertEqual(late.first?["restored"] as? Bool, true)
+  }
+
+  func testAppThatCameForwardBeforeTheWatchIsArmedAnewGoesBehindFirst() {
+    // The app came forward while the call waited, and the watch has not looked since. What it would see is settled
+    // before it is armed anew, so the app that had the front has it again and the new watch runs from there.
+    watchTimerLaunch()
+    mac.front = 200
+    runner.rewatchLaunch(bundle: "com.example.timer", token: "request", agent: Agent(name: "test", colour: ""))
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(late.count, 1)
+    XCTAssertEqual(late.first?["restored"] as? Bool, true)
+    // The watch that was there is gone: its polls find nothing to do.
+    held.removeFirst()()
+    XCTAssertEqual(late.count, 1)
+    // The new one sees the app when the window it is asked for brings it forward.
+    mac.front = 200
+    guard !held.isEmpty else { return XCTFail("no watch was armed anew") }
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(late.count, 2)
+    XCTAssertEqual(late.last?["launch"] as? String, "request")
+    XCTAssertEqual(late.last?["restored"] as? Bool, true)
+  }
+
   func testBackgroundLaunchYieldsToTheUserAndCancellation() {
     watchTimerLaunch()
     runner.checkLaunch(token: "request", cancel: true)

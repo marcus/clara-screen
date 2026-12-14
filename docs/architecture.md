@@ -260,7 +260,9 @@ Every read and act on a minimized window is refused as `minimized`. The message 
 Session, policy and helper each do one part. The session reads the address and refuses what is no page an agent opens, then asks policy as it does for any act on that browser, then asks the helper. The helper asks the browser for the window through Apple events, tells the new window from the browser's others and keeps the windows each caller opened. [Pages an agent opens](security-and-policy.md#pages-an-agent-opens) has the rules: which addresses are refused, how `protectedHosts` is read, when a window is the caller's, and the macOS permission the helper needs.
 
 - With `reuse`, the default, the page goes into the newest window the caller opened in that browser before, and `reused` is true. `reuse: false` (CLI `--no-reuse`) always asks for a new window, and a caller has three at most unless the host set another number.
-- Nothing comes forward without `activate`. The browser's front window is put back in front of the new one, and `frontRestored: false` says when it could not be. With `activate` the browser comes forward with the page, under the foreground lease.
+- Without `activate` the browser is not asked to come forward. Making a window may bring it forward all the same (by its source the Chromium family does), so a new window waits until the person is idle, and the helper watches for the browser and gives the front back: `unexpectedActivation`, `tookFocus` and `focusRestored` say when it did. [Pages an agent opens](security-and-policy.md#pages-an-agent-opens) has the rule for each family.
+- In a browser that is the app in front, its front window is put back in front of the new one. A browser that is behind keeps its windows as they are, and `frontRestored: false` says that the caller's window is the first of them. A browser in front that did not put its window back says the same.
+- With `activate` the browser comes forward with the page, under the foreground lease.
 - A browser that is not running is started first, as `open` starts any app, and `started` says so. The windows it shows by itself are the person's.
 - `occluded: true` means other windows cover the new one wholly. For a Chromium-family browser `note` says what that means for reading it.
 
@@ -274,7 +276,9 @@ Every refusal says whether anything was sent. The reasons are in `detail.reason`
 | `open_url_unsupported` | `unavailable` | Nothing | No helper, or one from before this call. The message says to update the app |
 | `no_automation` | `no_grant` | Nothing | macOS has not allowed Clara Screen to control that browser. A person allows it in System Settings |
 | `automation_unanswered` | `timeout`, `retryable: true` | Nothing | macOS is asking the person, and they have not answered. Send the call again once they have |
-| none | `user_active`, `retryable: true` | Nothing | The person is using that browser, and the window would come up in front of theirs |
+| none | `user_active`, `retryable: true` | Nothing | A new window would come up in front of the person: they are using that browser, or any app when the browser is of the Chromium family. Send the call again after five seconds without input |
+| `agent_stopped`, `all_stopped` or none | `stopped` | Nothing more | A stop came while the call waited for the person to answer macOS, for its turn or for the browser. With `detail.window`, a Chromium-family browser had made the window by then: it is the caller's and shows no page |
+| `locked` | `locked`, `retryable: true` | Nothing more | The screen locked while the call waited. `detail.window` as for a stop |
 | `window_cap` | `unavailable` | Nothing | The caller has as many windows of its own as it may. `detail.windows` lists them: close one |
 | `browser_settling`, `browser_not_running`, `browser_unresponsive` | `unavailable` or `timeout`, `retryable: true` | No window | The browser was not ready to be asked for one. The session asks a browser it started itself again until `timeoutMs` |
 | `browser_refused` | `unavailable` | A window, or the page | The browser answered with an error, and no window opened. With `detail.window`, a window the caller has did not take the page and is as it was |
