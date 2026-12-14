@@ -1022,12 +1022,18 @@ export class CdpVlaSurface implements VlaSurface {
 
   async applyMouse(x: number, y: number, left: boolean, right: boolean, scrollTicks: number): Promise<ReadonlySet<MouseButton>> {
     const s = this.state, released = new Set<MouseButton>()
-    // A run that a stop ended takes no further step, a move of the pointer included. One that only lets go of what
-    // is held is still taken, so the run ends with no button down.
-    if (!((s.left || s.right) && !left && !right && !scrollTicks)) refuseAfterStop()
-    s.x = clamp(x, 0, this.width - 1); s.y = clamp(y, 0, this.height - 1)
+    const releasing = (s.left || s.right) && !left && !right && !scrollTicks
+    if (!releasing) refuseAfterStop()
+    const nextX = clamp(x, 0, this.width - 1), nextY = clamp(y, 0, this.height - 1)
+    try {
+      await this.cdp.mouse('mouseMoved', nextX / this.scale, nextY / this.scale, { buttons: (s.left ? 1 : 0) | (s.right ? 2 : 0) })
+      s.x = nextX
+      s.y = nextY
+    } catch (error) {
+      // A stop can refuse the move while connecting. Still lift the button where the page last saw it.
+      if (!releasing || !(error instanceof ScreenRefusal && stopped.has(error))) throw error
+    }
     const cx = s.x / this.scale, cy = s.y / this.scale
-    await this.cdp.mouse('mouseMoved', cx, cy, { buttons: (s.left ? 1 : 0) | (s.right ? 2 : 0) })
     if (left && !s.left) { s.left = true; await this.cdp.mouse('mousePressed', cx, cy, { button: 'left', buttons: 1, clickCount: 1 }) }
     else if (!left && s.left) { s.left = false; await this.cdp.mouse('mouseReleased', cx, cy, { button: 'left', buttons: 0, clickCount: 1 }); released.add('left') }
     if (right && !s.right) { s.right = true; await this.cdp.mouse('mousePressed', cx, cy, { button: 'right', buttons: 2, clickCount: 1 }) }

@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { CapabilityRegistry, CdpBackend } from '../src/capabilities/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState, WebSocketLike } from '../src/capabilities/index.ts'
-import { untilStopped } from '../src/capabilities/cdp-backend.ts'
+import { CdpVlaSurface, untilStopped } from '../src/capabilities/cdp-backend.ts'
 import { keyEvents, modifierFlags, parseKeyCombo, parseKeys, typingSteps } from '../src/capabilities/cdp-keys.ts'
 import type { PageKeyEvent } from '../src/capabilities/cdp-keys.ts'
 import { DesktopSession } from '../src/router/index.ts'
@@ -573,6 +573,25 @@ test('an act on a page that fails part-way says so to its caller, and a click th
 })
 
 // Input that a stop ends
+
+test('a stopped pointer model releases the held button at its last confirmed page position', async () => {
+  for (const button of ['left', 'right'] as const) {
+    const { page, sockets, heard } = scriptedPage(() => ({}))
+    const surface = new CdpVlaSurface(page, { width: 200, height: 100 }, { drawCursor: false })
+    await surface.applyMouse(10, 20, button === 'left', button === 'right', 0)
+    const stop = () => new ScreenRefusal('stopped', 'Stopped')
+    await untilStopped(stop, async () => {
+      await assert.rejects(surface.applyMouse(30, 40, button === 'left', button === 'right', 0), refusal('stopped'))
+      const released = await surface.applyMouse(50, 60, false, false, 0)
+      assert.ok(released.has(button))
+    })
+    assert.deepEqual(heard().flat(), ['mouseMoved', 'mousePressed', 'mouseReleased'])
+    const last = sockets[0]!.sent.at(-1)!.params
+    assert.deepEqual([last.x, last.y, last.button, surface.mouse[button]], [10, 20, button, false])
+    await surface.close()
+    page.close()
+  }
+})
 
 test('input to a page ends at a stop: what would press, type or scroll next is not written, what lets go is, and the refusal is the stop with what went out', async () => {
   const stop = (): ScreenRefusal => new ScreenRefusal('stopped', 'The user stopped Agent A', { retryable: false, detail: { reason: 'agent_stopped' } })
