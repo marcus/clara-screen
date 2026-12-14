@@ -12,6 +12,7 @@ import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { rmSync } from 'node:fs'
+import { readMenuBar } from '../../core/test/menu-bar.ts'
 import { pointerModel } from '../../core/test/pointer-model.ts'
 import { refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
@@ -1258,10 +1259,30 @@ test('batch accepts the CLI menu path and refuses ambiguous intent names before 
   const menu = { tool: 'desktop_intent', args: { window: 11, verb: 'menu', path: 'File > Delete', strategy: 'ax' } }
   await assert.rejects(callTool(rt, 'desktop_batch', { steps: [menu, { ...menu, args: { ...menu.args, intent: 'click' } }] }), /conflicting verb/)
   assert.equal(helper.of('act').length, 0)
-  helper.tree = () => ({ text: 'e1 AXMenuBarItem "File"\n  e2 AXMenuItem "Delete"', refs: 2 })
+  helper.tree = fields => readMenuBar('e1 AXMenuBarItem "File"\n  e2 AXMenuItem "Delete"\ne3 AXMenuBarItem "Edit"\n  e4 AXMenuItem "Delete"', fields)
   const result = await callTool(rt, 'desktop_batch', { steps: [menu] }) as { ok: boolean }
   assert.equal(result.ok, true)
-  assert.deepEqual(helper.of('act').map(f => f.target.ref), ['e1', 'e2'])
+  assert.deepEqual(helper.of('act').map(f => f.target.ref), ['e2'], 'File is read, not pressed open')
+  // The second name is looked up under the first: Edit has its own Delete.
+  await callTool(rt, 'desktop_batch', { steps: [{ ...menu, args: { ...menu.args, path: 'Edit>Delete' } }] })
+  assert.equal(helper.of('act').at(-1)!.target.ref, 'e4')
+  type Refused = { ok: boolean; error: { code: string; message: string; detail: Record<string, unknown> } }
+  const typo = await callTool(rt, 'desktop_intent', { ...menu.args, path: 'Edit > Dlete' }) as Refused
+  assert.deepEqual([typo.ok, typo.error.code, typo.error.message, typo.error.detail.available], [false, 'not_found', 'no menu item "Dlete" in Edit; its items are in detail.available. Nothing was pressed.', ['Delete']])
+  // A name left empty is not dropped: `Edit>Delete>` is a path with a nameless item, not Edit > Delete. The CLI
+  // and the tool table split a path string the same way, so both refuse it. `›` separates as `>` does.
+  for (const [typed, names] of [['Edit>Delete>', ['Edit', 'Delete', '']], ['Edit>>Delete', ['Edit', '', 'Delete']], ['>Delete', ['', 'Delete']], [' > ', ['', '']], ['Edit › Delete', ['Edit', 'Delete']], ['Edit›Delete', ['Edit', 'Delete']]] as [string, string[]][]) {
+    const cli = toolCall(['intent', 'menu'], { window: '11', path: typed, strategy: 'ax' }).args
+    assert.deepEqual(cli.path, names, typed)
+    if (!names.includes('')) continue
+    for (const args of [cli, { ...menu.args, path: typed }]) {
+      const empty = await callTool(rt, 'desktop_intent', args) as Refused
+      assert.deepEqual([empty.ok, empty.error.code, empty.error.message], [false, 'bad_request', 'menu needs a path of item names'], typed)
+    }
+  }
+  assert.equal(helper.of('act').length, 2, 'a name that is not there, or is empty, presses nothing')
+  await callTool(rt, 'desktop_intent', { ...menu.args, path: 'Edit › Delete' })
+  assert.equal(helper.of('act').at(-1)!.target.ref, 'e4')
   const help = (await run('help')).out
   for (const term of ['desktop_intent', 'desktop_ax', 'native drag needs --method foreground', 'Drink\\tPrice', 'unverified']) assert.ok(help.includes(term), term)
   rt.session.close()

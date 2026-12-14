@@ -133,9 +133,11 @@ function pasteboardOf(from: { restoration?: unknown; clipboardChanged?: unknown 
 export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: () => Promise<Verification>; systemChrome?: boolean }
 
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
- * pre-delivery refusal makes another route safe while checking a mutation. */
+ * pre-delivery refusal makes another route safe while checking a mutation. A menu path that stopped before its
+ * command says so itself (detail.pressed false). */
 function possiblyDelivered(outcome: Outcome): boolean {
   if (outcome.ok) return true
+  if (outcome.detail?.pressed === false) return false
   if (outcome.code === 'not_found') return !!outcome.detail
   if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
   if (outcome.detail?.helper && outcome.retryable === true) return false
@@ -701,11 +703,35 @@ export class IntentRouter {
   private menuRoutes(intent: MenuIntent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
     const { window, path } = intent, r = this.registry
     const explicit = intent.strategy === 'vla'
+    const lease = ctx.lease ? { lease: ctx.lease } : {}
+    // A name that is not in its menu is not there: the walk's own words say so, and what the menu has instead.
+    const missing = (thrown: unknown): Outcome => {
+      if (!(thrown instanceof ScreenRefusal) || thrown.code !== 'stale_ref' || typeof thrown.detail?.missing !== 'string') throw thrown
+      return { ok: false, code: 'not_found', message: thrown.message, retryable: false, detail: thrown.detail }
+    }
+    // The path's last item was pressed and the press was not confirmed: the walk says so (delivery_unknown). The
+    // command may have run, so the intent ends there, and no other route walks the path to press it a second time.
+    const unconfirmed = (thrown: unknown): Outcome | undefined => thrown instanceof ScreenRefusal && thrown.detail?.reason === 'delivery_unknown'
+      ? { ok: false, code: thrown.code, message: thrown.message, terminal: true, retryable: false, detail: thrown.detail } : undefined
+    // Set once the menus were read and a name was not in them. A mistyped name is no reason to take the foreground.
+    let unnamed = false
+    // Set once a route has walked the path, so that the foreground route knows when it is the first to read it.
+    let walked = false
     return {
       ax: {
         step: 'ax',
         skip: () => this.noHelper(window, r.ax, 'ax'),
-        run: async () => this.acted(await r.ax!.menu(window, path, ctx.lease), { path }),
+        run: async () => {
+          walked = true
+          try { return this.acted(await r.ax!.menu(window, path, lease), { path }) }
+          catch (thrown) {
+            const sent = unconfirmed(thrown)
+            if (sent) return sent
+            const outcome = missing(thrown)
+            unnamed = true
+            return outcome
+          }
+        },
       },
       vla: {
         step: 'vla',
@@ -719,11 +745,15 @@ export class IntentRouter {
       },
       foreground: {
         step: 'foreground',
-        skip: () => this.noHelper(window, r.foreground, 'foreground') ?? (r.ax ? undefined : { reason: 'walking the menu bar needs the ax backend' }),
+        skip: () => this.noHelper(window, r.foreground, 'foreground') ?? (r.ax ? undefined : { reason: 'walking the menu bar needs the ax backend' })
+          ?? (unnamed ? { reason: 'a name that is not in its menu is not sought again in front' } : undefined),
         // The menu bar is not part of the window, so there is no window point to click. What the foreground adds is
         // an active app: macOS disables some menu items while their app is in the background, and enables them once
         // it is in front. So the window comes forward, the accessibility walk runs again, and focus goes back.
         run: async () => {
+          // Asked for by name, this route is the first to read the path. What is refused wherever the app stands (a
+          // nameless item, the Apple menu, a path that ends at a menu) is refused here, before the window comes forward.
+          if (!walked) await r.ax!.checkMenuPath(window, path)
           // A helper that owns handback restores once, after the entire hold. An extra focus act here
           // would dismiss menus between steps and could override a user switch.
           const handback = (ctx.foregroundLease || ctx.guarded) && r.helper?.port.state().hello?.capabilities?.foreground_restore === true
@@ -734,12 +764,9 @@ export class IntentRouter {
           let focusRestored: boolean | undefined
           try {
             await this.sleep(this.options.focusSettleMs ?? 150)
-            try { outcome = this.acted(await r.ax!.menu(window, path, ctx.lease), { path, focused: true, ...(handback && focus.tookFocus !== undefined ? { tookFocus: focus.tookFocus } : {}) }) }
-            catch (thrown) {
-              const missing = thrown instanceof ScreenRefusal && thrown.code === 'stale_ref' ? thrown.detail?.missing : undefined
-              if (typeof missing !== 'string') throw thrown
-              outcome = notFound(`menu item "${missing}"`)
-            }
+            // The same walk as the ax route, told that the app is in front: an item still disabled is then the app's own state.
+            try { outcome = this.acted(await r.ax!.menu(window, path, { ...lease, front: true }), { path, focused: true, ...(handback && focus.tookFocus !== undefined ? { tookFocus: focus.tookFocus } : {}) }) }
+            catch (thrown) { outcome = unconfirmed(thrown) ?? missing(thrown) }
           } finally {
             // Whatever the walk came to, the app that was in front gets its place back.
             if (before !== undefined) focusRestored = await r.foreground!.focusWindow(before, ctx.foregroundLease ?? ctx.lease).then(() => true, () => false)

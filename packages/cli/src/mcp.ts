@@ -158,7 +158,7 @@ export const TOOLS: readonly ToolDef[] = [
         ...VLA_CONTROLS, expect: EXPECT, verb: { type: 'string', enum: [...INTENT_VERBS], description: 'Required unless intent is supplied.' },
         intent: { type: 'string', enum: [...INTENT_VERBS], description: 'Alias for verb.' }, window: WINDOW, target: TARGET, from: TARGET, to: TARGET,
         text: { type: 'string', description: 'set_field: the text to put in the field.' },
-        path: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Menu items from the menu bar down, as ["File","Export","PNG"] or "File>Export>PNG".' },
+        path: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'menu: whole item titles from the menu bar down to a command, as ["File","Export","PNG"] or "File>Export>PNG" (› also separates). A trailing … may be left out. A path that stops short presses nothing and says where.' },
         targetText: { type: 'string', description: 'scroll_until: text that must become visible.' },
         container: TARGET,
         strategy: { type: 'string', enum: [...STRATEGIES] },
@@ -565,6 +565,13 @@ export function intentTargetOf(value: unknown, what = 'target'): unknown {
   return out
 }
 
+/**
+ * A menu path written as one string, `File>Export>PNG`, as its names. `›` separates like `>`, as menus are often
+ * written. A name left empty stays in, so `File>Print>` is refused as a path with a nameless item and is not taken
+ * for `File>Print`. The CLI and the tool table both split here.
+ */
+export const menuPathOf = (value: string): string[] => value.split(/[>›]/).map(name => name.trim())
+
 /** A crop in either spelling, `{x, y, width, height}` (or `w`, `h`) or `"x,y,w,h"`, in window points. */
 export function cropOf(value: unknown, name: 'crop' | 'roi' = 'crop'): { x: number; y: number; width: number; height: number } {
   const wrong = (): ScreenRefusal => bad(`${name} is {x, y, width, height} or "x,y,w,h" in window points, with a width and height above zero`)
@@ -606,7 +613,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       if (args.strategy !== undefined && !STRATEGIES.includes(args.strategy as never)) throw bad(`strategy is one of ${STRATEGIES.join(', ')}`)
       const picked = pick(args, ['expect', 'verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs'])
       for (const key of ['target', 'from', 'to', 'container']) if (picked[key] !== undefined) picked[key] = intentTargetOf(picked[key], key)
-      if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = picked.path.split('>').map(part => part.trim())
+      if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = menuPathOf(picked.path)
       const intent = { ...picked, window: windowOf(args), ...vlaControls(args) } as unknown as Intent
       return session.intent(caller, intent)
     }
