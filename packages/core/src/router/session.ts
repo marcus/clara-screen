@@ -1063,16 +1063,18 @@ function unconfirmedOpen(error: unknown): unknown {
 
 /**
  * Each client (an MCP server, a CLI process) has a lease table of its own, so only the helper sees two of them
- * after one window. Its refusal of a window another client holds is the `busy` a window held in this process gets:
- * retryable, with the holder and the time its lease has left unless it is renewed.
+ * after one window, or after the foreground. Its refusal of a window or of the foreground that another client holds
+ * is the `busy` that one held in this process gets: retryable, with the holder and the time its lease has left
+ * unless it is renewed. An older helper names no holder for the foreground, and its `not_leased` is passed on.
  *
  * The sentence is the helper's, and as a `busy` it is one the audit trail keeps (act-audit.ts, OWN_WORDS). It gives
- * the window's number, the other caller's name and the seconds left, and nothing a window shows.
+ * the window's number or the word foreground, the other caller's name and the seconds left, and nothing a window
+ * shows.
  */
 function heldByAnotherClient(error: unknown): ScreenRefusal | undefined {
   if (!(error instanceof ScreenRefusal) || error.code !== 'not_leased' || typeof error.detail?.holderId !== 'string') return undefined
   const { holder, holderId, expiresInMs } = error.detail
-  // `reason` tells the router that no other route gets around this: the window is not ours to drive.
+  // `reason` tells the router that no other route gets around this: the window, or the foreground, is not ours to drive.
   return new ScreenRefusal('busy', error.message, { retryable: true, detail: { reason: 'other_client', holder: holder ?? holderId, holderId, ...(typeof expiresInMs === 'number' ? { expiresInMs } : {}) } })
 }
 
@@ -2326,13 +2328,21 @@ export class DesktopSession {
    */
   private explain(caller: Caller, error: unknown, ...leases: (Lease | undefined)[]): unknown {
     if (!(error instanceof ScreenRefusal)) return error
-    const bare = error.code === 'stopped' && error.detail?.reason === undefined
-    if (!bare && error.code !== 'not_leased' && error.code !== 'not_held') return error
-    const ended = this.whyEnded(caller, leases)
-    // A refusal that is a stop already is explained by a stop only: the foreground limit is not what the helper said.
-    const why = !bare ? ended : ended?.code === 'stopped' ? ended : this.registry.helper?.port.state().hello?.armed === false ? allStopped() : undefined
+    const why = this.endedBy(caller, error, leases)
     if (!why) return error
     return new ScreenRefusal(why.code, why.message, { ...(why.retryable !== undefined ? { retryable: why.retryable } : {}), detail: { ...error.detail, ...why.detail } })
+  }
+  /**
+   * What a refusal of input is said as instead, by `explain` and for an intent, which answers with its refusal and
+   * throws none: nothing for a refusal that is neither the helper's `not_leased`, this session's `not_held` nor the
+   * helper's bare `stopped`, and nothing when no stop, cancel or foreground limit is known to have ended the input.
+   */
+  private endedBy(caller: Caller, refused: { code: string; detail?: { reason?: unknown } | undefined }, leases: (Lease | undefined)[]): ScreenRefusal | undefined {
+    const bare = refused.code === 'stopped' && refused.detail?.reason === undefined
+    if (!bare && refused.code !== 'not_leased' && refused.code !== 'not_held') return undefined
+    const ended = this.whyEnded(caller, leases)
+    // A refusal that is a stop already is explained by a stop only: the foreground limit is not what the helper said.
+    return !bare ? ended : ended?.code === 'stopped' ? ended : this.registry.helper?.port.state().hello?.armed === false ? allStopped() : undefined
   }
   /** Gives back everything a caller holds: its session ended. */
   end(caller: Caller): void { this.leases.endCaller(caller.id) }
@@ -2420,7 +2430,7 @@ export class DesktopSession {
       }
       const busy = heldByAnotherClient(error)
       if (!busy) throw error
-      // The helper decides between clients. A window it gave to another one is not held here either.
+      // The helper decides between clients. A window, or the foreground, that it gave to another one is not held here either.
       if (this.leases.get(lease.key) === lease) this.leases.end(lease.key, 'revoked')
       throw busy
     }
@@ -3850,11 +3860,10 @@ export class DesktopSession {
       const blocker = await this.blockerNow(intent.window)
       if (blocker) result.blocker = blocker
     }
-    // Input that ended because its lease did says why, as an act does.
-    if (result.error && (result.error.code === 'not_leased' || result.error.code === 'not_held')) {
-      const why = this.whyEnded(caller, [lease, foregroundUsed])
-      if (why) result.error = { ...why.toJSON(), detail: { ...result.error.detail, ...why.detail } }
-    }
+    // Input that ended because its lease did says why, as an act does, and so does input that the helper refused
+    // while everything is stopped: a route's refusal is passed on by the router as it came.
+    const why = result.error && this.endedBy(caller, result.error, [lease, foregroundUsed])
+    if (result.error && why) result.error = { ...why.toJSON(), detail: { ...result.error.detail, ...why.detail } }
     // No route was started, so nothing was sent: the lease this intent took for itself is given back.
     if (!routeRan) await this.giveBack(caller, lease)
     // An intent writes no `screen.act` line, so its picture is on this one. A look a person approved for one of its routes covers it.
