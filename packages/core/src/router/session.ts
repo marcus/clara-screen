@@ -1137,8 +1137,8 @@ function noteVlaHandback(results: VlaRunResult[], handback: HandbackFields | und
 /**
  * Two refusals of an open by the helper, as a caller hears them. One whose window could not be told from the
  * browser's others is `inconclusive`, like any call that went out and cannot say what came of it. One that was
- * held back because an agent holds the foreground is `busy`, as a lease that is held is: nothing was sent, and
- * `retryable` is the helper's word (false for the caller that holds the foreground itself, which is told to open
+ * held back because an agent holds the foreground is `busy`, as a lease that is held is. Check `pageSent` if the hold changed during navigation.
+ * `retryable` is the helper's word (false after navigation or for the caller holding the foreground and told to open
  * the page with `activate`). Anything else is passed on as it is.
  */
 function unconfirmedOpen(error: unknown): unknown {

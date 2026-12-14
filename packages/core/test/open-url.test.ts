@@ -573,6 +573,17 @@ test('a browser that is not running is started as any app is, and its own window
   assert.deepEqual([ran.launched, ran.helper.of('open_url').length], [[], 1])
 })
 
+test('a new foreground holder after navigation stops activation without replaying the page', async () => {
+  const { helper, session, audit, launched } = browsing()
+  helper.onOpen = () => { throw helperSaid('not_leased', 'Another agent took the foreground', 'foreground_held',
+    { window: 100, app: 'Safari', page_sent: true }, false) }
+  const error = await refusalOf(session.open(alice, { url: 'https://example.com/', activate: true }))
+  assert.deepEqual([error.code, error.retryable, error.detail?.window, error.detail?.pageSent], ['busy', false, 100, true])
+  assert.deepEqual([launched, helper.of('open_url').length, helper.of('lease_clear').length], [[], 1, 1])
+  assert.deepEqual(audit.filter(e => e.event === 'screen.open').map(e => e.effect), ['partial'])
+  await session.close()
+})
+
 test('a stop or lock during navigation prevents the final browser activation', async () => {
   for (const locked of [false, true]) {
     const { helper, session, launched, audit } = browsing()

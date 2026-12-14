@@ -327,7 +327,7 @@ public final class BrowserOpener {
     if let stop = halted() { throw stop }
     // A browser that is to come forward is asked for nothing while another agent has the foreground.
     if let held = underHold(r, t, foreground, window: false) { throw held }
-    if r.reuse, let own = try reuse(r, in: t, halted: halted) { return own }
+    if r.reuse, let own = try reuse(r, in: t, halted: halted, foreground: foreground) { return own }
     // A page that goes into a window the agent has brings nothing up, so only a new window is held back.
     if let person = inTheWay(r, t) { throw person }
     if let held = underHold(r, t, foreground, window: true) { throw held }
@@ -382,7 +382,7 @@ public final class BrowserOpener {
   }
 
   /// The agent's newest window in this process that it can still use, sent to the page. Nil: it has none, and a new one is opened.
-  private func reuse(_ r: Request, in t: Target, halted: () -> ScreenError?) throws -> Opened? {
+  private func reuse(_ r: Request, in t: Target, halted: () -> ScreenError?, foreground: () -> Agent?) throws -> Opened? {
     let windows = desk.windows(pid: t.pid)
     let listed = Set(windows.map(\.id))
     // The window is in the person's own browser, and they can land in it: the Dock shows them the browser's front
@@ -394,16 +394,20 @@ public final class BrowserOpener {
       if let holder = heldBy(own.window), holder != r.agent { continue }
       if own.window == inUse { continue }
       if let stop = halted() { throw stop }
+      if let held = underHold(r, t, foreground, window: false) { throw held }
       do {
         try scripting.navigate(pid: t.pid, family: t.family, window: own.scripting, url: r.url)
         // A browser that is to come forward shows the page it was asked for, not the window it happened to have in front.
         if r.activate {
-          if let stop = halted() {
+          // Navigation may outlast the hold. A page already went out, so the ordinary
+          // pre-delivery refusal would incorrectly invite a second navigation.
+          if let stop = halted() ?? underHold(r, t, foreground, window: false) {
             var extra = stop.extra
             extra["window"] = Int(own.window)
             extra["app"] = t.name
             extra["page_sent"] = true
-            let said = stop.detail.isEmpty ? stop.code.rawValue : stop.detail
+            let said = extra["reason"] as? String == "foreground_held"
+              ? "Another agent took the foreground" : (stop.detail.isEmpty ? stop.code.rawValue : stop.detail)
             throw ScreenError(stop.code, "\(said). The page was sent to window \(own.window) before the interruption. The window was not raised. Check it before opening the page again",
                               retryable: false, extra: extra)
           }
