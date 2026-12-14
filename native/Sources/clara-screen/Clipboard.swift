@@ -37,8 +37,8 @@ struct Clipboard {
   private let pause: () -> Void
   private let afterPut: () -> Void
 
-  /// `afterPut` runs after each representation a restore puts back. Tests read the board there, as another
-  /// request's thread can.
+  /// `afterPut` runs after each representation a restore puts back, and once more when all of them are back and
+  /// the wait for AppKit begins. Tests use the board there, as another request's thread or another process can.
   init(on board: NSPasteboard = .general, maxBytes: Int = 8 * 1024 * 1024,
        pause: @escaping () -> Void = { Thread.sleep(forTimeInterval: 0.01) },
        afterPut: @escaping () -> Void = {}) {
@@ -207,7 +207,8 @@ struct Clipboard {
     guard PasteboardClear(handle) == noErr else { return .failed }
     // The board is no longer the one that was staged, however the rest goes: every way out waits for AppKit.
     let status = put(saved, on: handle)
-    awaitAppKit(past: count, showing: status == .restored ? saved : nil)
+    if status == .restored { afterPut() }
+    awaitAppKit(past: count, showing: status == .restored ? saved : nil, on: handle)
     return status
   }
 
@@ -235,10 +236,15 @@ struct Clipboard {
   /// for some milliseconds: the next operation would save that part as the owner's. So after a restore, wait as
   /// well until AppKit shows every item with every representation that went back.
   ///
+  /// Someone else may write the board right after the restore. Their content is what AppKit will show then, and
+  /// the items that went back never will be, so from there on the count alone is waited for.
+  ///
   /// The board itself is right either way, so a wait that runs out leaves the restore as it was reported.
-  private func awaitAppKit(past count: Int, showing saved: [NSPasteboardItem]?) {
+  private func awaitAppKit(past count: Int, showing saved: [NSPasteboardItem]?, on handle: Pasteboard) {
+    var saved = saved
     let deadline = ContinuousClock.now + .milliseconds(250)
     while !appKitShows(past: count, saved) {
+      if saved != nil, !PasteboardSynchronize(handle).contains(.clientIsOwner) { saved = nil; continue }
       guard ContinuousClock.now < deadline else {
         return log("clipboard: AppKit had not caught up with a replaced pasteboard after 250 ms")
       }
@@ -250,7 +256,8 @@ struct Clipboard {
     guard board.changeCount != count else { return false }
     guard let saved else { return true }
     let shown = board.pasteboardItems ?? []
-    // The system may add a representation it derives from another, so ask for every one that went back, not a match.
+    // Every item with every representation that went back, rather than an exact match: a precaution, should the
+    // system ever show a representation it derives from another. A part of the board always lacks one of them.
     return shown.count == saved.count && zip(shown, saved).allSatisfy { Set($0.types).isSuperset(of: $1.types) }
   }
 }

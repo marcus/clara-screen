@@ -240,6 +240,33 @@ final class ClipboardTests: XCTestCase {
     }
   }
 
+  // Once the restore has put everything back, someone else may write the board before AppKit has shown it. What
+  // AppKit shows from then on is theirs, so a restore that kept waiting for its own items would wait its whole
+  // quarter second for nothing, on every such paste: these take about that long each when it does.
+  func testAWriteByAnotherRightAfterARestoreDoesNotHoldThePasteUp() throws {
+    continueAfterFailure = false
+    try withBoard { board in
+      seed(board)
+      var calls = 0
+      let clipboard = Clipboard(on: board, afterPut: {
+        calls += 1
+        guard calls == 4 else { return }   // three representations went back; the fourth call is "all back"
+        board.clearContents()
+        board.setString("another's", forType: .string)
+      })
+      let clock = ContinuousClock()
+      for round in 0..<8 {
+        calls = 0
+        seed(board)
+        var restoration: Clipboard.Restoration?
+        let took = try clock.measure { restoration = try clipboard.paste("staged \(round)") { nil }.get().restoration }
+        XCTAssertEqual(restoration, .restored, "round \(round)")
+        XCTAssertEqual(board.string(forType: .string), "another's", "round \(round): the later write stands")
+        XCTAssertLessThan(took, .milliseconds(150), "round \(round): waited for items that could not come back")
+      }
+    }
+  }
+
   func testThrowIsRedactedAndNestedAccessFailsWithoutBlocking() throws {
     enum Synthetic: Error { case refused(String) }
     try withBoard { board in
