@@ -193,11 +193,14 @@ Commands
                                         and focusRestored reports handback. A null means the helper did not report it
                                         several tool calls on one connection and one lease; --steps @file.json reads a file
                                         click or press before untargeted keys/type in that window stops on no_effect by default
-                                        unless the step says already: it had nothing to do, and the keys go where they should
+                                        unless the step says already and focused: the field had the keyboard, where those keys go.
+                                        already and selected still stops: a tab that was selected says nothing of where they go
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too
                                         a state verb goes by the state it read back instead: the one it names passes both (already: true,
                                         or visible: true after scroll_to, which always asks), the other (checked: false after check) fails both
+                                        --continue-on-error runs the steps after a failed one, except after input that went out and is not
+                                        known to have done what was asked: delivery_unknown, wrong_field, or error inconclusive
                                         ok covers delivery and checks. unverified lists steps without observed changes
                                         a gone wait that never saw what it waited for is listed there too
                                         tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}

@@ -637,10 +637,14 @@ export class AxBackend implements CapabilityBackend {
 
   /**
    * Why an act on an element that changed nothing may have had nothing to do, read off the element now. Without
-   * `text`, for a press: it is the chosen one of its kind (`selected`: a radio button or a tab whose value is 1), or
-   * it is a text field that has the keyboard (`focused`). With `text`, for a write: it holds that text (an empty
-   * answer). Undefined for anything else, and when the element cannot be read: a checkbox or a switch is toggled by
-   * a press, and a button that has the keyboard still does its work when pressed.
+   * `text`, for a press: it is the chosen one of its kind (`selected`: a radio button or a tab), or it is a text
+   * field that has the keyboard (`focused`). With `text`, for a write: it holds that text (an empty answer).
+   * Undefined for anything else, and when the element cannot be read: a checkbox or a switch is toggled by a press,
+   * and a button that has the keyboard still does its work when pressed.
+   *
+   * Chosen is read as the helper's `select` reads it: what the app answers for AXSelected and, where it answers
+   * nothing, the element's value. Where the app gives both and they differ (a value of 1 on a tab it calls not
+   * selected), neither is believed and nothing is said.
    */
   async alreadySo(window: number, ref: string, text?: string): Promise<{ selected?: true; focused?: true } | undefined> {
     const reply = await this.helper.axTree({ window, ref, fresh: true, maxDepth: 1, maxBytes: 4096 })
@@ -648,7 +652,12 @@ export class AxBackend implements CapabilityBackend {
     if (reply.raw.cached || reply.raw.timed_out || reply.window !== window || !element || typeof element !== 'object' || element.ref !== ref) return undefined
     const role = normaliseRole(String(element.role ?? ''))
     if (text !== undefined) return fieldHolds(element, text) ? {} : undefined
-    if ((role === 'radiobutton' || role === 'tab') && ['1', 'true', 1, true].includes(element.value)) return { selected: true }
+    if (role === 'radiobutton' || role === 'tab') {
+      const { value, selected } = element
+      const byValue = ['1', 'true', 1, true].includes(value) ? true : ['0', 'false', 0, false].includes(value) ? false : undefined
+      const said = typeof selected === 'boolean' ? selected : undefined
+      return (said ?? byValue) === true && (byValue ?? said) === true ? { selected: true } : undefined
+    }
     if (['textfield', 'textarea', 'searchfield', 'combobox', 'securetextfield'].includes(role) && element.focused === true) return { focused: true }
     return undefined
   }

@@ -9598,10 +9598,21 @@ test('an act that had nothing to do says already: the element is selected, has t
 
   element = { role: 'AXRadioButton', value: '1', focused: false }
   assert.deepEqual(said(await press()), ['no_effect', true, true, undefined])
+  // Chosen is read as `select` reads it: what the app answers for AXSelected and, where it answers nothing, the
+  // value. Where the app gives both and they differ, neither is believed, and nothing is said.
+  for (const split of [{ role: 'AXRadioButton', value: '1', selected: false }, { role: 'AXRadioButton', subrole: 'AXTabButton', value: 1, selected: false }, { role: 'AXRadioButton', value: '0', selected: true }]) {
+    element = split
+    assert.deepEqual(said(await press()), ['no_effect', undefined, undefined, undefined], JSON.stringify(split))
+  }
+  // A tab that says it is selected and gives no value is chosen too, and so is one where both agree.
+  for (const chosen of [{ role: 'AXRadioButton', selected: true }, { role: 'AXRadioButton', subrole: 'AXTabButton', value: 1, selected: true }]) {
+    element = chosen
+    assert.deepEqual(said(await press()), ['no_effect', true, true, undefined], JSON.stringify(chosen))
+  }
   element = { role: 'AXTextField', value: 'Harbour', focused: true }
   assert.deepEqual(said(await press('click')), ['no_effect', true, undefined, true])
   // Not so: a tab that is not selected, a box a press would have toggled, a button that merely has the keyboard.
-  for (const other of [{ role: 'AXRadioButton', value: '0' }, { role: 'AXCheckBox', value: '1' }, { role: 'AXButton', focused: true }, { role: 'AXTextField', focused: false }, {}]) {
+  for (const other of [{ role: 'AXRadioButton', value: '0' }, { role: 'AXRadioButton', selected: false }, { role: 'AXCheckBox', value: '1' }, { role: 'AXButton', focused: true }, { role: 'AXTextField', focused: false }, {}]) {
     element = other
     assert.deepEqual(said(await press()), ['no_effect', undefined, undefined, undefined], JSON.stringify(other))
   }
