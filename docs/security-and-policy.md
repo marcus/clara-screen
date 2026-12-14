@@ -40,6 +40,8 @@ The CLI and MCP read `~/.config/clara-screen/policy.json` on startup if present.
 - A caller binding wins over a trust-tier binding, then the default applies. `--profile` changes only the default. The CLI accepts `--caller` or `CLARA_SCREEN_CALLER`. A caller name is a label supplied by the client. Embedders should derive identities and trust tiers from a trusted host.
 - The helper shares hidden-bundle state across clients. Use consistent exclusions for all clients on a Mac. A hidden app’s content can still appear in another app, a notification or a browser tab.
 
+Each of `bundles`, `callers`, `trustTiers`, `profiles` and the legacy `apps` is an object, and so is the file. Given as anything else, such as a list of apps to hide, it stops the CLI and the MCP server with `bad_config`: read as empty, the list would hide none of them.
+
 Inspect the actual binding and preview a decision from a checkout without opening a window.
 
 ```sh

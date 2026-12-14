@@ -48,8 +48,14 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     }
   }
   const warnings: string[] = []
+  const shown = (value: unknown): string => { const text = JSON.stringify(value); return text.length > 40 ? `${text.slice(0, 40)}...` : text }
   const file = isObject(raw) ? raw : {}
-  if (raw !== undefined && raw !== null && !isObject(raw)) warnings.push('the policy file is not an object; using defaults')
+  // A file or a section that is something else has no rules to read, and no stricter reading: taken as empty, a
+  // list of apps to hide hid none of them.
+  if (raw !== undefined && raw !== null && !isObject(raw)) throw new ScreenRefusal('bad_config', `the policy file is an object, not ${shown(raw)}`)
+  for (const name of ['bundles', 'callers', 'trustTiers', 'profiles', 'apps']) {
+    if (file[name] !== undefined && file[name] !== null && !isObject(file[name])) throw new ScreenRefusal('bad_config', `${name} in the policy file is an object, not ${shown(file[name])}`)
+  }
   const migrated = isObject(file.apps) && file.version === undefined
   fileKeys('the policy file', file, FILE_KEYS)
 
