@@ -207,6 +207,8 @@ export interface WindowFrameRequest extends Partial<Frame> {
 export interface WindowFrameResult {
   window: number; ok: boolean; before: Frame; after: Frame; requested: Frame
   moved: boolean; resized: boolean; effect: 'changed' | 'no_effect'
+  /** On a result that is not `ok`: what a person must clear, when something is in the way. */
+  blocker?: BlockerInfo
 }
 export interface AxOptions extends AxTreeOptions {
   /** Poll fresh reads for a match. The budget limits starting another read, never interrupts an in-flight one. */
@@ -640,7 +642,9 @@ export class DesktopSession {
       }
       this.leases.touch(window)
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect, detail: { window, matched, moved, resized } })
-      return { window, ok: matched, before, after, requested, moved, resized, effect }
+      // A window that is not where it was asked to be answers `ok: false`, and like any failure names what is in the way.
+      const blocker = matched ? undefined : await this.blockerNow(window)
+      return { window, ok: matched, before, after, requested, moved, resized, effect, ...(blocker ? { blocker } : {}) }
     } catch (error) {
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: String(error), detail: { window } })
       throw error
@@ -1205,7 +1209,8 @@ export class DesktopSession {
   /**
    * One low-level act, delivered the way the request says. Holds the window for the caller. `method: foreground`
    * takes the foreground lease for the length of the act (policy permitting) and gives it back afterwards, so a
-   * caller never has to hold it first. A refusal names the blocker on the desktop, when there is one, in its detail.
+   * caller never has to hold it first. A refusal names the blocker on the desktop, when there is one, in its detail,
+   * and so does the error of a result that answers `ok: false`.
    */
   async act(caller: Caller, request: SessionActRequest): Promise<SessionActResult> {
     const info = await this.windowInfo(request.window)
@@ -1272,6 +1277,11 @@ export class DesktopSession {
         result.ok = result.verification.outcome === 'verified' && !result.blockedBy && !result.error
         if (!result.ok) result.error ??= new ScreenRefusal('no_effect', result.blockedBy ? 'Another window took the input.' :
           `Postcondition ${result.verification.outcome}. Inspect the result before sending more input.`, { retryable: false }).toJSON()
+      }
+      // An act that answers `ok: false` names what a person must clear, where a refused one does.
+      if (result.ok === false && result.error && !result.error.detail?.blocker) {
+        const blocker = await this.blockerNow(request.window)
+        if (blocker) result.error = { ...result.error, detail: { ...result.error.detail, blocker } }
       }
       if (request.act === 'keys' && result.methodUsed === 'ax_menu') {
         const menu = result.raw.matched_menu ?? (!result.raw.menu_items ? result.raw.menu_item : undefined)
@@ -1448,7 +1458,10 @@ export class DesktopSession {
     // Use the same native routes with a per-call delivery guard. Opaque CDP and model
     // operations cannot bind their next input to the target that was approved.
     if (guarded && (!this.registry.helper || info.window < 0)) {
-      return refused(new ScreenRefusal('policy_denied', 'Target policy requires native actions'))
+      const result = refused(new ScreenRefusal('policy_denied', 'Target policy requires native actions'))
+      const blocker = await this.blockerNow(intent.window)
+      if (blocker) result.blocker = blocker
+      return result
     }
     const router = guarded ? new IntentRouter(new CapabilityRegistry({
       surface: this.registry.surface,

@@ -11,7 +11,7 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 2. Call `desktop_health` to check backends, leases and blockers.
 3. Call `desktop_policy` with `action: "show"` for your profile and app rules. Respect refusals.
 
-**Stop immediately** on any `blocker`, including in `error.detail.blocker`, or if you see a permission prompt (`tcc_modal`), Gatekeeper, login or CAPTCHA. Tell the user what needs attention. Never dismiss or bypass security prompts. A blocker is described in full the first time and on every failure. A later result that succeeded carries only its `kind`, which still means stop. `desktop_health` has the app and window.
+**Stop immediately** on any `blocker`, including in `error.detail.blocker`, or if you see a permission prompt (`tcc_modal`), Gatekeeper, login or CAPTCHA. Tell the user what needs attention. Never dismiss or bypass security prompts. A blocker is described in full the first time and on every result or batch step that failed. A later result that succeeded carries only its `kind`, which still means stop. `desktop_health` has the app and window.
 
 ## Work in the background first
 

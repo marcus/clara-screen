@@ -1155,6 +1155,18 @@ test('a prompt only a person can clear is named on every intent result, and on a
   const ok = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
   assert.deepEqual([ok.ok, ok.backendUsed, ok.blocker?.kind, ok.blocker?.app, ok.blocker?.window, ok.blocker?.detectedBy], [true, 'ax', 'tcc_modal', 'UserNotificationCenter', 77, 'window_list'])
 
+  // Delivered, and what was expected did not follow: a failure too. The intent names the prompt, and the act says
+  // it where a refused one does, beside whatever its error already holds.
+  const unmet = { ax: { exactName: 'Archive', exists: true }, waitMs: 0 }
+  const short = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect: unmet })
+  assert.deepEqual([short.ok, short.error?.code, short.backendUsed, short.blocker?.kind, short.blocker?.window], [false, 'no_effect', 'ax', 'tcc_modal', 77])
+  const pressed = await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' }, expect: unmet })
+  assert.deepEqual([pressed.ok, pressed.error?.code, pressed.error?.detail], [false, 'no_effect', { blocker: ok.blocker }])
+  desktop.onAct = () => ({ method_used: 'ax_press', effect: 'no_effect', column_header: true })
+  const header = await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  assert.deepEqual([header.ok, header.error?.detail], [false, { methodUsed: 'ax_press', effect: 'no_effect', columnHeader: true, blocker: ok.blocker }])
+  desktop.onAct = fields => ({ method_used: fields.method ?? 'auto' })
+
   // No effect anywhere: the blocker is the first thing to read.
   desktop.only()
   const failed = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
@@ -1187,6 +1199,15 @@ test('a prompt only a person can clear is named on every intent result, and on a
   locked.desktop.hello = { ...locked.desktop.hello, locked: true }
   const result = await locked.session.intent(alice, { verb: 'click', window: 999, target: 'Save' })
   assert.deepEqual([result.ok, result.blocker?.kind, result.blocker?.detectedBy], [false, 'locked', 'helper.hello'])
+
+  // Under a host's target classifier a page is refused before any route, and its verification wall is named all the same.
+  const { cdp } = fakePage()
+  const wall = { kind: 'verification_gate' as const, message: 'a verification gate is waiting for a person', surface: 'headless-cdp' as const, detectedBy: 'page_text' as const }
+  const pages = new CapabilityRegistry({ surface: 'headless-cdp' })
+  const page = pages.attachCdp(Object.assign(cdp, { blocker: async () => wall }))
+  const hosted = new DesktopSession({ registry: pages, policy: new PolicyEngine({}, { classify: () => 'allow' }) })
+  const native = await hosted.intent(alice, { verb: 'click', window: page, target: { selector: '#save' } })
+  assert.deepEqual([native.ok, native.error?.code, native.triedBackends, native.blocker], [false, 'policy_denied', [], { ...wall, window: page }])
 })
 
 test('system chrome is listed and driven unless the policy or the host switches it off', async () => {
@@ -1718,6 +1739,19 @@ test('one visible blocker read per intent, including a missed target and scroll 
   const invalid = await session.intent(alice, { verb: 'menu', window: MAIL, path: [] })
   assert.equal(invalid.blocker?.kind, 'tcc_modal')
   assert.deepEqual(desktop.of('windows').map(f => f.on_screen_only), [true, true, true])
+
+  // An unmet postcondition is one read too, on an intent and on an act, and with nothing up neither names anything.
+  const reads = () => desktop.of('windows').filter(f => f.on_screen_only).length
+  const unmet = { ax: { exactName: 'Archive', exists: true }, waitMs: 0 }
+  const short = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect: unmet })
+  assert.deepEqual([short.ok, short.blocker?.kind, reads()], [false, 'tcc_modal', 4])
+  const pressed = await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' }, expect: unmet })
+  assert.deepEqual([pressed.ok, (pressed.error?.detail?.blocker as { kind?: string } | undefined)?.kind, reads()], [false, 'tcc_modal', 5])
+  desktop.windows.pop()
+  const clear = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect: unmet })
+  assert.deepEqual([clear.ok, clear.error?.code, clear.blocker, reads()], [false, 'no_effect', undefined, 6])
+  const plain = await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' }, expect: unmet })
+  assert.deepEqual([plain.ok, plain.error?.code, plain.error?.detail, reads()], [false, 'no_effect', undefined, 7])
 })
 
 test('foreground restoration is reported only on handback, including older act replies and VLA runs', async () => {

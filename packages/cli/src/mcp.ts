@@ -456,7 +456,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
           const missed = intercepted
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
             : call.requireEffect ? effectMissed(i, result, call.requireEffect) : undefined
-          if (missed) { blockerInFull(result); entry = { ...entry, ok: false, error: missed.toJSON() } }
+          if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
           else if (!verified && effectOf(result) !== 'changed') unverified.push(i)
           if (entry.ok && args.compact === true && call.tool === 'desktop_act' && isObject(result)) {
             const { raw, ...receipt } = result
@@ -466,6 +466,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
       } catch (error) {
         entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
       }
+      if (!entry.ok) entry = await blockerOnFailedStep(runtime, entry, call.args.window)
       if (!entry.ok && anchors.has(i)) resolveOpened = undefined
       results.push(entry)
       if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true) break }
@@ -475,6 +476,8 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
     tookFocus = error.tookFocus
     focusError = error.toJSON()
   })
+  // A batch that could not take the focus it was to hold ran no step: its own error says what is in the way.
+  if (focusError && !namesBlocker(focusError)) focusError = naming(focusError, await lookForBlocker(runtime, focusWindow))
   return {
     ...(focusWindow !== undefined ? { tookFocus, focusRestored: focusRestored ?? null } : focusRestored !== undefined ? { focusRestored } : {}),
     ...(focusError ? { error: focusError } : {}),
@@ -539,10 +542,36 @@ function blockerOnce<T extends { ok: boolean; blocker?: BlockerInfo }>(session: 
   return brief
 }
 
-/** A step the batch fails after its intent succeeded is a failed result like any other: it says all of its blocker. */
-function blockerInFull(result: unknown): void {
-  const whole = isObject(result) ? BLOCKER_LEFT_OUT.get(result) : undefined
-  if (whole) (result as { blocker: unknown }).blocker = whole
+type Failure = NonNullable<BatchStepResult['error']>
+const namesBlocker = (error: unknown): boolean => isObject(error) && isObject(error.detail) && isObject(error.detail.blocker)
+/** An error with a blocker in its detail, where a refused act has it. */
+const naming = (error: Failure, blocker: BlockerInfo | undefined): Failure => blocker ? { ...error, detail: { ...error.detail, blocker } } : error
+
+/** What is in the way right now, for a failure that does not say. The session is being told all of it, or that there is none. */
+async function lookForBlocker(runtime: Runtime, window: unknown): Promise<BlockerInfo | undefined> {
+  let blocker: BlockerInfo | undefined
+  try { blocker = await runtime.session.blocker(Number.isInteger(window) ? window as number : undefined) } catch { /* nothing to add */ }
+  tellBlocker(runtime.session, blocker)
+  return blocker
+}
+
+/**
+ * A failed step says all of a blocker that is up, whatever its tool and whatever was said before: the step may have
+ * failed because of it, and a failed batch must not leave it to an earlier step that said its kind alone. The
+ * session has looked already for an intent, whose result holds all of it once what a shortened one left out is put
+ * back, and for an act it failed or refused mid-act, whose error names it. Any other failure (a read that was
+ * refused, an act the batch failed for lack of effect, a window that did not move) is looked at here, once, and
+ * the blocker goes in the step's error detail, where a refused act has it, or beside a result that has no error.
+ */
+async function blockerOnFailedStep(runtime: Runtime, entry: BatchStepResult, window: unknown): Promise<BatchStepResult> {
+  const result = isObject(entry.result) ? entry.result : undefined
+  const whole = result && BLOCKER_LEFT_OUT.get(result)
+  if (whole) { result.blocker = whole; tellBlocker(runtime.session, whole) }
+  if (isObject(result?.blocker) || namesBlocker(result?.error) || namesBlocker(entry.error)) return entry
+  if (result && (entry.tool === 'desktop_intent' || (entry.tool === 'desktop_act' && result.ok === false))) return entry
+  const blocker = await lookForBlocker(runtime, entry.window ?? window)
+  if (!blocker) return entry
+  return entry.error ? { ...entry, error: naming(entry.error, blocker) } : result ? { ...entry, result: { ...result, blocker } } : entry
 }
 
 const windowOf = (args: Args): number => {
