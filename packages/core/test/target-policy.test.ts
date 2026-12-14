@@ -20,7 +20,7 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
     outside: 0, trees: [] as Record<string, unknown>[],
   }
   const helper: HelperPort = {
-    state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true, capabilities: { ax_offscreen: true } } }),
+    state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true, capabilities: { ax_offscreen: true, act_no_paste: true } } }),
     onEvent: listener => { state.emit = listener; return () => {} },
     async request(op, fields = {}) {
       const window = { window: 1, pid: 2, bundle, frame: { x: 0, y: 0, width: 100, height: 80 } }

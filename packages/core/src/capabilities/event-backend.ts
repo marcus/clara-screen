@@ -69,8 +69,9 @@ export class EventBackend implements CapabilityBackend {
     return this.send({ ...this.base(window, options), act: 'scroll', target, dx, dy, unit: options.unit ?? 'line' })
   }
 
-  type(window: number, text: string, options: EventOptions & { target?: ActTarget; confirm?: boolean } = {}): Promise<ActResult> {
-    return this.send({ ...this.base(window, options), act: 'type', text, ...(options.target ? { target: options.target } : {}), ...(options.confirm ? { confirm: true } : {}) })
+  /** `paste: false` keeps the pasteboard out of the act, for a caller whose policy does not allow the clipboard: text the helper would paste is typed. */
+  type(window: number, text: string, options: EventOptions & { target?: ActTarget; confirm?: boolean; paste?: false } = {}): Promise<ActResult> {
+    return this.send({ ...this.base(window, options), act: 'type', text, ...(options.target ? { target: options.target } : {}), ...(options.confirm ? { confirm: true } : {}), ...(options.paste === false ? { paste: false as const } : {}) })
   }
 
   /**
@@ -78,10 +79,10 @@ export class EventBackend implements CapabilityBackend {
    * is selected, then the text is typed. With the window in front the accessibility write goes first and the keys
    * follow if the field does not hold the text. Either way the helper reads the field back, so ok means it holds the
    * text. Only for a helper whose hello says `capabilities.set_value_keys`: an older one answers a `set_value` with
-   * a plain accessibility write whatever the method.
+   * a plain accessibility write whatever the method. `paste: false` is as for `type`.
    */
-  setValue(window: number, ref: string, text: string, options: EventOptions & { confirm?: boolean } = {}): Promise<ActResult> {
-    return this.send({ ...this.base(window, options), act: 'set_value', target: { ref }, text, ...(options.confirm ? { confirm: true } : {}) })
+  setValue(window: number, ref: string, text: string, options: EventOptions & { confirm?: boolean; paste?: false } = {}): Promise<ActResult> {
+    return this.send({ ...this.base(window, options), act: 'set_value', target: { ref }, text, ...(options.confirm ? { confirm: true } : {}), ...(options.paste === false ? { paste: false as const } : {}) })
   }
 
   keys(window: number, keys: string[], options: EventOptions & { target?: ActTarget } = {}): Promise<ActResult> {

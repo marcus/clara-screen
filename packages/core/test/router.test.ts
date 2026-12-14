@@ -43,7 +43,8 @@ const TREE = [
 /** A desktop that is not there: windows, trees and acts are scripted, and everything asked of it is remembered. */
 class Desktop implements HelperPort {
   calls: { op: string; fields: Record<string, any> }[] = []
-  hello: Record<string, unknown> = { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true } }
+  /** A helper that reads `paste: false` on an act, as every one since the field does. A test of one from before it takes `act_no_paste` away. */
+  hello: Record<string, unknown> = { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true, act_no_paste: true } }
   windows: Record<string, unknown>[] = [
     { window: MAIL, pid: 1, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true },
     { window: NOTES, pid: 2, bundle: 'com.apple.Notes', app: 'Notes', title: 'Notes', frame: { x: 100, y: 100, width: 600, height: 400 }, onscreen: true },
@@ -1105,7 +1106,8 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   for (const reply of [{ method_used: 'ax', fallback: 'selected_text' }, { method_used: 'event', fallback: 'events' }, { method_used: 'ax_menu', fallback: 'paste' }]) {
     const mended = wire(setup(), '', (f, field) => { field.value = f.text; return { ...reply, effect: 'no_effect' } })
     const set = await mended.router.setField(MAIL, 'Subject', 'Ada Harbour')
-    assert.deepEqual([set.ok, set.detail, mended.desktop.acts(), mended.reads()], [true, { methodUsed: reply.method_used, effect: 'changed', ref: 'e5' }, ['set_value:auto'], 1], reply.fallback)
+    // A text that went in by a paste says so, beside the method: the pasteboard is the person's.
+    assert.deepEqual([set.ok, set.detail, mended.desktop.acts(), mended.reads()], [true, { methodUsed: reply.method_used, ...(reply.fallback === 'paste' ? { pasted: true } : {}), effect: 'changed', ref: 'e5' }, ['set_value:auto'], 1], reply.fallback)
   }
 
   // Pinned to accessibility there is no other route, so the answer is the miss: in words, with lengths, never the text.
@@ -1242,7 +1244,7 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   // router builds from that act keeps what the act said about the pasteboard, as the act's own result would.
   const pastes = wire(setup(), '5.00', () => ({ method_used: 'ax_menu', fallback: 'paste', effect: 'no_effect', clipboard_changed: true, restoration: 'restored' }))
   const lost = await pastes.router.setField(MAIL, 'Subject', '5')
-  assert.deepEqual([lost.ok, lost.error?.code, lost.error?.detail], [false, 'unavailable', { reason: 'delivery_unknown', methodUsed: 'ax_menu', ref: 'e5', restoration: 'restored', clipboardChanged: true }])
+  assert.deepEqual([lost.ok, lost.error?.code, lost.error?.detail], [false, 'unavailable', { reason: 'delivery_unknown', methodUsed: 'ax_menu', ref: 'e5', restoration: 'restored', clipboardChanged: true, pasted: true }])
   assert.match(lost.error!.message, /^The text was pasted, and the field reads as it did before\. /)
   // The foreground route pastes a text that keys would not type as it is. That is told as a paste too.
   const front = wire(setup(), '', f => {
@@ -1252,7 +1254,7 @@ test('set_field does not answer ok for a field that ignored the write: the helpe
   })
   const mailed = await front.router.setField(MAIL, 'Subject', 'ada@harbour.example')
   assert.deepEqual([mailed.ok, mailed.error?.detail, mailed.triedBackends],
-    [false, { reason: 'delivery_unknown', methodUsed: 'foreground', ref: 'e5', restoration: 'restored', clipboardChanged: true }, ['ax', 'window_event', 'foreground']])
+    [false, { reason: 'delivery_unknown', methodUsed: 'foreground', ref: 'e5', restoration: 'restored', clipboardChanged: true, pasted: true }, ['ax', 'window_event', 'foreground']])
   assert.match(mailed.error!.message, /^The text was pasted, and the field reads as it did before\. /)
   // An attempt that touched the pasteboard says so in its own entry, since another route can end the intent.
   const staged = wire(setup(), '', (f, field) => {
@@ -1359,7 +1361,7 @@ test('set_field replaces by keys where the helper can, and stops when a value we
   // ignored again, so the helper does not call it retryable; one up to 0.2.2 did, and is read the same way.
   const ignoring = (refusal: () => ScreenRefusal) => {
     const made = sessionFor()
-    made.desktop.hello = { ...made.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }
+    made.desktop.hello = { ...made.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true, act_no_paste: true } }
     let held = ''
     const request = made.desktop.request.bind(made.desktop)
     made.desktop.request = async (op, fields) => {
@@ -3394,6 +3396,199 @@ test('sensitive apps, look-only apps and profile bindings are honoured per call'
   const small: Caller = { id: 'agent-c', name: 'Agent C', trustTier: 'small-model' }
   await assert.rejects(session.act(small, { act: 'click', window: SETTINGS, target: { ref: 'e3' }, sensitive: true }), refusal('approval_denied'))
   assert.equal(desktop.of('act').length, 3)
+})
+
+// The clipboard class and the pastes the helper makes on its own inside an act
+
+/** A profile under which a caller may act, with the clipboard as given. With none it is a profile from before the class: it has no `clipboard` key. */
+const typist = (clipboard?: 'allow' | 'prompt' | 'deny'): PolicyConfig => ({ defaultProfile: 'typist', profiles: { typist: { name: 'typist', effects: {
+  'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt', ...(clipboard ? { clipboard } : {}),
+} } } })
+/** What a caller's profile can say of the class, and whether the helper may paste under it. */
+const CLIPBOARD_EFFECTS = [['allow', true], ['prompt', false], ['deny', false], [undefined, false]] as const
+/** A helper that reads `paste`: the text it would paste goes by keys when the request keeps the pasteboard out, and its reply says which it did. */
+const pastesUnlessTold = (f: Record<string, any>): HelperReply => f.paste === false
+  ? { method_used: f.method === 'foreground' ? 'foreground' : 'event', effect: 'changed', paste_withheld: true }
+  : { method_used: f.method === 'foreground' ? 'foreground' : 'ax_menu', effect: 'changed', fallback: 'paste', menu_item: 'Edit > Paste', restoration: 'restored', clipboard_changed: true }
+/** An act as the helper got it, in the three fields that say how its text may go. `unsaid` is a request with no `paste` in it. */
+const asSent = (f: Record<string, any>) => [f.act, f.method ?? 'auto', 'paste' in f ? f.paste : 'unsaid']
+const ADDRESS = 'ada@harbour.example'
+
+test('the clipboard class decides the pastes inside an act: a caller it does not allow has every type and set_value sent with paste false, and nobody is asked', async () => {
+  for (const [effect, pastes] of CLIPBOARD_EFFECTS) {
+    const said = `clipboard ${effect ?? 'not in the profile'}`
+    const asked: ApprovalRequest[] = []
+    const { desktop, session, audit } = sessionFor({ config: typist(effect), approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } } })
+    desktop.onAct = pastesUnlessTold
+    for (const method of [undefined, 'foreground'] as const) {
+      for (const act of ['type', 'set_value'] as const) {
+        const result = await session.act(alice, { act, window: MAIL, target: { ref: 'e5' }, text: ADDRESS, ...(method ? { method } : {}) })
+        // The request as the helper got it: the caller's method, and `paste: false` or no word of it.
+        assert.deepEqual(asSent(desktop.of('act').at(-1)!), [act, method ?? 'auto', pastes ? 'unsaid' : false], `${said}: ${act} ${method ?? ''}`)
+        // What the caller gets, and what the audit keeps: a paste, or an act that was kept from one.
+        assert.deepEqual([result.fallback, result.restoration, result.pasteWithheld], pastes ? ['paste', 'restored', undefined] : [undefined, undefined, true], said)
+        const line = audit.filter(e => e.event === 'screen.act').at(-1)!
+        assert.deepEqual([line.effect, line.detail?.pasted, line.detail?.restoration, line.detail?.clipboardChanged, line.detail?.pasteWithheld], pastes ? ['ok', true, 'restored', true, undefined] : ['ok', undefined, undefined, undefined, true], said)
+      }
+    }
+    // An act that had no need of the pasteboard reads like neither.
+    desktop.onAct = f => ({ method_used: f.method ?? 'event', effect: 'changed' })
+    const typed = await session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text: 'Ada Harbour' })
+    const plain = audit.filter(e => e.event === 'screen.act').at(-1)!.detail!
+    assert.deepEqual([typed.pasteWithheld, 'pasted' in plain, 'pasteWithheld' in plain, 'restoration' in plain], [undefined, false, false, false], said)
+    // Only the acts that carry text to paste say it. A press, a click and keys go as they always did.
+    await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+    await session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+a'] })
+    assert.deepEqual(desktop.of('act').slice(-2).map(asSent), [['press', 'auto', 'unsaid'], ['keys', 'auto', 'unsaid']], said)
+    // A paste inside an act is never worth a question: under prompt nobody was asked about the clipboard.
+    assert.deepEqual(asked.map(r => r.actionClass), [], said)
+    // A clipboard call of the caller's own is decided by the same effect, as it always was: there a person is asked.
+    const request = desktop.request.bind(desktop)
+    desktop.request = async (op, fields) => op === 'clipboard' ? { restoration: 'notRequested' } : request(op, fields)
+    const own = await session.clipboard(alice, { action: 'write', text: 'x' }).then(() => 'ok', (e: ScreenRefusal) => e.code)
+    assert.deepEqual([own, asked.map(r => r.actionClass)], effect === 'allow' ? ['ok', []] : effect === 'prompt' ? ['ok', ['clipboard']] : ['policy_denied', []], said)
+    await session.close()
+  }
+
+  // With nobody to ask, as the CLI and the MCP server run, a prompt is no refusal of the act either: it is typed.
+  const { desktop, session } = sessionFor({ config: typist('prompt') })
+  desktop.onAct = pastesUnlessTold
+  const typed = await session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text: ADDRESS })
+  assert.deepEqual([typed.methodUsed, typed.pasteWithheld, asSent(desktop.of('act').at(-1)!)], ['event', true, ['type', 'auto', false]])
+  await assert.rejects(session.clipboard(alice, { action: 'write', text: 'x' }), refusal('approval_unavailable'))
+  // What a caller states of the pasteboard itself is not read: the policy says it.
+  await session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text: ADDRESS, paste: true } as Parameters<DesktopSession['act']>[1])
+  assert.deepEqual(asSent(desktop.of('act').at(-1)!), ['type', 'auto', false])
+  await session.close()
+  const free = sessionFor({ config: typist('allow') })
+  await free.session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text: ADDRESS, paste: false } as Parameters<DesktopSession['act']>[1])
+  assert.deepEqual(asSent(free.desktop.of('act').at(-1)!), ['type', 'auto', 'unsaid'])
+  await free.session.close()
+  // The built-in profiles: only unattended allows the class, so only there does an act go without the word.
+  for (const [profile, pastes] of [['unattended', true], ['concurrent', false], ['supervised', false]] as const) {
+    const built = sessionFor({ config: { defaultProfile: profile } })
+    await built.session.act(alice, { act: 'set_value', window: MAIL, target: { ref: 'e5' }, text: ADDRESS })
+    assert.deepEqual(asSent(built.desktop.of('act').at(-1)!), ['set_value', 'auto', pastes ? 'unsaid' : false], profile)
+    await built.session.close()
+  }
+})
+
+test('a set_field says the same on every route it sends the text by: the write and its repair, the keys in the background, the keys in front', async () => {
+  for (const [effect, pastes] of CLIPBOARD_EFFECTS) {
+    // A helper that replaces a field by keys is sent set_value on the typing routes; one that cannot is sent type.
+    for (const replaces of [true, false]) {
+      const said = `clipboard ${effect ?? 'not in the profile'}, ${replaces ? 'set_value' : 'type'} on the typing routes`
+      const { desktop, session, audit } = sessionFor({ config: typist(effect) })
+      desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, act_no_paste: true, ...(replaces ? { set_value_keys: true } : {}) } }
+      // The field ignores the write, the window is not the key one, and in front the helper pastes or types as it is told.
+      desktop.onAct = f => {
+        if (f.method === 'auto') throw new ScreenRefusal('unavailable', 'textField "Subject" did not take the value: it reads as it did before, and nothing else was sent', { retryable: true, detail: { helper: true, helperCode: 'failed', reason: 'write_ignored' } })
+        if (f.method === 'event') throw new ScreenRefusal('needs_foreground', 'the window is not the key window of its app', { retryable: true, detail: { helper: true, helperCode: 'needs_foreground' } })
+        return pastesUnlessTold(f)
+      }
+      const result = await session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: ADDRESS })
+      const word = pastes ? 'unsaid' : false, typing = replaces ? 'set_value' : 'type'
+      assert.deepEqual(desktop.of('act').map(asSent), [['set_value', 'auto', word], [typing, 'event', word], [typing, 'foreground', word]], said)
+      assert.deepEqual([result.ok, result.backendUsed, result.detail?.pasted, result.detail?.restoration, result.detail?.pasteWithheld], pastes ? [true, 'foreground', true, 'restored', undefined] : [true, 'foreground', undefined, undefined, true], said)
+      const line = audit.filter(e => e.event === 'intent.result').at(-1)!.detail!
+      assert.deepEqual([line.pasted, line.restoration, line.clipboardChanged, line.pasteWithheld], pastes ? [true, 'restored', true, undefined] : [undefined, undefined, undefined, true], said)
+      await session.close()
+    }
+  }
+
+  // A route that was kept from pasting and then failed says so in its own entry, and the intent's audit line keeps
+  // it, whichever route ends the intent. The refusal's reason is what happened to the keys, as it was.
+  const { desktop, session, audit } = sessionFor({ config: typist('deny') })
+  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, act_no_paste: true, set_value_keys: true } }
+  desktop.onAct = () => { throw refusalFromHelper({ error: 'failed', detail: 'the field changed and does not hold the typed text (22 chars now, 19 typed)', retryable: false, reason: 'value_mismatch', paste_withheld: true, typed_chars: 19, expected_length: 19, actual_length: 22 }) }
+  const failed = await session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: ADDRESS })
+  assert.deepEqual([failed.ok, failed.error?.detail?.reason, failed.error?.detail?.pasteWithheld, failed.error?.retryable, failed.attempts.map(a => a.detail), desktop.acts()],
+    [false, 'value_mismatch', true, false, [{ pasteWithheld: true }], ['set_value:auto']])
+  assert.equal(audit.filter(e => e.event === 'intent.result').at(-1)!.detail!.pasteWithheld, true)
+  // The same refusal of an act: the caller is told, and so is the audit.
+  const refused = await session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text: ADDRESS }).then(() => undefined, (e: ScreenRefusal) => e)
+  assert.deepEqual([refused?.detail?.reason, refused?.detail?.pasteWithheld, refused?.retryable], ['value_mismatch', true, false])
+  const line = audit.filter(e => e.event === 'screen.act').at(-1)!
+  assert.deepEqual([line.effect, line.detail?.pasteWithheld, line.detail?.pasted], ['refused', true, undefined])
+  await session.close()
+})
+
+test('a helper from before paste false is never sent an act it would paste: a method that cannot paste goes in its place, or the act is refused with the ways that work', async () => {
+  // Such a helper reads no `paste`. It answers by the method it was sent, as a helper does.
+  const older = (config: PolicyConfig, capabilities: Record<string, unknown> = {}) => {
+    const made = sessionFor({ config })
+    made.desktop.hello = { ...made.desktop.hello, helper_version: '0.2.0', capabilities: { skylight_post: true, ...capabilities } }
+    made.desktop.onAct = f => ({ method_used: f.method ?? 'auto', effect: 'changed' })
+    return made
+  }
+  const field = { window: MAIL, target: { ref: 'e5' } }
+  for (const [effect, pastes] of CLIPBOARD_EFFECTS) {
+    const said = `clipboard ${effect ?? 'not in the profile'}`
+    const { desktop, session, audit } = older(typist(effect), { set_value_keys: true })
+    const sent = () => desktop.of('act').map(f => `${f.act}:${f.method ?? 'auto'}`)
+    // Under auto such a helper pastes. A caller the class does not allow has the type sent as event and the
+    // set_value as the plain write, and is told that the pasteboard was kept out and how the act went.
+    const typed = await session.act(alice, { ...field, act: 'type', text: ADDRESS })
+    const written = await session.act(alice, { ...field, act: 'set_value', text: ADDRESS })
+    assert.deepEqual([sent(), typed.methodUsed, typed.pasteWithheld, written.methodUsed, written.pasteWithheld],
+      pastes ? [['type:auto', 'set_value:auto'], 'auto', undefined, 'auto', undefined] : [['type:event', 'set_value:ax'], 'event', true, 'ax', true], said)
+    assert.deepEqual(audit.filter(e => e.event === 'screen.act').map(e => e.detail?.pasteWithheld), pastes ? [undefined, undefined] : [true, true], said)
+    // In front it pastes an address, and nothing stands in for the method the caller named: nothing is sent.
+    for (const act of ['type', 'set_value'] as const) {
+      const before = desktop.of('act').length
+      const front = await session.act(alice, { ...field, act, text: ADDRESS, method: 'foreground' }).then(() => ({ refused: undefined }), (refused: ScreenRefusal) => ({ refused }))
+      if (pastes) {
+        assert.deepEqual([desktop.of('act').length - before, asSent(desktop.of('act').at(-1)!)], [1, [act, 'foreground', 'unsaid']], said)
+        continue
+      }
+      assert.deepEqual([desktop.of('act').length - before, front.refused?.code, front.refused?.retryable, front.refused?.detail?.reason, front.refused?.detail?.helperVersion], [0, 'unavailable', false, 'needs_clipboard', '0.2.0'], `${said}: ${act}`)
+      assert.match(front.refused!.message, /nothing was sent\. Send it with method event .*, or allow the clipboard class for this caller, or update the app$/)
+      const line = audit.filter(e => e.event === 'screen.act').at(-1)!
+      assert.deepEqual([line.effect, line.detail?.act], ['refused', act], said)
+    }
+    // Text it types in front goes there as asked.
+    const before = desktop.of('act').length
+    await session.act(alice, { ...field, act: 'type', text: 'Ada Harbour', method: 'foreground' })
+    assert.deepEqual([desktop.of('act').length - before, desktop.of('act').at(-1)!.method], [1, 'foreground'], said)
+    await session.close()
+  }
+
+  // Nothing of that act was sent. So it leaves no lease behind, as any call that is refused before its input went
+  // out: the caller holds what it held before, which here is nothing.
+  const unheld = older(typist('deny'), { set_value_keys: true })
+  await assert.rejects(unheld.session.act(alice, { ...field, act: 'type', text: ADDRESS, method: 'foreground' }), refusal('unavailable'))
+  assert.deepEqual([unheld.desktop.of('act').length, unheld.session.leases.all().map(l => `${l.key}:${l.caller.id}`)], [0, []])
+  await unheld.session.close()
+
+  // A set_field on such a helper: the write goes plain, with no repair that could paste, and the routes after it
+  // type. In front an address is not sent, and the intent ends with the refusal that says why. No check that was
+  // asked for is read then: nothing was sent that it could show.
+  const wire = (text: string, expect = false) => {
+    const made = older(typist('prompt'))
+    // The field ignores the write and the window is not the key one. Each refusal is a known miss: nothing was sent.
+    made.desktop.onAct = f => {
+      if (f.act === 'set_value') throw new ScreenRefusal('unavailable', 'textField "Subject" did not take the value: it reads as it did before, and nothing else was sent', { retryable: true, detail: { helper: true, helperCode: 'failed', reason: 'write_ignored' } })
+      if (f.method === 'event') throw new ScreenRefusal('needs_foreground', 'the window is not the key window of its app', { retryable: true, detail: { helper: true, helperCode: 'needs_foreground' } })
+      return { method_used: 'foreground', effect: 'changed' }
+    }
+    const intent = made.session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text, ...(expect ? { expect: { ax: { exactName: 'Subject', exists: true }, waitMs: 0 } } : {}) })
+    return { ...made, intent }
+  }
+  const mailed = wire(ADDRESS)
+  const stopped = await mailed.intent
+  assert.deepEqual([stopped.ok, stopped.error?.code, stopped.error?.retryable, stopped.error?.detail?.reason, stopped.triedBackends, mailed.desktop.of('act').map(asSent)],
+    [false, 'unavailable', false, 'needs_clipboard', ['ax', 'window_event', 'foreground'], [['set_value', 'ax', false], ['type', 'event', false]]])
+  assert.match(stopped.error!.message, /nothing was sent\. Send it with method event \(strategy event for an intent\)/)
+  await mailed.session.close()
+  const watched = wire(ADDRESS, true)
+  const unchecked = await watched.intent
+  assert.deepEqual([unchecked.ok, unchecked.error?.detail?.reason, unchecked.verification], [false, 'needs_clipboard', undefined])
+  await watched.session.close()
+  // Text such a helper types in front is sent there, and the intent is done.
+  const named = wire('Ada Harbour')
+  const done = await named.intent
+  assert.deepEqual([done.ok, done.backendUsed, named.desktop.of('act').map(asSent)], [true, 'foreground', [['set_value', 'ax', false], ['type', 'event', false], ['type', 'foreground', false]]])
+  await named.session.close()
 })
 
 // A page with no native window answers to the rules of the browser that serves it

@@ -186,11 +186,20 @@ function mayHaveArrived(refusal: ScreenRefusal): boolean {
 }
 
 /**
- * What an act said it did to the pasteboard, from its result or from a refusal's detail. The helper can paste a
- * text: it stages it on the pasteboard and puts back what was there.
+ * What an act said of the pasteboard, from its result or from a refusal's detail. The helper can paste a text: it
+ * stages it on the pasteboard and puts back what was there (`restoration`, `clipboardChanged`). `pasted` is a text
+ * that went in by that paste. `pasteWithheld` is an act that was kept from pasting, because the caller's policy
+ * does not allow the clipboard: the text was typed. An act that had no need of the pasteboard says none of these,
+ * so the three can be told apart on an attempt and on an audit line.
  */
-function pasteboardOf(from: { restoration?: unknown; clipboardChanged?: unknown } | undefined): { restoration?: string; clipboardChanged?: true } {
-  return { ...(typeof from?.restoration === 'string' ? { restoration: from.restoration } : {}), ...(from?.clipboardChanged === true ? { clipboardChanged: true } : {}) }
+export function pasteboardOf(from: object | undefined): { restoration?: string; clipboardChanged?: true; pasted?: true; pasteWithheld?: true } {
+  const said: { restoration?: unknown; clipboardChanged?: unknown; fallback?: unknown; pasted?: unknown; pasteWithheld?: unknown } = from ?? {}
+  return {
+    ...(typeof said.restoration === 'string' ? { restoration: said.restoration } : {}),
+    ...(said.clipboardChanged === true ? { clipboardChanged: true } : {}),
+    ...(said.pasted === true || said.fallback === 'paste' ? { pasted: true } : {}),
+    ...(said.pasteWithheld === true ? { pasteWithheld: true } : {}),
+  }
 }
 
 /**
@@ -255,6 +264,8 @@ function possiblyDelivered(outcome: Outcome): boolean {
   if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
   // A request the helper's port never wrote did nothing: the helper is not running, or went away before the line went out.
   if (neverWritten(outcome)) return false
+  // The act was not sent: the helper that is running would have pasted it, and the caller's policy keeps the clipboard out.
+  if (outcome.detail?.reason === 'needs_clipboard') return false
   // The helper names the refusals after which none of a value's text was sent, and another route may put the value
   // there. Never one that names input it sent on the way (a click for the keyboard, typed characters, pressed keys):
   // what that did is the caller's to read first.
@@ -701,8 +712,7 @@ export class IntentRouter {
     if (missed) return { ok: false, ...missed.toJSON(), terminal: true }
     const outcome = ok({
       methodUsed: result.methodUsed,
-      ...(result.restoration ? { restoration: result.restoration } : {}),
-      ...(result.clipboardChanged ? { clipboardChanged: true } : {}),
+      ...pasteboardOf(result),
       ...(result.acted ? { acted: result.acted } : {}),
       ...(result.tried ? { tried: result.tried } : {}),
       ...(result.stillClosed ? { stillClosed: true } : {}),
@@ -1059,6 +1069,9 @@ export class IntentRouter {
     // holds the value and only the submit is missing. A route that types at the caret after either does not type
     // into a field that holds the text by then.
     let afterWrite = false, inField = false
+    // The helper pastes some text on its own (the repair of the write, an address typed in front). For a caller
+    // whose policy does not allow the clipboard every act that carries the text says so, and the helper types it.
+    const unpasted = ctx.paste === false ? { paste: false as const } : {}
     // The same text whatever its line ends and however its accented letters are composed.
     const plain = (s: string) => s.normalize('NFC').replace(/\r\n?/g, '\n')
     /** How far what the field holds is from the text. Lengths only, never the text, in characters as the helper counts them. */
@@ -1175,7 +1188,7 @@ export class IntentRouter {
           if (click.blockedBy) return this.acted(click)
           // A caret already at this point can leave the pixels unchanged. The helper still checks keyboard focus.
         }
-        const options = { ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}) }
+        const options = { ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}), ...unpasted }
         // Typing adds to what a field holds. A helper that can replace it by keys is asked for that. It reads the
         // field itself, before and after: one that holds the text by now gets no key (and, with submit, is
         // submitted), one that holds other text has it selected and typed over, and ok means the field holds the
@@ -1273,7 +1286,7 @@ export class IntentRouter {
               message: 'The field has no confirm action, so it can only be submitted by a Return key, and strategy ax sends none. Nothing was written. Send this set_field without strategy ax, or without submit to write the value alone.' }
           }
           afterWrite = true
-          const write = sent(r.ax!.setValue(window, ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...(repair ? { repair } : {}) }), async wrote => {
+          const write = sent(r.ax!.setValue(window, ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...(repair ? { repair } : {}), ...unpasted }), async wrote => {
             const outcome = this.acted(wrote, { ref, ...found })
             // No change is what a field that already held the text reports, and what one that ignored the write
             // reports. Its value tells the two apart.
