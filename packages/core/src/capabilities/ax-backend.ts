@@ -204,6 +204,21 @@ function menuChildren(nodes: readonly AxNode[]): { items: AxNode[]; menu?: AxNod
   return { items, ...(menu ? { menu } : {}) }
 }
 
+/**
+ * Whether a press that was refused may have reached the app all the same, judged as the router judges a click
+ * (mayHaveLanded). Whoever sent it may say so itself: detail.reason `delivery_unknown`. A helper that names no reason
+ * says it by what is missing: a failure or a timeout of its own that it did not mark retryable (nothing had left it
+ * yet) and that does not say the element has no such action. That is an app that answered the press with an error,
+ * or a press that did not return in time, which is what one that opens a dialog looks like.
+ */
+function mayHaveRun(thrown: unknown): thrown is ScreenRefusal {
+  if (!(thrown instanceof ScreenRefusal)) return false
+  const detail = thrown.detail
+  if (detail?.reason === 'delivery_unknown') return true
+  if (detail?.helper !== true || thrown.retryable === true || detail.reason !== undefined) return false
+  return (thrown.code === 'timeout' || detail.helperCode === 'failed') && !/ is not supported here \(/.test(thrown.message)
+}
+
 /** Where a menu path stopped before its command: a refusal that still lacks its last words on what was opened. */
 class MenuStop {
   readonly code: ScreenErrorCode
@@ -293,9 +308,16 @@ export class AxBackend implements CapabilityBackend {
    *     `bad_request` (`truncated`) when it holds more than one read lists
    *   - the Apple menu and the Services menu: `bad_request`. Their items are the Mac's (Restart, Shut Down, Log Out)
    *     and other apps', not this app's.
+   *   - the press that opens a menu to be read went out and was not confirmed: the helper's code (`opening`), to be
+   *     tried again. That press is not the command, and opening a menu twice does nothing more.
    * detail.found has the titles resolved before the stop, detail.pressed is false, and detail.opened and
    * detail.closed are there when a menu was opened to be read. A menu's items are listed once, in detail and not
    * in the message, and not at all for a menu that names what the owner has open (see holds): detail.withheld.
+   *
+   * The press of the last item is the command, and it goes out once. When it was not confirmed (mayHaveRun) the
+   * refusal keeps the helper's code and says that the command may have run: detail.reason `delivery_unknown`, not
+   * retryable, and no detail.pressed. It is for the caller to read the window before the path is chosen again. Any
+   * other refusal of that press says itself that nothing was done, and is passed on as it came.
    */
   async menu(window: number, path: readonly string[], options: MenuOptions = {}): Promise<ActResult> {
     if (!path.length) throw new ScreenRefusal('bad_request', 'a menu path needs at least one item')
@@ -304,11 +326,16 @@ export class AxBackend implements CapabilityBackend {
     const opened: string[] = []
     // The menu bar item over what this call opens, and the menu whose opening press has not come back yet.
     let bar: string | undefined, opening: string | undefined
+    // Set once the path's last item is pressed: the one press that is the command.
+    let chosen = false
     try {
       for (;;) {
         const walk = await this.menuPath(window, path, front)
         const last = walk.items.at(-1)!
-        if (!walk.unlisted) return await this.press(window, last.ref, options.lease)
+        if (!walk.unlisted) {
+          chosen = true
+          return await this.press(window, last.ref, options.lease)
+        }
         // The menu under this item lists nothing while it is closed. Open it once, then walk the path again from
         // the menu bar: what an open menu holds can be new elements.
         const menu = titles(walk.items), index = walk.items.length, base = { path: [...path], index, found: walk.items.map(i => i.label) }
@@ -334,6 +361,17 @@ export class AxBackend implements CapabilityBackend {
         throw new ScreenRefusal(thrown.code, `${thrown.message}. ${after ? `No command was pressed. ${after}.` : 'Nothing was pressed.'}`, {
           ...(thrown.retryable !== undefined ? { retryable: thrown.retryable } : {}), detail: { ...thrown.detail, pressed: false, ...aside },
         })
+      }
+      if ((chosen || opening) && mayHaveRun(thrown)) {
+        // A press went out and was not confirmed. The path's last one is the command, and it may have run: it is not
+        // to be chosen again unread, by the caller or by another route. A press that only opens a menu is not the
+        // command, whatever became of it, and opening a menu twice does nothing more: the path may be chosen again.
+        const closing = after ? ` ${after}.` : ''
+        throw chosen
+          ? new ScreenRefusal(thrown.code, `"${path.join(' > ')}" was pressed and the press was not confirmed (${thrown.message}). The command may have run: read the window before choosing it again.${closing}`,
+            { retryable: false, detail: { ...thrown.detail, reason: 'delivery_unknown', path: [...path], ...aside } })
+          : new ScreenRefusal(thrown.code, `${opening} lists nothing while it is closed, and the press that opens it was not confirmed (${thrown.message}). No command was pressed.${closing}`,
+            { retryable: true, detail: { ...thrown.detail, reason: 'opening', path: [...path], pressed: false, ...aside } })
       }
       if (!aside || !(thrown instanceof ScreenRefusal)) throw thrown
       throw new ScreenRefusal(thrown.code, `${thrown.message} (${after})`, { ...(thrown.retryable !== undefined ? { retryable: thrown.retryable } : {}), detail: { ...thrown.detail, ...aside } })

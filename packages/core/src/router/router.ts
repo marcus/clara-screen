@@ -534,6 +534,10 @@ export class IntentRouter {
       if (!(thrown instanceof ScreenRefusal) || thrown.code !== 'stale_ref' || typeof thrown.detail?.missing !== 'string') throw thrown
       return fail('not_found', thrown.message, { detail: thrown.detail })
     }
+    // The path's last item was pressed and the press was not confirmed: the walk says so (delivery_unknown). The
+    // command may have run, so the intent ends there, and no other route walks the path to press it a second time.
+    const unconfirmed = (thrown: unknown): Outcome | undefined => thrown instanceof ScreenRefusal && thrown.detail?.reason === 'delivery_unknown'
+      ? { ok: false, code: thrown.code, message: thrown.message, terminal: true, retryable: false, detail: thrown.detail } : undefined
     // Set once the menus were read and a name was not in them. A mistyped name is no reason to take the foreground.
     let unnamed = false
     return {
@@ -543,6 +547,8 @@ export class IntentRouter {
         run: async () => {
           try { return this.acted(await r.ax!.menu(window, path, lease), { path }) }
           catch (thrown) {
+            const sent = unconfirmed(thrown)
+            if (sent) return sent
             const outcome = missing(thrown)
             unnamed = true
             return outcome
@@ -579,7 +585,7 @@ export class IntentRouter {
             await this.sleep(this.options.focusSettleMs ?? 150)
             // The same walk as the ax route, told that the app is in front: an item still disabled is then the app's own state.
             try { outcome = this.acted(await r.ax!.menu(window, path, { ...lease, front: true }), { path, focused: true, ...(handback && focus.tookFocus !== undefined ? { tookFocus: focus.tookFocus } : {}) }) }
-            catch (thrown) { outcome = missing(thrown) }
+            catch (thrown) { outcome = unconfirmed(thrown) ?? missing(thrown) }
           } finally {
             // Whatever the walk came to, the app that was in front gets its place back.
             if (before !== undefined) focusRestored = await r.foreground!.focusWindow(before, ctx.foregroundLease ?? ctx.lease).then(() => true, () => false)

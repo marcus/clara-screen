@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { CapabilityRegistry, CdpBackend, VlaBackend } from '../src/capabilities/index.ts'
+import { CapabilityRegistry, CdpBackend, VlaBackend, refusalFromHelper } from '../src/capabilities/index.ts'
 import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState } from '../src/capabilities/index.ts'
 import { readMenuBar } from './menu-bar.ts'
 import { pointerModel } from './pointer-model.ts'
@@ -561,6 +561,80 @@ test('a menu item disabled in the background is recovered by bringing the app fo
   assert.equal(same.ok, true)
   assert.deepEqual(front.acts().filter(a => a.startsWith('focus')), [`focus:foreground:${MAIL}`])
   assert.equal(same.detail?.focusRestored, undefined)
+})
+
+test('a menu command whose press may have happened ends the intent, and no other route presses it again', async () => {
+  // What a released helper answers when the app met a press with an error, and when a press did not return.
+  const errored = { ok: false, error: 'failed', detail: 'press failed (AXError -25204); it may have happened, so read the element before retrying', retryable: false }
+  const hung = { ok: false, error: 'timeout', detail: 'press did not return within 2 s; read the element before retrying', retryable: false }
+  const path = ['File', 'Export', 'PNG']
+  const acts = (desktop: Desktop) => desktop.of('act').map(a => `${a.act}:${a.method}:${a.target?.ref ?? a.window}`)
+  const fails = (desktop: Desktop, reply: typeof errored) => {
+    desktop.onAct = f => {
+      if (f.act === 'press') throw refusalFromHelper(reply)
+      return { method_used: f.method, ...(f.act === 'focus' ? { took_focus: true } : {}) }
+    }
+  }
+
+  // The default strategy. The foreground route is next, and it would walk the path and press PNG a second time.
+  const sent: unknown[] = []
+  for (const reply of [errored, hung]) {
+    const a = setup()
+    fails(a.desktop, reply)
+    const auto = await a.router.menu(MAIL, path)
+    sent.push([reply.error, auto.ok, auto.triedBackends, acts(a.desktop)])
+  }
+  assert.deepEqual(sent, [['failed', false, ['ax'], ['press:ax:m8']], ['timeout', false, ['ax'], ['press:ax:m8']]],
+    'PNG is pressed once, whether the press errored or did not return, and the app is not brought forward to press it again')
+
+  for (const reply of [errored, hung]) {
+    const code = reply.error === 'timeout' ? 'timeout' : 'unavailable'
+    const message = `"File > Export > PNG" was pressed and the press was not confirmed (${reply.detail}). The command may have run: read the window before choosing it again.`
+    const a = setup()
+    fails(a.desktop, reply)
+    const auto = await a.router.menu(MAIL, path)
+    assert.deepEqual([auto.ok, auto.backendUsed, auto.triedBackends, auto.error], [false, undefined, ['ax'],
+      { code, message, retryable: false, detail: { helper: true, helperCode: reply.error, reason: 'delivery_unknown', path } }], reply.detail)
+
+    // Asked for in front it ends the same way, and the window that was in front gets its place back.
+    const b = setup()
+    b.desktop.windows.find(w => w.window === NOTES)!.front = true
+    fails(b.desktop, reply)
+    const front = await b.router.menu(MAIL, path, { strategy: 'foreground' })
+    assert.deepEqual([front.ok, front.triedBackends, front.error?.code, front.error?.message, front.error?.retryable, front.error?.detail?.reason], [false, ['foreground'], code, message, false, 'delivery_unknown'])
+    assert.deepEqual(acts(b.desktop), [`focus:foreground:${MAIL}`, 'press:ax:m8', `focus:foreground:${NOTES}`])
+
+    // With a postcondition the window is looked at once, after the one press, and no route follows.
+    const c = setup()
+    fails(c.desktop, reply)
+    let checks = 0
+    const verify = async () => { checks += 1; return { outcome: 'failed' as const, reads: 1, waitedMs: 0, checks: {} } }
+    const checked = await c.router.run({ verb: 'menu', window: MAIL, path }, { verify })
+    assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.code, checked.error?.detail?.reason, checked.verification?.outcome, checks], [false, ['ax'], code, 'delivery_unknown', 'failed', 1])
+    assert.deepEqual(acts(c.desktop), ['press:ax:m8'])
+  }
+
+  // A press on the way to the command is not this case. It only opens a menu that lists nothing while it is closed,
+  // so the next route walks the path again, with or without a postcondition, and the command is still pressed once.
+  // The same when the helper itself says that the press may have happened: it means the press, not the command.
+  for (const reply of [errored, hung, { ...hung, reason: 'delivery_unknown' }]) {
+    for (const expect of [false, true]) {
+      const d = setup()
+      const state = { forward: false, filled: false, checks: 0 }
+      d.desktop.menubar = () => ['m1 AXMenuBarItem "File"', '  m2 AXMenu "File"', '    m5 AXMenuItem "Export"', '      m6 AXMenu "Export"', ...(state.filled ? ['        m8 AXMenuItem "PNG"'] : [])].join('\n')
+      d.desktop.onAct = f => {
+        if (f.act === 'focus') { state.forward = true; return { method_used: 'foreground', took_focus: true } }
+        if (f.act === 'press' && f.target.ref === 'm5') { if (!state.forward) throw refusalFromHelper(reply); state.filled = true }
+        return { method_used: f.method }
+      }
+      const verify = async () => { state.checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+      const opened = await d.router.run({ verb: 'menu', window: MAIL, path }, expect ? { verify } : {})
+      assert.deepEqual([opened.ok, opened.backendUsed, opened.triedBackends, state.checks], [true, 'foreground', ['ax', 'foreground'], expect ? 1 : 0], reply.detail)
+      assert.deepEqual([opened.attempts[0]!.code, /^File > Export lists nothing while it is closed, and the press that opens it was not confirmed \(.*\)\. No command was pressed\.$/.test(opened.attempts[0]!.message ?? '')],
+        [reply.error === 'timeout' ? 'timeout' : 'unavailable', true])
+      assert.deepEqual(acts(d.desktop), ['press:ax:m5', `focus:foreground:${MAIL}`, 'press:ax:m5', 'press:ax:m8'], 'Export is opened twice, which does nothing more, and PNG is pressed once')
+    }
+  }
 })
 
 test('scroll_until scrolls a step, checks for the text itself, and stops at the end of the content', async () => {

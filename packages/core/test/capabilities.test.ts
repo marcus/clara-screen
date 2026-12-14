@@ -553,6 +553,9 @@ const menuPort = (bar: string | (() => string) = BAR, act: (fields: Record<strin
   new MemoryHelper((op, fields) => op === 'ax_tree' ? readMenuBar(typeof bar === 'function' ? bar() : bar, fields, open) : op === 'act' ? act(fields) : {})
 /** The walk without its pauses. */
 const walker = (port: MemoryHelper) => Object.assign(new AxBackend(new HelperClient(port)), { menuSettleMs: 0 })
+/** What a released helper answers when the app met a press with an error, and when a press did not return. */
+const ERRORED = { ok: false, error: 'failed', detail: 'press failed (AXError -25204); it may have happened, so read the element before retrying', retryable: false }
+const HUNG = { ok: false, error: 'timeout', detail: 'press did not return within 2 s; read the element before retrying', retryable: false }
 const acts = (port: MemoryHelper) => port.of('act').map(a => `${a.act}:${a.target.ref}`)
 /** A menu path refused before its command: the code, and the whole detail. */
 const stopped = (code: string, detail: Record<string, unknown>, message?: RegExp) => (error: unknown) => {
@@ -711,7 +714,7 @@ test('a disabled item on a menu path is not pressed, and the refusal names that 
 
 test('a menu that lists nothing until it opens is opened to be read, and closed again when the path fails', async () => {
   // File > Open Recent is filled only when it opens. An open menu has a size, a closed one has none.
-  const scene = (opens = true, fails?: ScreenRefusal) => {
+  const scene = (opens = true, fails?: ScreenRefusal, command?: { ran: boolean; fails: ScreenRefusal }) => {
     const state = { filled: false }, open = new Set<string>()
     const bar = () => [
       'm1 AXMenuBarItem "File" cancel,press,pick',
@@ -723,6 +726,7 @@ test('a menu that lists nothing until it opens is opened to be read, and closed 
     const port = menuPort(bar, f => {
       if (f.act === 'press' && f.target.ref === 'm3' && opens) { state.filled = true; open.add('m2').add('m4') }
       if (f.act === 'press' && f.target.ref === 'm3' && fails) throw fails
+      if (f.act === 'press' && f.target.ref === 'm5' && command) { if (command.ran) open.clear(); throw command.fails }
       if ((f.act === 'press' && f.target.ref === 'm5') || (f.act === 'action' && f.name === 'cancel' && f.target.ref === 'm2')) open.clear()
       return { method_used: 'ax' }
     }, open)
@@ -760,11 +764,73 @@ test('a menu that lists nothing until it opens is opened to be read, and closed 
   assert.deepEqual(acts(late.port), ['press:m3', 'action:m2'])
   assert.equal(late.open.size, 0, 'no menu is left open')
 
+  // The helper's own failure of that press, or its timeout, came after the press went out. The press only opens a
+  // menu, so it is not the command's "may have run", whoever says so: no command was pressed, the menu is closed
+  // again when it came up, and the path may be chosen again.
+  for (const reply of [ERRORED, HUNG, { ...HUNG, reason: 'delivery_unknown' }]) {
+    const helper = { helper: true, helperCode: reply.error }
+    const came = scene(true, refusalFromHelper(reply))
+    await assert.rejects(came.ax.menu(11, path), (error: unknown) => stopped(reply.error === 'timeout' ? 'timeout' : 'unavailable',
+      { ...helper, reason: 'opening', path, pressed: false, opened: ['File > Open Recent'], closed: true })(error)
+      && (error as ScreenRefusal).message === `File > Open Recent lists nothing while it is closed, and the press that opens it was not confirmed (${reply.detail}). No command was pressed. File > Open Recent was opened to be read and is closed again.`
+      && (error as ScreenRefusal).retryable === true, reply.detail)
+    assert.deepEqual(acts(came.port), ['press:m3', 'action:m2'])
+    const stayed = scene(false, refusalFromHelper(reply))
+    await assert.rejects(stayed.ax.menu(11, path), (error: unknown) => stopped(reply.error === 'timeout' ? 'timeout' : 'unavailable', { ...helper, reason: 'opening', path, pressed: false })(error)
+      && /was not confirmed \(.*\)\. No command was pressed\.$/.test((error as ScreenRefusal).message) && (error as ScreenRefusal).retryable === true, reply.detail)
+    assert.deepEqual(acts(stayed.port), ['press:m3'])
+  }
+
+  // The command under a menu that was opened for it: that press is the one that may have run. Whether it did or
+  // not, the menu is not left open, and the refusal says both.
+  for (const ran of [true, false]) {
+    const last = scene(true, undefined, { ran, fails: refusalFromHelper(HUNG) }), chosen = ['File', 'Open Recent', 'timetable.txt']
+    await assert.rejects(last.ax.menu(11, chosen), (error: unknown) => stopped('timeout', { helper: true, helperCode: 'timeout', reason: 'delivery_unknown', path: chosen, opened: ['File > Open Recent'], closed: true })(error)
+      && (error as ScreenRefusal).message === `"File > Open Recent > timetable.txt" was pressed and the press was not confirmed (${HUNG.detail}). The command may have run: read the window before choosing it again. File > Open Recent was opened to be read and is closed again.`
+      && (error as ScreenRefusal).retryable === false)
+    assert.deepEqual(acts(last.port), ran ? ['press:m3', 'press:m5'] : ['press:m3', 'press:m5', 'action:m2'])
+    assert.equal(last.open.size, 0, 'no menu is left open')
+  }
+
   // A first read can be what makes the app fill a menu. It is read once more before anything is opened.
   let reads = 0
   const slow = menuPort(() => ['m1 AXMenuBarItem "File"', '  m2 AXMenu "File"', '    m3 AXMenuItem "Open Recent"', '      m4 AXMenu "Open Recent"', ...(reads++ >= 3 ? ['        m5 AXMenuItem "timetable.txt"'] : [])].join('\n'))
   await walker(slow).menu(11, ['File', 'Open Recent', 'timetable.txt'])
   assert.deepEqual(acts(slow), ['press:m5'])
+})
+
+test('a command whose press may have happened says so, and a refusal that says what happened is passed on as it came', async () => {
+  const path = ['File', 'Export', 'PNG']
+  const refused = async (thrown: ScreenRefusal) => {
+    const port = menuPort(BAR, () => { throw thrown })
+    const error = await walker(port).menu(11, path).then(() => undefined, (e: unknown) => e)
+    assert.deepEqual(acts(port), ['press:m16'], 'the command is pressed once, and no menu on the way to it')
+    return error as ScreenRefusal
+  }
+  // The app answered the press with an error, or the press did not return: either can be a command that ran (one that
+  // opens a dialog does not return in time). A later helper says so itself, and the answer is the same.
+  const replies = [ERRORED, HUNG, { ...ERRORED, reason: 'delivery_unknown' }, { ...HUNG, reason: 'delivery_unknown' }]
+  const said = await Promise.all(replies.map(async reply => { const error = await refused(refusalFromHelper(reply)); return [error.code, error.retryable, error.detail?.reason] }))
+  assert.deepEqual(said, [['unavailable', false, 'delivery_unknown'], ['timeout', false, 'delivery_unknown'], ['unavailable', false, 'delivery_unknown'], ['timeout', false, 'delivery_unknown']])
+  for (const reply of replies) {
+    const error = await refused(refusalFromHelper(reply))
+    assert.deepEqual(error.detail, { helper: true, helperCode: reply.error, reason: 'delivery_unknown', path }, reply.detail)
+    assert.equal(error.message, `"File > Export > PNG" was pressed and the press was not confirmed (${reply.detail}). The command may have run: read the window before choosing it again.`)
+  }
+  // Whoever lost the reply on the way marks it the same way.
+  const lost = await refused(new ScreenRefusal('timeout', 'no answer to act', { retryable: false, detail: { reason: 'delivery_unknown' } }))
+  assert.deepEqual([lost.code, lost.retryable, lost.detail], ['timeout', false, { reason: 'delivery_unknown', path }])
+
+  // A refusal that says what happened is the helper's to word: nothing had left it (retryable), it names its reason,
+  // or the item has no such action. So is one that is not the helper's own. None of them says the command may have run.
+  for (const certain of [
+    refusalFromHelper({ ok: false, error: 'stale_ref', detail: 'm16 is not in the current tree; look again', retryable: true }),
+    refusalFromHelper({ ok: false, error: 'timeout', detail: 'the app did not answer in time; nothing was sent', retryable: true }),
+    refusalFromHelper({ ok: false, error: 'failed', detail: 'm16 (MenuItem "PNG") is disabled; nothing was done', retryable: false, reason: 'disabled' }),
+    refusalFromHelper({ ok: false, error: 'failed', detail: 'press is not supported here (AXError -25205)', retryable: false }),
+    new ScreenRefusal('timeout', 'Clara Screen did not answer act within 10 s', { retryable: true }),
+    new ScreenRefusal('unavailable', 'press by ax had no effect'),
+  ]) assert.equal(await refused(certain), certain, certain.message)
 })
 
 test('a menu path does not go into the Apple menu, and a menu that was not read whole is not guessed at', async () => {
