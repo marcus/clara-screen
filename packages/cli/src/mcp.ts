@@ -316,6 +316,12 @@ function intentArgs(input: Args, prefix = ''): Args {
 }
 
 /**
+ * A press that changed nothing because nothing needed changing: `already` on an act result, `detail.already` on an
+ * intent's. The tab was the selected one, the field had the keyboard: what the next keys need is there.
+ */
+const nothingToDo = (result: unknown): boolean => isObject(result) && (result.already === true || (isObject(result.detail) && result.detail.already === true))
+
+/**
  * Tool calls in order on one runtime. The session keeps the caller's window lease from one step to the next, so the
  * helper sees one continuous holder. A step fails by throwing a refusal or by a result its own tool counts as failed.
  */
@@ -372,11 +378,13 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   }
   // A read or a step in another window does not remove the dependency. The next input in this window decides.
   const keyboardNext = new Set<number | '$new'>()
+  // The steps whose requirement is this rule's, not the caller's. One that had nothing to do has met it.
+  const implied = new Set<object>()
   for (const call of calls.toReversed()) {
     if (call.tool !== 'desktop_act' && call.tool !== 'desktop_intent') continue
     const window = isOpened(call.args.window) ? '$new' : Number(call.args.window)
     const action = call.tool === 'desktop_act' ? call.args.act : call.args.verb
-    if (keyboardNext.has(window) && (action === 'click' || action === 'press') && !call.args.expect) call.requireEffect ??= true
+    if (keyboardNext.has(window) && (action === 'click' || action === 'press') && !call.args.expect && call.requireEffect === undefined) { call.requireEffect = true; implied.add(call) }
     if ((action === 'type' || action === 'keys') && call.args.target === undefined) keyboardNext.add(window)
     else keyboardNext.delete(window)
   }
@@ -424,6 +432,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
         }
         entry = { tool: call.tool, ...(resolved !== undefined ? { window: resolved } : {}), ok: !toolFailed(call.tool, result), ms: Date.now() - t0, result }
         if (i === lastAct && args.expect !== undefined && isObject(result)) verification = result.verification as Verification
+        if (implied.has(call) && nothingToDo(result)) call.requireEffect = undefined
         if (entry.ok && isMutation(call.tool)) {
           const verified = isObject(result) && isObject(result.verification) && result.verification.outcome === 'verified'
           const intercepted = call.tool === 'desktop_act' && isObject(result) && result.blockedBy
@@ -605,7 +614,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
     }
     case 'desktop_clipboard': return session.clipboard(caller, args as ClipboardRequest)
     case 'desktop_window': return session.windowFrame(caller, { ...args, window: windowOf(args) })
-    case 'desktop_windows': return { windows: await session.windows(caller, { ...(typeof args.app === 'string' ? { app: args.app } : {}), onScreenOnly: args.onScreenOnly === true }) }
+    case 'desktop_windows': return session.listing(caller, { ...(typeof args.app === 'string' ? { app: args.app } : {}), onScreenOnly: args.onScreenOnly === true })
     case 'desktop_look': {
       if (args.edge !== undefined && args.edge !== null && (!finite(args.edge) || args.edge < 1)) throw bad('edge is the longest side of the image in pixels')
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined

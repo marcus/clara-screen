@@ -12,6 +12,7 @@ import type { CdpBackend, CdpQuery } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
 import { HelperVlaSurface } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry } from '../capabilities/registry.ts'
+import { fieldHolds } from '../capabilities/ax-backend.ts'
 import { blockerFromError, blockerFromWindow } from '../capabilities/types.ts'
 import type { ActResult, ActTarget, BlockerInfo, VlaSurface } from '../capabilities/types.ts'
 import type { VlaRunResult } from '../capabilities/vla-backend.ts'
@@ -123,6 +124,50 @@ export class IntentRouter {
   private now(): number { return this.options.now?.() ?? Date.now() }
   private sleep(ms: number): Promise<void> { return ms <= 0 ? Promise.resolve() : this.options.sleep?.(ms) ?? new Promise(r => setTimeout(r, ms)) }
 
+  /** Why a postcondition could not be checked, in words, by `verification.reason`. Any other reason is the code of a refused read. */
+  private static readonly UNCHECKED: Readonly<Record<string, (v: Verification) => string>> = {
+    omitted: v => `the read left ${v.omitted ?? 'some'} rows unlisted, so it cannot show that the element is gone`,
+    truncated: () => 'the read was cut at its size limit, so it cannot show that the element is gone, or that it is the only one',
+    cached: () => 'the helper answered from an earlier read',
+    timed_out: () => 'the read ran out of time',
+    unreadable: () => 'the read came back in a form that cannot be checked',
+    another_window: () => 'the read came back for another window',
+    changed_under_read: () => 'the window changed between two reads',
+    sheet_in_parent_window: v => `the window is a sheet whose controls are listed in window ${v.sheetInParentWindow ?? 'its parent'}: aim the act and its expect there`,
+    ambiguous: v => `${v.matches ?? 'several'} elements match and the check needs one: narrow it by role or exactName`,
+    inexact_match: () => 'what was found matches the name only loosely',
+    not_found: () => 'the element was not found',
+    unreadable_value: () => 'the value could not be read in full',
+    unreadable_state: () => 'the element does not say whether it is selected',
+    no_baseline: () => 'there is no reading of the same element from before the act to compare with',
+    no_title: () => 'the window has no title that can be read',
+    not_native: () => 'an accessibility check needs a native window',
+    window_closed: () => 'the window closed, and nothing can be read off it. What a closed window does verify is {"window":{"closed":true}}, or an ax check with exists false',
+    no_window: () => 'the window could not be read: it has no accessibility tree, or it is closing',
+    stale_ref: () => 'the ref the check was aimed at is no longer in the window: the element went, or the window was rebuilt. Name the element (exactName, role) in expect.ax to tell which',
+    not_held: () => 'the hold on the window ended before the check',
+    read_failed: () => 'the read failed',
+  }
+
+  /**
+   * The refusal for an act or intent that was delivered and whose `expect` did not verify. A check that was made and
+   * does not hold is a failed postcondition: `no_effect`, as it always was, with the checks named. A check that
+   * could not be made is `inconclusive`: nothing is known against the act, so the reply says why it could not be
+   * checked and does not call it a miss. Neither is retryable: the input went out once.
+   */
+  static notVerified(verification: Verification, receipt: { what: string; how?: unknown; effect?: unknown }): ScreenRefusal {
+    if (verification.outcome !== 'inconclusive') {
+      const failed = Object.entries(verification.checks).filter(([, verdict]) => verdict === 'failed').map(([check]) => check)
+      return new ScreenRefusal('no_effect', `Postcondition failed${failed.length ? ` (${failed.join(', ')})` : ''}. Inspect the result before sending more input.`, { retryable: false })
+    }
+    const reason = verification.reason ?? 'read_failed'
+    const why = IntentRouter.UNCHECKED[reason]?.(verification) ?? `the read was refused (${reason})`
+    const how = typeof receipt.how === 'string' && receipt.how !== 'unknown' ? ` by ${receipt.how}` : ''
+    const did = receipt.effect === 'no_effect' ? ' and showed no effect of its own' : `${typeof receipt.effect === 'string' ? ` (effect ${receipt.effect})` : ''} and may have worked`
+    return new ScreenRefusal('inconclusive', `Postcondition not checked: ${why}. The ${receipt.what} was delivered${how}${did}: ${verification.closed ? 'list the windows' : 'read the window'} again before sending more input.`,
+      { retryable: false, detail: { reason } })
+  }
+
   // Verbs
 
   click(window: number, target: TargetInput, options: Omit<ClickIntent, 'verb' | 'window' | 'target'> = {}, ctx?: RouteContext): Promise<IntentResult> {
@@ -173,6 +218,9 @@ export class IntentRouter {
     }
 
     const routes = this.routes(intent, ctx)
+    // A submit the caller gave no expect for is looked at here (see submitSeen), against the title from before it.
+    const submit = intent.verb === 'set_field' && intent.submit === true && !ctx.verify ? { intent, title: await this.titleOf(intent.window) } : undefined
+    let unseen: ScreenRefusal | undefined
     let blocker: BlockerInfo | undefined
     let error: RouteError | undefined
     let skipError: RouteError | undefined
@@ -204,6 +252,11 @@ export class IntentRouter {
       // Both a returned timeout and a thrown refusal can carry an interrupted drag.
       if (!outcome.ok && outcome.detail?.partialDelivery === true) outcome = { ...outcome, terminal: true, retryable: false }
       try {
+        // What the accessibility route left is looked at before the route gives back what it took.
+        if (outcome.ok && step === 'ax') {
+          if (submit) unseen = await this.submitSeen(submit.intent, outcome.detail, submit.title)
+          await this.markAlready(intent, outcome.detail)
+        }
         // Only a known pre-delivery miss can try another backend with a postcondition. A timed-out
         // model, a dropped response or a negative effect probe may all have delivered input.
         if (ctx.verify && attempted && possiblyDelivered(outcome)) {
@@ -217,8 +270,9 @@ export class IntentRouter {
         attempts.push({ backend: step, ok: true, ms: this.now() - t0 })
         if (verification && verification.outcome !== 'verified') {
           return finish({ ok: false, backendUsed: step, detail: outcome.detail,
-            error: { code: 'no_effect', retryable: false, message: `Postcondition ${verification.outcome}. Inspect the result before sending more input.` } })
+            error: IntentRouter.notVerified(verification, { what: intent.verb, how: step, effect: outcome.detail?.effect }).toJSON() })
         }
+        if (unseen) return finish({ ok: false, backendUsed: step, detail: outcome.detail, error: unseen.toJSON() })
         return finish({ ok: true, backendUsed: step, ...(outcome.detail ? { detail: outcome.detail } : {}) })
       }
       attempts.push({ backend: step, ok: false, ms: this.now() - t0, code: outcome.code, message: outcome.message })
@@ -264,6 +318,81 @@ export class IntentRouter {
 
   private helperWindow(window: number): boolean { return window >= 0 && this.registry.helper !== undefined }
 
+  /**
+   * What an accessibility route that reported `no_effect` had nothing to do for, marked on its receipt: a click on
+   * the tab that is already selected or the field that already has the keyboard, a write of the text a field already
+   * holds. The route was let read the tree before it acted. A read that fails leaves the receipt as it is.
+   */
+  private async markAlready(intent: Intent, detail: Record<string, unknown> | undefined): Promise<void> {
+    if (!detail || detail.effect !== 'no_effect' || typeof detail.ref !== 'string') return
+    const press = intent.verb === 'click' && intent.button !== 'right'
+    if (!press && !(intent.verb === 'set_field' && !intent.submit)) return
+    try {
+      const so = await this.registry.ax?.alreadySo(intent.window, detail.ref, press ? undefined : (intent as SetFieldIntent).text)
+      if (so) Object.assign(detail, { already: true }, so)
+    } catch { /* the act was delivered, and its receipt stands */ }
+  }
+
+  /** A window's title as the helper has it now. Undefined when it does not say: an older helper, a window that has gone. */
+  private async titleOf(window: number): Promise<string | undefined> {
+    if (!this.helperWindow(window)) return undefined
+    try {
+      const reply = await this.registry.helper!.request('window_info', { window })
+      const title = reply.window && typeof reply.window === 'object' ? reply.window.title : undefined
+      return typeof title === 'string' ? title : undefined
+    } catch { return undefined }
+  }
+
+  /**
+   * Whether a submit showed. The helper says how it confirmed a write (`ax_confirm`, or `return`) and leaves the
+   * effect `unknown`: a submit may replace the field, or leave it exactly as it was. Some controls take the confirm
+   * action and do nothing with it, and `ok` for those would be a guess. So after a write by the accessibility route
+   * with no `expect` of the caller's, the field and its window are looked at four times over a second for a sign:
+   *   window_closed  the window has gone
+   *   title_changed  its title is not what it was before the write
+   *   field_gone     the field is no longer in the window
+   *   value_changed  the field no longer holds the text (the helper confirms only a field that holds it)
+   *   focus_left     the keyboard left the field (after `return` only: Return is sent to a field that has it)
+   * A sign is put on the receipt (`submitted`, `sign`, and `effect: changed`) and nothing is returned. With no sign
+   * the answer is the refusal to give: `inconclusive`, since a submit can be taken and show none of these. When the
+   * field cannot be read nothing is claimed either way.
+   */
+  private async submitSeen(intent: SetFieldIntent, detail: Record<string, unknown> | undefined, title: string | undefined): Promise<ScreenRefusal | undefined> {
+    const ax = this.registry.ax, confirmed = detail?.confirmed, ref = detail?.ref
+    if (!ax || !detail || typeof confirmed !== 'string' || typeof ref !== 'string') return undefined
+    const { window, text } = intent
+    const look = async (): Promise<string | false | undefined> => {
+      try {
+        const reply = await this.registry.helper!.request('window_info', { window })
+        const now = reply.window && typeof reply.window === 'object' ? reply.window.title : undefined
+        if (title !== undefined && typeof now === 'string' && now !== title) return 'title_changed'
+      } catch (error) {
+        if (error instanceof ScreenRefusal && error.code === 'no_window') return 'window_closed'
+        // An older helper has no such op, and any other refusal says nothing about the submit: the field decides.
+      }
+      try {
+        const reply = await ax.tree({ window, ref, fresh: true, maxDepth: 1, maxBytes: 4096 })
+        const element = reply.raw.element
+        if (reply.raw.cached || reply.raw.timed_out || reply.window !== window || !element || typeof element !== 'object' || element.ref !== ref) return undefined
+        if (confirmed === 'return' && element.focused === false) return 'focus_left'
+        const holds = fieldHolds(element, text)
+        return holds === undefined ? undefined : holds ? false : 'value_changed'
+      } catch (error) {
+        if (error instanceof ScreenRefusal && error.code === 'stale_ref') return 'field_gone'
+        if (error instanceof ScreenRefusal && error.code === 'no_window') return 'window_closed'
+        return undefined
+      }
+    }
+    for (const rest of [0, 150, 300, 450]) {
+      await this.sleep(rest)
+      const sign = await look()
+      if (sign === undefined) return undefined
+      if (sign) { Object.assign(detail, { submitted: true, sign, effect: 'changed' }); return undefined }
+    }
+    return new ScreenRefusal('inconclusive', `Submit not seen: it was sent (${confirmed === 'return' ? 'Return' : 'the confirm action'}) and nothing shows that the app took it. The field still holds the text${confirmed === 'return' ? ' and the keyboard' : ''}, and its window is open${title !== undefined ? ' under the same title' : ''}. It may have worked: read the window before sending it again, or give the step an expect that tells.`,
+      { retryable: false, detail: { reason: 'submit_not_seen', confirmed } })
+  }
+
   /** An act's reply as an outcome: input another window took did not reach its target. */
   private acted(result: ActResult, extra: Record<string, unknown> = {}): Outcome {
     if (result.blockedBy) return fail('blocked', `a window in front took the input${result.blockedBy.title ? `: ${result.blockedBy.title}` : ''}`, { terminal: true, detail: { blockedBy: result.blockedBy, ...(result.clipboardChanged ? { clipboardChanged: true } : {}) } })
@@ -278,6 +407,8 @@ export class IntentRouter {
       ...(result.targetAlreadyFront ? { targetAlreadyFront: true } : {}),
       ...(result.tookFocus && result.methodUsed !== 'foreground' && result.focusRestored !== undefined ? { focusRestored: result.focusRestored } : {}),
       ...(result.effect ? { effect: result.effect } : {}),
+      // How the helper sent a submit: the field's own confirm action (`ax_confirm`), or Return (`return`).
+      ...(typeof result.raw.confirmed === 'string' ? { confirmed: result.raw.confirmed } : {}),
       ...(result.chromeOpened ? { chromeOpened: result.chromeOpened } : {}),
       ...(result.chromeClosed ? { chromeClosed: result.chromeClosed } : {}),
       ...extra,

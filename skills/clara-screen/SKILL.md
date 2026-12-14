@@ -44,6 +44,10 @@ For `desktop_vla` (Dexter), pass a tight `roi` in window points with `x`, `y`, `
 
 Clara Screen pads with opaque black instead of expanding outside the ROI and blocks presses outside `effectiveRoi`. Check the returned view. Describe visible landmarks in plain language, for example “Drag the blue tab onto the folder below it.” Never put raw coordinates in the instruction.
 
+## Read the verdict
+
+An `expect` answers three ways. `verified` is `ok: true`. `failed` is error `no_effect` and names the checks that did not hold. `inconclusive` is error `inconclusive`: the check could not be made, `verification.reason` says why (`omitted`, `truncated`, `ambiguous`, `window_closed`, a refused read), and the act may have worked, so read before sending it again. `expect` reads the act's own window: one that closed verifies `window.closed` and `ax.exists: false`, and nothing else. `set_field` with `submit` and no `expect` looks for a sign that the submit was taken (`detail.submitted`, `detail.sign`) and is `inconclusive` when nothing shows, so give it an `expect` when the app shows the result somewhere else. `already: true` on a press or a write that reported `no_effect` means nothing needed doing. When `desktop_windows` returns `nativeError`, the list holds attached pages only: the helper could not list native windows, and the error says why.
+
 ## Verify and finish
 
 Delivery, batch `ok` and `effect: "unknown"` do not prove success. Check the rendered result with a fresh `desktop_ax` or unoccluded `desktop_look` before reporting success or retrying. Inspect batch `unverified` steps. Close only test windows you created and release your window and foreground leases with `desktop_lease` and `action: "release"`, including after failure.

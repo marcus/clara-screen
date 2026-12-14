@@ -66,6 +66,14 @@ Commands
          AX checks use exactName, role or the named/ref target plus value, valueChanged, selected, focused or exists.
          Window checks take opened, closed, titleContains or titleChanged. All checks must verify.
          verification.outcome is verified, failed or inconclusive. Inspect before repeating a mutation.
+         failed is error no_effect and names the checks that did not hold. inconclusive is error inconclusive:
+         the check could not be made, verification.reason says why (omitted, truncated, ambiguous, window_closed,
+         a refused read), and the act may have worked. expect reads the act's own window: one that closed
+         verifies closed and an ax check with exists false, and nothing else.
+         intent set_field --submit with no --expect looks for a sign that the submit was taken: detail.submitted
+         with detail.sign, or error inconclusive (submit_not_seen) when nothing shows. --expect replaces that look.
+         already on a press or a write that reported no_effect: the tab was selected, the field had the keyboard
+         or held the text. Nothing needed doing.
          A single auto command shortcut reports matchedMenu or needs_foreground for a disabled item.
   vla --window N --instruction "Click the Save button" [--end-rule release|status] [--foreground] [--timeout-ms n]
   vla and intent accept --roi x,y,w,h or JSON '{"x":100,"y":40,"width":300,"height":200}' in window points
@@ -81,6 +89,7 @@ Commands
                                         and focusRestored reports handback. A null means the helper did not report it
                                         several tool calls on one connection and one lease; --steps @file.json reads a file
                                         click or press before untargeted keys/type in that window stops on no_effect by default
+                                        unless the step says already: it had nothing to do, and the keys go where they should
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too
                                         ok covers delivery and checks. unverified lists steps without observed changes
