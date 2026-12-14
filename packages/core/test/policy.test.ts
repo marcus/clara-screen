@@ -351,6 +351,32 @@ test('text that is not JSON is refused rather than read as an empty policy', () 
   assert.throws(() => parsePolicyConfig('{ apps: '), badConfig)
 })
 
+/** The refusal a policy file is stopped with. */
+const refused = (input: unknown): ScreenRefusal => { try { parsePolicyConfig(input) } catch (error) { assert.ok(badConfig(error), String(error)); return error as ScreenRefusal } return assert.fail(`read: ${JSON.stringify(input)}`) }
+
+test('a key the file does not take stops it: a misspelt rule has no stricter reading, only the default', () => {
+  const takes = 'It takes version, defaultProfile, systemChrome, bundles, callers, trustTiers, profiles, apps'
+  // Read loosely, each of these was the concurrent profile with nothing hidden and no warning.
+  assert.deepEqual(refused({ defaultProfle: 'readonly' }).toJSON(), {
+    code: 'bad_config', message: `the policy file does not take defaultProfle (did you mean defaultProfile?). ${takes}`,
+    detail: { unknown: ['defaultProfle'], suggestions: { defaultProfle: 'defaultProfile' } },
+  })
+  assert.equal(refused('{"version":1,"bundels":{"com.example.ledger":"hidden"},"caller":{"agent-7":"readonly"}}').message, `the policy file does not take bundels (did you mean bundles?), caller (did you mean callers?). ${takes}`)
+  assert.equal(refused({ default_profile: 'readonly', SystemChrome: false, trusttiers: {} }).message, `the policy file does not take default_profile (did you mean defaultProfile?), SystemChrome (did you mean systemChrome?), trusttiers (did you mean trustTiers?). ${takes}`)
+  assert.equal(refused({ version: 1, notes: 'agents may not open the ledger' }).message, `the policy file does not take notes. ${takes}`)
+  // Inside a profile of the file's own, a misspelt restriction was no restriction.
+  const effects = BUILTIN_PROFILES.concurrent.effects
+  assert.equal(refused({ profiles: { careful: { effects, idleOnlyForground: true } } }).message, 'profile careful does not take idleOnlyForground (did you mean idleOnlyForeground?). It takes name, description, effects, idleOnlyForeground')
+  assert.equal(refused({ profiles: { careful: { effects, idle_only_foreground: true, Description: 'slow' } } }).message, 'profile careful does not take idle_only_foreground (did you mean idleOnlyForeground?), Description (did you mean description?). It takes name, description, effects, idleOnlyForeground')
+  // Every key the file does take is still read, in the current format and the legacy one.
+  const whole = { version: 1, defaultProfile: 'careful', systemChrome: false, bundles: { [MAIL]: 'look' }, callers: { 'agent-7': 'readonly' }, trustTiers: { local: 'careful' }, profiles: { careful: { name: 'careful', description: 'slow', effects, idleOnlyForeground: true } }, apps: { 'com.example.ledger': 'hidden' } }
+  assert.deepEqual(parsePolicyConfig(whole), {
+    config: { defaultProfile: 'careful', systemChrome: false, bundles: { 'com.example.ledger': 'hidden', [MAIL]: 'look' }, callers: { 'agent-7': 'readonly' }, trustTiers: { local: 'careful' }, profiles: { careful: { name: 'careful', description: 'slow', effects, idleOnlyForeground: true } } },
+    warnings: [], migrated: false,
+  })
+  assert.deepEqual(parsePolicyConfig(JSON.parse(serializePolicyConfig(parsePolicyConfig(whole).config))).warnings, [])
+})
+
 // Preferences
 
 test('system chrome is a preference that is on by default, under every profile, and only a plain false switches it off', () => {
