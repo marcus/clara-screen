@@ -3458,6 +3458,158 @@ test('a stop covers the clipboard and starting or quitting an app: refused befor
   await session.close()
 })
 
+// A stop is checked first: nobody is asked to approve for a caller that is stopped
+
+/** A session in which a person is asked before Mail or the Ledger app is driven and before the clipboard is used. Mail's window has a page, and there is a pointer model. */
+function askingSession() {
+  const launched: string[] = []
+  // Never the real launcher: this one writes down what it is asked and does nothing.
+  const launcher = {
+    bundleOf: async () => 'com.example.Ledger',
+    launch: async (app: string) => { launched.push(`launch ${app}`) },
+    quit: async (bundle: string) => { launched.push(`quit ${bundle}`) },
+    isRunning: async () => launched.at(-1)?.startsWith('launch') ?? false,
+  }
+  const asked: string[] = []
+  const hooks = { onAsk: (): void => {} }
+  const page = fakePage()
+  const asks = { name: 'asks', effects: { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'deny', clipboard: 'prompt' } } as const
+  const made = sessionFor({
+    launcher, openSettleMs: 0, page: page.cdp, vla: pointerModel().vla,
+    config: { defaultProfile: 'asks', profiles: { asks }, bundles: { 'com.apple.Mail': 'prompt', 'com.example.Ledger': 'prompt' } },
+    approvals: { requestApproval: async request => { asked.push(request.actionClass); hooks.onAsk(); return { approved: true } } },
+  })
+  const input = ['lease_set', 'act', 'window_frame', 'window_manage', 'clipboard', 'stream_start', 'pointer_step']
+  /** What has been asked of a person, of the helper for input, of the page and of the launcher so far. */
+  const sent = (): number[] => [asked.length, made.desktop.calls.filter(c => input.includes(c.op)).length, page.log.length, launched.length]
+  return { ...made, asked, hooks, sent }
+}
+const stoppedAs = (reason: string) => (e: unknown): boolean => refusal('stopped')(e) && (e as ScreenRefusal).retryable === false && (e as ScreenRefusal).detail?.reason === reason
+
+/** Everything that changes something, by the way it comes in. `asks`: whether a person is asked about it when nothing is stopped. */
+const CHANGES: [what: string, asks: boolean, change: (session: DesktopSession, who: Caller) => Promise<unknown>][] = [
+  ['an act', true, (s, who) => s.act(who, { act: 'press', window: MAIL, target: { ref: 'e3' } })],
+  ['an act over DevTools', true, (s, who) => s.act(who, { act: 'click', window: MAIL, target: { point: { x: 5, y: 100 } }, method: 'cdp' })],
+  ['a DevTools method', true, (s, who) => s.cdp(who, { window: MAIL, method: 'Input.insertText', params: { text: 'x' } })],
+  ['a pointer model run', true, (s, who) => s.vla(who, { window: MAIL, instruction: 'Click "Save"' })],
+  ['a window move', true, (s, who) => s.windowFrame(who, { window: MAIL, x: 5 })],
+  ['a window close', true, (s, who) => s.windowAction(who, { window: MAIL, action: 'close' })],
+  ['a window minimize', true, (s, who) => s.windowAction(who, { window: MAIL, action: 'minimize' })],
+  ['the window a batch step opens', true, (s, who) => s.watchOpened(who, MAIL)],
+  ['an intent', true, async (s, who) => {
+    // An intent answers with its refusal where the others throw it.
+    const { error } = await s.intent(who, { verb: 'click', window: MAIL, target: 'Save' })
+    if (error?.code === 'stopped') throw new ScreenRefusal('stopped', error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), ...(error.detail ? { detail: error.detail } : {}) })
+  }],
+  ['a hold', false, (s, who) => s.hold(who, MAIL)],
+  ['a clipboard write', true, (s, who) => s.clipboard(who, { action: 'write', text: 'x' })],
+  ['a clipboard copy', true, (s, who) => s.clipboard(who, { action: 'copy', window: MAIL })],
+  ['an app start', true, (s, who) => s.open(who, { app: 'Ledger', timeoutMs: 0 })],
+  ['an app quit', true, (s, who) => s.quit(who, { app: 'Ledger', timeoutMs: 0 })],
+]
+for (const [what, asks, change] of CHANGES) {
+  test(`${what} is refused as stopped before anything else, for an agent the person stopped and while everything is stopped: nobody is asked to approve it`, async () => {
+    // With nothing stopped the person is asked, so what follows is not about a rule that asks nobody.
+    const free = askingSession()
+    await change(free.session, alice).catch(() => undefined)
+    assert.equal(free.asked.length > 0, asks, 'with nothing stopped')
+    await free.session.close()
+
+    // Stop on the agent's pill. Whatever it would change is refused: nobody is asked, and nothing is sent.
+    const { desktop, session, sent } = askingSession()
+    desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+    await assert.rejects(change(session, alice), stoppedAs('agent_stopped'))
+    assert.deepEqual(sent(), [0, 0, 0, 0], 'for the stopped agent')
+
+    // The stop key. The helper refuses input, a lease and the clipboard then, and a client that has heard of the
+    // stop says so itself, before it asks a person about what the helper would refuse.
+    desktop.hello = { ...desktop.hello, armed: false }
+    desktop.onLease = () => { throw new ScreenRefusal('stopped', 'Screen control is stopped. The user can re-arm it') }
+    desktop.emit({ event: 'stop_key', reason: 'key' })
+    await assert.rejects(change(session, bob), stoppedAs('all_stopped'))
+    assert.deepEqual(sent(), [0, 0, 0, 0], 'while everything is stopped')
+    await session.close()
+
+    // First means before the window is looked for: a stopped caller hears of the stop whatever else is wrong with
+    // what it asked, here a window that is not there.
+    const gone = askingSession()
+    gone.desktop.windows = []
+    gone.desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+    await assert.rejects(change(gone.session, alice), stoppedAs('agent_stopped'))
+    await gone.session.close()
+  })
+}
+
+test('a stop of everything that comes while a person is asked about an act: a yes afterwards sends nothing, and the act is told why', async () => {
+  const { desktop, session, hooks, sent } = askingSession()
+  desktop.onLease = () => { if (desktop.hello.armed === false) throw new ScreenRefusal('stopped', 'Screen control is stopped. The user can re-arm it'); return {} }
+  // The person presses the stop key instead of answering, and the question is then answered with a yes.
+  hooks.onAsk = () => { desktop.hello = { ...desktop.hello, armed: false }; desktop.emit({ event: 'stop_key', reason: 'key' }) }
+  await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }), stoppedAs('all_stopped'))
+  assert.deepEqual(sent(), [1, 0, 0, 0], 'asked once, and nothing was announced or sent after the stop')
+  await session.close()
+})
+
+test('a stop that comes in the middle of an intent ends it there: its next route asks nobody and sends nothing', async () => {
+  const asked: string[] = []
+  // Acting behind the other windows is allowed, and taking the front is asked about.
+  const front = { name: 'front', effects: { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'prompt', 'act.sensitive': 'deny', clipboard: 'deny' } } as const
+  const { desktop, session } = sessionFor({ config: { defaultProfile: 'front', profiles: { front } }, approvals: { requestApproval: async request => { asked.push(request.actionClass); return { approved: true } } } })
+  // The first route does nothing, as a press that an app ignores does, and the person stops the agent meanwhile.
+  desktop.onAct = () => {
+    desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+    throw new ScreenRefusal('unavailable', 'press by ax had no effect')
+  }
+  const result = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([result.ok, result.error?.code, result.error?.detail?.reason, asked, desktop.of('act').length], [false, 'stopped', 'agent_stopped', [], 1])
+  // Not stopped, the same intent goes on to the front, and the person is asked about that.
+  desktop.emit({ event: 'armed', armed: true })
+  desktop.onAct = f => { if (f.method !== 'foreground') throw new ScreenRefusal('unavailable', `press by ${f.method} had no effect`); return { method_used: 'foreground' } }
+  const onward = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([onward.ok, onward.backendUsed, asked], [true, 'foreground', ['act.foreground']])
+  await session.close()
+})
+
+test('the wait to learn whether the person is idle ends with a cancel at once, and a stop during it leaves nobody to ask', async () => {
+  // A host that asks about the foreground itself and has no word of its own on whether the person is working: a
+  // session that has only just connected watches the helper's reports for the idle time before it asks.
+  const watching = (userIdleMs: number) => {
+    const asked: string[] = []
+    const desktop = new Desktop()
+    const session = new DesktopSession({
+      registry: new CapabilityRegistry({ helper: desktop }), userIdleMs, promptForeground: false, policy: { defaultProfile: 'supervised' },
+      approvals: { requestApproval: async request => { asked.push(request.actionClass); return { approved: true } } },
+    })
+    return { asked, desktop, session, press: () => session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' }, method: 'foreground' }) }
+  }
+  // Left alone, the wait ends and the person is asked.
+  const idle = watching(40)
+  assert.equal((await idle.press()).methodUsed, 'foreground')
+  assert.deepEqual(idle.asked, ['act.foreground'])
+  await idle.session.close()
+
+  // Stopped during the wait: once it is over the act is refused, and the person is not asked about it.
+  const stopped = watching(40)
+  const refused = assert.rejects(stopped.press(), (e: unknown) => refusal('stopped')(e) && (e as ScreenRefusal).detail?.reason === 'agent_stopped')
+  await sleep(5)
+  stopped.desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+  await refused
+  assert.deepEqual([stopped.asked, stopped.desktop.of('lease_set').length, stopped.desktop.of('act').length], [[], 0, 0])
+  await stopped.session.close()
+
+  // Cancelled during the wait: the call returns then, not when the idle time is up.
+  const cancelled = watching(30_000)
+  const cancel = new AbortController()
+  const began = performance.now()
+  const ended = assert.rejects(cancelled.session.during(cancelled.press, cancel.signal), (e: unknown) => refusal('stopped')(e) && (e as ScreenRefusal).retryable === true && (e as ScreenRefusal).detail?.reason === 'cancelled')
+  await sleep(5)
+  cancel.abort()
+  await ended
+  assert.ok(performance.now() - began < 15_000, 'the cancel ended the wait')
+  assert.deepEqual([cancelled.asked, cancelled.desktop.of('lease_set').length, cancelled.desktop.of('act').length], [[], 0, 0])
+  await cancelled.session.close()
+})
+
 test('input that ended because its lease did says why: the person\'s stop, with what had been delivered, or the foreground limit', async () => {
   const clock = { now: 1_000_000 }
   const { desktop, session } = sessionFor({ now: () => clock.now, config: { defaultProfile: 'unattended' } })
@@ -3469,7 +3621,7 @@ test('input that ended because its lease did says why: the person\'s stop, with 
   desktop.onAct = f => { if (stopNow()) throw unleased(f.window, { typedChars: 3 }); return { method_used: f.method ?? 'auto' } }
   const request = desktop.request.bind(desktop)
   desktop.request = async (op, fields = {}) => {
-    if ((op === 'window_frame' || op === 'clipboard') && stopNow()) throw unleased(Number(fields.window))
+    if ((op === 'window_frame' || op === 'window_manage' || op === 'clipboard') && stopNow()) throw unleased(Number(fields.window))
     if (op === 'lease_clear') { const reply = await request(op, fields); return desktop.of('lease_set').some(l => l.lease === fields.lease && l.foreground) ? { ...reply, focus_restored: true } : reply }
     return request(op, fields)
   }
@@ -3485,6 +3637,9 @@ test('input that ended because its lease did says why: the person\'s stop, with 
   rearm()
   stop = alice.id
   await assert.rejects(session.windowFrame(alice, { window: MAIL, x: 5 }), told(alice))
+  rearm()
+  stop = alice.id
+  await assert.rejects(session.windowAction(alice, { window: MAIL, action: 'minimize' }), told(alice))
   rearm()
   stop = alice.id
   await assert.rejects(session.clipboard(alice, { action: 'copy', window: MAIL }), told(alice))
