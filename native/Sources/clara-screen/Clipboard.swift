@@ -35,9 +35,15 @@ struct Clipboard {
   // AppKit's pasteboard is not built for two threads: a change count read on one thread while another declares
   // types or restores can crash inside AppKit. Requests run on several threads, and the reads of the count around
   // every act do not take the gate. So every use of a board in this process goes through `onBoard`. It is held
-  // for one call or one short sequence, never across a send, a paste press or a sleep, so unlike the gate it is
-  // waited for. It is recursive because one sequence calls another.
+  // for one call or one short sequence, never across a send, a paste press or a sleep, and it is recursive
+  // because one sequence calls another.
+  //
+  // A section is short unless it reads data: a large board, or one whose owner supplies its data late, can take
+  // seconds to save. Only an operation that holds the gate reads data, and it waits for the lock. Everything else
+  // (the count around an act, the checks before a paste) gives up after `moment`, so no caller's act ever waits
+  // for another caller's clipboard.
   private static let boardLock = NSRecursiveLock()
+  static let moment: TimeInterval = 0.05
   private let board: NSPasteboard
   private let maxBytes: Int
   private let pause: () -> Void
@@ -60,7 +66,22 @@ struct Clipboard {
     return try body()
   }
 
+  /// As `onBoard` for a caller that does not hold the gate: nil when an operation keeps the board longer than
+  /// `moment`.
+  static func onBoardIfFree<T>(_ body: () throws -> T) rethrows -> T? {
+    guard boardLock.lock(before: Date().addingTimeInterval(moment)) else { return nil }
+    defer { boardLock.unlock() }
+    return try body()
+  }
+
   private var boardCount: Int { Self.onBoard { board.changeCount } }
+
+  /// How often this thread has itself replaced a board's contents. `trackingChanges` falls back on it when it
+  /// cannot look at the count, so an act's own paste is reported whatever another caller is doing.
+  private static var ownWrites: Int {
+    get { Thread.current.threadDictionary["clara-screen.clipboard.writes"] as? Int ?? 0 }
+    set { Thread.current.threadDictionary["clara-screen.clipboard.writes"] = newValue }
+  }
 
   private var canRead: Bool {
     if #available(macOS 15.4, *), board.name == .general {
@@ -87,6 +108,7 @@ struct Clipboard {
     defer { Self.gate.unlock() }
     guard text.utf8.count <= maxBytes else { return .failure(Failure(.tooLarge)) }
     return Self.onBoard {
+      Self.ownWrites += 1
       let count = board.declareTypes([.string], owner: nil)
       guard board.changeCount == count, board.setString(text, forType: .string),
             board.changeCount == count else { return .failure(Failure(.writeFailed, .notRequested)) }
@@ -150,6 +172,7 @@ struct Clipboard {
     }
     let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
     let (count, staged) = Self.onBoard {
+      Self.ownWrites += 1
       let count = board.declareTypes([.string, transient], owner: nil)
       return (count, board.changeCount == count && board.setData(Data(), forType: transient)
         && board.changeCount == count && board.setString(text, forType: .string) && board.changeCount == count)
@@ -236,6 +259,7 @@ struct Clipboard {
             let handle else { return (.failed, nil) }
       guard board.changeCount == count else { return (.skippedChanged, nil) }
       guard PasteboardClear(handle) == noErr else { return (.failed, nil) }
+      Self.ownWrites += 1
       return (put(saved, on: handle), handle)
     }
     // Once cleared, the board is no longer the one that was staged, however the rest went: wait for AppKit.
@@ -304,15 +328,23 @@ struct Clipboard {
 }
 
 extension Clipboard {
-  /// Count movement includes transient writes even if the original bytes are back.
+  /// Count movement includes transient writes even if the original bytes are back. An act never waits for another
+  /// caller's clipboard operation to report this: when it cannot look at the count within `moment`, it reports
+  /// what it wrote itself and nothing else.
   func trackingChanges(_ body: () throws -> JSON) throws -> JSON {
-    let before = boardCount
+    let before = Self.onBoardIfFree { board.changeCount }
+    let wrote = Self.ownWrites
+    func changed() -> Bool {
+      if Self.ownWrites != wrote { return true }
+      guard let before, let after = Self.onBoardIfFree({ board.changeCount }) else { return false }
+      return after != before
+    }
     do {
       var result = try body()
-      if boardCount != before { result["clipboard_changed"] = true }
+      if changed() { result["clipboard_changed"] = true }
       return result
     } catch var error as ScreenError {
-      if boardCount != before { error.extra["clipboard_changed"] = true }
+      if changed() { error.extra["clipboard_changed"] = true }
       throw error
     }
   }

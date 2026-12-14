@@ -293,6 +293,53 @@ final class ClipboardTests: XCTestCase {
     }
   }
 
+  /// Holds the board on another thread until the returned closure is called (three seconds at most, so a test
+  /// that waits for it fails instead of hanging), as an operation does while it saves a large board or one whose
+  /// owner supplies its data late.
+  private func holdBoard() -> () -> Void {
+    let held = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+      Clipboard.onBoard {
+        held.signal()
+        _ = release.wait(timeout: .now() + 3)
+      }
+      done.signal()
+    }
+    held.wait()
+    return {
+      release.signal()
+      done.wait()
+    }
+  }
+
+  // The count around an act is read for a flag. No act waits for another caller's clipboard to report a flag.
+  func testAnActDoesNotWaitForAnotherCallersClipboard() throws {
+    try withBoard { board in
+      let clipboard = Clipboard(on: board)
+      let letGo = holdBoard()
+      defer { letGo() }
+      let start = Date()
+      let result = try clipboard.trackingChanges { [:] }
+      XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+      XCTAssertNil(result["clipboard_changed"])
+    }
+  }
+
+  // An act that pasted says so, also when the board is held by then and the count cannot be read.
+  func testAnActReportsItsOwnPasteWhenItCannotLookAtTheCount() throws {
+    try withBoard { board in
+      let clipboard = Clipboard(on: board)
+      var letGo: (() -> Void)?
+      defer { letGo?() }
+      let result = try clipboard.trackingChanges {
+        _ = try clipboard.paste("fixture") { nil }.get()
+        letGo = self.holdBoard()
+        return [:]
+      }
+      XCTAssertEqual(result["clipboard_changed"] as? Bool, true)
+    }
+  }
+
   func testThrowIsRedactedAndNestedAccessFailsWithoutBlocking() throws {
     enum Synthetic: Error { case refused(String) }
     try withBoard { board in

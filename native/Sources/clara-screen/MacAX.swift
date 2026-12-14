@@ -527,12 +527,13 @@ enum AX {
     // Reading the pasteboard to restore it must never show the user a privacy prompt: without Always Allow the paste
     // fallback is unsupported and the caller reports what it has. Follows vercel-labs/agent-desktop (Apache-2.0),
     // input/clipboard/clipboard_runtime.rs.
-    if #available(macOS 15.4, *), Clipboard.onBoard({ pb.accessBehavior != .alwaysAllow }) { return nil }
+    // A board that another operation is holding is not free for a paste either: the caller reports what it has.
+    if #available(macOS 15.4, *), Clipboard.onBoardIfFree({ pb.accessBehavior != .alwaysAllow }) != false { return nil }
     guard let bar = menuBar(pid: pid) else { return nil }
     var hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: cmdV)
     if hit == nil {
       // If the clipboard already has plain text, Edit > Paste is disabled for this target; do not touch the pasteboard.
-      guard Clipboard.onBoard({ pb.types?.contains(.string) }) != true,
+      guard Clipboard.onBoardIfFree({ pb.types?.contains(.string) == true }) == false,
             MenuShortcuts.find(root: El(e: bar), source: AnyMenuAX(), combo: cmdV) != nil else { return nil }
     }
     return pasteText(text, on: pb, restoration: restoration) {
