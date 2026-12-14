@@ -267,6 +267,32 @@ final class ClipboardTests: XCTestCase {
     }
   }
 
+  // AppKit's pasteboard is not built for two threads. Every act reads the board's change count before and after,
+  // on its own request thread, while another request may be pasting. Without one lock around every use of the
+  // board this crashes inside AppKit within a few hundred pastes.
+  func testAnActOnAnotherThreadDoesNotCrashAPaste() throws {
+    try withBoard { board in
+      board.setString("the owner's text", forType: .string)
+      let clipboard = Clipboard(on: board)
+      let pasting = NSLock()
+      pasting.lock()
+      let readerDone = DispatchSemaphore(value: 0)
+      Thread.detachNewThread {
+        while !pasting.try() { _ = try? clipboard.trackingChanges { [:] } }
+        pasting.unlock()
+        readerDone.signal()
+      }
+      var notRestored = 0
+      for round in 0..<600 where (try? clipboard.paste("staged \(round)") { nil }.get())?.restoration != .restored {
+        notRestored += 1
+      }
+      pasting.unlock()
+      readerDone.wait()
+      XCTAssertEqual(notRestored, 0)
+      XCTAssertEqual(board.string(forType: .string), "the owner's text")
+    }
+  }
+
   func testThrowIsRedactedAndNestedAccessFailsWithoutBlocking() throws {
     enum Synthetic: Error { case refused(String) }
     try withBoard { board in

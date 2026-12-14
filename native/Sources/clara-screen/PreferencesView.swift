@@ -249,8 +249,10 @@ private struct AgentPreferences: View {
         }.fixedSize().onChange(of: client) { copied = false }
         Spacer()
         Button(copied ? "Copied" : "Copy") {
-          NSPasteboard.general.clearContents()
-          copied = NSPasteboard.general.setString(command, forType: .string)
+          copied = Clipboard.onBoard {
+            NSPasteboard.general.clearContents()
+            return NSPasteboard.general.setString(command, forType: .string)
+          }
         }
       }
       Text(client == "Cursor" ? "Merge into ~/.cursor/mcp.json." :
