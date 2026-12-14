@@ -6299,6 +6299,80 @@ test('an act and an intent say whether input went into the app wherever they ans
   assert.deepEqual([minimized.code, minimized.sent], ['minimized', true])
 })
 
+test('an act\'s reply says where its time went once, a compact step leaves it out, and what each reply grows by is counted', async t => {
+  const { helper, rt } = await runtime()
+  t.after(() => rt.session.close())
+  const original = helper.request.bind(helper)
+  // What the helper says beside its plain reply to an op.
+  const says: Record<string, Record<string, unknown>> = {}
+  helper.request = async (op, fields) => ({ ...await original(op, fields), ...says[op] })
+  const press = { window: 11, act: 'press', target: 'ref:e3' }
+  const bytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v))
+  // An ordinary press as the helper answers it: the six stages of its time and their sum.
+  const stages = { checks: 3, glide: 87, baselines: 2, input: 12, settle: 200, evidence: 5, total: 309 }
+  const answer = { id: 7, ok: true, method_used: 'ax', generation: 4, took_focus: false, effect: 'changed', input_sent: true }
+  const receipt = { methodUsed: 'ax', generation: 4, tookFocus: false, effect: 'changed', sent: true }
+  says.act = { ...answer, timing: stages }
+  const result = await callTool(rt, 'desktop_act', press) as any
+  const { timing, ...rest } = result
+  // Said once: the field holds all that the helper's timing does, so raw has nothing left to say.
+  assert.deepEqual(rest, receipt)
+  const { call, ...own } = timing
+  assert.deepEqual(own, stages)
+  assert.deepEqual(Object.keys(timing), ['checks', 'glide', 'baselines', 'input', 'settle', 'evidence', 'total', 'call'])
+  assert.ok(Number.isSafeInteger(call) && call >= 0, 'the whole call, on the clock of this run')
+
+  // The bytes it adds to a reply, for this press with a whole call of 320 ms: 107 as JSON, which is what the CLI
+  // prints. Over MCP a result goes twice, as structuredContent and as text, and in the text each quote takes a
+  // byte more: 107 and 125. Never more than eight whole numbers as large as a number holds exactly.
+  const grows = (timing: object): [number, number] => [bytes({ ...receipt, timing }) - bytes(receipt), bytes(JSON.stringify({ ...receipt, timing })) - bytes(JSON.stringify(receipt))]
+  assert.deepEqual(grows({ ...stages, call: 320 }), [107, 125])
+  assert.deepEqual(grows(Object.fromEntries(Object.keys(timing).map(key => [key, Number.MAX_SAFE_INTEGER]))), [219, 237])
+  // And so a real reply over MCP grows, beside the same one from a helper that says no timing.
+  const server = new McpServer(rt)
+  const sent = async () => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: press } }))!
+  const withTiming = await sent()
+  const twice = grows((withTiming.result as any).structuredContent.timing)
+  says.act = answer
+  const without = await sent()
+  assert.deepEqual((without.result as any).structuredContent, receipt, 'a helper from before timing: the reply is what it was')
+  assert.equal(bytes(withTiming) - bytes(without), twice[0] + twice[1])
+
+  // A key a newer helper adds to its timing has no place in the field, so raw keeps the helper's own and it still arrives.
+  says.act = { ...answer, timing: { ...stages, passes: 2 } }
+  const newer = await callTool(rt, 'desktop_act', press) as any
+  assert.deepEqual([Object.keys(newer.timing).length, newer.raw], [8, { timing: { ...stages, passes: 2 } }])
+  // Stage times that are not whole: no field, and raw says what came.
+  says.act = { ...answer, timing: { ...stages, settle: 199.5 } }
+  assert.deepEqual(await callTool(rt, 'desktop_act', press), { ...receipt, raw: { timing: { ...stages, settle: 199.5 } } })
+
+  // A compact step leaves timing out with the raw data. The step still says how long it took.
+  says.act = { ...answer, timing: stages }
+  const step = async (compact: boolean) => (await callTool(rt, 'desktop_batch', { compact, steps: [{ tool: 'desktop_act', args: press }] }) as any).results[0]
+  const brief = await step(true), whole = await step(false)
+  assert.deepEqual(brief.result, receipt)
+  assert.equal(typeof brief.ms, 'number')
+  assert.deepEqual([Object.keys(whole.result.timing).length, 'raw' in whole.result], [8, false])
+  // An act the helper answered that then missed its check is no success: its step keeps timing, compact or not.
+  const missed = (await callTool(rt, 'desktop_batch', { compact: true, steps: [{ tool: 'desktop_act', args: { ...press, expect: { ax: { exactName: 'No such control', exists: true }, waitMs: 1 } } }] }) as any).results[0]
+  assert.deepEqual([missed.ok, missed.result.ok, Object.keys(missed.result.timing).length], [false, false, 8])
+
+  // A read and a look say what they cost, two whole numbers each: 22 and 23 bytes here. A helper that says
+  // neither leaves both replies as they were.
+  const plainRead = await callTool(rt, 'desktop_ax', { window: 11 }) as any
+  const plainLook = await callTool(rt, 'desktop_look', { window: 11, image: false }) as any
+  assert.deepEqual([Object.keys(plainRead), Object.keys(plainLook).sort()], [['window', 'text', 'refs', 'truncated', 'generation'], ['generation', 'path', 'scale', 'shot', 'size', 'window']])
+  says.ax_tree = { ms: 41, visited: 312 }
+  says.capture = { ms: 58, bytes: 184_320 }
+  const read = await callTool(rt, 'desktop_ax', { window: 11 }) as any
+  assert.deepEqual(read, { ...plainRead, ms: 41, visited: 312 })
+  assert.equal(bytes(read) - bytes(plainRead), 22)
+  const look = await callTool(rt, 'desktop_look', { window: 11, image: false }) as any
+  const { ms, bytes: size, ...picture } = look
+  assert.deepEqual([ms, size, Object.keys(picture).sort()], [58, 184_320, Object.keys(plainLook).sort()])
+  assert.equal(bytes(look) - bytes(picture), 23)
+})
+
 test('clipboard copy stops at a refused lease and never replays a lost reply', async t => {
   const { helper, rt } = await runtime({ profile: 'unattended' })
   t.after(() => rt.session.close())

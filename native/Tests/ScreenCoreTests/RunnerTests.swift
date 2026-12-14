@@ -251,7 +251,10 @@ final class FakeMac: Platform {
   }
   var glides: [CGPoint?] = []
   var cursorInterruptions: [Bool] = []
-  func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String) { glides.append(global); log.append("glide \(agent.name): \(label)") }
+  /// Time passing beside the pauses, for a test that steps a clock: the cursor's travel takes `glideTakes` seconds.
+  var elapse: ((Double) -> Void)?
+  var glideTakes = 0.0
+  func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String) { glides.append(global); log.append("glide \(agent.name): \(label)"); elapse?(glideTakes) }
   func finishCursor(agent: Agent, interrupted: Bool) { cursorInterruptions.append(interrupted) }
   var onPause: (() -> Void)?
   /// Every pause in order, by its length in seconds: what was waited for, and how long. Kept under a lock: a test
@@ -339,7 +342,9 @@ final class FakeMac: Platform {
   func ownedElements(_ e: String) -> [String] { owned[e] ?? [] }
   /// The same app's windows (and Open panels) in front of the target, as the window server has them now.
   var blockerList: [Blocker] = []
-  func blockers(_ w: WindowInfo) -> [Blocker] { log.append("blockers?"); return blockerList }
+  /// How long that read takes, for a test that steps a clock (`elapse`).
+  var blockersTake = 0.0
+  func blockers(_ w: WindowInfo) -> [Blocker] { log.append("blockers?"); elapse?(blockersTake); return blockerList }
   /// The process owning keyboard focus; the front app unless a test says otherwise (an Open panel's service).
   var keyboardPid: Int32?
   func keyboardFocusPid() -> Int32? { keyboardPid ?? front }

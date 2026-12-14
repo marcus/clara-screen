@@ -1,5 +1,5 @@
 export type {
-  ActKind, ActMethod, ActRequest, ActResult, ActTarget, BackendHealth, BackendId, BlockedBy, BlockerInfo, BlockerKind, CapabilityBackend,
+  ActKind, ActMethod, ActRequest, ActResult, ActTarget, ActTiming, BackendHealth, BackendId, BlockedBy, BlockerInfo, BlockerKind, CapabilityBackend,
   CaptureRect, Choice, MouseButton, MouseState, SurfaceTarget, VlaSurface,
 } from './types.ts'
 export {

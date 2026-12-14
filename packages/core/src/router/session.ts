@@ -413,6 +413,9 @@ export interface LookResult {
    * pixels ran past that picture: `requested` is then the part that was inside it.
    */
   crop?: { requested: Frame; applied: boolean; rect?: Frame; cut?: true }
+  /** What the look cost, as the helper says it: its time to take and write the picture, and the size of the file at `path`. Not on a page looked at over DevTools. */
+  ms?: number
+  bytes?: number
 }
 export interface ReadTextOptions {
   window: number
@@ -536,6 +539,14 @@ export interface AxResult {
   /** The element `ref` names, or the one match of a query, role or exactName whose line is cut (at most 512 bytes of each of its texts). */
   element?: AxElement
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number
+  /**
+   * What the read cost, as the helper says it: its time for the read, and how many elements its walk of the window
+   * touched, listed in `text` or not. Of the last read where there were several (`reads`). Neither on a read
+   * answered from the helper's cache, which took no walk, nor on the outline of a page over DevTools; `visited`
+   * not from a helper before it.
+   */
+  ms?: number
+  visited?: number
   /** A `gone` wait held. `windowClosed`: the window itself went, and took the element with it. */
   gone?: true; windowClosed?: true
   /**
@@ -721,6 +732,8 @@ const isShotPoint = (p: PointInput): p is ShotPoint => 'shot' in p
 const unidentified = (info?: WindowInfo): { unidentified?: string; undecided?: true; unasked?: true } =>
   info?.detail ? { unidentified: info.detail.unidentified, ...(info.detail.undecided ? { undecided: true } : {}), ...(info.detail.unasked ? { unasked: true } : {}) } : {}
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+/** A count or a number of milliseconds as a helper says it: a whole number, zero or more. Anything else is not passed on. */
+const wholeNumber = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
 
 /** Roles whose value is what was typed into them: it is given even when empty, or the same as the name. */
 const TEXT_ROLES: ReadonlySet<string> = new Set(['textfield', 'textarea', 'combobox', 'searchfield'])
@@ -1336,6 +1349,11 @@ export class DesktopSession {
   }
 
   private now(): number { return this.options.now?.() ?? Date.now() }
+  /**
+   * For how long something took, in milliseconds: a clock that only moves forward, so one that is set while a call
+   * runs changes nothing. Where the session was given a clock (`options.now`), that one is read, so a test can step it.
+   */
+  private elapsedClock(): number { return this.options.now ? this.options.now() : performance.now() }
   private get idleMs(): number { return this.options.userIdleMs ?? 3_000 }
 
   /**
@@ -2829,6 +2847,9 @@ export class DesktopSession {
         ...(reply.windowFrame ? { windowFrame: reply.windowFrame } : {}), ...(reply.generation !== undefined ? { generation: reply.generation } : {}),
       }
       result = { shot: id, path: reply.path, size: reply.size, scale: reply.scale, window: options.window, ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.ax ? { ax: reply.ax } : {}) }
+      // What the look cost: the helper's time for it and the size of the file it wrote.
+      if (wholeNumber(reply.raw.ms)) result.ms = reply.raw.ms
+      if (wholeNumber(reply.raw.bytes)) result.bytes = reply.raw.bytes
       if (reply.raw.occluded === true) {
         result.occluded = true
         const covers = reply.raw.occludedBy ?? reply.raw.occluded_by
@@ -3024,6 +3045,8 @@ export class DesktopSession {
       ...(clipped > 0 ? { clipped } : {}), ...(reply.offscreen ? { offscreen: reply.offscreen } : {}), ...(reply.noPage ? { noPage: reply.noPage } : {}),
       ...(element ? { element } : {}),
       ...(typeof reply.raw.cached === 'boolean' ? { cached: reply.raw.cached } : {}),
+      // What the read cost. A reply from the helper's cache says neither, and a helper from before `visited` only its time.
+      ...(wholeNumber(reply.raw.ms) ? { ms: reply.raw.ms } : {}), ...(wholeNumber(reply.raw.visited) ? { visited: reply.raw.visited } : {}),
       ...(reply.raw.timed_out === true ? { timedOut: true } : {}),
       ...(Number(reply.raw.omitted) > 0 ? { omitted: Number(reply.raw.omitted) } : {}),
       ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.uniqueRef ? { uniqueRef: reply.uniqueRef } : {}),
@@ -3469,6 +3492,7 @@ export class DesktopSession {
   }
 
   private async acted(caller: Caller, request: SessionActRequest, batchShot?: { window?: number }): Promise<SessionActResult> {
+    const began = this.elapsedClock()
     this.refuseStopped(caller)
     if (waitsOnPage(request.settleMs) && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
       throw new ScreenRefusal('bad_request', PAGE_SETTLE_ERROR)
@@ -3705,6 +3729,9 @@ export class DesktopSession {
       // the helper's own reply too.
       const acted = heldActed(result?.acted)
       if (result && acted !== result.acted) { result.acted = acted; result.raw = { ...result.raw, acted } }
+      // Beside the helper's stages, the whole of this call, read last: everything above is in it. Only an act whose
+      // helper said where its time went has `timing`, so every other result is what it was.
+      if (result?.timing) result.timing = { ...result.timing, call: Math.max(0, Math.round(this.elapsedClock() - began)) }
     }
   }
 

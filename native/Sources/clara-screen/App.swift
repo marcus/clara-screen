@@ -629,6 +629,8 @@ final class Helper {
       if !covers.isEmpty { why["occluded_by"] = covers.map(Int.init) }
       reply["no_page"] = why
     }
+    // What the read cost beside its time: the nodes the walk touched, listed or not. A cached reply took no walk.
+    reply["visited"] = res.visited
     if let parent { reply["sheet_in_parent_window"] = Int(parent); reply["truncated"] = true }
     if let element { reply["element"] = element }
     if let uniqueRef = res.uniqueRef { reply["unique_ref"] = uniqueRef }

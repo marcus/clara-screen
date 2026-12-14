@@ -4854,6 +4854,126 @@ test('an act says what it did apart from how it was delivered, and a look says w
   assert.deepEqual([plain.edge, 'edge' in desktop.of('capture').at(-1)!, 'rect' in desktop.of('capture').at(-1)!], [undefined, false, false])
 })
 
+test('an act says where its time went: the helper\'s stages as they came, and the whole call beside them', async () => {
+  // A clock the test steps. Nothing else moves it, so every number can be said beforehand.
+  let clock = 50_000
+  const stages = { checks: 3, glide: 87, baselines: 2, input: 12, settle: 200, evidence: 5, total: 309 }
+  // The helper answers 320 ms after it was asked: its own 309, and what it waited for the act's turn in its app.
+  const answers = (f: Record<string, any>): HelperReply => { clock += 320; return { method_used: f.method ?? 'ax', effect: 'changed', timing: stages } }
+  const { desktop, session, audit } = sessionFor({ now: () => clock })
+  desktop.onAct = answers
+  const press = { act: 'press', window: MAIL, target: { ref: 'e3' } } as const
+  const plain = await session.act(alice, press)
+  assert.deepEqual(plain.timing, { ...stages, call: 320 })
+  assert.deepEqual(plain.raw.timing, stages, 'raw is the helper\'s reply as it came')
+
+  // The whole call: a check after the act reads the window, and here each read takes 40 ms.
+  desktop.tree = () => { clock += 40; return TREE }
+  const before = desktop.of('ax_tree').length
+  const checked = await session.act(alice, { ...press, expect: { ax: { exactName: 'Save', exists: true }, waitMs: 100 } })
+  const reads = desktop.of('ax_tree').length - before
+  assert.ok(reads > 0 && checked.verification?.outcome === 'verified')
+  assert.deepEqual(checked.timing, { ...stages, call: 320 + 40 * reads }, 'the stages are still the helper\'s, and add up to its total')
+  // A check that is not met: the act answers ok: false, and says where its time went all the same. The helper
+  // answered it, and the looks for what never came are in the call.
+  const sofar = desktop.of('ax_tree').length
+  const missed = await session.act(alice, { ...press, expect: { ax: { exactName: 'No such control', exists: true }, waitMs: 100 } })
+  const looks = desktop.of('ax_tree').length - sofar
+  assert.deepEqual([missed.ok, missed.error?.code, looks > 1], [false, 'no_effect', true])
+  assert.deepEqual(missed.timing, { ...stages, call: 320 + 40 * looks })
+
+  // A person who is asked takes four seconds to answer. The call holds them, and no stage does.
+  let asks = 0
+  const prompting = sessionFor({ now: () => clock, config: { bundles: { 'com.apple.Mail': 'prompt' } }, approvals: { requestApproval: async () => { asks += 1; clock += 4000; return { approved: true, by: 'reviewer' } } } })
+  prompting.desktop.onAct = answers
+  const approved = await prompting.session.act(alice, press)
+  assert.ok(asks > 0)
+  assert.deepEqual(approved.timing, { ...stages, call: 320 + 4000 * asks })
+
+  // Nothing else of the call carries it: not the audit trail, and not an intent, which has its own elapsedMs.
+  assert.equal(JSON.stringify(audit).includes('timing'), false)
+  const intent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([intent.ok, JSON.stringify(intent).includes('timing')], [true, false])
+})
+
+test('an act whose helper says no stages has no timing, and neither has one over DevTools or one that is refused', async () => {
+  let clock = 50_000
+  const { desktop, session } = sessionFor({ now: () => clock })
+  // A helper from before timing takes as long, and the result is what it was: the session adds no time of its own to nothing.
+  desktop.onAct = f => { clock += 320; return { method_used: f.method ?? 'ax', effect: 'changed' } }
+  const older = await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  assert.deepEqual(older, { methodUsed: 'ax', effect: 'changed', raw: { method_used: 'ax', effect: 'changed' }, sent: true })
+
+  // Stage times that are not whole are not half passed on.
+  desktop.onAct = f => ({ method_used: f.method ?? 'ax', timing: { checks: 3, total: 3 } })
+  assert.equal('timing' in await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }), false)
+
+  // A page has no helper stages to say.
+  const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
+  const page = registry.attachCdp(fakePage().cdp)
+  const onPage = await new DesktopSession({ registry, now: () => clock }).act(alice, { act: 'click', window: page, target: { point: { x: 300, y: 200 } } })
+  assert.deepEqual([onPage.methodUsed, 'timing' in onPage], ['cdp', false])
+
+  // An act that fails says none, however long it ran before it failed.
+  desktop.onAct = () => { clock += 320; throw new ScreenRefusal('unavailable', 'the press was not answered', { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'delivery_unknown' } }) }
+  const failed = await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }).catch((e: unknown) => e)
+  assert.ok(failed instanceof ScreenRefusal && failed.detail?.reason === 'delivery_unknown')
+  assert.equal(JSON.stringify(failed.toJSON()).includes('timing'), false)
+})
+
+test('a read says what it cost beside what it found, and a look what its picture cost', async () => {
+  const { desktop, session } = sessionFor()
+  const reply = desktop.request.bind(desktop)
+  // What the helper says of the cost, on its replies to a read and to a look.
+  let cost: Record<string, unknown> = {}
+  desktop.request = async (op, fields) => ({ ...await reply(op, fields), ...(op === 'ax_tree' || op === 'capture' ? cost : {}) })
+
+  // A read: the helper's time for it and the elements its walk touched, listed or not.
+  cost = { cached: false, ms: 41, visited: 312 }
+  const read = await session.ax(alice, { window: MAIL })
+  assert.deepEqual([read.ms, read.visited, read.refs, read.cached], [41, 312, 5, false])
+  // One the helper answers from its cache took no walk: the helper says neither, and nothing is made up.
+  cost = { cached: true }
+  const cached = await session.ax(alice, { window: MAIL })
+  assert.deepEqual([cached.cached, 'ms' in cached, 'visited' in cached], [true, false, false])
+  // A helper from before visited says its time alone, and a value that is no whole number is not passed on.
+  cost = { ms: 41 }
+  const older = await session.ax(alice, { window: MAIL })
+  assert.deepEqual([older.ms, 'visited' in older], [41, false])
+  cost = { ms: 41.5, visited: -1 }
+  const odd = await session.ax(alice, { window: MAIL })
+  assert.deepEqual(['ms' in odd, 'visited' in odd], [false, false])
+  // A wait reads more than once: the cost is the last read's, beside the count of reads and the time waited.
+  cost = { cached: false, ms: 9, visited: 40 }
+  const waited = await session.ax(alice, { window: MAIL, exactName: 'Save', waitMs: 100 })
+  assert.deepEqual([waited.ms, waited.visited, waited.reads], [9, 40, 1])
+  // A helper that says nothing of the cost: the read is what it was.
+  cost = {}
+  assert.deepEqual(await session.ax(alice, { window: MAIL }), { window: MAIL, text: TREE, refs: 5, truncated: false, generation: 1 })
+
+  // A look: the helper's time to take and write the picture, and the size of the file.
+  cost = { ms: 58, bytes: 184_320 }
+  const look = await session.look(alice, { window: MAIL })
+  assert.deepEqual([look.ms, look.bytes], [58, 184_320])
+  cost = { ms: '58', bytes: 1.5 }
+  const strange = await session.look(alice, { window: MAIL })
+  assert.deepEqual(['ms' in strange, 'bytes' in strange], [false, false])
+  cost = {}
+  const bare = await session.look(alice, { window: MAIL })
+  assert.deepEqual(Object.keys(bare).sort(), ['generation', 'path', 'scale', 'shot', 'size', 'window'], 'a helper that says neither leaves the look as it was')
+
+  // A page over DevTools: its read is an outline with no walk of a window behind it, and its look is the page's own.
+  const dir = await mkdtemp(join(tmpdir(), 'cs-cost-'))
+  try {
+    const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
+    const page = registry.attachCdp(fakePage().cdp)
+    const pages = new DesktopSession({ registry, shotDir: dir })
+    const outline = await pages.ax(alice, { window: page })
+    const picture = await pages.look(alice, { window: page })
+    assert.deepEqual(['ms' in outline, 'visited' in outline, 'ms' in picture, 'bytes' in picture], [false, false, false, false])
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
 test('a scroll that names no place is the wheel over the middle of the window, on a page as in a native window', async () => {
   const { desktop, session } = sessionFor()
   const aimed = () => desktop.of('act').at(-1)!.target
