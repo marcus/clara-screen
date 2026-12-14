@@ -33,6 +33,22 @@ public struct ScreenError: Error, Equatable, CustomStringConvertible {
 
 public typealias JSON = [String: Any]
 
+/// How a foreground hold was handed back, as the lease_clear reply says it. `restored` is nil when the hold took
+/// nothing to give back. `note` goes with a false, where the hand-back stopped at the app's key window: it says why,
+/// since a window left where the app or the user put it is no failure, and a bare false reads as one.
+public struct ForegroundHandback: Equatable {
+  public var restored: Bool?
+  public var note: String?
+  public init(restored: Bool? = nil, note: String? = nil) { self.restored = restored; self.note = note }
+  /// The fields of the reply: `focus_restored`, and `focus_note` when there is one.
+  public var json: JSON {
+    guard let restored else { return [:] }
+    var fields: JSON = ["focus_restored": restored]
+    if let note { fields["focus_note"] = note }
+    return fields
+  }
+}
+
 /// Typed reads over a decoded request, with errors in protocol terms.
 public struct Request {
   public let raw: JSON

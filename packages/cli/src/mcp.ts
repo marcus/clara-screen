@@ -356,6 +356,8 @@ export interface BatchResult {
   tookFocus?: boolean | null
   /** The foreground lease ended and the helper checked the original app. */
   focusRestored?: boolean | null
+  /** Why the front was left as it is, beside a false focusRestored, when the helper says. */
+  focusNote?: string
   error?: BatchStepResult['error']
   verification?: Verification
   /** Over MCP: the look steps whose image is not attached, for the cap or because a later step wrote the same file. Each still has its path. */
@@ -494,6 +496,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   let tookFocus: boolean | null = null
   let focusError: BatchResult['error']
   let focusRestored: boolean | undefined
+  let focusNote: string | undefined
   let verification: Verification | undefined
   let resolveOpened: Awaited<ReturnType<DesktopSession['watchOpened']>> | undefined
   // One foreground hold for the whole batch: a step that needs the foreground takes it and the next step keeps it, so
@@ -572,7 +575,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       // were planned for a window it may have changed, so the batch ends there. The step's error says what to read.
       if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true || deliveryUnknown(entry)) break }
     }
-  }, restored => { focusRestored = restored }, focusWindow).catch(error => {
+  }, restored => { ({ focusRestored, focusNote } = runtime.session.handback(runtime.caller, restored)) }, focusWindow).catch(error => {
     if (!(error instanceof InitialFocusRefusal)) throw error
     tookFocus = error.tookFocus
     focusError = error.toJSON()
@@ -581,6 +584,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   if (focusError && !namesBlocker(focusError)) focusError = naming(focusError, await lookForBlocker(runtime, focusWindow))
   return {
     ...(focusWindow !== undefined ? { tookFocus, focusRestored: focusRestored ?? null } : focusRestored !== undefined ? { focusRestored } : {}),
+    ...(focusNote !== undefined ? { focusNote } : {}),
     ...(focusError ? { error: focusError } : {}),
     ...(verification ? { verification } : {}),
     ok: !focusError && failedAt === undefined, completed: results.filter(r => r.ok).length, total: calls.length,
@@ -1334,7 +1338,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       if (action === 'hold') { const lease = await session.hold(caller, key); return { held: true, key: lease.key, lease: lease.id } }
       if (action === 'release') {
         const focusRestored = await session.release(caller, key)
-        return { released: true, key, ...(focusRestored !== undefined ? { focusRestored } : {}) }
+        return { released: true, key, ...(focusRestored !== undefined ? session.handback(caller, focusRestored) : {}) }
       }
       throw bad('action is list, hold or release')
     }

@@ -47,7 +47,7 @@ export function vlaFocus(results: VlaRunResult[]) {
   const restored = results.findLast(r => typeof r.focusRestored === 'boolean') ?? results.find(r => r.focusRestored === null)
   return {
     ...(results.some(r => r.tookFocus !== undefined) ? { tookFocus: results.some(r => r.tookFocus) } : {}),
-    ...(restored ? { focusRestored: restored.focusRestored } : {}),
+    ...(restored ? { focusRestored: restored.focusRestored, ...(restored.focusNote !== undefined ? { focusNote: restored.focusNote } : {}) } : {}),
   }
 }
 
@@ -1106,6 +1106,16 @@ export class IntentRouter {
     // command may have run, so the intent ends there, and no other route walks the path to press it a second time.
     const unconfirmed = (thrown: unknown): Outcome | undefined => thrown instanceof ScreenRefusal && thrown.detail?.reason === 'delivery_unknown'
       ? { ok: false, code: thrown.code, message: thrown.message, terminal: true, retryable: false, detail: thrown.detail } : undefined
+    // A dialog of the app has the keyboard, and the helper held the command back for it: reason `blocked`, with the
+    // dialog in blockedBy. A helper up to 0.2.0 names the dialog and no reason. The dialog has the keyboard with the
+    // app in front as well, so the intent ends as it does when a window in front took an input (`blocked`), and the
+    // app is not brought forward for a press that would be held back again. Nothing was pressed, and the detail says so.
+    const held = (thrown: unknown): Outcome | undefined => {
+      if (!(thrown instanceof ScreenRefusal) || thrown.code !== 'needs_foreground' || thrown.detail?.helper !== true) return undefined
+      const { reason, blockedBy } = thrown.detail
+      if (reason !== 'blocked' && !(reason === undefined && blockedBy)) return undefined
+      return { ok: false, code: 'blocked', message: thrown.message, terminal: true, retryable: false, detail: { ...thrown.detail, reason: 'blocked', pressed: false } }
+    }
     // Set once the menus were read and a name was not in them. A mistyped name is no reason to take the foreground.
     let unnamed = false
     // Set once a route has walked the path, so that the foreground route knows when it is the first to read it.
@@ -1118,8 +1128,8 @@ export class IntentRouter {
           walked = true
           try { return this.acted(await r.ax!.menu(window, path, lease), { path }) }
           catch (thrown) {
-            const sent = unconfirmed(thrown)
-            if (sent) return sent
+            const ended = unconfirmed(thrown) ?? held(thrown)
+            if (ended) return ended
             const outcome = missing(thrown)
             unnamed = true
             return outcome
@@ -1159,7 +1169,7 @@ export class IntentRouter {
             await this.sleep(this.options.focusSettleMs ?? 150)
             // The same walk as the ax route, told that the app is in front: an item still disabled is then the app's own state.
             try { outcome = this.acted(await r.ax!.menu(window, path, { ...lease, front: true }), { path, focused: true, ...(handback && focus.tookFocus !== undefined ? { tookFocus: focus.tookFocus } : {}) }) }
-            catch (thrown) { outcome = unconfirmed(thrown) ?? missing(thrown) }
+            catch (thrown) { outcome = unconfirmed(thrown) ?? held(thrown) ?? missing(thrown) }
           } finally {
             // Whatever the walk came to, the app that was in front gets its place back.
             if (before !== undefined) focusRestored = await r.foreground!.focusWindow(before, ctx.foregroundLease ?? ctx.lease).then(() => true, () => false)

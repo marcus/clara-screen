@@ -1592,6 +1592,60 @@ test('a menu command the helper refuses while another window of its app is the k
   assert.deepEqual([checked.ok, checked.backendUsed, checks], [true, 'foreground', 1])
 })
 
+test('a menu command the helper holds back for a dialog of its app ends the intent, and the window is not brought forward', async () => {
+  // Mail shows a dialog of its own, which has the keyboard of every window of the app, in front or not. The helper
+  // refuses the command and names the dialog. No route can press it until the dialog is answered, so none is tried:
+  // bringing Mail forward would take the person's place for a press that is held back again.
+  const DIALOG = 17, path = ['File', 'Close']
+  const sentence = `window ${DIALOG} "Save changes?" (Mail) is in front of window ${MAIL} and has its keyboard; act in window ${DIALOG} instead`
+  const blockedBy = { window: DIALOG, title: 'Save changes?', app: 'Mail' }
+  const shapes: Record<string, () => ScreenRefusal> = {
+    // A helper up to 0.2.0 names the dialog and no reason, and leaves the flag at "nothing left the helper".
+    'as a helper up to 0.2.0 says it': () => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: sentence, retryable: true, blocked_by: blockedBy }),
+    'with the reason': () => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: sentence, retryable: false, reason: 'blocked', blocked_by: blockedBy }),
+  }
+  const script = (desktop: Desktop, refusal: () => ScreenRefusal) => {
+    desktop.windows.find(w => w.window === NOTES)!.front = true
+    desktop.menubar = 'm1 AXMenuBarItem "File"\n  m2 AXMenu "File"\n    m5 AXMenuItem "Close" [cmd+w] press'
+    desktop.onAct = f => { if (f.act === 'press') throw refusal(); return { method_used: f.method, took_focus: true } }
+    return () => desktop.of('act').map(a => `${a.act}:${a.method}:${a.target?.ref ?? a.window}`)
+  }
+  for (const [shape, refusal] of Object.entries(shapes)) {
+    const a = sessionFor({ vla: pointerModel().vla })
+    const acts = script(a.desktop, refusal)
+    const ended = await a.session.intent(alice, { verb: 'menu', window: MAIL, path })
+    assert.deepEqual([ended.ok, ended.triedBackends, ended.error?.code, ended.error?.retryable, ended.error?.message], [false, ['ax'], 'blocked', false, sentence], shape)
+    assert.deepEqual([ended.error?.detail?.reason, ended.error?.detail?.blockedBy, ended.error?.detail?.pressed], ['blocked', blockedBy, false], shape)
+    assert.deepEqual(acts(), ['press:ax:m5'], `${shape}: the press the helper refused, and no focus act after it`)
+    assert.equal(ended.detail?.tookFocus, undefined, shape)
+
+    // Nothing was pressed, so a postcondition is not read as if something had been.
+    const c = setup()
+    const checkedActs = script(c.desktop, refusal)
+    let checks = 0
+    const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+    const checked = await c.router.run({ verb: 'menu', window: MAIL, path }, { verify })
+    assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.code, checked.verification, checks], [false, ['ax'], 'blocked', undefined, 0], shape)
+    assert.deepEqual(checkedActs(), ['press:ax:m5'], shape)
+  }
+
+  // The walk in front meets the same dialog when it opened after the window came forward (the first press was held
+  // back for another document that had the keyboard). The answer is the same one, and the window that was in front
+  // has its place back.
+  const f = sessionFor()
+  const frontActs = script(f.desktop, shapes['with the reason']!)
+  const refuse = f.desktop.onAct
+  let presses = 0
+  f.desktop.onAct = fields => {
+    if (fields.act !== 'press' || (presses += 1) > 1) return refuse(fields)
+    throw refusalFromHelper({ ok: false, error: 'needs_foreground', reason: 'key_window', retryable: true,
+      detail: 'Mail\'s key window is another window, so a menu command would act there; within one foreground hold, bring this window forward (act focus, method foreground) and press again' })
+  }
+  const late = await f.session.intent(alice, { verb: 'menu', window: MAIL, path })
+  assert.deepEqual([late.ok, late.triedBackends, late.error?.code, late.error?.detail?.pressed], [false, ['ax', 'foreground'], 'blocked', false])
+  assert.deepEqual(frontActs(), ['press:ax:m5', `focus:foreground:${MAIL}`, 'press:ax:m5', `focus:foreground:${NOTES}`])
+})
+
 test('scroll_until scrolls a step, checks for the text itself, and stops at the end of the content', async () => {
   // A page: wheel until the text is in view.
   const page = fakePage({ visibleAfter: 3 })
@@ -7134,13 +7188,14 @@ test('a lost first pointer reply keeps its view and takes focus evidence from ha
     desktop.request = async (op, fields) => {
       const reply = await request(op, fields)
       if (op === 'pointer_step') throw new ScreenRefusal('timeout', 'Lost first reply', { retryable: true, detail: { reason: 'lost_reply' } })
-      if (op === 'lease_clear') return { focus_restored: restored }
+      // A helper that left the front as it is says why, and the reason comes with the false.
+      if (op === 'lease_clear') return { focus_restored: restored, ...(restored === false ? { focus_note: 'another app is in front now' } : {}) }
       return reply
     }
     const roi = { x: 120, y: 50, width: 400, height: 200 }
     const check = (detail: Record<string, unknown>) => {
-      assert.deepEqual([detail.reason, detail.partialDelivery, detail.tookFocus, detail.focusRestored],
-        ['lost_reply', press || undefined, restored === undefined ? null : true, restored ?? null])
+      assert.deepEqual([detail.reason, detail.partialDelivery, detail.tookFocus, detail.focusRestored, detail.focusNote],
+        ['lost_reply', press || undefined, restored === undefined ? null : true, restored ?? null, restored === false ? 'another app is in front now' : undefined])
       assert.deepEqual((detail.view as { requestedRoi: unknown }).requestedRoi, roi)
     }
     await assert.rejects(session.vla(alice, { window: MAIL, foreground: true, instruction: 'Drag', roi }), (error: ScreenRefusal) => {

@@ -222,6 +222,11 @@ export interface ActResult {
   reason?: string
   /** Whether the window that was in front before the act is in front again. Present when the act took the focus. */
   focusRestored?: boolean
+  /**
+   * Why the front was left as it is, beside a false `focusRestored`, when the helper says. A window left where the
+   * app or the person put it is no failure: for one, the act opened a window of its app's own and the keyboard stays there.
+   */
+  focusNote?: string
   /** A `type` aimed at a field clicked the middle of that field once, to bring the keyboard to it. */
   focusClick?: boolean
   /**

@@ -137,7 +137,8 @@ Commands
          action of act action or the answer to act dialog, never an aim. --confirm needs a ref or a name as its target
          native drag needs --method foreground. drag also takes --from P for --target. intent drag routes automatically
          a menu bar command by ref is needs_foreground, reason key_window, while another window of its app is
-         the key window: press it in a batch with --hold-foreground. the Apple menu is refused by path and by ref
+         the key window: press it in a batch with --hold-foreground. while a dialog of the app has the keyboard
+         the reason is blocked, in front or not: act in the dialog first. the Apple menu is refused by path and by ref
          for cells, one untargeted type sends real Tab and Return keys on macOS, e.g. --text $'Drink\\tPrice\\n'
          act action --name choose --text "Upper deck" --target e12 is the one act behind intent choose. With no
          method it stays in the background and answers needs_foreground where a menu has to open or keys
@@ -148,7 +149,8 @@ Commands
          native scroll with no --target scrolls at the middle of the window
          --settle-ms n waits that long before the effect is read (0 to 2000, default 200), for a page that is slow to show it
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
-         whether the window that was in front is in front again
+         whether the window that was in front is in front again, and focusNote beside a false says why it was
+         left, when the helper knows: a window the app opened or the user chose keeps the keyboard on purpose
          act dialog --name accept|dismiss [--text s] answers a JavaScript dialog (alert, confirm, prompt, or the
          question before leaving a page) on a page attached over DevTools. The act that raised it returns it as
          dialog, and that page takes nothing else until it is answered. Only the connection that saw it open can

@@ -4791,10 +4791,14 @@ test('holdForeground focuses before AX, keeps keys and type together and hands b
   }
 })
 
-test('a menu bar command refused for the key window is pressed in one batch that holds the foreground', async () => {
-  // The helper is scripted as it behaves with two documents of an app in front: a press on a command of the menu bar
-  // is refused until this window was brought forward, and the document that had the keyboard gets it back when the
-  // foreground lease ends. The helper's own tests are AuditActionTests and ForegroundHandoffTests.
+test('a batch that holds the foreground brings its window forward before a press by ref and hands back once', async () => {
+  // This pins what a batch already did, as the way on that the helper's key-window refusal names: with the
+  // foreground held, the batch brings the window forward, sends the press inside that hold and hands back once,
+  // and a refusal reaches the caller with its words and its reason. The helper is scripted as it behaves with two
+  // documents of an app in front (a press on a command of the menu bar is refused until this window was brought
+  // forward, and the document that had the keyboard gets it back when the foreground lease ends), so this test
+  // passes with or without the helper's check. The check and the hand-back are tested where they are made:
+  // AuditActionTests (testAMenuBarCommandIsPressedOnceItsWindowCameForwardInTheSameHold) and ForegroundHandoffTests.
   const { helper, rt } = await runtime()
   const refusal = "Mail's key window is another window, so a menu command would act there; within one foreground hold, bring this window forward (act focus, method foreground) and press again"
   const state = { key: false, foreground: undefined as string | undefined, pressedInHold: false }
@@ -4824,6 +4828,63 @@ test('a menu bar command refused for the key window is pressed in one batch that
   assert.deepEqual([batch.ok, batch.focusRestored, batch.results.length], [true, true, 1])
   assert.deepEqual(helper.calls.filter(c => c.op === 'act' || c.op === 'lease_clear').map(c => c.fields.act ?? c.op), ['focus', 'press', 'lease_clear'])
   assert.deepEqual([state.pressedInHold, state.key], [true, false], 'pressed while the foreground was held, and the other document has the keyboard again')
+  await rt.session.close()
+})
+
+test('a hand-back that left the front as it is says why beside focusRestored, in every reply that reports it', async () => {
+  // A command that opens a window of its app's own (File > New) leaves the keyboard in that window. The helper then
+  // rightly leaves the front as it is when the foreground lease ends, and says so: without its words a false reads
+  // as a hand-back that failed. The helper's side is ForegroundHandoffTests.
+  const NOTE = 'window 17 has the keyboard now (the app opened it, or the user chose it), so it was left there'
+  const BAR = 'm1 AXMenuBarItem "File"\n  m2 AXMenu "File"\n    m5 AXMenuItem "New" [cmd+n] press'
+  const stage = async (cleared: HelperReply) => {
+    const helper = new ScriptedHelper()
+    helper.tree = fields => readMenuBar(BAR, fields)
+    helper.act = f => f.act === 'focus' ? { method_used: 'foreground', took_focus: false } : { method_used: f.method ?? 'ax' }
+    const scripted = helper.request.bind(helper)
+    let foreground: unknown
+    helper.request = async (op, fields) => {
+      const reply = await scripted(op, fields)
+      if (op === 'lease_set' && fields?.foreground) foreground = fields.lease
+      return op === 'lease_clear' && fields?.lease === foreground ? cleared : reply
+    }
+    return { helper, rt: await createRuntime({ helper, policyPath: POLICY, caller: 'tester' }) }
+  }
+  type Focus = { focusRestored?: boolean | null; focusNote?: string }
+  const focus = (r: Focus) => [r.focusRestored, r.focusNote]
+  const replies = async (cleared: HelperReply) => {
+    const { rt } = await stage(cleared)
+    const intent = await callTool(rt, 'desktop_intent', { window: 11, verb: 'menu', path: 'File > New', strategy: 'foreground' }) as { ok: boolean; backendUsed: string; detail: Focus }
+    assert.deepEqual([intent.ok, intent.backendUsed], [true, 'foreground'])
+    const act = await callTool(rt, 'desktop_act', { window: 11, act: 'click', target: 'ref:m5', method: 'foreground' }) as Focus
+    const batch = await callTool(rt, 'desktop_batch', { holdForeground: true, steps: [{ tool: 'desktop_act', args: { window: 11, act: 'press', target: 'ref:m5' } }] }) as Focus & { ok: boolean }
+    assert.equal(batch.ok, true)
+    await callTool(rt, 'desktop_lease', { action: 'hold', window: 'foreground' })
+    const released = await callTool(rt, 'desktop_lease', { action: 'release', window: 'foreground' }) as Focus & { released: boolean }
+    assert.equal(released.released, true)
+    await rt.session.close()
+    return { intent: focus(intent.detail), act: focus(act), batch: focus(batch), release: focus(released) }
+  }
+  assert.deepEqual(await replies({ focus_restored: false, focus_note: NOTE }),
+    { intent: [false, NOTE], act: [false, NOTE], batch: [false, NOTE], release: [false, NOTE] })
+  // A helper that gives no reason, or that gave the front back, adds nothing.
+  assert.deepEqual(await replies({ focus_restored: false }),
+    { intent: [false, undefined], act: [false, undefined], batch: [false, undefined], release: [false, undefined] })
+  assert.deepEqual(await replies({ focus_restored: true }),
+    { intent: [true, undefined], act: [true, undefined], batch: [true, undefined], release: [true, undefined] })
+  // One session, one hold after another: the reason of the first is not carried into the reply for the second.
+  const answers: HelperReply[] = [{ focus_restored: false, focus_note: NOTE }, { focus_restored: false }, { focus_restored: true }]
+  const { helper, rt } = await stage({})
+  const scripted = helper.request.bind(helper)
+  let foreground: unknown
+  helper.request = async (op, fields) => {
+    const reply = await scripted(op, fields)
+    if (op === 'lease_set' && fields?.foreground) foreground = fields.lease
+    return op === 'lease_clear' && fields?.lease === foreground ? answers.shift()! : reply
+  }
+  const seen: unknown[] = []
+  for (let i = 0; i < 3; i += 1) seen.push(focus(await callTool(rt, 'desktop_act', { window: 11, act: 'click', target: 'ref:m5', method: 'foreground' }) as Focus))
+  assert.deepEqual(seen, [[false, NOTE], [false, undefined], [true, undefined]])
   await rt.session.close()
 })
 

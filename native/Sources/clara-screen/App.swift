@@ -165,7 +165,7 @@ final class Helper {
     case "lease_set": return try leaseSet(r, client: client)
     case "lease_clear":
       let id = try r.require(r.string("lease"), "lease")
-      if let l = leases.clear(id), let restored = dropped([l]) { return ["focus_restored": restored] }
+      if let l = leases.clear(id) { return dropped([l]).json }
       return [:]
     case "cursor": return try cursor(r)
     case "window_frame":
@@ -655,15 +655,15 @@ final class Helper {
   }
 
   @discardableResult
-  private func dropped(_ ls: [Lease]) -> Bool? {
-    var restored: Bool?
+  private func dropped(_ ls: [Lease]) -> ForegroundHandback {
+    var handback = ForegroundHandback()
     for l in ls {
-      if l.foreground { overlay.foregroundBorder(nil); restored = runner.foregroundEnded(l) } else { overlay.removeOutline(lease: l.id) }
+      if l.foreground { overlay.foregroundBorder(nil); handback = runner.foregroundHandback(l) } else { overlay.removeOutline(lease: l.id) }
       trackLock.withLock { tracked[l.id] = nil }
     }
     let holders = Set(leases.all.map(\.agent.id))
     for id in Set(ls.map(\.agent.id)) where !holders.contains(id) { overlay.hide(agent: id) }
-    return restored
+    return handback
   }
 
   private func watchLeases() {

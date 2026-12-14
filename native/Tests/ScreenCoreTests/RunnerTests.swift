@@ -2148,7 +2148,9 @@ final class AuditActionTests: XCTestCase {
     XCTAssertEqual(command?.code, .needsForeground)
     XCTAssertEqual(command?.extra["reason"] as? String, "key_window")
     XCTAssertNil(command?.extra["blocked_by"], command?.detail ?? "no refusal")
-    // A modal window takes the whole app's input: the way on is in it, for a command as for keys.
+    XCTAssertEqual(command?.retryable, true, "with the window in front the command goes through")
+    // A modal window takes the whole app's input: the way on is in it, for a command as for keys. It has the
+    // keyboard in front as well, so this refusal is not to be sent again, and its reason says which of the two it is.
     let dialog = WindowInfo(id: 9, pid: 200, bundle: "com.example.target", app: "Target", title: "Save changes?", frame: CGRect(x: 200, y: 200, width: 300, height: 160))
     mac.windows[9] = dialog
     mac.keyWindow = 9
@@ -2156,7 +2158,8 @@ final class AuditActionTests: XCTestCase {
     let blocked = error { try self.act(.press, self.ref("close")) }
     XCTAssertEqual(blocked?.code, .needsForeground)
     XCTAssertEqual((blocked?.extra["blocked_by"] as? JSON)?["window"] as? Int, 9)
-    XCTAssertNil(blocked?.extra["reason"])
+    XCTAssertEqual(blocked?.extra["reason"] as? String, "blocked")
+    XCTAssertEqual(blocked?.retryable, false, "the dialog has the keyboard in front too")
     XCTAssertTrue(blocked?.detail.contains("act in window 9 instead") == true, blocked?.detail ?? "no refusal")
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") }, "nothing was pressed")
   }
@@ -2177,6 +2180,28 @@ final class AuditActionTests: XCTestCase {
     // A foreground act brings the window forward itself, which makes it the key window.
     try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
     XCTAssertEqual(try act(.click, ref("close")) { $0.method = .foreground }["method_used"] as? String, "foreground")
+  }
+
+  func testAMenuBarCommandIsPressedOnceItsWindowCameForwardInTheSameHold() throws {
+    menuBar()
+    // The app is in front with another of its documents as the key window: that is where the person is.
+    mac.windows[8] = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Harbour notes", frame: CGRect(x: 140, y: 140, width: 600, height: 400))
+    mac.front = 200
+    mac.keyWindow = 8
+    let refused = { self.error { try self.act(.press, self.ref("close")) }?.extra["reason"] as? String }
+    XCTAssertEqual(refused(), "key_window", "on its own the press would close the other document")
+    // The way on that the refusal names, as a batch that holds the foreground sends it: one foreground lease, the
+    // window brought forward under it, then the same press.
+    try runner.setForegroundLease(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)), prompt: false)
+    XCTAssertEqual(try act(.focus, nil) { $0.method = .foreground }["took_focus"] as? Bool, false, "the app was in front already")
+    XCTAssertEqual(mac.keyWindow, 7, "the window is its app's key window while the foreground is held")
+    _ = try act(.press, ref("close"))
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("perform") }, ["perform close AXPress"], "pressed once, for the window it was meant for")
+    // The hold ends: the other document has the keyboard again, and a press on its own is refused as it was before.
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)
+    XCTAssertEqual(mac.keyWindow, 8, "the document the person was in is the key window again")
+    XCTAssertEqual(refused(), "key_window", "the hold was what let the press through")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("perform") }.count, 1)
   }
 
   func testNothingInTheAppleMenuIsPressedByRef() throws {

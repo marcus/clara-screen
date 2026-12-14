@@ -402,28 +402,37 @@ final class ForegroundHandoffTests: XCTestCase {
   }
 
   func testTheKeyWindowIsLeftAloneOnceTheUserOrTheAppChoseAnother() throws {
-    /// One hold that raised window 7 over the user's document, then `change`, then the lease ends.
-    func ended(_ what: String, expect restored: Bool, key: UInt32?, after change: () -> Void) throws {
+    /// One hold that raised window 7 over the user's document, then `change`, then the lease ends. `why` is the note
+    /// that goes with a false: a window left where the app or the user put it is no failure, and the reply says so.
+    func ended(_ what: String, expect restored: Bool, key: UInt32?, why: String? = nil, after change: () -> Void) throws {
       setUp()
       anotherDocumentIsKey()
       _ = try runner.setForegroundLease(fg())
       _ = try foregroundFocus()
       change()
       mac.log = []
-      XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), restored, what)
+      XCTAssertEqual(runner.foregroundHandback(try XCTUnwrap(leases.clear("F"))), ForegroundHandback(restored: restored, note: why), what)
       XCTAssertEqual(mac.keyWindow, key, what)
       XCTAssertFalse(mac.log.contains { $0.hasPrefix("raise") || $0.hasPrefix("activate") }, "\(what): \(mac.log)")
       XCTAssertEqual(mac.doneNotes.count, 1, "\(what): the user is still told the agent is done")
     }
     let later = t.addingTimeInterval(1)
-    try ended("a click in the app", expect: false, key: 7) {
+    let userActed = "the user clicked or typed in the app during the hold, so the key window was left as it is"
+    try ended("a click in the app", expect: false, key: 7, why: userActed) {
       leases.noteSwitchInput(now: later, click: true)
       leases.placeSwitchInput(at: later, pid: 200)
     }
-    try ended("a shortcut, which can cycle windows", expect: false, key: 7) { leases.noteSwitchInput(now: later) }
-    try ended("the user went to another app", expect: false, key: 7) { mac.front = 100 }
-    try ended("a third window became the key window", expect: false, key: 9) { mac.keyWindow = 9 }
-    try ended("the user's document was closed", expect: false, key: 7) { mac.windows[8] = nil }
+    try ended("a shortcut, which can cycle windows", expect: false, key: 7, why: userActed) { leases.noteSwitchInput(now: later) }
+    try ended("the user went to another app", expect: false, key: 7, why: "another app is in front now, so the key window was left as it is") { mac.front = 100 }
+    // A command that opens a window of the app's own (a new document, a panel) ends like this: the keyboard is in
+    // what it opened, and stays there.
+    try ended("a third window became the key window", expect: false, key: 9,
+              why: "window 9 has the keyboard now (the app opened it, or the user chose it), so it was left there") { mac.keyWindow = 9 }
+    try ended("the user's document was closed", expect: false, key: 7,
+              why: "the window that had the keyboard (window 8) is closed or minimized, so it was not raised") { mac.windows[8] = nil }
+    try ended("the app stopped saying which window is key", expect: false, key: nil,
+              why: "the app no longer says which window has the keyboard, so none was raised") { mac.keyWindow = nil }
+    // The hand-back did not get as far as the key window: there is nothing to say about it.
     try ended("the screen locked", expect: false, key: 7) { mac.locked = true }
     // The command closed the agent's window and the app made the user's document key by itself.
     try ended("the document is the key window already", expect: true, key: 8) { mac.windows[7] = nil; mac.keyWindow = 8 }
@@ -436,7 +445,7 @@ final class ForegroundHandoffTests: XCTestCase {
     let ended = try XCTUnwrap(leases.clear("F"))
     try leases.set(fg("F2"))   // the next hold is in before this one's hand-back runs, and may be using the window
     mac.log = []
-    XCTAssertEqual(runner.foregroundEnded(ended), false)
+    XCTAssertEqual(runner.foregroundHandback(ended), ForegroundHandback(restored: false, note: "another foreground hold began, so the key window was left to it"))
     XCTAssertEqual(mac.keyWindow, 7)
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("raise") || $0.hasPrefix("activate") }, "\(mac.log)")
   }
@@ -481,6 +490,38 @@ final class ForegroundHandoffTests: XCTestCase {
   }
 
   // MARK: the wire
+
+  func testTheReplyToAHoldsEndSaysWhyTheKeyWindowWasLeftWhereItIs() throws {
+    func same(_ a: JSON, _ b: JSON, _ what: String) { XCTAssertTrue(NSDictionary(dictionary: a).isEqual(to: b), "\(what): \(a)") }
+    /// The fields lease_clear answers with, for one hold that raised window 7 over the user's document.
+    func reply(after change: () -> Void = {}) throws -> JSON {
+      setUp()
+      anotherDocumentIsKey()
+      _ = try runner.setForegroundLease(fg())
+      _ = try foregroundFocus()
+      change()
+      return runner.foregroundHandback(try XCTUnwrap(leases.clear("F"))).json
+    }
+    same(try reply(), ["focus_restored": true], "given back: nothing to explain")
+    // The command opened a window of the app's own. The keyboard is rightly left in it, and a bare false would read
+    // as a hand-back that failed.
+    same(try reply { mac.keyWindow = 9 },
+         ["focus_restored": false, "focus_note": "window 9 has the keyboard now (the app opened it, or the user chose it), so it was left there"], "left on purpose")
+    // A hand-back that was tried and did not work says that too.
+    same(try reply { mac.raiseTakesKey = false }, ["focus_restored": false, "focus_note": "window 8 was raised and did not take the keyboard back"], "tried")
+    XCTAssertTrue(mac.log.contains("raise 8"))
+    // A hold that took nothing answers with no fields, as before, and the short form still gives the plain answer.
+    setUp()
+    _ = try runner.setForegroundLease(fg())
+    let untouched = try XCTUnwrap(leases.clear("F"))
+    same(runner.foregroundHandback(untouched).json, [:], "nothing was taken")
+    setUp()
+    anotherDocumentIsKey()
+    _ = try runner.setForegroundLease(fg())
+    _ = try foregroundFocus()
+    mac.keyWindow = 9
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), false)
+  }
 
   func testPromptForegroundAndSystemChromeAreBooleansOrRefused() throws {
     XCTAssertTrue(try Request(["op": "lease_set"]).flag("prompt_foreground", default: true))

@@ -527,6 +527,8 @@ export interface VlaRunResult extends Partial<PartialDrag> {
   tookFocus?: boolean
   /** Foreground restoration is only known after lease handback. Null until reported, or if no take. */
   focusRestored?: boolean | null
+  /** Why the front was left as it is, beside a false `focusRestored`, when the helper says. */
+  focusNote?: string
 }
 
 /** One connection, past the handshake. */
