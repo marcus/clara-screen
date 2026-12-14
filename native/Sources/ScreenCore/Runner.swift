@@ -3062,7 +3062,7 @@ public final class Runner<P: Platform> {
               continue
             }
             let reason = hit.disabled ? "is disabled" : "could not be pressed through accessibility"
-            throw ScreenError(d.combosSent == 0 ? .needsForeground : .failed, "Menu item \(hit.path) \(reason). Check the command before using foreground.",
+            throw ScreenError(d.combosSent == 0 ? .needsForeground : .failed, "Menu item \(hit.path) \(reason). Check the command before retrying with method foreground.",
                               extra: ["reason": hit.disabled ? "disabled" : "unpressed", "matched_menu": hit.path])
           }
           try checkCancelled(start, a, foreground)
