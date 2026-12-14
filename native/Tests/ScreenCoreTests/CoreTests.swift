@@ -216,6 +216,28 @@ final class LeaseTests: XCTestCase {
     XCTAssertNoThrow(try t.set(lease("L2", "clara", window: 7)))
   }
 
+  func testStopOnOneAgentIsAnnouncedWhileItsLeasesAreStillHeld() throws {
+    let t = LeaseTable()
+    try t.set(lease("L1", "clara", window: 7)); try t.set(lease("F", "clara", window: nil)); try t.set(lease("L2", "doc", window: 8))
+    // Input in flight is checked against the table before each event. When the stop is announced that check
+    // must still pass, so that no client can read the end of its input before it has been told why.
+    var announced: [String] = [], passedThen: [Bool] = []
+    let gone: [Lease] = t.stop(agent: "clara") { (held: [Lease]) in
+      announced = held.map(\.id).sorted()
+      passedThen = [(try? t.check(lease: "L1", window: 7, foreground: false, now: self.t0)) != nil, (try? t.check(lease: "L1", window: 7, foreground: true, now: self.t0)) != nil]
+    }
+    XCTAssertEqual(announced, ["F", "L1"], "told once, with everything the agent held")
+    XCTAssertEqual(passedThen, [true, true], "still held while every client is told")
+    XCTAssertEqual(gone.map(\.id).sorted(), ["F", "L1"])
+    XCTAssertThrowsError(try t.check(lease: "L1", window: 7, foreground: false, now: t0)) { XCTAssertEqual(($0 as? ScreenError)?.code, .notLeased) }
+    XCTAssertNil(t.foregroundLease)
+    XCTAssertNoThrow(try t.check(lease: "L2", window: 8, foreground: false, now: t0), "nobody else is stopped")
+    // An agent that holds nothing is announced too: its client must still refuse what it sends next.
+    var told = 0
+    let none: [Lease] = t.stop(agent: "eve") { (held: [Lease]) in told += held.isEmpty ? 1 : 100 }
+    XCTAssertEqual([none.count, told], [0, 1])
+  }
+
   func testUserInALeasedWindowPausesItForFiveSeconds() throws {
     let t = LeaseTable()
     try t.set(lease("L1", "clara", window: 7))

@@ -647,11 +647,11 @@ final class Helper {
   }
 
   func stopAgent(_ id: String) {
-    let gone = leases.clear(agent: id)
+    // Every client is told before the leases end, so the input that ends with them is explained as the stop it is.
+    let gone = leases.stop(agent: id) { held in server.broadcast(["event": "agent_stop", "agent": id, "leases": held.map(\.id)]) }
     overlay.hide(agent: id, linger: false)
     runner.revokeForegroundGrant(agent: id)
     dropped(gone)
-    server.broadcast(["event": "agent_stop", "agent": id, "leases": gone.map(\.id)])
   }
 
   @discardableResult
