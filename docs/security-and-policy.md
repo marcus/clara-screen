@@ -39,6 +39,7 @@ The CLI and MCP read `~/.config/clara-screen/policy.json` on startup if present.
 - Explicit app rules override built-in hidden defaults, including Passwords, Keychain Access, 1Password and payment interfaces. Most other apps default to `drive`. Apps without an identifier are look-only except recognized system surfaces such as the Dock. Set `systemChrome` to false to exclude those surfaces.
 - A caller binding wins over a trust-tier binding, then the default applies. `--profile` changes only the default. The CLI accepts `--caller` or `CLARA_SCREEN_CALLER`. A caller name is a label supplied by the client. Embedders should derive identities and trust tiers from a trusted host.
 - The helper shares hidden-bundle state across clients. Use consistent exclusions for all clients on a Mac. A hidden app’s content can still appear in another app, a notification or a browser tab.
+- A read of a page over DevTools never copies a typed credential. For a password box, and for a field whose `autocomplete` names a current or new password, a one-time code, a card number or a card security code, the outline prints `secure filled` or `secure empty`, and a search by name does not look at the value. A card’s expiry and holder name print like any other field. A screenshot still shows what the page shows, and a `desktop_cdp` call can read whatever a script can.
 
 Inspect the actual binding and preview a decision from a checkout without opening a window.
 
