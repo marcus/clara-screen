@@ -4,16 +4,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Clara Screen</title>
         <item>
-            <title>0.1.5</title>
-            <pubDate>Sun, 13 Dec 2026 22:58:07 -0800</pubDate>
-            <sparkle:version>176</sparkle:version>
-            <sparkle:shortVersionString>0.1.5</sparkle:shortVersionString>
+            <title>0.1.6</title>
+            <pubDate>Mon, 14 Dec 2026 00:18:08 -0800</pubDate>
+            <sparkle:version>186</sparkle:version>
+            <sparkle:shortVersionString>0.1.6</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/marcus/clara-screen/releases/download/v0.1.5/clara-screen-0.1.5-macos-arm64.zip" length="47292852" type="application/octet-stream" sparkle:edSignature="t0mHjpDZ5RIAsIkngvt672kD668LJgECzynM6PamTIndedkURxvREGfGp82Wuoc4maMdrKhieXZWXlcIxpzwAA=="></enclosure>
+            <enclosure url="https://github.com/marcus/clara-screen/releases/download/v0.1.6/clara-screen-0.1.6-macos-arm64.zip" length="47325043" type="application/octet-stream" sparkle:edSignature="vEphhWfDqvDvPOiMWUcD0kMzELkW8iWFR6rkvC6NWZSLTV5BkJ1KpTw3MXo6PytMyquUq0ilUtX1PprVkGtWCA=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: KB39BHBu7uphyvmBZXEy1JMvMsmumyWLGOtZpTgU1H+eic5iqVLyTDTDHmHSz7ovINceSt0uI2QLxX/Dpr6iAw==
+edSignature: gcifeNrqtG5IqEMIuXB5icq8mvDe+Q4mty1Yzm9CQbHeNtiEDRL5nLOtPn3rCv/QmEUIbNJEYPnVig4J7Zn8CA==
 length: 1145
 -->
