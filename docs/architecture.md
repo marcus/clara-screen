@@ -24,6 +24,8 @@ CLI commands       stdio MCP
 3. The [registry](../packages/core/src/capabilities/registry.ts) supplies the available backends. The [native helper](../native/README.md) can press an AX element or post window-targeted events. A browser page attached over CDP can receive events directly. An optional [pointer model](vla-dexter.md) can choose actions from frames.
 4. The caller gets a result with attempted and skipped routes, the backend used on success and any error or blocker. Delivery alone cannot prove a business outcome. Check that the next page appeared before continuing.
 
+A blocker is a lock screen, a consent prompt, an authentication sheet or a verification wall that only a person can clear. An intent result names one whenever it is up, also when the intent succeeded, and a refused act names it in `error.detail.blocker`. Over MCP and the CLI it is described in full the first time a session sees it (an MCP connection, or one CLI command), on every failed result, including a batch step that failed for lack of effect, by `desktop_health`, and again when it changes, comes back or was last described five minutes ago. Otherwise a result that succeeded carries its `kind` alone. A verification wall on a browser page is described in full every time, because `desktop_health` does not look at pages. The library result always has all of it.
+
 ## Automatic routes
 
 The [route table](../packages/core/src/router/types.ts) orders candidates. Inapplicable routes are skipped. A terminal refusal such as `hidden_app`, `stopped` or `user_denied` ends the intent.

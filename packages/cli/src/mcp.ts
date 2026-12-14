@@ -19,7 +19,7 @@ import {
 import { InitialFocusRefusal, validateExpectation, waitBudget } from '../../core/src/router/session.ts'
 import { vlaFocus } from '../../core/src/router/router.ts'
 import type { Verification } from '../../core/src/router/session.ts'
-import type { ActionClass, AppLauncher, AuditSink, Caller, ClipboardRequest, HelperPort, Intent, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
+import type { ActionClass, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.1.6'
 export const MCP_PROTOCOL_VERSIONS: readonly string[] = ['2025-06-18', '2025-03-26', '2024-11-05']
@@ -164,7 +164,7 @@ const STEP = {
 export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
-    description: `Do something to a window and let the engine pick how. Verbs: click, drag, set_field, menu, scroll_until. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
+    description: `Do something to a window and let the engine pick how. Verbs: click, drag, set_field, menu, scroll_until. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. Once it has been said in full, an ok result repeats only its kind for five minutes, and desktop_health has the rest. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['window'],
       properties: {
@@ -451,7 +451,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
           const missed = intercepted
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
             : call.requireEffect ? effectMissed(i, result, call.requireEffect) : undefined
-          if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
+          if (missed) { blockerInFull(result); entry = { ...entry, ok: false, error: missed.toJSON() } }
           else if (!verified && effectOf(result) !== 'changed') unverified.push(i)
           if (entry.ok && args.compact === true && call.tool === 'desktop_act' && isObject(result)) {
             const { raw, ...receipt } = result
@@ -500,6 +500,46 @@ function effectMissed(step: number, result: unknown, required: true | 'changed')
     : `steps[${step}] was delivered${how ? ` by ${how}` : ''} and nothing shows whether it changed anything, which requireEffect "changed" does not accept; look to check, or use requireEffect true to let it pass`
   return new ScreenRefusal('no_effect', message, { retryable: true, detail: { step, effect, required: required === true ? 'not_no_effect' : 'changed', ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
 }
+
+/** The blocker each session was last told of in full, by what tells one from another, and when. */
+const BLOCKER_TOLD = new WeakMap<DesktopSession, { key: string; at: number }>()
+/** How long a telling lasts. A prompt can stay up for hours, and by then the reader may not be the one who was told. */
+const BLOCKER_TOLD_MS = 5 * 60_000
+/** What finds the blockers desktop_health reports too: the lock screen and the prompts among the windows, not a page's wall. */
+const HEALTH_SEES: readonly string[] = ['helper.hello', 'window_list', 'refusal']
+/** What a shortened result left out, for a batch that fails its step after all. */
+const BLOCKER_LEFT_OUT = new WeakMap<object, BlockerInfo>()
+
+const blockerKey = (blocker: BlockerInfo): string => JSON.stringify([blocker.kind, blocker.surface, blocker.bundle, blocker.app, blocker.window, blocker.title])
+
+/** A session is being told of this blocker in full, or that there is none, which forgets the last one. */
+function tellBlocker(session: DesktopSession, blocker: BlockerInfo | undefined): void {
+  if (blocker) BLOCKER_TOLD.set(session, { key: blockerKey(blocker), at: Date.now() })
+  else BLOCKER_TOLD.delete(session)
+}
+
+/**
+ * An intent result as a caller reads it. A prompt only a person can clear is named on every intent result while it
+ * is up, and a result that succeeded repeated all of it: some 260 bytes on each step of a batch. Once a session has
+ * been told, a result that succeeded keeps its `kind` alone, so the signal to stop is still on every result and
+ * desktop_health has the rest. All of it is said again on a failed result, when another blocker takes its place or it
+ * comes back, after five minutes, and every time for one that desktop_health cannot see.
+ */
+function blockerOnce<T extends { ok: boolean; blocker?: BlockerInfo }>(session: DesktopSession, result: T): T | Omit<T, 'blocker'> & { blocker: { kind: BlockerInfo['kind'] } } {
+  const { blocker } = result, last = BLOCKER_TOLD.get(session)
+  const told = blocker && last?.key === blockerKey(blocker) && Date.now() - last.at < BLOCKER_TOLD_MS && HEALTH_SEES.includes(blocker.detectedBy)
+  if (!blocker || !told || !result.ok) { tellBlocker(session, blocker); return result }
+  const brief = { ...result, blocker: { kind: blocker.kind } }
+  BLOCKER_LEFT_OUT.set(brief, blocker)
+  return brief
+}
+
+/** A step the batch fails after its intent succeeded is a failed result like any other: it says all of its blocker. */
+function blockerInFull(result: unknown): void {
+  const whole = isObject(result) ? BLOCKER_LEFT_OUT.get(result) : undefined
+  if (whole) (result as { blocker: unknown }).blocker = whole
+}
+
 const windowOf = (args: Args): number => {
   const w = typeof args.window === 'string' && /^-?\d+$/.test(args.window) ? Number(args.window) : args.window
   if (typeof w !== 'number' || !Number.isInteger(w)) throw bad('window must be a window number')
@@ -708,7 +748,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       for (const key of ['target', 'from', 'to', 'container']) if (picked[key] !== undefined) picked[key] = intentTargetOf(picked[key], key)
       if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = picked.path.split('>').map(part => part.trim())
       const intent = { ...picked, window: windowOf(args), ...vlaControls(args) } as unknown as Intent
-      return session.intent(caller, intent)
+      return blockerOnce(session, await session.intent(caller, intent))
     }
     case 'desktop_clipboard': return session.clipboard(caller, args as ClipboardRequest)
     case 'desktop_window': return session.windowFrame(caller, { ...args, window: windowOf(args) })
@@ -764,6 +804,7 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
     }
     case 'desktop_health': {
       const health = await session.health({ force: args.force === true })
+      tellBlocker(session, health.blocker)
       return { ...health, vla: registry.vla?.status() ?? { configured: false, queued: 0, endpoints: [] }, ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}) }
     }
     case 'desktop_policy': {

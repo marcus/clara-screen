@@ -14,7 +14,7 @@ import { promisify } from 'node:util'
 import { rmSync } from 'node:fs'
 import { pointerModel } from '../../core/test/pointer-model.ts'
 import { refusalFromHelper, OffHelperPort, ScreenRefusal, VlaBackend, decodeVla, encodeVla } from '../../core/src/index.ts'
-import type { HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
+import type { BlockerInfo, HelperEvent, HelperPort, HelperReply, HelperState } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
 import { MCP_PROTOCOL_VERSIONS, McpServer, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, toolFailed } from '../src/mcp.ts'
@@ -1141,6 +1141,76 @@ test('a person refusing the foreground and a blocker on the desktop reach the to
   const ok = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' }) as { ok: boolean; blocker: { kind: string } }
   assert.deepEqual([ok.ok, ok.blocker.kind, toolFailed('desktop_intent', ok)], [true, 'tcc_modal', false])
   rt.session.close()
+})
+
+test('a blocker is on every intent result: whole the first time, on a failure and when it changes, and by its kind alone on a later one that succeeded', async t => {
+  const { helper, rt } = await runtime()
+  const prompt = { window: 77, bundle: 'com.apple.UserNotificationCenter', app: 'UserNotificationCenter', title: '', frame: { x: 0, y: 0, width: 300, height: 200 }, onscreen: true }
+  const sheet = { window: 78, bundle: 'com.apple.SecurityAgent', app: 'SecurityAgent', title: '', frame: { x: 0, y: 0, width: 300, height: 200 }, onscreen: true }
+  type Result = { ok: boolean; blocker?: Record<string, unknown> }
+  const click = (target = 'Save') => callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target }) as Promise<Result>
+  helper.extraWindows = [prompt]
+  const whole = await rt.session.blocker()
+  assert.deepEqual([whole?.kind, whole?.app, whole?.window, typeof whole?.message], ['tcc_modal', 'UserNotificationCenter', 77, 'string'])
+
+  const first = await click()
+  assert.deepEqual([first.ok, first.blocker], [true, whole])
+  // Told once. The next that succeeds still says a person is needed, without saying again who and where.
+  assert.deepEqual(await click().then(r => [r.ok, r.blocker]), [true, { kind: 'tcc_modal' }])
+  // A failure may be the prompt's doing, so it says all of it, every time.
+  for (const _ of [1, 2]) assert.deepEqual(await click('No such button').then(r => [r.ok, r.blocker]), [false, whole])
+  assert.deepEqual((await click()).blocker, { kind: 'tcc_modal' })
+  // desktop_health has all of it whenever it is asked, and being told there counts.
+  assert.deepEqual((await callTool(rt, 'desktop_health') as Result).blocker, whole)
+  assert.deepEqual((await click()).blocker, { kind: 'tcc_modal' })
+  // An act never repeated it on success, and a refused one still names it whole in its detail.
+  const refused = await callTool(rt, 'desktop_act', { act: 'click', window: 11, target: 'point:5,5', method: 'event' }).then(() => undefined, (e: ScreenRefusal) => e)
+  assert.deepEqual([refused?.code, refused?.detail?.blocker], ['needs_foreground', whole])
+
+  // Another blocker in its place is new, and so is the first one when it comes back after being cleared.
+  helper.extraWindows = [sheet]
+  const other = await click()
+  assert.deepEqual([other.blocker?.kind, other.blocker?.window, typeof other.blocker?.message], ['auth_sheet', 78, 'string'])
+  assert.deepEqual((await click()).blocker, { kind: 'auth_sheet' })
+  helper.extraWindows = []
+  assert.equal((await click()).blocker, undefined)
+  helper.extraWindows = [prompt]
+  assert.deepEqual((await click()).blocker, whole)
+
+  // A telling lasts five minutes: a prompt can stay up for hours, and by then the first result may be long out of sight.
+  assert.deepEqual((await click()).blocker, { kind: 'tcc_modal' })
+  const clock = Date.now
+  t.mock.method(Date, 'now', () => clock() + 5 * 60_000)
+  assert.deepEqual((await click()).blocker, whole)
+  assert.deepEqual((await click()).blocker, { kind: 'tcc_modal' })
+  t.mock.restoreAll()
+
+  // A page's own verification wall is one desktop_health cannot see, so nothing else has the rest: whole every time.
+  const wall = { kind: 'verification_gate', message: 'a human verification page is waiting for a person (Just a moment)', surface: 'local-macos', detectedBy: 'page_text', title: 'Just a moment', window: 11 }
+  const desktop = rt.registry.detectBlocker.bind(rt.registry)
+  rt.registry.detectBlocker = async window => window === 11 ? wall as BlockerInfo : desktop(window)
+  for (const _ of [1, 2, 3]) assert.deepEqual(await click().then(r => [r.ok, r.blocker]), [true, wall])
+  assert.deepEqual((await callTool(rt, 'desktop_health') as Result).blocker, whole, 'health names the prompt on the desktop, not the page')
+  assert.deepEqual((await click()).blocker, wall)
+  rt.registry.detectBlocker = desktop
+
+  // A batch says it whole on its first step. Each caller's session is told for itself.
+  const again = await runtime()
+  again.helper.extraWindows = [prompt]
+  const step = { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Save' } }
+  type Batch = { ok: boolean; failedAt?: number; results: { ok: boolean; result: Result; error?: { code: string } }[] }
+  const batch = await callTool(again.rt, 'desktop_batch', { steps: [step, step, step] }) as Batch
+  assert.deepEqual([batch.ok, ...batch.results.map(r => r.result.blocker)], [true, whole, { kind: 'tcc_modal' }, { kind: 'tcc_modal' }])
+  // A step the batch itself fails is a failed result too: the intent went through and nothing was seen to change.
+  const missed = await callTool(again.rt, 'desktop_batch', { steps: [step, { ...step, requireEffect: 'changed' }, step] }) as Batch
+  assert.deepEqual([missed.ok, missed.failedAt, missed.results.map(r => [r.ok, r.error?.code, r.result.blocker])], [false, 1, [[true, undefined, { kind: 'tcc_modal' }], [false, 'no_effect', whole]]])
+
+  // Being told by desktop_health counts, for a session that asks it before it does anything, as the skill says to.
+  const asked = await runtime()
+  asked.helper.extraWindows = [prompt]
+  assert.deepEqual((await callTool(asked.rt, 'desktop_health') as Result).blocker, whole)
+  assert.deepEqual(await (callTool(asked.rt, 'desktop_intent', step.args) as Promise<Result>).then(r => [r.ok, r.blocker]), [true, { kind: 'tcc_modal' }])
+  await rt.session.close(); await again.rt.session.close(); await asked.rt.session.close()
 })
 
 // Round 4
