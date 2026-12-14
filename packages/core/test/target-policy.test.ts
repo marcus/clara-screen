@@ -52,6 +52,26 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
   return Object.assign(state, { session: new DesktopSession({ registry: new CapabilityRegistry({ helper }), policy, userActive: () => active }) })
 }
 
+test('an exact name is the same element to an act, an intent and the classifier, and several reach none of them', async () => {
+  const f = fixture('prompt')
+  const target = { exactName: 'Send' }
+  const act = await f.session.act(caller, { window: 1, act: 'press', target })
+  const intent = await f.session.intent(caller, { window: 1, verb: 'click', target })
+  assert.deepEqual([act.found, intent.ok, intent.backendUsed, intent.detail?.ref], [{ ref: 'e1', line: 'e1 AXMenuItem "Send"' }, true, 'ax', 'e1'])
+  assert.deepEqual(f.approvals.map(a => [a.facts?.act, a.facts?.ref, a.facts?.label]), [['press', 'e1', 'Send'], ['press', 'e1', 'Send']])
+  assert.deepEqual(f.acts.map(a => a.target), [{ ref: 'e1' }, { ref: 'e1' }])
+  // Two elements with the name: neither is described to the host, approved or pressed, by either way in.
+  const port = f.session.registry.helper!.port, read = port.request.bind(port)
+  port.request = async (op, fields) => op === 'ax_tree' ? { window: 1, generation: 1, refs: 2, text: 'e1 AXMenuItem "Send"\ne2 AXButton "Send"' } : read(op, fields)
+  const before = [f.reads.length, f.classified.length, f.approvals.length, f.acts.length]
+  await assert.rejects(f.session.act(caller, { window: 1, act: 'press', target }), { code: 'stale_ref', detail: { window: 1, matches: 2, truncated: false, candidates: ['e1 AXMenuItem "Send"', 'e2 AXButton "Send"'] } })
+  const several = await f.session.intent(caller, { window: 1, verb: 'click', target })
+  assert.deepEqual([several.ok, several.error?.code, several.error?.detail], [false, 'not_found', { matches: 2, truncated: false, candidates: ['e1 AXMenuItem "Send"', 'e2 AXButton "Send"'] }])
+  assert.deepEqual([f.reads.length, f.classified.length, f.approvals.length, f.acts.length], before)
+  assert.doesNotMatch(JSON.stringify(f.audit), /Send/)
+  await f.session.close()
+})
+
 test('Send by exact name in a batch exposes only facts to approval and pins delivery', async () => {
   const f = fixture('prompt')
   await f.session.withForegroundHold(caller, () => f.session.act(caller, {

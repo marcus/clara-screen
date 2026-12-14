@@ -15,6 +15,7 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 
 ## Work in the background first
 
+- Aim at one element. A name that fits several presses none of them, and `error.detail.candidates` lists their lines, each starting with a ref to aim at. On `desktop_intent`, as on `desktop_act`, `{exactName, role?}` is the whole label of one element.
 - Read `desktop_ax` with `fresh: true`. Target a unique role and exact name or a current ref such as `ref:e12`. If an empty sheet or dialog reports `sheetInParentWindow` (helper field `sheet_in_parent_window`), read that parent window's AX tree.
 - For text you must not misread, such as a dialog's message, read the element by `ref` (`element` has its label and value whole, with line breaks and quotes kept) or pass `full: true` (the same elements, with as much of each text as `maxBytes` leaves; a text still cut is followed by its size), because a listing cuts a long label or value and counts those in `clipped`.
 - Prefer `ax`, then `window_event`. Use `desktop_intent` with `strategy` or `desktop_act` with `method`. The background values are `"ax"` and `"event"`.

@@ -49,6 +49,8 @@ node packages/cli/src/cli.ts --socket off --profile readonly policy check --clas
 
 The preview evaluates rules without requesting approval or acquiring a lease. Check warnings after edits. Restart long-running clients to reload configuration.
 
+An entry the file cannot make sense of falls to the stricter reading and is named in `warnings`. A rule that cannot be found at all has no stricter reading, so it stops the CLI and the MCP server with `bad_config`: a key the file does not take, such as a misspelt `defaultProfile`, or `bundles`, `callers`, `trustTiers` or `profiles` given as something other than an object. The error names the key and the one it plainly meant. `$schema` and a key that begins with `_`, such as `_comment`, are yours: the file and a profile in it may carry them, and they are ignored. The MCP server also exits on an option it does not take, such as a misspelt `--profile`.
+
 ## Input and leases
 
 The session acquires a window lease for input. Different windows can have different owners. The foreground has one exclusive lease because it uses the real pointer or focus. Use a batch or a persistent MCP session for related steps. Separate CLI processes do not keep the same lease.

@@ -38,6 +38,8 @@ The [route table](../packages/core/src/router/types.ts) orders candidates. Inapp
 
 Use `--strategy ax`, `cdp`, `event`, `vla` or `foreground` to constrain an intent. Native background event drags are unreliable, so automatic drags skip that route. A page attached without a native window uses a negative window number. Keep DevTools endpoints private.
 
+A target name stands for one element, or the call is refused. On `desktop_intent` and `desktop_act`, `{exactName, role?}` is the whole label of one element in a fresh read, in the same case. An intent also takes a bare name, which fits a label that holds the words. An exact label comes before one that only holds them, and a control before the structure around it. When several elements of one role fit equally well, none of them is acted on and no other route is tried. The intent ends as `not_found` and a named act as `stale_ref`. `error.detail` has `matches` and up to 8 `candidates`: lines of the tree, each starting with a ref that can be used at once. A named act that ran reports `found`, the ref and the line it resolved to.
+
 ## Interfaces
 
 | Task | CLI | MCP | Shared implementation |
@@ -52,7 +54,11 @@ Use `--strategy ax`, `cdp`, `event`, `vla` or `foreground` to constrain an inten
 
 Run `node packages/cli/src/cli.ts tools` for the current schemas. The app handles macOS permission setup and visible handoff. Native socket operations are a lower-level interface for trusted hosts. They do not run the TypeScript policy engine.
 
-Each schema is the full list of what its tool takes. A key outside it is refused as `bad_request` before anything reaches the desktop. The error names the key, the accepted key it plainly meant if there is one, and the keys the tool takes. `error.detail` has `unknown` and `suggestions` as data. Targets, `crop` and `roi` regions and batch steps are held to their own keys the same way, and a batch checks the keys of every step before it runs the first. A wrong value still fails its own step when that step runs. On the command line, an option the command does not take exits with status 2.
+Each schema is the full list of what its tool takes. A key outside it is refused as `bad_request` before anything reaches the desktop. The error names the key, the accepted key it plainly meant if there is one, and the keys the tool takes. `error.detail` has `unknown` and `suggestions` as data. Targets, `crop` and `roi` regions and batch steps are held to their own keys the same way.
+
+A value is held to its schema too: its type, its listed values and its range. `"submit": "false"` is refused, not read as true. On `desktop_act`, `desktop_intent` and `desktop_clipboard`, each kind of act, verb or action reads only its own keys. One that belongs to another kind is refused with the kinds that take it: `name` is the action of `act: "action"`, never an aim. At a value that asks for nothing it is let through, as a client that writes every key out sends it: `false`, an empty string or list, or the default (`button: "left"`, `count: 1`, `unit: "line"`, `dx: 0`, `dy: 0`, `direction: "down"`). What a kind needs, such as a target, text or a path, is asked before a lease is taken. A batch checks every step this way before it runs the first. What a ref, a shot or a generation stands for is still read when its step runs.
+
+On the command line, an option or a word the command does not take exits with status 2. A switch is on by being there, and `--force=true` and `--force=false` are read too. Any other value given to a switch exits with status 2, and so does `true` or `false` as a word of its own after one, or an empty value where a number goes (`--count ""`). The MCP server does not start on a command line it cannot read, or on a policy file it cannot: it says why on stderr and leaves stdout, the protocol's channel, empty.
 
 ## State and verification
 

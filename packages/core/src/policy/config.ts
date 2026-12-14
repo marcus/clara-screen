@@ -3,9 +3,14 @@
  * direction: an entry that cannot be understood falls to the stricter reading (an app becomes `hidden`, a profile
  * reference becomes `readonly`, a missing effect becomes `deny`) and is named in `warnings`.
  *
+ * What has no stricter reading is the exception, and stops the file as `bad_config`: a key it does not take, a
+ * section that is not an object, a file that is not one. Read loosely, each is the default instead of the rule that
+ * was meant: `defaultProfle` is the default profile, and `bundels`, or a list of bundles, hides nothing. `$schema`
+ * and a key that begins with `_` are the writer's own, and are passed over.
+ *
  * Also reads the legacy screen-control.json format, `{ apps: Record<bundle, 'drive' | 'look' | 'hidden'> }`.
  */
-import { ScreenRefusal } from '../types.ts'
+import { ScreenRefusal, refuseUnknownKeys } from '../types.ts'
 import { ACTION_CLASSES, BUILTIN_PROFILES, BUNDLE_ACCESS, DEFAULT_PROFILE, EFFECTS } from './profiles.ts'
 import type { ActionClass, BundleAccess, Effect, PolicyConfig, RiskProfile } from './types.ts'
 
@@ -23,6 +28,17 @@ const BUNDLE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 const entries = (v: unknown): [string, unknown][] => isObject(v) ? Object.entries(v) : []
+const FILE_KEYS = ['version', 'defaultProfile', 'systemChrome', 'bundles', 'callers', 'trustTiers', 'profiles', 'apps']
+const PROFILE_KEYS = ['name', 'description', 'effects', 'idleOnlyForeground']
+/** A key of the writer's own, never a rule: a note such as `_comment`, or the `$schema` an editor reads. */
+const ownKey = (key: string): boolean => key === '$schema' || key.startsWith('_')
+/** Stops the file at a key it does not take, with the one plainly meant. A key of the writer's own is passed over. */
+function fileKeys(what: string, value: Record<string, unknown>, accepted: readonly string[]): void {
+  try { refuseUnknownKeys(what, Object.fromEntries(Object.entries(value).filter(([key]) => !ownKey(key))), accepted) } catch (error) {
+    if (!(error instanceof ScreenRefusal)) throw error
+    throw new ScreenRefusal('bad_config', error.message, error.detail ? { detail: error.detail } : {})
+  }
+}
 
 /** Accepts a parsed object or the file's text. Unreadable text throws `bad_config`: guessing would drop every rule. */
 export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
@@ -33,14 +49,23 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     }
   }
   const warnings: string[] = []
+  const shown = (value: unknown): string => { const text = JSON.stringify(value); return text.length > 40 ? `${text.slice(0, 40)}...` : text }
+  if (raw !== undefined && raw !== null && !isObject(raw)) throw new ScreenRefusal('bad_config', `the policy file is an object, not ${shown(raw)}`)
   const file = isObject(raw) ? raw : {}
-  if (raw !== undefined && raw !== null && !isObject(raw)) warnings.push('the policy file is not an object; using defaults')
+  fileKeys('the policy file', file, FILE_KEYS)
+  for (const name of ['bundles', 'callers', 'trustTiers', 'profiles', 'apps']) {
+    if (file[name] !== undefined && file[name] !== null && !isObject(file[name])) throw new ScreenRefusal('bad_config', `${name} in the policy file is an object, not ${shown(file[name])}`)
+  }
   const migrated = isObject(file.apps) && file.version === undefined
 
   const profiles: Record<string, RiskProfile> = {}
   for (const [name, value] of entries(file.profiles)) {
     const builtin = Object.hasOwn(BUILTIN_PROFILES, name)
     if (builtin || !NAME.test(name) || !isObject(value)) { warnings.push(`profile ${name} dropped: ${builtin ? 'built-in profiles cannot be redefined' : 'not a usable profile'}`); continue }
+    fileKeys(`profile ${name}`, value, PROFILE_KEYS)
+    // A restriction that is there and cannot be read is kept.
+    const idle = value.idleOnlyForeground ?? false
+    if (typeof idle !== 'boolean') warnings.push(`profile ${name}: idleOnlyForeground is true or false, not ${JSON.stringify(idle)}; keeping the foreground for when the user is idle`)
     const effects = {} as Record<ActionClass, Effect>
     for (const c of ACTION_CLASSES) {
       const effect = isObject(value.effects) ? value.effects[c] : undefined
@@ -51,7 +76,7 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     profiles[name] = {
       name, effects,
       ...(typeof value.description === 'string' ? { description: value.description } : {}),
-      ...(value.idleOnlyForeground === true ? { idleOnlyForeground: true } : {}),
+      ...(idle !== false ? { idleOnlyForeground: true } : {}),
     }
   }
   const known = (name: unknown): name is string => typeof name === 'string' && (Object.hasOwn(BUILTIN_PROFILES, name) || Object.hasOwn(profiles, name))

@@ -66,10 +66,25 @@ const FIELD_ROLES = ['textfield', 'textarea', 'searchfield', 'combobox', 'secure
 
 const spec = (target: TargetInput): TargetSpec => typeof target === 'string' ? { name: target } : target && typeof target === 'object' ? target : {}
 const words = (t: TargetSpec): string | undefined => t.name ?? t.text
-const named = (t: TargetSpec): boolean => Boolean(t.ref || t.name || t.text || t.role)
+const named = (t: TargetSpec): boolean => Boolean(t.ref || t.exactName || t.name || t.text || t.role)
 const ok = (detail?: Record<string, unknown>): Outcome => ({ ok: true, ...(detail ? { detail } : {}) })
 const fail = (code: RouteErrorCode, message: string, extra: { terminal?: boolean; detail?: Record<string, unknown> } = {}): Outcome => ({ ok: false, code, message, ...extra })
 const notFound = (what: string): Outcome => fail('not_found', `${what} was not found`)
+/** What an exact name may stand beside. A second aim would be read by some routes and not by others. */
+const EXACT_NAME_ALONE = 'exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree'
+
+/**
+ * A name that is not one element: several elements fit it, or no element has an exact name. Thrown where a route
+ * resolves its target, and it ends the intent there. The routes after it would read the same tree and take the
+ * first of several, or ask a page or a pointer model to pick one.
+ */
+class Unresolved extends Error {
+  readonly outcome: Outcome
+  constructor(message: string, detail: Record<string, unknown>) {
+    super(message)
+    this.outcome = fail('not_found', message, { terminal: true, detail })
+  }
+}
 
 /**
  * An intent in a few words for a person, such as `drag in PhotoCraft` or `menu File > Export in Numbers`: what the
@@ -108,6 +123,8 @@ export type CheckedRoute = RouteContext & { guarded?: boolean; verify?: () => Pr
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
  * pre-delivery refusal makes another route safe while checking a mutation. */
 function possiblyDelivered(outcome: Outcome): boolean {
+  // A name that fits several elements, or none, was never sent anywhere.
+  if (!outcome.ok && outcome.code === 'not_found' && typeof outcome.detail?.matches === 'number') return false
   if (outcome.ok) return true
   if (outcome.code === 'not_found') return !!outcome.detail
   if (outcome.code === 'needs_foreground' && outcome.retryable === true) return false
@@ -239,7 +256,14 @@ export class IntentRouter {
   private invalid(intent: Intent): string | undefined {
     if (!Number.isInteger(intent.window)) return 'window must be a window number'
     if (intent.roi && (intent.strategy === 'cdp' || this.registry.cdpFor(intent.window))) return CDP_ROI_ERROR
-    const empty = (t: TargetInput | undefined) => { const s = t === undefined ? {} : spec(t); return !(s.ref || s.name || s.text || s.role || s.selector || s.point || s.description) }
+    const empty = (t: TargetInput | undefined) => { const s = t === undefined ? {} : spec(t); return !(s.ref || s.exactName || s.name || s.text || s.role || s.selector || s.point || s.description) }
+    const filled = (v: unknown): boolean => typeof v === 'string' && v.trim() !== ''
+    for (const key of ['target', 'from', 'to', 'container'] as const) {
+      const aim = (intent as { [K in typeof key]?: TargetInput })[key]
+      const s: Record<string, unknown> = aim === undefined ? {} : { ...spec(aim) }
+      if (s.exactName === undefined) continue
+      if (!filled(s.exactName) || (s.role !== undefined && !filled(s.role)) || Object.keys(s).some(k => k !== 'exactName' && k !== 'role' && s[k] !== undefined)) return `${key}: ${EXACT_NAME_ALONE}`
+    }
     if (intent.verb === 'click' && empty(intent.target) && !intent.hint) return 'click needs a target: a ref, a name, text, a selector, a point, or a hint for a pointer model'
     if (intent.verb === 'drag' && (empty(intent.from) || empty(intent.to)) && !intent.hint) return 'drag needs from and to, or a hint for a pointer model'
     if (intent.verb === 'set_field' && (empty(intent.target) || typeof intent.text !== 'string')) return 'set_field needs a target and text'
@@ -284,13 +308,22 @@ export class IntentRouter {
     })
   }
 
+  /**
+   * The one element a target stands for in the accessibility tree. A ref is taken as given. An exact name is the
+   * whole label of one element in a fresh read, as on a named act. Words or a role are an element when the best
+   * match has no other like it (AxBackend.only), looking among the roles in `prefer` first. Nothing back means
+   * that nothing matched, which the next route may still find its own way. A name that fits several elements, or
+   * an exact name that is not one element, ends the intent with their lines (Unresolved).
+   */
   private async axRef(window: number, t: TargetSpec, options: { menubar?: boolean; prefer?: readonly string[] } = {}): Promise<string | undefined> {
     if (t.ref) return t.ref
     const ax = this.registry.ax
-    if (!ax || !(words(t) || t.role)) return undefined
-    const found = await ax.findAll(window, { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }, options)
-    const preferred = options.prefer ? found.find(n => options.prefer!.includes(n.role.replace(/^AX/, '').toLowerCase())) : undefined
-    return (preferred ?? found[0])?.ref
+    if (!ax || !(t.exactName || words(t) || t.role)) return undefined
+    const found = t.exactName
+      ? await ax.named(window, t.exactName, t.role)
+      : await ax.only(window, { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }, options)
+    if (found && !('ref' in found)) throw new Unresolved(found.message, found.detail)
+    return found?.ref
   }
 
   /** What a helper event can aim at: a point as given, a ref, or a ref found by name. */
@@ -352,6 +385,21 @@ export class IntentRouter {
   }
 
   private routes(intent: Intent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
+    const routes = this.verbRoutes(intent, ctx)
+    // A name that is not one element is the answer of the route that found it out, and of the intent.
+    for (const route of Object.values(routes)) {
+      const run = route.run
+      route.run = async () => {
+        try { return await run() } catch (thrown) {
+          if (thrown instanceof Unresolved) return thrown.outcome
+          throw thrown
+        }
+      }
+    }
+    return routes
+  }
+
+  private verbRoutes(intent: Intent, ctx: RouteContext): Partial<Record<RouteStep, Route>> {
     switch (intent.verb) {
       case 'click': return this.clickRoutes(intent, ctx)
       case 'drag': return this.dragRoutes(intent, ctx)
