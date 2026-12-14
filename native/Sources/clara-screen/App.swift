@@ -239,8 +239,7 @@ final class Helper {
     if let w = shot.window {
       reply["window"] = Int(w)
       if !covers.isEmpty { reply["occluded"] = true; reply["occludedBy"] = covers.map(Int.init) }
-      // The window's own size: a display_region shot covers only its on-screen part, and observing that size would
-      // bump the generation and drop the refs just drawn on it.
+      // Use the full window size. Observing a crop would invalidate the refs just drawn on it.
       reply["generation"] = refs.observe(w, size: (shot.windowFrame ?? shot.frame).size).generation
       if let wf = shot.windowFrame { reply["window_frame"] = rectJSON(wf) }
     }
@@ -253,6 +252,10 @@ final class Helper {
     if shot.clamped, let edge { reply["requested_edge"] = edge }
     if let ax { reply["ax"] = ax.text; reply["refs"] = ax.refs; reply["truncated"] = ax.truncated }
     return reply
+  }
+
+  static func axViewport(clip: CGRect?, ref: String?, systemChrome: Bool, scoped: () -> CGRect) -> CGRect? {
+    clip != nil && ref != nil && !systemChrome ? scoped() : clip
   }
 
   func axTree(_ r: Request) throws -> JSON {
@@ -353,7 +356,9 @@ final class Helper {
       }
     } else {
       let root = root!
-      let viewport = ref != nil && !w.systemChrome ? AX.scopedClip(root, window: w, deadline: options.deadline) : clip
+      let viewport = Self.axViewport(clip: clip, ref: ref, systemChrome: w.systemChrome) {
+        AX.scopedClip(root, window: w, deadline: options.deadline)
+      }
       res = AXTree.render(root: El(e: root), source: LiveAX(focused: focused), clip: viewport,
                           maxBytes: maxBytes, maxDepth: maxDepth, options: options, surface: surface, surfaces: open.map(El.init)) {
         self.refs.ref(for: $0, window: wid, info: $1)
