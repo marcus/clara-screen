@@ -243,6 +243,12 @@ function keySequence(value: string | undefined): string[] | undefined {
   return keys
 }
 
+/** `--settle-ms`. An empty value is refused: read as the 0 that Number makes of it, it would turn the wait off. */
+function settleFlag(flags: Parsed['flags']): number | undefined {
+  if (text(flags, 'settle-ms')?.trim() === '') throw new UsageError('--settle-ms must be a number')
+  return number(flags, 'settle-ms')
+}
+
 function vlaFlags(flags: Parsed['flags']) {
   const roi = text(flags, 'roi')?.trim()
   const windowMs = number(flags, 'no-progress-ms'), minCalls = number(flags, 'no-progress-calls')
@@ -301,7 +307,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
           text: text(flags, 'text'), keys: keySequence(text(flags, 'keys')), name: text(flags, 'name'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
           unit: text(flags, 'unit'), button: text(flags, 'button'), count: number(flags, 'count'), confirm: flags.confirm, sensitive: flags.sensitive,
           mods: text(flags, 'mods')?.split(',').map(s => s.trim()).filter(Boolean),
-          settleMs: number(flags, 'settle-ms'),
+          settleMs: settleFlag(flags),
         }),
       }
     }

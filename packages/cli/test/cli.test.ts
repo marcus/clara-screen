@@ -737,7 +737,7 @@ test('settleMs gives a slow window longer before the effect is read: on an act, 
   assert.deepEqual([batch.ok, helper.of('act').slice(-2).map(a => a.settle_ms)], [true, [0, 2000]])
   // The helper holds any wait to two seconds. More is refused here, not cut short without a word.
   const sent = helper.of('act').length
-  for (const settleMs of [2001, -1, 250.5, '900', true]) {
+  for (const settleMs of [2001, -1, 250.5, '900', '', true]) {
     await assert.rejects(callTool(rt, 'desktop_act', { ...press, settleMs }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request' && e.message === 'settleMs must be an integer from 0 to 2000', String(settleMs))
   }
   assert.equal(helper.of('act').length, sent, 'and nothing reached the helper')
@@ -749,6 +749,12 @@ test('settleMs gives a slow window longer before the effect is read: on an act, 
   assert.match((await run('help')).out, /--settle-ms n waits/)
   const long = await run(...OFF, 'act', 'press', '--window', '11', '--target', 'e3', '--settle-ms', '5000', '--compact')
   assert.deepEqual([long.code, long.json.error.code, long.json.error.message], [1, 'bad_request', 'settleMs must be an integer from 0 to 2000'])
+  // An empty value is not 0, which would read the effect at once: a shell variable that was never set is refused.
+  for (const empty of [['--settle-ms', ''], ['--settle-ms', '  '], ['--settle-ms=']]) {
+    const none = await run(...OFF, 'act', 'press', '--window', '11', '--target', 'e3', ...empty, '--compact')
+    assert.deepEqual([none.code, none.out, none.err.split('\n')[0]], [2, '', 'clara-screen: --settle-ms must be a number'], JSON.stringify(empty))
+  }
+  assert.equal(toolCall(['act', 'press'], { window: '11', target: 'e3', 'settle-ms': '0' }).args.settleMs, 0, 'a 0 that was typed is 0')
 })
 
 test('an audit file gets a line per decision', async () => {
@@ -1086,9 +1092,15 @@ test('a scroll that names no place is the wheel over the middle of the window', 
   assert.deepEqual(await aimed({}), { point: { x: 400, y: 300 } }, 'window 11 is 800 by 600 points')
   assert.deepEqual(await aimed({ target: 'point:20,30' }), { point: { x: 20, y: 30 } }, 'a place that is named is kept')
   assert.deepEqual(await aimed({ target: 'ref:e3' }), { ref: 'e3' })
-  // Only a scroll has a middle to fall back on. Any other act goes on without a target, for the helper to refuse.
-  await callTool(rt, 'desktop_act', { act: 'click', window: 11 })
+  // Only a scroll has a middle to fall back on: typing with no target still goes to whatever has the focus.
+  await callTool(rt, 'desktop_act', { act: 'type', window: 11, text: 'Drink' })
   assert.equal('target' in helper.of('act').at(-1)!, false)
+  // A point given as --to is a place the caller named, under the wrong key: refused, not scrolled at the middle.
+  const sent = helper.of('act').length
+  const misplaced = toolCall(['act', 'scroll'], { window: '11', dy: '10', to: 'point:450,500' })
+  assert.deepEqual(misplaced.args, { act: 'scroll', window: 11, dy: 10, to: { point: { x: 450, y: 500 } } })
+  await assert.rejects(callTool(rt, misplaced.name, misplaced.args), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request' && /target/.test(e.message))
+  assert.equal(helper.of('act').length, sent, 'and nothing reached the helper')
   await rt.session.close()
   assert.deepEqual(toolCall(['act', 'scroll'], { window: '11', dy: '3' }).args, { act: 'scroll', window: 11, dy: 3 })
   assert.match((await run('help')).out, /scroll with no --target scrolls at the middle of the window/)
