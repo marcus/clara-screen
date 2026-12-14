@@ -1883,6 +1883,35 @@ test('every text of element is held to the caller\'s byte limit, whatever the he
   rt.session.close()
 })
 
+test('the element of a password field has its label only, whatever the helper sent, and a cut selection says what is left', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  // No helper of ours reads a password field's value. One that sent it all the same is not passed on: neither the
+  // text, nor a count that tells how long it is.
+  const leaky = { ref: 'e7', role: 'AXTextField', subrole: 'AXSecureTextField', label: 'Passphrase', secure: true, value: 'tern-4-pier', valueTruncated: true, valueLeft: 21, selectedText: 'tern', selectedTextLeft: 7, actions: [], enabled: true, focused: true }
+  helper.tree = () => ({ text: 'e7 AXTextField "Passphrase" secure focused\n', refs: 1, truncated: false, element: leaky })
+  const byRef = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e7' }) as Record<string, any>
+  assert.deepEqual(byRef.element, { ref: 'e7', role: 'AXTextField', label: 'Passphrase', secure: true })
+  const found = await callTool(rt, 'desktop_ax', { window: 11, query: 'passphrase' }) as Record<string, any>
+  assert.deepEqual(found.element, { ref: 'e7', role: 'AXTextField', label: 'Passphrase', secure: true }, 'the only match of a search likewise')
+  for (const reply of [byRef, found]) assert.equal(JSON.stringify(reply).includes('tern'), false)
+  // Its label is still held to the limit like any other.
+  helper.tree = () => ({ text: '', refs: 1, truncated: false, element: { ...leaky, label: 'Passphrase for the harbour office. '.repeat(40) } })
+  const long = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e7', maxBytes: 70 }) as Record<string, any>
+  assert.deepEqual(long.element, { ref: 'e7', role: 'AXTextField', label: 'Passphrase for the harbour office. '.repeat(2), secure: true, labelLeft: 35 * 38 })
+
+  // A selection the helper cut says how much of it is left, and what this side cuts is added to that.
+  const selection = 'Sailing notice. '.repeat(64)
+  helper.tree = () => ({ text: '', refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', label: 'Deck notes', value: selection.slice(0, 512), valueTruncated: true, valueLeft: 512, selectedText: selection.slice(0, 512), selectedTextLeft: 512 } })
+  const cut = await callTool(rt, 'desktop_ax', { window: 11, ref: 'e2', maxBytes: 512 }) as Record<string, any>
+  assert.deepEqual([cut.element.selectedText.length, cut.element.selectedTextLeft, cut.element.valueLeft], [512, 512, 512])
+  const smaller = await callTool(rt, 'desktop_ax', { window: 11, query: 'deck' }) as Record<string, any>
+  helper.tree = () => ({ text: '', refs: 1, truncated: false, element: { ref: 'e2', role: 'AXTextArea', label: 'Deck notes', value: selection, valueTruncated: false, selectedText: selection.slice(0, 800), selectedTextLeft: 224 } })
+  const both = await callTool(rt, 'desktop_ax', { window: 11, query: 'deck' }) as Record<string, any>
+  assert.deepEqual([smaller.element.selectedTextLeft, both.element.selectedText.length, both.element.selectedTextLeft], [512, 512, 224 + 288])
+  rt.session.close()
+})
+
 test('the only match of a search brings at most 512 bytes of each text, whatever the helper sent, and says what is left', async () => {
   // A search asked for a line. A helper that sends the match's whole value (8,192 bytes of a document) is held to the same small size.
   const helper = new WholeTextHelper()

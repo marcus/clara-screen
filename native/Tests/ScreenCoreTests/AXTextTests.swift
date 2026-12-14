@@ -197,6 +197,38 @@ final class AXTextTests: XCTestCase {
     XCTAssertNil(secure["valueTruncated"])
   }
 
+  func testElementTextSaysHowMuchOfTheSelectionTheLimitLeftOut() {
+    // The whole note is selected: what the limit cuts off it is said, as for the value.
+    let cut = AXTree.elementText(label: caption, value: note, selectedText: note, maxBytes: 100)
+    XCTAssertEqual(cut["selectedText"] as? String, String(note.prefix(100)))
+    XCTAssertEqual(cut["selectedTextLeft"] as? Int, 200)
+    XCTAssertEqual(cut["valueLeft"] as? Int, 200)
+    // Whole, it says nothing more, and whole characters only.
+    let whole = AXTree.elementText(label: caption, value: note, selectedText: "pier 4", maxBytes: 100)
+    XCTAssertEqual(whole["selectedText"] as? String, "pier 4")
+    XCTAssertNil(whole["selectedTextLeft"])
+    let oranges = String(repeating: "🍊", count: 10)
+    let part = AXTree.elementText(label: "Crate", value: oranges, selectedText: oranges, maxBytes: 10)
+    XCTAssertEqual(part["selectedText"] as? String, "🍊🍊")
+    XCTAssertEqual(part["selectedTextLeft"] as? Int, 32)
+    // Nothing selected is no key at all.
+    for nothing in [nil, ""] as [String?] {
+      let none = AXTree.elementText(label: caption, value: note, selectedText: nothing, maxBytes: 100)
+      XCTAssertNil(none["selectedText"])
+      XCTAssertNil(none["selectedTextLeft"])
+    }
+  }
+
+  func testElementTextGivesNothingOfAPasswordFieldWhateverItIsHanded() {
+    let secure = AXTree.elementText(label: "Passphrase", value: "tern-4-pier", selectedText: "tern", secure: true, maxBytes: 8192)
+    XCTAssertEqual(secure["label"] as? String, "Passphrase")
+    XCTAssertEqual(secure["secure"] as? Bool, true)
+    XCTAssertEqual(secure.keys.sorted(), ["label", "secure"], "no value, no selection, and nothing that says how long either is")
+    XCTAssertFalse("\(secure)".contains("tern"))
+    // A field that is not one says nothing about it.
+    XCTAssertNil(AXTree.elementText(label: "Berth", value: "14", maxBytes: 8192)["secure"])
+  }
+
   // MARK: full
 
   func testFullListsEveryLabelAndValueWhole() {

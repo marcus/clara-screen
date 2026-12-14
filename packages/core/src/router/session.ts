@@ -225,7 +225,7 @@ export interface AxElement {
   selectedText?: string
   /** A password field: its value is never read. */
   secure?: true
-  /** UTF-8 bytes of the name, the value or the selected text that maxBytes left out. Null: cut, by a helper that does not say how much is left. */
+  /** UTF-8 bytes of the name, the value or the selected text that maxBytes left out. Null: cut, by a helper that does not say how much is left. A helper from before `full` cuts the selected text without saying so. */
   labelLeft?: number
   valueLeft?: number | null
   selectedTextLeft?: number
@@ -344,23 +344,25 @@ const AX_ONLY_MATCH_BYTES = 512
 /**
  * The helper's element as a caller reads it: its text, and nothing its line in the tree already says. Each text is
  * held to `limit` bytes here too, whatever the helper sent: a released helper sends a label whole, however long. What
- * that leaves out is added to what the helper said it left out.
+ * that leaves out is added to what the helper said it left out. A password field keeps its label only, whatever the
+ * helper sent: no value, no selection, and no count of what is left that would tell how long either is.
  */
 function axElement(raw: unknown, limit: number): AxElement | undefined {
   if (!isObject(raw) || typeof raw.ref !== 'string' || typeof raw.role !== 'string') return undefined
+  const secure = raw.secure === true
   const label = bounded(typeof raw.label === 'string' ? raw.label : '', limit)
-  const value = typeof raw.value === 'string' ? bounded(raw.value, limit) : undefined
+  const value = !secure && typeof raw.value === 'string' ? bounded(raw.value, limit) : undefined
   const shown = value !== undefined && (TEXT_ROLES.has(normaliseRole(raw.role)) || (value.text !== '' && value.text !== label.text))
-  const selected = typeof raw.selectedText === 'string' && raw.selectedText ? bounded(raw.selectedText, limit) : undefined
+  const selected = !secure && typeof raw.selectedText === 'string' && raw.selectedText ? bounded(raw.selectedText, limit) : undefined
   const labelLeft = (typeof raw.labelLeft === 'number' ? raw.labelLeft : 0) + label.left
-  const selectedLeft = (typeof raw.selectedTextLeft === 'number' ? raw.selectedTextLeft : 0) + (selected?.left ?? 0)
+  const selectedLeft = selected ? (typeof raw.selectedTextLeft === 'number' ? raw.selectedTextLeft : 0) + selected.left : 0
   // A helper that cut a value without saying how much left only that it did: null.
   const valueLeft = !shown ? undefined : raw.valueTruncated === true ? (typeof raw.valueLeft === 'number' ? raw.valueLeft + value.left : null) : value.left || undefined
   return {
     ref: raw.ref, role: raw.role, label: label.text,
     ...(shown ? { value: value.text } : {}),
     ...(selected ? { selectedText: selected.text } : {}),
-    ...(raw.secure === true ? { secure: true as const } : {}),
+    ...(secure ? { secure: true as const } : {}),
     ...(labelLeft > 0 ? { labelLeft } : {}),
     ...(valueLeft !== undefined ? { valueLeft } : {}),
     ...(selectedLeft > 0 ? { selectedTextLeft: selectedLeft } : {}),

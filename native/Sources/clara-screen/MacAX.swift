@@ -562,8 +562,8 @@ enum AX {
     }
   }
 
-  /// One element in full for a read of that element: its label and value as the app has them (each whole up to
-  /// `maxBytes`, with what is left when that cut one), selected text and both frames.
+  /// One element in full for a read of that element: its label, value and selected text as the app has them (each
+  /// whole up to `maxBytes`, with what is left when that cut one) and both frames.
   static func elementJSON(_ e: AXUIElement, ref: String, window: CGRect, focused: AXUIElement?, maxBytes: Int) -> JSON? {
     guard var i = info(e) else { return nil }
     if let focused { i.focused = CFEqual(e, focused) }
@@ -572,12 +572,8 @@ enum AX {
                    "enabled": i.enabled, "focused": i.focused]
     // A password field: its value and selection are never read.
     let value = i.secure ? nil : string(attr(e, kAXValueAttribute)) ?? ""
-    j.merge(AXTree.elementText(label: AXTree.displayLabel(i), value: value, maxBytes: maxBytes)) { _, text in text }
-    if i.secure {
-      j["secure"] = true
-    } else if let sel = attr(e, kAXSelectedTextAttribute) as? String, !sel.isEmpty {
-      j["selectedText"] = AXTree.bounded(sel, bytes: maxBytes)
-    }
+    let selected = i.secure ? nil : attr(e, kAXSelectedTextAttribute) as? String
+    j.merge(AXTree.elementText(label: AXTree.displayLabel(i), value: value, selectedText: selected, secure: i.secure, maxBytes: maxBytes)) { _, text in text }
     if let f = i.frame {
       j["frame"] = rectJSON(f)
       j["localFrame"] = rectJSON(CGRect(x: f.minX - window.minX, y: f.minY - window.minY, width: f.width, height: f.height))

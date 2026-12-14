@@ -1169,19 +1169,31 @@ public enum AXTree {
   /// `soleElementBytes` at most for the only match of a search.
   public static func elementBytes(maxBytes: Int, sole: Bool) -> Int { sole ? min(maxBytes, soleElementBytes) : maxBytes }
 
-  /// One element's label and value for a read of that element, in a form a caller can compare: as the app has them,
-  /// line breaks and quotes included, each whole up to `maxBytes`. A text that limit cut says how many of its UTF-8
-  /// bytes are left. A line of the tree cannot give this: it is one line, inside double quotes.
-  public static func elementText(label: String, value: String?, maxBytes: Int) -> JSON {
+  /// One element's label, value and selected text for a read of that element, in a form a caller can compare: as the
+  /// app has them, line breaks and quotes included, each whole up to `maxBytes`. A text that limit cut says how many
+  /// of its UTF-8 bytes are left. A line of the tree cannot give this: it is one line, inside double quotes.
+  /// A password field (`secure`) gives its label only, whatever else was handed in: no value, no selection, and no
+  /// count that would tell how long either is.
+  public static func elementText(label: String, value: String?, selectedText: String? = nil, secure: Bool = false, maxBytes: Int) -> JSON {
     let shownLabel = bounded(label, bytes: maxBytes)
     var j: JSON = ["label": shownLabel]
     if shownLabel.utf8.count < label.utf8.count { j["labelLeft"] = label.utf8.count - shownLabel.utf8.count }
+    if secure {
+      j["secure"] = true
+      return j
+    }
     if let value {
       let shown = bounded(value, bytes: maxBytes)
       let left = value.utf8.count - shown.utf8.count
       j["value"] = shown
       j["valueTruncated"] = left > 0
       if left > 0 { j["valueLeft"] = left }
+    }
+    if let selectedText, !selectedText.isEmpty {
+      let shown = bounded(selectedText, bytes: maxBytes)
+      let left = selectedText.utf8.count - shown.utf8.count
+      j["selectedText"] = shown
+      if left > 0 { j["selectedTextLeft"] = left }
     }
     return j
   }
