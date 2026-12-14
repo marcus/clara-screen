@@ -105,9 +105,21 @@ final class FakeMac: Platform {
   var openMenuElement: String?
   func openMenu(window: WindowInfo) -> String? { log.append("open-menu?"); return openMenuElement }
   var onFocus: ((String) -> Void)?
-  func setFocused(_ e: String) -> Bool { log.append("focus \(e)"); onFocus?(e); if stealFocusOnFocus { front = 200 }; return true }
+  /// Elements that refuse an AXFocused write, as custom editors and some web inputs do.
+  var refusesFocus: Set<String> = []
+  func setFocused(_ e: String) -> Bool {
+    log.append("focus \(e)")
+    if refusesFocus.contains(e) { return false }
+    onFocus?(e); if stealFocusOnFocus { front = 200 }; return true
+  }
   func setSelected(_ e: String) -> Bool { log.append("select \(e)"); return true }
   func value(_ e: String) -> String? { nodes[e]?.secure == true ? nil : values[e] }
+  /// The text selected in a field. A field the test says nothing about cannot be read, as before this was asked.
+  var selections: [String: String] = [:]
+  func selectedText(_ e: String) -> String? { nodes[e]?.secure == true ? nil : selections[e] }
+  /// Moving the caret to the end of a field's text: what the app answers, and anything the test does with it.
+  var onCaretToEnd: ((String) -> Bool)?
+  func caretToEnd(_ e: String) -> Bool { log.append("caret-to-end \(e)"); return onCaretToEnd?(e) ?? false }
   func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { candidates }
   func post(_ e: InputEvent, pid: Int32, window: WindowInfo, foreground: Bool) {
     posted.append(e); log.append(foreground ? "fg-event" : "event"); onPost?(e)
@@ -117,7 +129,9 @@ final class FakeMac: Platform {
   func elementPid(_ e: String) -> Int32? { owners[e] }
   var apps: [Int32: (app: String, bundle: String)] = [:]
   func appIdentity(pid: Int32) -> (app: String, bundle: String)? { apps[pid] }
-  func focusedPid() -> Int32? { front }
+  /// The app in front cannot be read (a look that is not answered).
+  var frontUnread = false
+  func focusedPid() -> Int32? { frontUnread ? nil : front }
   var frontToBack: [UInt32] = []
   func frontmostWindow(pid: Int32) -> UInt32? {
     frontToBack.compactMap { windows[$0] }.first { $0.pid == pid && $0.onscreen && !$0.minimized }?.id
@@ -126,6 +140,9 @@ final class FakeMac: Platform {
   var ownsFocused = false
   func focusedWindow(pid: Int32) -> UInt32? { keyWindow }
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool { keyWindow == w.id || ownsFocused }
+  /// What the app says about its focus by window when it names no focused window; nil is an app that cannot be read.
+  var keyFocusReply: KeyFocus?
+  func keyFocus(pid: Int32) -> KeyFocus { keyFocusReply ?? .unreadable }
   var raiseTakesKey = true
   var activateWorks = true                    // false: the app never comes forward
   func activate(pid: Int32) -> Bool { log.append("activate \(pid)"); if activateWorks { front = pid }; return activateWorks }
@@ -198,7 +215,13 @@ final class FakeMac: Platform {
   func elementWindowIDs(_ e: String) -> Set<UInt32> { elementWindowSets[e] ?? elementWindows[e].map { [$0] } ?? [] }
   /// The app's focused element; nil when it cannot be read.
   var focused: String?
-  func focusedElement(pid: Int32) -> String? { focused }
+  /// The app does not answer when asked for its focused element (a busy app, a timeout): every such read fails.
+  var focusUnread = false
+  func focusedElement(pid: Int32) -> String? { focusUnread ? nil : focused }
+  func focusReading(pid: Int32) -> FocusReading<String> { focusUnread ? .unread : focused.map(FocusReading.named) ?? .nothing }
+  /// What an element says is its own although it is not inside it: a combo box's active option, the list that holds it.
+  var owned: [String: [String]] = [:]
+  func ownedElements(_ e: String) -> [String] { owned[e] ?? [] }
   /// The same app's windows (and Open panels) in front of the target, as the window server has them now.
   var blockerList: [Blocker] = []
   func blockers(_ w: WindowInfo) -> [Blocker] { log.append("blockers?"); return blockerList }
@@ -567,12 +590,20 @@ final class RunnerTests: XCTestCase {
     XCTAssertNil(r["raised"])
   }
 
-  func testTypingFallsBackToInsertingTextWhenKeysDidNothing() throws {
+  func testKeysThatLeftTheFieldAsItWasAreAMissAndNothingFollowsThem() throws {
     mac.values["field"] = "draft"
-    let r = try act(.type, ref("field")) { $0.text = " more" }
-    XCTAssertEqual(r["fallback"] as? String, "insert_text")
-    XCTAssertEqual(mac.values["field"], "draft more")
-    XCTAssertEqual(mac.posted.count, 10, "five characters, down and up")
+    mac.onPaste = { _ in XCTFail("nothing is pasted after keys that may have landed elsewhere"); return "Edit > Paste" }
+    var e: ScreenError?
+    XCTAssertThrowsError(try act(.type, ref("field")) { $0.text = " more" }) { e = $0 as? ScreenError }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(e?.retryable, false, "the keys went, so the same call is not safe to send again")
+    XCTAssertEqual(e?.extra["typed_chars"] as? Int, 5)
+    XCTAssertFalse(e?.detail.contains("more") ?? true, "typed text is never repeated")
+    XCTAssertEqual(mac.values["field"], "draft")
+    XCTAssertEqual(mac.posted.count, 10, "five characters, down and up, once")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("insert ") || $0.hasPrefix("paste ") || $0.hasPrefix("replace-selection ") },
+                   "no second path carries the text")
   }
 
   func testUserClickingTheWindowCancelsTheActionInFlight() throws {

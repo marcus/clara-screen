@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { CapabilityRegistry, CdpBackend, VlaBackend } from '../src/capabilities/index.ts'
+import { CapabilityRegistry, CdpBackend, VlaBackend, refusalFromHelper } from '../src/capabilities/index.ts'
 import type { CdpLocated, CdpQuery, HelperEvent, HelperPort, HelperReply, HelperState } from '../src/capabilities/index.ts'
 import { pointerModel } from './pointer-model.ts'
 import { Leases } from '../src/leases.ts'
@@ -1039,6 +1039,37 @@ test('every call leaves an audit entry: the decision, and what came of it', asyn
   assert.equal((await broken.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).ok, true)
 })
 
+test('the audit says when a type clicked its field or sent keys the app did not confirm', async () => {
+  const { session, desktop, audit } = sessionFor()
+  const type = () => session.act(alice, { act: 'type', window: MAIL, text: 'Hello', target: { ref: 'e5' } })
+  desktop.onAct = () => ({ method_used: 'event', effect: 'changed', focus_click: true, focus_confirmed: false, caret_at_end: true })
+  const typed = await type()
+  assert.deepEqual([typed.focusClick, typed.focusConfirmed, typed.caretAtEnd], [true, false, true])
+  desktop.onAct = () => ({ method_used: 'event', effect: 'changed' })
+  await type()
+  desktop.onAct = () => { throw refusalFromHelper({ error: 'needs_foreground', retryable: false, reason: 'focus_elsewhere', focus_click: true, detail: 'Mail kept its keyboard focus on textField "Search"' }) }
+  await assert.rejects(type(), refusal('needs_foreground'))
+  const acts = audit.filter(e => e.event === 'screen.act')
+  assert.deepEqual(acts.map(e => [e.effect, e.detail?.focusClick, e.detail?.focusConfirmed]), [['ok', true, false], ['ok', undefined, undefined], ['refused', true, undefined]])
+  assert.deepEqual(Object.keys(acts[1]!.detail!).sort(), ['act', 'methodUsed', 'window'], 'a type that did neither adds nothing to its entry')
+  assert.equal(JSON.stringify(acts).includes('Hello'), false, 'and the text is never there')
+  await session.close()
+})
+
+test('an intent says when its type clicked the field, went unconfirmed or left the caret where the click put it', async () => {
+  const { router, desktop } = setup()
+  let reply: Record<string, unknown> = { method_used: 'event', effect: 'changed', focus_click: true, focus_confirmed: false, caret_at_end: false }
+  desktop.onAct = f => {
+    if (f.method === 'ax') throw refusalFromHelper({ error: 'failed', retryable: true, detail: 'the element refused the value; nothing was written' })
+    return reply
+  }
+  const typed = await router.setField(MAIL, { ref: 'e5' }, 'Hello')
+  assert.deepEqual([typed.ok, typed.backendUsed, typed.detail?.focusClick, typed.detail?.focusConfirmed, typed.detail?.caretAtEnd], [true, 'window_event', true, false, false])
+  reply = { method_used: 'event', effect: 'changed' }
+  const plain = await router.setField(MAIL, { ref: 'e5' }, 'Hello')
+  assert.deepEqual([plain.ok, 'focusClick' in plain.detail!, 'focusConfirmed' in plain.detail!, 'caretAtEnd' in plain.detail!], [true, false, false, false])
+})
+
 test('health names what works, what is in the way and who holds what', async () => {
   const { vla } = pointerModel({ down: true })
   const { desktop, session } = sessionFor({ vla })
@@ -1655,6 +1686,46 @@ test('partial typing, a secure field and takeover refusals never fall through to
     assert.deepEqual([result.ok, result.error?.code, result.error?.detail], [false, error.code, error.detail])
     assert.deepEqual(desktop.acts(), ['set_value:ax'])
   }
+})
+
+test('a type refused after a click for focus is checked before another route, and one that sent nothing goes on', async () => {
+  // What the helper answers when the app goes on naming another element: with nothing sent, and after the one click.
+  const elsewhere = (clicked: boolean) => refusalFromHelper({ error: 'needs_foreground', retryable: !clicked, reason: 'focus_elsewhere', ...(clicked ? { focus_click: true } : {}),
+    detail: 'Mail kept its keyboard focus on textField "Search", not on textField "Subject", so nothing was typed' })
+  const run = async (clicked: boolean, expect: boolean) => {
+    const { session, desktop } = sessionFor()
+    let value = ''
+    const request = desktop.request.bind(desktop)
+    desktop.request = async (op, fields) => op === 'ax_tree' && fields?.ref === 'e5'
+      ? { text: `e5 AXTextField "Subject" value="${value}"`, refs: 1, generation: 1, element: { ref: 'e5', value, valueTruncated: false } }
+      : request(op, fields)
+    desktop.onAct = f => {
+      // The accessibility write is refused before anything is sent, so the next route may be tried.
+      if (f.method === 'ax') throw refusalFromHelper({ error: 'failed', retryable: true, detail: 'the element refused the value; nothing was written' })
+      if (f.method === 'event') throw elsewhere(clicked)
+      value = 'Hello'
+      return { method_used: 'foreground', effect: 'changed' }
+    }
+    const result = await session.intent(alice, { window: MAIL, verb: 'set_field', target: { ref: 'e5' }, text: 'Hello', ...(expect ? { expect: { ax: { value: 'Hello' }, waitMs: 0 } } : {}) })
+    await session.close()
+    return { result, acts: desktop.acts() }
+  }
+  // Nothing was sent: the real pointer is the next route, with or without something to check.
+  for (const expect of [false, true]) {
+    const { result, acts } = await run(false, expect)
+    assert.deepEqual([result.ok, result.backendUsed, result.triedBackends, acts], [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:ax', 'type:event', 'type:foreground']])
+    assert.equal(result.verification?.outcome, expect ? 'verified' : undefined)
+  }
+  // A click went. What was asked for is checked before anything else is tried, and the intent ends there: the click
+  // is input that was delivered, so the caller reads the window, with the click named in the detail.
+  const checked = await run(true, true)
+  assert.deepEqual([checked.result.ok, checked.result.triedBackends, checked.acts], [false, ['ax', 'window_event'], ['set_value:ax', 'type:event']])
+  assert.deepEqual([checked.result.error?.code, checked.result.error?.retryable, checked.result.error?.detail?.reason, checked.result.error?.detail?.focusClick, checked.result.verification?.outcome],
+    ['needs_foreground', false, 'focus_elsewhere', true, 'failed'])
+  // With nothing to check, the next route is the real pointer, as the refusal says.
+  const unchecked = await run(true, false)
+  assert.deepEqual([unchecked.result.ok, unchecked.result.backendUsed, unchecked.acts], [true, 'foreground', ['set_value:ax', 'type:event', 'type:foreground']])
+  assert.deepEqual(unchecked.result.attempts.map(a => a.code), ['unavailable', 'needs_foreground', undefined])
 })
 
 test('waits and exact-name acts require AX permission even when driving the window is allowed', async () => {

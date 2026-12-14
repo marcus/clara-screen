@@ -90,6 +90,12 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.reason === 'string' ? { reason: message.reason } : {}),
       ...(typeof message.combos_sent === 'number' ? { combosSent: message.combos_sent } : {}),
       ...(typeof message.typed_chars === 'number' ? { typedChars: message.typed_chars } : {}),
+      // How much of a text arrived, as lengths. The text itself never rides on a refusal. With typedLength present,
+      // expectedLength is an upper bound: what the field held plus what was typed.
+      ...(typeof message.expected_length === 'number' ? { expectedLength: message.expected_length } : {}),
+      ...(typeof message.actual_length === 'number' ? { actualLength: message.actual_length } : {}),
+      ...(typeof message.typed_length === 'number' ? { typedLength: message.typed_length } : {}),
+      ...(message.focus_click === true ? { focusClick: true } : {}),
       ...(blockedBy ? { blockedBy } : {}),
       ...(typeof message.window === 'number' ? { window: message.window } : {}),
       ...(message.frame && typeof message.frame === 'object' ? { frame: frameOf(message.frame) } : {}),
@@ -462,6 +468,10 @@ export class HelperClient {
       ...(reply.target_already_front === true ? { targetAlreadyFront: true } : {}),
       ...(ACT_EFFECTS.includes(reply.effect) ? { effect: reply.effect as ActEffect } : {}),
       ...(typeof reply.focus_restored === 'boolean' ? { focusRestored: reply.focus_restored } : {}),
+      // Lifted so that a caller that drops `raw` (a compact batch step, an intent's detail, the audit) still has them.
+      ...(reply.focus_click === true ? { focusClick: true } : {}),
+      ...(reply.focus_confirmed === false ? { focusConfirmed: false } : {}),
+      ...(typeof reply.caret_at_end === 'boolean' ? { caretAtEnd: reply.caret_at_end } : {}),
       ...(chromeOpened ? { chromeOpened } : {}),
       ...(chromeClosed ? { chromeClosed } : {}),
       ...(blockedBy ? { blockedBy } : {}),

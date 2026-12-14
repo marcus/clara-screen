@@ -32,6 +32,17 @@ For right-side status items (`NSStatusItem` or tray icons), including apps with 
 
 If a background action reports `targetAlreadyFront`, the app was already in front during user activity. Check focus before sending more input.
 
+## Type into a field
+
+- Name the field: `desktop_act` with `act: "type"` and its ref. No key is sent while the app names another element as its keyboard focus, or does not answer where its focus is.
+- `focusConfirmed: false` means the keys went although the app did not name the field: it says it has no focused element, or names only the page or window the field is in. Read the field before relying on it.
+- `focusClick: true` means the field was clicked once to bring the keyboard to it. The caret is then put at the end of what the field holds. `caretAtEnd: false` means it could not be, so the text went in where the click landed.
+- `reason: "focus_elsewhere"` means an address bar, another input or another window of the app kept the keyboard and nothing was typed. With `retryable: true` nothing was sent: retry with `method: "foreground"`. With `focusClick: true` a click went and changed nothing: read the window first. From `method: "foreground"` the same call gets the same answer, and so it does after `reason: "focus_refused"` (the field refused focus and could not be clicked). Use `method: "ax"`, which inserts through accessibility, or `set_value`, which replaces the value. Neither needs keyboard focus.
+- `reason: "focus_unknown"` means the app did not answer where its keyboard is. With `retryable: true` nothing was sent: send the call again. With `typedChars` or `combosSent` the input stopped midway and the keyboard may not have moved: read the window, then send the rest.
+- A `type` with no target goes to whatever holds the window's keyboard focus. Use it only when you know what that is.
+- Do not send anything again after `reason: "delivery_unknown"` (keys or a paste went out and the field reads as before, or with `focusClick: true` a click went and the app then did not say where its keyboard is), `"value_mismatch"` (the field changed and what was typed does not account for the change) or `"focus_changed"` (another window took the keyboard; `typedChars` says how far it got). Read the window first. A mismatch carries lengths, never the text: `actualLength`, and `expectedLength`, which is an upper bound (what the field held plus what was typed) whenever `typedLength` is there too.
+- A terminal or a code editor can keep typed text out of its accessibility value, so `effect: "no_effect"` or `"unknown"` after typing there proves nothing. Check with `desktop_look`.
+
 ## Hold focus for dependent steps
 
 Native drags need `foreground`. Background menus that return `needs_foreground`, inline Finder rename and some Electron or web controls can need it too. Check policy before taking focus.

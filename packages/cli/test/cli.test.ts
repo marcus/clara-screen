@@ -653,6 +653,41 @@ test('look takes --edge and --crop, and the reply says what the helper did with 
   rt.session.close()
 })
 
+test('a compact batch step keeps what a type did for its focus, and a batch stops on a type that was refused or missed', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  type Batch = { ok: boolean; completed: number; failedAt?: number; stopped?: boolean; results: { ok: boolean; result?: any; error?: { code: string; message: string; retryable?: boolean; detail?: any } }[] }
+  const field = { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Hello', target: { ref: 'e3' } } }
+  const after = { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'after' } }
+  const typed = (): string[] => helper.of('act').map(a => a.text)
+
+  // The field was clicked once, the app did not name it, and the caret was put at the end: a step without `raw` says so.
+  helper.act = f => f.target ? { method_used: 'event', effect: 'changed', focus_click: true, focus_confirmed: false, caret_at_end: true } : { method_used: 'event', effect: 'changed' }
+  const compact = await callTool(rt, 'desktop_batch', { steps: [field, after], compact: true }) as Batch
+  assert.deepEqual([compact.ok, compact.completed], [true, 2])
+  const [first, second] = compact.results.map(r => r.result)
+  assert.deepEqual(['raw' in first, first.focusClick, first.focusConfirmed, first.caretAtEnd], [false, true, false, true])
+  assert.deepEqual(['focusClick' in second, 'focusConfirmed' in second, 'caretAtEnd' in second], [false, false, false])
+
+  // The app kept its keyboard focus on another element: nothing was typed, and the step after it never runs.
+  for (const refused of [
+    { error: 'needs_foreground', retryable: false, reason: 'focus_elsewhere', focus_click: true, detail: 'Mail kept its keyboard focus on textField "Search", not on textField "Subject", which was clicked once, so nothing was typed' },
+    { error: 'failed', retryable: true, reason: 'focus_unknown', detail: 'Mail did not answer which element has its keyboard focus, so nothing was typed into textField "Subject"' },
+    { error: 'failed', retryable: false, reason: 'delivery_unknown', typed_chars: 5, detail: 'the keys were sent and the field reads as it did before' },
+    { error: 'failed', retryable: false, reason: 'value_mismatch', expected_length: 9, actual_length: 8, typed_length: 5, typed_chars: 5, detail: 'the field changed and does not hold the typed text (8 chars now, 5 typed)' },
+  ]) {
+    helper.calls = []
+    helper.act = f => { if (f.target) throw refusalFromHelper(refused); return { method_used: 'event', effect: 'changed' } }
+    const halted = await callTool(rt, 'desktop_batch', { steps: [field, after] }) as Batch
+    assert.deepEqual([halted.ok, halted.completed, halted.failedAt, halted.stopped, halted.results.length], [false, 0, 0, true, 1], refused.reason)
+    const error = halted.results[0]!.error!
+    assert.deepEqual([error.code, error.retryable, error.detail.reason], [refused.error === 'failed' ? 'unavailable' : refused.error, refused.retryable, refused.reason])
+    assert.equal(error.detail.focusClick, refused.focus_click, 'a click that went is named, and only then')
+    assert.deepEqual(typed(), ['Hello'], 'nothing was typed after it')
+  }
+  rt.session.close()
+})
+
 test('an act reports its effect at the top level, and a batch step that requires one stops the batch when nothing changed', async () => {
   const helper = new ScriptedHelper()
   // A background click that selects no cell: delivered, and nothing moved. Typing always lands somewhere.

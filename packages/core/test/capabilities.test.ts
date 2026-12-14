@@ -179,9 +179,49 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
     ['no_window', 42, { x: 10, y: 20, width: 300, height: 200 }, 'Audacity', 'Export', 'look', false])
   const partial = refusalFromHelper({ error: 'failed', retryable: false, reason: 'focus_changed', combos_sent: 2 })
   assert.deepEqual([partial.retryable, partial.detail?.reason, partial.detail?.combosSent], [false, 'focus_changed', 2])
+  // How much of a typed text arrived reaches the caller as lengths, and so does a click that went out to focus the field.
+  const short = refusalFromHelper({ error: 'failed', retryable: false, reason: 'value_mismatch', detail: 'the field changed', expected_length: 15, actual_length: 9, typed_length: 12, typed_chars: 12 })
+  assert.deepEqual([short.detail?.reason, short.detail?.expectedLength, short.detail?.actualLength, short.detail?.typedLength, short.detail?.typedChars], ['value_mismatch', 15, 9, 12, 12])
+  // A click is input: once it went, the refusal is not retryable and says so. With nothing sent it is.
+  const notHere = refusalFromHelper({ error: 'needs_foreground', retryable: false, reason: 'focus_elsewhere', focus_click: true })
+  assert.deepEqual([notHere.code, notHere.retryable, notHere.detail?.reason, notHere.detail?.focusClick], ['needs_foreground', false, 'focus_elsewhere', true])
+  const untouched = refusalFromHelper({ error: 'needs_foreground', retryable: true, reason: 'focus_elsewhere' })
+  assert.deepEqual([untouched.retryable, untouched.detail?.reason, 'focusClick' in untouched.detail!], [true, 'focus_elsewhere', false])
+  // An app that did not answer where its keyboard focus is: before any key, and midway with the count that had gone.
+  const silent = refusalFromHelper({ error: 'failed', retryable: true, reason: 'focus_unknown' })
+  assert.deepEqual([silent.code, silent.retryable, silent.detail?.helperCode, silent.detail?.reason], ['unavailable', true, 'failed', 'focus_unknown'])
+  const midway = refusalFromHelper({ error: 'failed', retryable: false, reason: 'focus_unknown', typed_chars: 16 })
+  assert.deepEqual([midway.retryable, midway.detail?.reason, midway.detail?.typedChars], [false, 'focus_unknown', 16])
+  // A click went and the app then did not answer: input whose effect is not known, with the click named.
+  const afterClick = refusalFromHelper({ error: 'failed', retryable: false, reason: 'delivery_unknown', focus_click: true })
+  assert.deepEqual([afterClick.code, afterClick.retryable, afterClick.detail?.reason, afterClick.detail?.focusClick, 'typedChars' in afterClick.detail!], ['unavailable', false, 'delivery_unknown', true, false])
+  // A field that would not take the keyboard: nothing was sent, and the reason says the same call will not work.
+  const refusedFocus = refusalFromHelper({ error: 'failed', retryable: false, reason: 'focus_refused' })
+  assert.deepEqual([refusedFocus.code, refusedFocus.retryable, refusedFocus.detail?.reason, 'focusClick' in refusedFocus.detail!], ['unavailable', false, 'focus_refused', false])
+  const wrongKind = refusalFromHelper({ error: 'failed', expected_length: 'Window seat', actual_length: null, focus_click: 'yes' })
+  assert.deepEqual([wrongKind.detail?.expectedLength, wrongKind.detail?.actualLength, wrongKind.detail?.focusClick], [undefined, undefined, undefined], 'only a number is a length, so text cannot ride in its place')
   const badKey = refusalFromHelper({ error: 'bad_request', detail: 'unknown key', reason: 'unknown_key', index: 1, count: 2, sent: 0, grammar: 'cmd+a' })
   assert.deepEqual([badKey.code, badKey.detail?.reason, badKey.detail?.index, badKey.detail?.count, badKey.detail?.sent, badKey.detail?.grammar],
     ['bad_request', 'unknown_key', 1, 2, 0, 'cmd+a'])
+})
+
+test('what a type did to get the keyboard onto its field is on the result itself, not only in raw', async () => {
+  let reply: Record<string, unknown> = { method_used: 'event', effect: 'changed', focus_click: true, focus_confirmed: false, caret_at_end: true }
+  const client = new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {}))
+  const type = () => client.act({ act: 'type', window: 11, text: 'Hello', target: { ref: 'e5' } })
+  const clicked = await type()
+  assert.deepEqual([clicked.focusClick, clicked.focusConfirmed, clicked.caretAtEnd], [true, false, true])
+  reply = { method_used: 'event', effect: 'changed', focus_click: true, caret_at_end: false }
+  const midText = await type()
+  assert.deepEqual([midText.focusClick, 'focusConfirmed' in midText, midText.caretAtEnd], [true, false, false], 'a caret that could not be moved is said, not left out')
+  // A field the app named and nothing was done to: none of the three is there, so a plain type costs no bytes.
+  reply = { method_used: 'event', effect: 'changed' }
+  const plain = await type()
+  assert.deepEqual(['focusClick' in plain, 'focusConfirmed' in plain, 'caretAtEnd' in plain], [false, false, false])
+  // Only the helper's own booleans are taken.
+  reply = { method_used: 'event', focus_click: 'yes', focus_confirmed: true, caret_at_end: 'end' }
+  const odd = await type()
+  assert.deepEqual(['focusClick' in odd, 'focusConfirmed' in odd, 'caretAtEnd' in odd], [false, false, false])
 })
 
 test('the client names the ops, maps the replies and carries hidden bundles on every request', async () => {

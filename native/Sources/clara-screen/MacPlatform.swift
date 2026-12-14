@@ -181,6 +181,42 @@ final class MacPlatform: Platform {
     return AX.sheetHost(surface)
   }
   func focusedElement(pid: Int32) -> El? { AX.focusedElement(pid: pid).map(El.init) }
+  /// The same read with its error kept: only an app that answers that it has no focused element names nothing, and
+  /// a timeout or any other failure is unread (FocusReading.read).
+  func focusReading(pid: Int32) -> FocusReading<El> {
+    var value: AnyObject?
+    let code = AXUIElementCopyAttributeValue(AX.app(pid), kAXFocusedUIElementAttribute as CFString, &value).rawValue
+    return FocusReading.read(code: code, element: AX.element(value).map(El.init))
+  }
+
+  /// The text selected in a field: empty for a caret alone, nil when the app does not say. The runner asks this
+  /// only of a text control that is not a password field (resolveTypeTarget).
+  func selectedText(_ e: El) -> String? {
+    AX.isSecure(e.e) ? nil : AX.attr(e.e, kAXSelectedTextAttribute) as? String
+  }
+
+  /// Sets AXSelectedTextRange to an empty range after the last character and reads it back. The count is the
+  /// value's, as in replaceTextViaSelection. False for a field that does not take the range, or answers another.
+  func caretToEnd(_ e: El) -> Bool {
+    guard !AX.isSecure(e.e), AX.settable(e.e, kAXSelectedTextRangeAttribute) else { return false }
+    let count = (AX.string(AX.attr(e.e, kAXValueAttribute)) ?? "").utf16.count
+    var range = CFRange(location: count, length: 0)
+    guard let rv = AXValueCreate(.cfRange, &range),
+          AXUIElementSetAttributeValue(e.e, kAXSelectedTextRangeAttribute as CFString, rv) == .success else { return false }
+    var back = CFRange(location: -1, length: -1)
+    guard let got = AX.attr(e.e, kAXSelectedTextRangeAttribute), CFGetTypeID(got) == AXValueGetTypeID(),
+          AXValueGetValue(got as! AXValue, .cfRange, &back) else { return false }
+    return back.location == count && back.length == 0
+  }
+
+  /// The option an element names as its active one (AXActiveElement, as WebKit has it for a field with an active
+  /// descendant) and what it owns (AXOwns: in Chromium the list that holds a text field's active option).
+  func ownedElements(_ e: El) -> [El] {
+    var out: [El] = []
+    if let active = AX.element(AX.attr(e.e, "AXActiveElement")) { out.append(El(e: active)) }
+    if let owns = AX.attr(e.e, "AXOwns") as? [AnyObject] { out += owns.compactMap { AX.element($0).map(El.init) } }
+    return out
+  }
 
   func setFocused(_ e: El) -> Bool { AXUIElementSetAttributeValue(e.e, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success }
   func setSelected(_ e: El) -> Bool { AXUIElementSetAttributeValue(e.e, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success }
@@ -378,6 +414,25 @@ final class MacPlatform: Platform {
     guard let fw = AX.attr(AX.app(w.pid), kAXFocusedWindowAttribute), CFGetTypeID(fw) == AXUIElementGetTypeID() else { return false }
     let el = fw as! AXUIElement
     return AX.windowID(el) == w.id || AX.owningWindowID(el) == w.id
+  }
+  /// What the app says about its keyboard focus by window, asked when it names no focused window (KeyTarget.resolve).
+  /// An element in a sheet or a dialog counts as its owner's, as `elementWindowID` has it; one in a menu or a
+  /// popover has no window to give. The windows on screen are the ones an agent is shown.
+  func keyFocus(pid: Int32) -> KeyFocus {
+    let app = AX.app(pid)
+    func read(_ attribute: String, _ window: (AXUIElement) -> UInt32?) -> WindowReading {
+      var value: AnyObject?
+      let code = AXUIElementCopyAttributeValue(app, attribute as CFString, &value).rawValue
+      return WindowReading.read(code: code, window: AX.element(value).flatMap(window))
+    }
+    let displays = Windows.displayFrames()
+    let onScreen = Windows.raw([.optionOnScreenOnly, .excludeDesktopElements]).filter {
+      $0.pid == pid && $0.onscreen && $0.alpha > 0 && $0.frame.width >= 40 && $0.frame.height >= 40
+        && Windows.isAppWindow($0, displays: displays)
+    }.map(\.id)
+    return KeyFocus(element: read(kAXFocusedUIElementAttribute) { self.elementWindowID(El(e: $0)) },
+                    focused: read(kAXFocusedWindowAttribute, AX.windowID), main: read(kAXMainWindowAttribute, AX.windowID),
+                    onScreen: onScreen)
   }
   func activate(pid: Int32) -> Bool { Focus.activate(pid) }
   func raise(window w: WindowInfo) -> Bool {
