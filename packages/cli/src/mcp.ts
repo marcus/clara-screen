@@ -210,7 +210,7 @@ export const TOOLS: readonly ToolDef[] = [
       properties: {
         expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match.' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
         method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
-        mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { type: 'array', items: { type: 'string' } }, name: { type: 'string', description: 'For act "action": a state verb that reaches a state and reads it back, already: true when it was so (check, uncheck, expand, collapse, select, clear), scroll_to, or an action the element lists.' },
+        mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { type: 'array', items: { type: 'string' } }, name: { type: 'string', description: 'For act "action": an action the element lists, or a state verb, which reaches a state and reads it back: check, uncheck, expand, collapse, clear, scroll_to, or select (the element\'s own selected state: a row, a tab, a cell through its row; not a dropdown\'s option). already: true: it was so and nothing was sent.' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
       },
     },

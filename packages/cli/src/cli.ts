@@ -65,6 +65,7 @@ Commands
          act action --target ref:e12 --name check|uncheck|expand|collapse|select|clear|scroll_to reaches that state
          and reads it back as checked, expanded, selected or visible. already: true means it was so: nothing needed doing
          (scroll_to always asks the app to scroll, so it never says already)
+         select is the element's own selected state: a row, a tab, a cell through its row. It does not bring a dropdown to an option
   act and intent accept --expect '{"ax":{"exactName":"Subject","focused":true},"waitMs":1500}'
          AX checks use exactName, role or the named/ref target plus value, valueChanged, selected, focused or exists.
          Window checks take opened, closed, titleContains or titleChanged. All checks must verify.

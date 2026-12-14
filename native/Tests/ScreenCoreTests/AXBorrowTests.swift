@@ -577,6 +577,49 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertNil(r["already"])
   }
 
+  func testSelectRefusesWhatHasNoSelectedStateAndNeverPressesIt() {
+    // A plain button has nothing to read a selection from: a press would be a click, not a selection.
+    let refused = error { try self.verb("ok", "select") }
+    XCTAssertEqual(refused?.code, .failed)
+    XCTAssertEqual(refused?.detail, "button has no selected state; press it instead")
+    XCTAssertEqual(refused?.retryable, false)
+    XCTAssertEqual(refused?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("attr") || $0.hasPrefix("select-child") }, "nothing was sent")
+    // A row that refuses every way of selecting it and has no press: nothing was done either.
+    mac.states["row"] = AXState(selected: false)
+    mac.attrResults["AXSelected"] = .unsupported("x")
+    let none = error { try self.verb("row", "select") }
+    XCTAssertEqual(none?.detail, "row cannot be selected")
+    XCTAssertEqual(none?.extra["reason"] as? String, "unsupported_action")
+    // One whose write was taken and changed nothing was sent: it fails as it did.
+    mac.attrResults = [:]; mac.ignoredAttrs = ["AXSelected"]
+    let taken = error { try self.verb("row", "select") }
+    XCTAssertEqual(taken?.detail, "row cannot be selected")
+    XCTAssertNil(taken?.extra["reason"])
+  }
+
+  func testSelectReadsATabThatCarriesItsSelectionAsItsValue() throws {
+    // A tab or a radio button with no AXSelected says which one is chosen by its value, as a checked box does.
+    mac.nodes["tab"] = NodeInfo(role: "AXRadioButton", subrole: "AXTabButton", label: "Fares", value: "0", actions: ["AXPress"], frame: mac.nodes["ok"]!.frame)
+    mac.values["tab"] = "0"
+    mac.attrResults["AXSelected"] = .unsupported("AXError -25205")
+    mac.onPress = { [unowned self] e in mac.values[e] = "1" }
+    var pauses = 0
+    mac.onPause = { pauses += 1 }
+    var r = try verb("tab", "select")
+    XCTAssertEqual(mac.log.filter { $0 == "perform tab AXPress" }.count, 1, "pressed once")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["selected"] as? Bool, true)
+    XCTAssertNil(r["already"])
+    XCTAssertLessThan(pauses, 10, "its value shows the press at once: no half second spent on a selected state it does not have")
+    mac.log = []
+    r = try verb("tab", "select")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertEqual(r["already"] as? Bool, true)
+    XCTAssertEqual(r["selected"] as? Bool, true)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("attr") }, "nothing was sent")
+  }
+
   func testClear() throws {
     XCTAssertEqual(try verb("field", "clear")["effect"] as? String, "changed")
     XCTAssertEqual(mac.values["field"], "")

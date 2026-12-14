@@ -1922,30 +1922,42 @@ public final class Runner<P: Platform> {
       let parentEl = platform.parent(e)
       let row = (info.role == "AXCell" && parentEl.flatMap { platform.info($0)?.role } == "AXRow") ? parentEl : nil
       let rowBefore = row.flatMap { platform.state($0) }
-      let reached = { self.platform.state(e)?.selected == true || (row.map { self.platform.state($0)?.selected == true } ?? false) }
-      if before?.selected == true || rowBefore?.selected == true { return (.noEffect, ["already": true, "selected": true]) }
+      // A tab or a radio button with no AXSelected says which one is chosen by its value.
+      let byValue = info.role == "AXRadioButton" && before?.selected == nil
+      let own = { (s: AXState?) -> Bool? in s?.selected ?? (byValue ? s?.checked : nil) }
+      // Nothing says whether it is selected: a press would be a click, not a selection, and nothing could be read back.
+      guard own(before) != nil || rowBefore?.selected != nil else {
+        throw unsupported("\(AXTree.shortRole(info.role)) has no selected state; press it instead")
+      }
+      let reached = { own(self.platform.state(e)) == true || (row.map { self.platform.state($0)?.selected == true } ?? false) }
+      if own(before) == true || rowBefore?.selected == true { return (.noEffect, ["already": true, "selected": true]) }
       d.left = true
       var done = false
+      var took = false   // the app accepted a write, whatever came of it
       var selectedViaRow = false
+      func wrote(_ r: AXOutcome) throws -> Bool {
+        guard try settle(r, reached) else { return false }
+        took = true
+        return waitFor(reached)
+      }
       if let row {
         // AppKit NSOutlineView/NSTableView selection lives on the enclosing AXRow, not the AXCell.
-        done = try settle(platform.setAttribute(row, "AXSelected", .bool(true)), reached) && waitFor(reached)
+        done = try wrote(platform.setAttribute(row, "AXSelected", .bool(true)))
         if done { selectedViaRow = true }
       }
+      if !done { done = try wrote(platform.setAttribute(e, "AXSelected", .bool(true))) }
+      if !done, let parent = parentEl { done = try wrote(platform.selectChild(e, in: parent)) }
       if !done {
-        done = try settle(platform.setAttribute(e, "AXSelected", .bool(true)), reached) && waitFor(reached)
-      }
-      if !done, let parent = parentEl {
-        done = try settle(platform.selectChild(e, in: parent), reached) && waitFor(reached)
-      }
-      if !done {
-        guard try pressIfStill(reached, e, info) else { throw ScreenError(.failed, "\(AXTree.shortRole(info.role)) cannot be selected") }
+        guard try pressIfStill(reached, e, info) else {
+          let detail = "\(AXTree.shortRole(info.role)) cannot be selected"
+          throw took ? ScreenError(.failed, detail) : unsupported(detail)
+        }
         _ = waitFor(reached)
       }
-      // Selected when the element or its row says so, and left out when neither has a selected state to read.
+      // Selected when the element or its row says so.
       var extra: JSON = [:]
       if reached() { extra["selected"] = true }
-      else if let still = platform.state(e)?.selected ?? row.flatMap({ platform.state($0)?.selected }) { extra["selected"] = still }
+      else if let still = own(platform.state(e)) ?? row.flatMap({ platform.state($0)?.selected }) { extra["selected"] = still }
       if let row, selectedViaRow || (before?.selected == nil && platform.state(e)?.selected == nil) {
         return (Effect.ax(before: rowBefore, after: platform.state(row), targeted: true), extra)
       }

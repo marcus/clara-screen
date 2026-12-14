@@ -1421,6 +1421,9 @@ test('a state verb that found nothing to do says already with the state it read,
     assert.match(help, new RegExp(`--name [^\\n]*\\b${verb}\\b`), `help names ${verb}`)
   }
   assert.match(named, /already: true/)
+  // What select is, where an agent might reach for it to pick from a dropdown.
+  assert.match(named, /select \(the element's own selected state: a row, a tab, a cell through its row; not a dropdown's option\)/)
+  assert.match(help, /select is the element's own selected state: a row, a tab, a cell through its row\. It does not bring a dropdown to an option/)
   assert.match(help, /already: true means it was so: nothing needed doing/)
   assert.match(help, /scroll_to always asks the app to scroll, so it never says already/)
   assert.match(help, /a state verb that says already: true passes both/)

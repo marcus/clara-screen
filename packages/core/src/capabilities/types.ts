@@ -137,6 +137,8 @@ export interface ActRequest {
   /**
    * For `action`: one of the element's own accessibility actions (`menu` is AXShowMenu), or a state verb, which
    * reaches a state and reads it back: `check`, `uncheck`, `expand`, `collapse`, `select`, `clear`, `scroll_to`.
+   * `select` is the element's own selected state (a row, a tab, a cell through its row), not a dropdown's option.
+   * A verb the element does not take is refused with `detail.reason: "unsupported_action"`, not retryable.
    */
   name?: string
   dx?: number
