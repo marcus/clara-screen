@@ -46,7 +46,10 @@ export interface PageOutlineOptions { query?: string; role?: string; exactName?:
 export interface PageOutline { clipped?: number; text: string; shown: number; total: number; truncated: boolean }
 export interface CdpLocated {
   x: number; y: number; frame: Frame; tag?: string; text?: string
-  /** The element is a credential field (see SECRET_FIELD): its `text` is withheld, whatever it holds. */
+  /**
+   * The element is a credential field (see SECRET_FIELD): `text` never holds its value. Text that the element shows
+   * as its own, as a control the page builds can, is text on the page and is returned.
+   */
   secure?: true
 }
 /** What a page says of its own viewport: its size in CSS pixels, scroll bars included, and how it is shown. */
