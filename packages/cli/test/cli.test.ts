@@ -710,7 +710,7 @@ test('batch runs tool calls in order on one session and one lease, and stops at 
  * A helper on a real unix socket that takes an act or a clipboard request and loses the reply: the connection drops
  * before it answers. The real port then decides what the caller is told. `took` is what it was sent, in order.
  */
-async function lossyHelper(): Promise<{ path: string; took: string[]; close(): Promise<void> }> {
+async function lossyHelper(lose: (m: { op: string; act?: string }) => boolean = () => true): Promise<{ path: string; took: string[]; close(): Promise<void> }> {
   const path = join(scratch, `lossy-${Math.random().toString(36).slice(2, 8)}.sock`)
   const sockets = new Set<Socket>(), took: string[] = []
   const window = { window: 11, pid: 1, bundle: 'com.example.timetable', app: 'Timetable', title: 'Sailings', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }
@@ -722,8 +722,9 @@ async function lossyHelper(): Promise<{ path: string; took: string[]; close(): P
       buffer += chunk
       for (let nl = buffer.indexOf('\n'); nl >= 0; nl = buffer.indexOf('\n')) {
         const m = JSON.parse(buffer.slice(0, nl)); buffer = buffer.slice(nl + 1)
-        if (m.op === 'act' || m.op === 'clipboard') { took.push(`${m.op} ${m.text ?? m.act}`); socket.destroy(); return }
-        const reply = m.op === 'hello' ? { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false }
+        if (m.op === 'act' || m.op === 'clipboard') { took.push(`${m.op} ${m.text ?? m.act}`); if (lose(m)) { socket.destroy(); return } }
+        const reply = m.op === 'act' ? { method_used: m.method ?? 'event', effect: 'changed' }
+          : m.op === 'hello' ? { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false }
           : m.op === 'windows' ? { windows: [window] } : m.op === 'window_info' ? (m.window === 999 ? { ok: false, error: 'no_window', detail: 'gone' } : { window })
           : m.op === 'ax_tree' ? { text: 'e1 AXWindow "Sailings"\n  e3 AXButton "Book" press 10,20 80x24', refs: 2, truncated: false, window: 11, generation: 1 } : {}
         socket.write(JSON.stringify({ id: m.id, ok: true, ...reply }) + '\n')
@@ -757,6 +758,9 @@ test('an act whose reply was lost comes out of the CLI, of MCP and of a batch st
       assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent], [true, { error: lost }])
       assert.equal(helper.took.length, 3)
     } finally { await rt.session.close() }
+    // A scroll says the same words and is not retryable either, but names no reason: it moved the view and pressed nothing.
+    const scroll = await run(...socket, 'act', 'scroll', '--window', '11', '--target', 'point:400,300', '--dy', '5', '--compact')
+    assert.deepEqual([scroll.code, scroll.json], [1, { error: { ...lost, detail: { op: 'act' } } }])
   } finally { await helper.close() }
 })
 
@@ -789,6 +793,24 @@ test('a batch ends at a step whose delivery is unknown, even when told to go on'
       assert.deepEqual([onward.ok, onward.failedAt, onward.stopped, onward.results.map(r => r.ok), onward.results[0]!.error.code], [false, 0, undefined, [false, true], 'no_window'])
     } finally { await rt.session.close() }
   } finally { await helper.close() }
+
+  // A scroll is the one exception. It moved the view and pressed nothing, and whoever scrolls reads before the next
+  // step: its lost reply names no reason, so a batch told to go on goes on. One that was not told ends at the step.
+  const wheel = await lossyHelper(m => m.act === 'scroll')
+  try {
+    const rt = await createRuntime({ socket: wheel.path, policyPath: POLICY, caller: 'tester' })
+    try {
+      const scroll = { tool: 'desktop_act', args: { act: 'scroll', window: 11, target: 'point:400,300', dy: 5 } }
+      const onward = await callTool(rt, 'desktop_batch', { steps: [scroll, type('after')], continueOnError: true }) as Batch
+      assert.deepEqual([onward.ok, onward.failedAt, onward.stopped, onward.results.map(r => r.ok)], [false, 0, undefined, [false, true]])
+      const lost = onward.results[0]!.error
+      assert.deepEqual([lost.code, lost.retryable, lost.detail], ['unavailable', false, { op: 'act' }])
+      assert.match(lost.message, /The act may have taken effect: read the window again before sending it again$/)
+      assert.deepEqual(wheel.took, ['act scroll', 'act after'])
+      const halted = await callTool(rt, 'desktop_batch', { steps: [scroll, type('never')] }) as Batch
+      assert.deepEqual([halted.ok, halted.failedAt, halted.results.length, wheel.took.length], [false, 0, 1, 3])
+    } finally { await rt.session.close() }
+  } finally { await wheel.close() }
 })
 
 test('open starts an app in the background, waits for its window, and only comes forward when asked', async () => {
@@ -5853,7 +5875,8 @@ const KINDS: Record<string, { by: string; always: string[]; base: Record<string,
       press: [{ target: 'ref:e3', button: 'right', count: 2, mods: ['shift'] }],
       click: [{ target: 'point:4,5', button: 'right', count: 2, mods: ['cmd'] }],
       action: [{ target: 'ref:e3', name: 'AXShowMenu' }],
-      dialog: [{ name: 'accept', text: 'Island', window: -1 }],
+      // A dialog is answered on a page, where settleMs is refused: every other kind here is sent to a window, which takes it.
+      dialog: [{ name: 'accept', text: 'Island', window: -1, settleMs: undefined }],
       drag: [{ target: 'point:4,5', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'left', mods: ['opt'] }],
       scroll: [{ target: 'point:4,5', dx: 0, dy: 3, unit: 'line' }],
       type: [{ target: 'ref:e3', text: 'Harbour', confirm: true }, { text: 'Harbour' }],
@@ -5983,6 +6006,66 @@ test('the table of kinds can give a key to a kind on one route: read on a page a
     Object.assign(paged, before)
   }
   await rt.session.close()
+})
+
+test('settleMs is refused for an act on a page, where no effect is read: it is not checked for its range and then dropped', async () => {
+  const { helper, rt } = await runtime({ ...noApps, profile: 'unattended' })
+  const sent: unknown[] = [], page = recordingPage(rt, sent)
+  const said = 'an act on a page over DevTools (method cdp, or a headless page) reads no effect, so it takes no settleMs'
+  const at = (x: number, y: number) => ({ point: { x, y } })
+  // Each kind that has a page form, as a request that reaches the page, and the same with a wait before the effect is read.
+  const calls: Record<string, Record<string, unknown>> = { press: { target: at(4, 5) }, click: { target: at(4, 5) }, drag: { target: at(4, 5), to: at(40, 50) }, scroll: { target: at(4, 5), dy: 3 }, type: { text: 'Harbour' }, keys: { keys: ['Enter'] } }
+  for (const [kind, call] of Object.entries(calls)) {
+    sent.length = 0
+    await callTool(rt, 'desktop_act', { act: kind, window: page, ...call })
+    assert.ok(sent.length > 0, `act ${kind} reached the page`)
+    for (const settleMs of [900, 200, 0]) {
+      sent.length = 0
+      const refused = await refusal(callTool(rt, 'desktop_act', { act: kind, window: page, ...call, settleMs }))
+      assert.deepEqual([refused.code, refused.message, sent], ['bad_request', said, []], `act ${kind} with settleMs ${settleMs}`)
+    }
+  }
+  // Method cdp is the page's route whatever the window, and a dialog is answered on a page.
+  assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'click', window: 11, method: 'cdp', target: at(4, 5), settleMs: 900 }))).message, said)
+  const answers: unknown[] = []
+  rt.registry.cdpFor(page)!.answerDialog = async (accept, text) => { answers.push([accept, text]); return { type: 'prompt', message: 'Destination?' } }
+  assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'dialog', window: page, name: 'accept', settleMs: 900 }))).message, said)
+  assert.equal((await refusal(rt.session.act(rt.caller, { act: 'dialog', window: page, name: 'accept', settleMs: 900 }))).message, said)
+  assert.deepEqual(answers, [], 'the dialog was not answered')
+  // A value out of range is still that, and one that is not given is not refused: a client that writes every key out sends null.
+  assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'click', window: page, target: at(4, 5), settleMs: 5000 }))).message, 'settleMs must be an integer from 0 to 2000')
+  sent.length = 0
+  await callTool(rt, 'desktop_act', { act: 'click', window: page, target: at(4, 5), settleMs: null })
+  assert.ok(sent.length > 0)
+
+  // A batch knows before its first step: the press that comes first is not sent.
+  sent.length = 0
+  const acts = helper.of('act').length
+  const batch = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' } }, { tool: 'desktop_act', args: { act: 'click', window: page, target: at(4, 5), settleMs: 900 } }] }))
+  assert.deepEqual([batch.code, batch.message, helper.of('act').length, sent], ['bad_request', `steps[1]: ${said}`, acts, []])
+  // The session says the same to a host that calls it without the tool table.
+  const direct = await refusal(rt.session.act(rt.caller, { act: 'click', window: page, target: at(4, 5), settleMs: 900 }))
+  assert.deepEqual([direct.code, direct.message, sent], ['bad_request', said, []])
+  // Over MCP and from the command line.
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: { act: 'click', window: page, target: 'point:4,5', settleMs: 900 } } })
+  assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent.error], [true, direct.toJSON()])
+  await rt.session.close()
+  const cli = await run(...OFF, 'act', 'click', '--window', '11', '--method', 'cdp', '--target', 'point:4,5', '--settle-ms', '900', '--compact')
+  assert.deepEqual([cli.code, cli.json.error.code, cli.json.error.message], [1, 'bad_request', said])
+  // For a window it is what it was: the wait goes to the helper.
+  const { helper: desk, rt: rt2 } = await runtime()
+  await callTool(rt2, 'desktop_act', { act: 'press', window: 11, target: 'ref:e3', settleMs: 900 })
+  assert.equal(desk.of('act').at(-1)!.settle_ms, 900)
+  await rt2.session.close()
+  // A refusal that lists what a page act takes does not list it, and one for a window still does.
+  const { rt: rt3 } = await runtime({ ...noApps, profile: 'unattended' })
+  const paged = recordingPage(rt3, [])
+  const takes = async (call: Record<string, unknown>) => (await refusal(callTool(rt3, 'desktop_act', call))).message.split('. It takes ')[1]!.split(', ')
+  assert.deepEqual([(await takes({ act: 'click', window: paged, target: at(4, 5), name: 'Save' })).includes('settleMs'), (await takes({ act: 'click', window: 11, target: 'ref:e3', name: 'Save' })).includes('settleMs')], [false, true])
+  await rt3.session.close()
+  // Where an agent reads it: the argument's description and the help.
+  assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.settleMs as { description: string }).description, / Refused over DevTools \(method cdp, or a headless page\), where no effect is read\.$/)
+  assert.match((await run('help')).out, /--settle-ms n waits[^\n]*\n +it is refused over DevTools \(--method cdp, or a headless page\), where no effect is read\n/)
 })
 
 test('a key that changes what a page is sent is one its kind takes for a page: the table refuses nothing the page route reads', async () => {

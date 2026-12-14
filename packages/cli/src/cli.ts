@@ -148,6 +148,7 @@ Commands
          use space for the space bar. Page scroll requires a point and accepts --mods shift
          native scroll with no --target scrolls at the middle of the window
          --settle-ms n waits that long before the effect is read (0 to 2000, default 200), for a page that is slow to show it
+         it is refused over DevTools (--method cdp, or a headless page), where no effect is read
          the reply's effect is changed, no_effect (delivered, nothing moved) or unknown; focusRestored says
          whether the window that was in front is in front again, and focusNote beside a false says why it was
          left, when the helper knows: a window the app opened or the user chose keeps the keyboard on purpose

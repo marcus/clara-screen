@@ -15,6 +15,7 @@ import {
 import type { CaptureRect, VlaObs, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
 import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
 import { identifyBrowser, localProbe, machineProbe } from '../src/capabilities/cdp-browser.ts'
+import { neverWritten } from '../src/capabilities/helper-port.ts'
 import type { BrowserIdentity, BrowserProbe } from '../src/capabilities/cdp-browser.ts'
 import { DesktopSession, IntentRouter } from '../src/router/index.ts'
 import { AX_CANDIDATES, bestAxNodes, exactAxTarget } from '../src/capabilities/ax-backend.ts'
@@ -318,6 +319,8 @@ test('a lost reply to an op that puts input on the desktop is not retryable and 
     assert.equal((act as ScreenRefusal).message, 'Clara Screen went away: closed. The act may have taken effect: read the window again before sending it again')
     assert.equal((dropped as ScreenRefusal).message, 'Clara Screen went away: closed. The window move or resize may have taken effect: list the windows again before sending it again')
     assert.equal(seen.filter(op => op === 'act').length, 2, 'the port sent neither act a second time')
+    // Each of the three was written, the read too: a reply that was lost is not a request the port never wrote.
+    assert.deepEqual([act, tree, dropped].map(e => neverWritten(e)), [false, false, false])
 
     // Closing the port with an act in flight says the same.
     const pending = port.request('act', { act: 'press' }).catch(e => e)
@@ -328,9 +331,13 @@ test('a lost reply to an op that puts input on the desktop is not retryable and 
 
   // A helper that was never reached was never sent the act: that is still safe to try again.
   const none = new SocketHelperPort({ path: join(tmpdir(), `cs-none-${process.pid}.sock`), connectTimeoutMs: 300 })
-  assert.deepEqual(shape(await none.request('act', { act: 'type', text: 'Harbour' }).catch(e => e)), ['unavailable', true, undefined, undefined])
-  // And so is a refusal the helper itself sent: it says what happened.
+  const unreached = await none.request('act', { act: 'type', text: 'Harbour' }).catch(e => e) as ScreenRefusal
+  assert.deepEqual(shape(unreached), ['unavailable', true, undefined, undefined])
+  assert.match(unreached.message, /^Clara Screen is not running \(/)
+  assert.equal(neverWritten(unreached), true)
+  // And so is a refusal the helper itself sent: it says what happened. That is an answer, not a request left unwritten.
   assert.equal(refusalFromHelper({ error: 'needs_foreground', detail: 'the window is covered', retryable: true }).retryable, true)
+  assert.equal(neverWritten(refusalFromHelper({ error: 'failed', detail: 'the window is still covered; nothing was sent', retryable: true })), false)
 })
 
 test('an act the socket refused to write was never sent, so it stays retryable', async () => {
@@ -365,6 +372,10 @@ test('an act the socket refused to write was never sent, so it stays retryable',
     assert.deepEqual(shape(closed), ['unavailable', true, undefined])
     assert.match((closed as ScreenRefusal).message, /^Clara Screen went away before the act was sent \(ERR_STREAM_DESTROYED\)$/)
     assert.deepEqual(seen.filter(op => op === 'act'), [])
+    // The port says which of its refusals these are: the router asks before it reads a postcondition.
+    assert.deepEqual([never, read, closed].map(e => neverWritten(e)), [true, true, true])
+    // The third of the port's sentences for it, for a socket that is gone before the request is made.
+    assert.equal(neverWritten(new ScreenRefusal('unavailable', 'Clara Screen is not connected', { retryable: true })), true)
   } finally { port.close(); await helper.close() }
 })
 
@@ -424,6 +435,140 @@ test('an act whose reply is lost ends an intent: no other route sends the input 
     })
     assert.equal(seen.filter(m => m.op === 'act').length, 2)
   } finally { await session.close(); port.close(); await helper.close() }
+})
+
+test('a lost reply to a scroll names no reason, so scroll_until goes on: it moved the view and pressed nothing', async () => {
+  const shape = (e: unknown) => { const r = e as ScreenRefusal; return [r.code, r.retryable, r.detail] }
+  const window = { window: 11, pid: 1, bundle: 'com.example.timetable', app: 'Timetable', title: 'Sailings', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }
+  const head = 'e1 AXWindow "Sailings"\n  e3 AXButton "Book" press 10,20 80x24'
+  // What the fake helper took, and which of the acts it takes are lost: the connection drops before the reply.
+  // `tree` is what a read lists, of the part in view or past it, and `outside` how many elements a read in view left out.
+  let acts: string[] = [], lose: (n: number) => boolean = () => true, tree: (past: boolean) => string = () => head, outside = 0, quiet = false
+  const helper = await socketHelper((message, socket) => {
+    switch (message.op) {
+      case 'hello': return { ok: true, grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true, ax_offscreen: true } }
+      case 'windows': return { ok: true, windows: [window] }
+      case 'ax_tree': return { ok: true, text: tree(message.offscreen === true), refs: 3, truncated: false, window: 11, generation: 1, ...(outside ? { offscreen: outside } : {}) }
+      case 'act':
+        acts.push(`${message.act}${message.name ? ':' + message.name : ''}/${message.method ?? 'auto'}`)
+        if (quiet) return undefined
+        if (lose(acts.length)) { socket.destroy(); return undefined }
+        return { ok: true, method_used: message.method ?? 'event', effect: 'changed' }
+      default: return { ok: true }
+    }
+  })
+  const port = new SocketHelperPort({ path: helper.path })
+  const session = new DesktopSession({ registry: new CapabilityRegistry({ helper: port }), userActive: () => false })
+  const caller = { id: 'agent-a', name: 'Agent A' }
+  try {
+    // The plumbing: a wheel scroll and scroll_to are still not the same call to send again without a look, in the
+    // words of any act, but they name no delivery_unknown. Shown twice is shown once. The name is read as the helper
+    // reads it, and the element's own action that shows it is the same scroll.
+    const gone = 'Clara Screen went away: closed. The act may have taken effect: read the window again before sending it again'
+    for (const scroll of [{ act: 'scroll', dy: 5 }, { act: 'action', name: 'scroll_to' }, { act: 'action', name: 'Scroll-To' }, { act: 'action', name: 'AXScrollToVisible' }, { act: 'action', name: 'ScrollToVisible' }]) {
+      const lost = await port.request('act', { window: 11, ...scroll }).catch(e => e) as ScreenRefusal
+      assert.deepEqual([shape(lost), lost.message], [['unavailable', false, { op: 'act' }], gone], JSON.stringify(scroll))
+    }
+    quiet = true
+    const slow = await port.request('act', { window: 11, act: 'scroll', dy: 5 }, 40).catch(e => e) as ScreenRefusal
+    assert.deepEqual(shape(slow), ['timeout', false, { op: 'act' }])
+    assert.equal(slow.message, 'Clara Screen did not answer the act within 0 s. The act may still be running (releasing its lease stops it) or may have taken effect: read the window again before sending it again')
+    quiet = false
+    // Every other act names it: an action that is not a scroll, and one that pages a scroll area, which twice is two pages.
+    for (const other of [{ act: 'action', name: 'check' }, { act: 'action', name: 'AXScrollDownByPage' }, { act: 'action' }, { act: 'press' }, { act: 'drag' }, { act: 'type', text: 'Harbour' }]) {
+      assert.deepEqual(shape(await port.request('act', { window: 11, ...other }).catch(e => e)), ['unavailable', false, { reason: 'delivery_unknown', op: 'act' }], JSON.stringify(other))
+    }
+
+    // The text is in the tree and out of view: the first route asks its scroll area to show it, and that reply is lost.
+    // The next route reads the window, which is what a scroll is followed by anyway, and finds it.
+    acts = []; lose = n => n === 1
+    tree = () => `${head}\n  e9 AXStaticText "Sailing 40" 10,900 200x20`
+    const shown = await session.intent(caller, { verb: 'scroll_until', window: 11, targetText: 'Sailing 40' })
+    assert.deepEqual([shown.ok, shown.triedBackends, shown.error, acts], [true, ['ax', 'window_event'], undefined, ['action:scroll_to/ax']])
+
+    // The text comes into the tree with the third scroll, and the reply to the second wheel step is lost: the next
+    // route scrolls on from wherever the view is.
+    acts = []; lose = n => n === 2
+    tree = () => `${head}\n  e9 AXStaticText "Sailing ${acts.length >= 3 ? 40 : acts.length}" 10,300 200x20`
+    const found = await session.intent(caller, { verb: 'scroll_until', window: 11, targetText: 'Sailing 40' })
+    assert.deepEqual([found.ok, found.triedBackends, found.error, acts], [true, ['ax', 'window_event', 'foreground'], undefined, ['scroll/event', 'scroll/event', 'scroll/foreground']])
+
+    // A click on a button that is out of view scrolls it into view first, and that is the same scroll: its reply is
+    // lost, the next route reads again, finds the button in view and clicks it once.
+    acts = []; lose = n => n === 1; outside = 5
+    tree = past => acts.length ? `${head}\n  e9 AXButton "Send order" press @20,300 120×24` : past ? `${head}\n  e9 AXButton "Send order" press offscreen @20,860 120×24` : head
+    const sent = await session.intent(caller, { verb: 'click', window: 11, target: { name: 'Send order', role: 'button' } })
+    assert.deepEqual([sent.ok, sent.triedBackends, sent.error, acts], [true, ['ax', 'window_event'], undefined, ['action:scroll_to/ax', 'click/event']])
+
+    // A press whose reply is lost still ends its intent, as in the test above.
+    acts = []; lose = () => true; outside = 0; tree = () => head
+    const click = await session.intent(caller, { verb: 'click', window: 11, target: 'Book' })
+    assert.deepEqual([click.ok, click.triedBackends, click.error?.detail?.reason, acts], [false, ['ax'], 'delivery_unknown', ['press/ax']])
+  } finally { await session.close(); port.close(); await helper.close() }
+})
+
+test('an act that was never written stays retryable with an expect: nothing is checked, and an intent goes on', async () => {
+  const window = { window: 11, pid: 1, bundle: 'com.example.timetable', app: 'Timetable', title: 'Sailings', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }
+  const tree = 'e1 AXWindow "Sailings"\n  e3 AXButton "Book" press 10,20 80x24\n  e4 AXTextField "Passenger" 10,60 200x24'
+  let acts: string[] = []
+  const helper = await socketHelper(message => {
+    switch (message.op) {
+      case 'hello': return { ok: true, grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true } }
+      case 'windows': return { ok: true, windows: [window] }
+      case 'ax_tree': return { ok: true, text: tree, refs: 3, truncated: false, window: 11, generation: 1 }
+      case 'act': acts.push(`${message.act}/${message.method ?? 'auto'}`); return { ok: true, method_used: message.method ?? 'event', effect: 'changed' }
+      default: return { ok: true }
+    }
+  })
+  // The real port, and a helper that goes away just before the next act is written: a crash, a quit, an update. The
+  // client has not seen the connection close, so the write fails under it. The helper is back for the call after,
+  // unless `back` says that it stays away.
+  const real = new SocketHelperPort({ path: helper.path })
+  let leave = false, back = true
+  const listen = () => new Promise<void>(r => helper.server.listen(helper.path, r))
+  const port: HelperPort = {
+    request: (op, fields, timeoutMs) => {
+      if (leave && op === 'act') { leave = false; for (const socket of helper.sockets) socket.destroy(); if (!back) helper.server.close() }
+      return real.request(op, fields, timeoutMs)
+    },
+    state: () => real.state(), onEvent: listener => real.onEvent(listener), connect: () => real.connect(), close: () => real.close(),
+  }
+  const session = new DesktopSession({ registry: new CapabilityRegistry({ helper: port }), userActive: () => false })
+  const caller = { id: 'agent-a', name: 'Agent A' }
+  const unsent = /^Clara Screen went away before the act was sent \(E[A-Z]+\)/
+  try {
+    // An act with an expect. The check is for input that may have landed, and none was written: the refusal is the
+    // port's own, and the same call is safe to send again.
+    leave = true
+    const typed = await session.act(caller, { act: 'type', window: 11, text: 'Harbour Island', expect: { ax: { exactName: 'Passenger', valueChanged: true }, waitMs: 100 } }).catch(e => e) as ScreenRefusal
+    assert.deepEqual([typed.code, typed.retryable, typed.detail?.reason, acts], ['unavailable', true, undefined, []])
+    assert.match(typed.message, unsent)
+
+    // An intent without an expect goes on to its next route, which finds the helper back and clicks once.
+    leave = true
+    const plain = await session.intent(caller, { verb: 'click', window: 11, target: 'Book' })
+    assert.deepEqual([plain.ok, plain.triedBackends, acts], [true, ['ax', 'window_event'], ['click/event']])
+    assert.match(plain.attempts[0]!.message ?? '', unsent)
+
+    // With an expect it does the same: the press that was never written is not what the check is for, and it does
+    // not end the intent as input that may have landed does. The check comes after the click that went out, and passes.
+    acts = []; leave = true
+    const checked = await session.intent(caller, { verb: 'click', window: 11, target: 'Book', expect: { ax: { exactName: 'Book', exists: true }, waitMs: 100 } })
+    assert.deepEqual([checked.ok, checked.triedBackends, checked.error, acts], [true, ['ax', 'window_event'], undefined, ['click/event']])
+    assert.match(checked.attempts[0]!.message ?? '', unsent)
+    assert.equal(checked.verification?.outcome, 'verified')
+
+    // The helper stays away: every route after the first is refused before it writes, in the port's other words for
+    // it. The intent's error is that refusal as it is, retryable, with or without an expect.
+    for (const expect of [undefined, { ax: { exactName: 'Book', exists: true }, waitMs: 100 }]) {
+      acts = []; leave = true; back = false
+      const away = await session.intent(caller, { verb: 'click', window: 11, target: 'Book', ...(expect ? { expect } : {}) })
+      assert.deepEqual([away.ok, away.error?.code, away.error?.retryable, away.error?.detail?.reason, away.verification, acts], [false, 'unavailable', true, undefined, undefined, []], JSON.stringify(expect))
+      assert.match(away.error?.message ?? '', /^Clara Screen is not running \(/)
+      assert.match(away.attempts[0]!.message ?? '', unsent)
+      await listen()
+    }
+  } finally { await session.close(); real.close(); await helper.close() }
 })
 
 test('the client names the ops, maps the replies and carries hidden bundles on every request', async () => {
