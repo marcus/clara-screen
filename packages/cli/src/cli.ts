@@ -55,7 +55,8 @@ Commands
                                         a line cuts a label at 80 characters and a value at 60; clipped counts those.
                                         --query follows a cut text with the part that matched: match="…the words…"
                                         --ref e12 adds element: that label and value whole, line breaks and quotes kept
-                                        --full lists every label and value whole, within --max-bytes
+                                        --full gives those texts the bytes the listing leaves under --max-bytes: the same
+                                        elements, the shortest texts whole, and a text still cut says its size: valueBytes=2048
   intent <click|drag|set_field|menu|scroll_until> --window N
          [--target T] [--from T] [--to T] [--text s] [--path "File>Export>PNG"] [--target-text s] [--container T]
          [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--button right] [--count 2] [--submit]

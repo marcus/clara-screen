@@ -1728,9 +1728,9 @@ test('ax --full lists whole text on a helper that can, and is refused on one tha
   assert.deepEqual(call, { name: 'desktop_ax', args: { window: 11, query: 'ferry', full: true } })
   const tool = TOOLS.find(t => t.name === 'desktop_ax')!
   assert.deepEqual(tool.inputSchema.properties.full, { type: 'boolean' })
-  assert.match(tool.description, /clipped counts those: read one by ref \(element has its label and value whole, line breaks and quotes kept\) or all with full/)
+  assert.match(tool.description, /clipped counts those: read one by ref \(element has its label and value whole, line breaks and quotes kept\), or pass full to fit as much of each as maxBytes leaves \(no element is dropped; a text still cut is followed by its size, valueBytes=N\)/)
   const help = (await run('help')).out
-  for (const words of ['[--full]', '--full lists every label and value whole, within --max-bytes', 'clipped counts those', '--ref e12 adds element']) assert.ok(help.includes(words), words)
+  for (const words of ['[--full]', '--full gives those texts the bytes the listing leaves under --max-bytes', 'a text still cut says its size: valueBytes=2048', 'clipped counts those', '--ref e12 adds element']) assert.ok(help.includes(words), words)
 
   const helper = new WholeTextHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })

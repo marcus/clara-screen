@@ -557,6 +557,19 @@ test('the part of a cut text a search matched is a part of its own, never the la
   assert.deepEqual(port.of('ax_tree').map(f => f.excerpt), [true, undefined, undefined])
 })
 
+test('the size after a text a full read cut is a part of its own: the line parses as before and its flags are still read', () => {
+  const start = 'Line 1 of the sailing log: the ferry left pier 4 on time. Line 2 of the sailing log.'
+  const text = `e2 AXTextArea "" value="${start}…" valueBytes=14875 match="…see the deck notes for berth six…" menu disabled @0,40 800×400\n`
+    + `e7 AXTextField "${'Departures board. '.repeat(6)}…" value="pier/4" labelBytes=900 confirm focused\n… 2 texts cut short\n`
+  const nodes = parseAxText(text)
+  assert.deepEqual(nodes.map(n => [n.ref, n.value, n.disabled === true]), [['e2', `${start}…`, true], ['e7', 'pier/4', false]])
+  assert.ok(nodes[1]!.rest.split(' ').includes('focused'))
+  // The size and the part are no text of the element: a name does not match them.
+  assert.deepEqual(matchAxNodes(nodes, { text: 'deck notes' }).map(n => n.ref), [])
+  assert.deepEqual(matchAxNodes(nodes, { text: '14875' }).map(n => n.ref), [])
+  assert.deepEqual(matchAxNodes(nodes, { text: 'pier/4' }).map(n => n.ref), ['e7'])
+})
+
 
 test('ax acts go through accessibility and the menu bar is walked one level at a time', async () => {
   const bars = ['m1 AXMenuBarItem "File"\nm2 AXMenuBarItem "Edit"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n  m6 AXMenuItem "Print…"', 'm1 AXMenuBarItem "File"\n  m5 AXMenuItem "Export"\n    m8 AXMenuItem "PNG"']

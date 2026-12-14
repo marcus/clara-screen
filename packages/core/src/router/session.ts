@@ -236,7 +236,8 @@ export interface AxResult {
   window: number; text: string; refs: number; truncated: boolean; generation?: number; uniqueRef?: string
   /**
    * How many labels and values `text` shows only in part, each ending in an ellipsis. Not `truncated`, which is about
-   * elements left out. A read by `ref` gives one of them whole (`element`), and `full` lists them all whole.
+   * elements left out. A read by `ref` gives one of them whole (`element`), and `full` gives them the bytes the
+   * listing leaves under `maxBytes`.
    */
   clipped?: number
   /** The element `ref` names, or the one match of a query, role or exactName whose line is cut. */

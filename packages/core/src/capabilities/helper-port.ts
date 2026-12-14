@@ -276,7 +276,10 @@ export interface AxTreeOptions {
   exactName?: string
   ref?: string
   skeleton?: boolean
-  /** Every label and value whole instead of cut at the listing width. Refused for a helper whose hello lacks `capabilities.ax_full_text`. */
+  /**
+   * More of every label and value than the listing width, from the bytes the listing leaves under `maxBytes`: the
+   * same elements are listed. Refused for a helper whose hello lacks `capabilities.ax_full_text`.
+   */
   full?: boolean
   /**
    * On a `query` read, follow a text the line cut with the part of it around the match (`match="…"`). For a read an

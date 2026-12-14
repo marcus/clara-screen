@@ -1,6 +1,7 @@
-// Text an agent must not misread. A listing counts what it cut and says how to read it; a read of one element
-// shows its label and value whole; `full` lists every text whole within the byte limit; a dialog's message is not
-// cut; and a query shows the part that matched.
+// Text an agent must not misread. A listing counts what it cut and says so; a read of one element shows its label
+// and value whole; `full` shows more of every text; a dialog's message is not cut; and a query shows the part that
+// matched. None of that costs an element: a read lists what the released helper lists, and whole text takes only
+// the bytes that listing left over.
 import CoreGraphics
 import XCTest
 @testable import ScreenCore
@@ -58,6 +59,21 @@ final class AXTextTests: XCTestCase {
     return n
   }
   let hint = "cut short; read one whole by ref, or all with full"
+  /// The refs a text lists, in order, and the bytes its lines take. Notes are not lines.
+  func refs(_ res: AXTree.Result) -> [String] {
+    lines(res).filter { !$0.drop(while: { $0 == " " }).hasPrefix("…") && !$0.hasSuffix(":") }
+      .map { String($0.drop(while: { $0 == " " }).prefix { $0 != " " }) }
+  }
+  func listed(_ res: AXTree.Result) -> Int {
+    lines(res).filter { !$0.drop(while: { $0 == " " }).hasPrefix("…") }.reduce(0) { $0 + $1.utf8.count + 1 }
+  }
+  /// Two reads that list the same elements and leave out the same.
+  func assertSameListing(_ a: AXTree.Result, _ b: AXTree.Result, _ what: String, line: UInt = #line) {
+    XCTAssertEqual(refs(a), refs(b), what, line: line)
+    XCTAssertEqual(a.refs, b.refs, what, line: line)
+    XCTAssertEqual(a.omitted, b.omitted, what, line: line)
+    XCTAssertEqual(a.truncated, b.truncated, what, line: line)
+  }
 
   // MARK: a cut is never silent
 
@@ -253,47 +269,216 @@ final class AXTextTests: XCTestCase {
     XCTAssertFalse(wholeOutline.truncated)
   }
 
-  func testFullStillHoldsTheByteLimit() {
-    // 200 bytes: the note's line is cut where they end, and says so; the rest is left out and counted.
+  func testFullNeverGivesUpAnElementForAText() {
+    // 200 bytes hold the first two lines of a plain read and leave 2. The caption is one character over the width,
+    // so whole it is no longer than cut. The note has nothing to grow into and keeps the listing width.
+    let shownNote: String = String(flatNote.prefix(60))
     let res = read(app(), max: 200, AXTree.Options(full: true))
-    let all = lines(res)
-    XCTAssertEqual(all.count, 3, res.text)
-    XCTAssertEqual(all[0].utf8.count + 1, 200)
-    XCTAssertTrue(all[0].hasPrefix("note AXTextArea \"\" value=\"The harbor ferry 'Tern' leaves pier 4"), all[0])
-    XCTAssertTrue(all[0].hasSuffix("…\""), all[0])
-    XCTAssertEqual(all[1], "… 3 more elements not listed; try skeleton")
-    XCTAssertEqual(all[2], "… truncated at 200 bytes; use query, role, ref, or raise maxBytes")
-    XCTAssertTrue(res.truncated)
-    XCTAssertEqual(res.clipped, 1)
-    XCTAssertEqual(res.refs, 1)
-    XCTAssertEqual(res.omitted, 3)
-    XCTAssertFalse(res.text.contains("cut short"), "the byte limit cut it, and the truncation notice says what to do")
-  }
-
-  func testFullLeavesOutALineThatCannotShowWhatAListingWould() {
-    // After the note and the caption 80 bytes are left: too few for the path's line even as a listing shows it,
-    // so that line is left out with the rest instead of listed with a stub of its value.
-    let res = read(app(), max: 512, AXTree.Options(full: true))
     XCTAssertEqual(lines(res), [
-      "note AXTextArea \"\" value=\"\(flatNote)\"",
+      "note AXTextArea \"\" value=\"\(shownNote)…\"",
       "caption AXStaticText \"\(caption)\"",
+      "… 1 text \(hint)",
       "… 2 more elements not listed; try skeleton",
-      "… truncated at 512 bytes; use query, role, ref, or raise maxBytes",
+      "… truncated at 200 bytes; use query, role, ref, or raise maxBytes",
     ])
+    XCTAssertEqual(res.clipped, 1)
+    XCTAssertEqual(res.clipped, cuts(res.text))
+    assertSameListing(res, read(app(), max: 200), "200 bytes")
     XCTAssertTrue(res.truncated)
-    XCTAssertEqual(res.clipped, 0)
     XCTAssertEqual(res.omitted, 2)
   }
 
-  func testAScopedFullReadNeverPassesItsLimit() {
+  func testFullCutsATextTooLongForWhatIsLeftAndSaysItsSize() {
+    // 512 bytes hold all four lines of a plain read and leave 191. The caption and the path are whole in them. The
+    // note's 300 bytes are not: it gets what is left, 240 of them, and its size follows it.
+    let res = read(app(), max: 512, AXTree.Options(full: true))
+    let shownNote: String = String(flatNote.prefix(240))
+    XCTAssertEqual(lines(res), [
+      "note AXTextArea \"\" value=\"\(shownNote)…\" valueBytes=300",
+      "caption AXStaticText \"\(caption)\"",
+      "path AXTextField \"Path\" value=\"\(path)\"",
+      "save AXButton \"Save\" press",
+      "… 1 text \(hint)",
+    ])
+    XCTAssertEqual(listed(res), 512, "nothing left over is wasted")
+    XCTAssertFalse(res.truncated, "every element is listed: a text still cut is counted, and no more")
+    XCTAssertEqual(res.clipped, 1)
+    XCTAssertEqual(note.utf8.count, 300)
+    // A plain read never carries a size.
+    XCTAssertFalse(read(app(), max: 512).text.contains("Bytes="))
+  }
+
+  /// A document window: a toolbar, a text area that holds the document, a status line and two buttons.
+  func document(lines count: Int) -> (src: FakeAX, text: String) {
+    let text = (1...count).map { "Line \($0) of the sailing log: the ferry left pier 4 on time." }.joined(separator: "\n")
+    let src = FakeAX(nodes: [
+      "w": (NodeInfo(role: "AXWindow", label: "Sailing log", frame: win), ["toolbar", "doc", "status", "save", "close"]),
+      "toolbar": (NodeInfo(role: "AXToolbar", frame: CGRect(x: 0, y: 0, width: 800, height: 40)), ["bold", "italic"]),
+      "bold": (NodeInfo(role: "AXButton", label: "Bold", actions: ["AXPress"], frame: at(0)), []),
+      "italic": (NodeInfo(role: "AXButton", label: "Italic", actions: ["AXPress"], frame: at(0)), []),
+      "doc": (NodeInfo(role: "AXTextArea", value: text, actions: ["AXShowMenu"], frame: CGRect(x: 0, y: 40, width: 800, height: 400)), []),
+      "status": (NodeInfo(role: "AXStaticText", label: "\(count) lines", frame: at(18)), []),
+      "save": (NodeInfo(role: "AXButton", label: "Save", actions: ["AXPress"], frame: at(19)), []),
+      "close": (NodeInfo(role: "AXButton", label: "Close", actions: ["AXPress"], frame: at(20)), []),
+    ])
+    return (src, text)
+  }
+
+  func testFullKeepsTheControlsOfADocumentWindow() {
+    // 4,000 lines, about 240,000 bytes, in a read of 8,192: the document cannot crowd out the buttons after it.
+    let (src, text) = document(lines: 4000)
+    let plain = read(src), res = read(src, AXTree.Options(full: true))
+    XCTAssertEqual(refs(plain), ["doc", "status", "save", "close", "bold", "italic"])
+    assertSameListing(res, plain, "the document window")
+    XCTAssertFalse(res.truncated)
+    XCTAssertEqual(res.clipped, 1)
+    // The document takes what the other lines left, to the byte, and says how long it is.
+    let line = lines(res)[0]
+    XCTAssertTrue(line.hasPrefix("doc AXTextArea \"\" value=\"Line 1 of the sailing log: the ferry left pier 4 on time. Line 2 of"), line)
+    XCTAssertTrue(line.hasSuffix("…\" valueBytes=\(text.utf8.count) menu"), String(line.suffix(60)))
+    XCTAssertEqual(listed(res), 8192)
+    XCTAssertEqual(lines(res).last, "… 1 text \(hint)")
+    // A read with room for the document shows it whole, and so does a read of the element by its ref.
+    let (small, smallText) = document(lines: 400)
+    let flat = smallText.replacingOccurrences(of: "\n", with: " ")
+    let cut = read(small, AXTree.Options(full: true))
+    XCTAssertTrue(lines(cut)[0].hasSuffix("…\" valueBytes=\(smallText.utf8.count) menu"))
+    let roomy = read(small, max: 32768, AXTree.Options(full: true))
+    XCTAssertEqual(lines(roomy)[0], "doc AXTextArea \"\" value=\"\(flat)\" menu")
+    XCTAssertEqual(roomy.clipped, 0)
+    let byRef = read(small, root: "doc", max: 32768, AXTree.Options(includeRoot: true))
+    XCTAssertEqual(byRef.text, "doc AXTextArea \"\" value=\"\(flat)\" menu\n")
+    XCTAssertEqual(byRef.clipped, 0)
+  }
+
+  func testFullSharesWhatIsLeftSoThatMostTextsAreWhole() {
+    // Three texts a plain read cuts, of 150, 5,000 and 9,000 characters, in 2,048 bytes. The short one is whole.
+    // The two long ones share what is then left alike, whatever their length, and each says its size.
+    let short = words(150, "fare"), long = words(5000, "log"), longer = words(9000, "berth")
+    let src = FakeAX(nodes: [
+      "w": (NodeInfo(role: "AXWindow", label: "Timetable", frame: win), ["b", "a", "c", "save"]),
+      "a": (NodeInfo(role: "AXStaticText", label: short, frame: at(1)), []),
+      "b": (NodeInfo(role: "AXTextArea", value: long, frame: at(0)), []),
+      "c": (NodeInfo(role: "AXTextArea", value: longer, frame: at(2)), []),
+      "save": (NodeInfo(role: "AXButton", label: "Save", actions: ["AXPress"], frame: at(3)), []),
+    ])
+    let res = read(src, max: 2048, AXTree.Options(full: true))
+    let all = lines(res)
+    guard all.count == 5 else { return XCTFail("five lines, not \(all.count): \(res.text.prefix(300))") }
+    XCTAssertTrue(all[0].hasPrefix("b AXTextArea \"\" value=\"log1 log2 ") && all[0].hasSuffix("…\" valueBytes=5000"), all[0])
+    XCTAssertEqual(all[1], "a AXStaticText \"\(short)\"")
+    XCTAssertTrue(all[2].hasPrefix("c AXTextArea \"\" value=\"berth1 berth2 ") && all[2].hasSuffix("…\" valueBytes=9000"), all[2])
+    XCTAssertEqual(all[3], "save AXButton \"Save\" press")
+    XCTAssertEqual(all[4], "… 2 texts \(hint)")
+    XCTAssertLessThanOrEqual(abs(all[0].utf8.count - all[2].utf8.count), 1, "the same share, to the byte a division leaves")
+    XCTAssertEqual(listed(res), 2048)
+    XCTAssertEqual(res.clipped, 2)
+    XCTAssertFalse(res.truncated)
+    assertSameListing(res, read(src, max: 2048), "2,048 bytes")
+  }
+
+  func testASizeIsTheTextsOwnInBytesAndFollowsTheValue() {
+    // Characters of several bytes and line breaks of two: the size is that of the text as the app has it, which is
+    // what a read of the element by ref has to hold. No character is cut in half.
+    let board = String(repeating: "渡船 🍊\r\n", count: 300)
+    XCTAssertEqual(board.utf8.count, 3900)
+    let name = words(400, "departures")
+    let src = FakeAX(nodes: [
+      "w": (NodeInfo(role: "AXWindow", label: "Timetable", frame: win), ["board"]),
+      "board": (NodeInfo(role: "AXTextField", label: name, value: board, frame: at(0)), []),
+    ])
+    for limit in [300, 301, 302, 303, 400, 700] {
+      let res = read(src, max: limit, AXTree.Options(full: true))
+      let line = lines(res)[0]
+      XCTAssertTrue(line.hasPrefix("board AXTextField \"departures1 "), line)
+      // Each in a part of its own after the value, in the order of the texts.
+      XCTAssertTrue(line.hasSuffix("…\" labelBytes=400 valueBytes=3900"), line)
+      XCTAssertTrue(line.contains("…\" value=\"渡船 🍊 渡船 "), line)
+      XCTAssertFalse(res.text.contains("\u{FFFD}"), "\(limit)")
+      XCTAssertLessThanOrEqual(listed(res), limit)
+      XCTAssertGreaterThan(listed(res), limit - 8, "all but a character's bytes are used: \(limit)")
+      XCTAssertEqual(res.clipped, 2)
+      XCTAssertFalse(res.truncated)
+    }
+  }
+
+  func testFullOnARefReadGivesTheLabelMoreAndKeepsTheValueWhole() {
+    // The element a ref read asked for: a name of 900 characters and a short value. The line has the read's bytes
+    // and no more, so what the name gains and the size after the value come out of what the listing left, never
+    // out of the value.
+    var src = app()
+    src.nodes["path"]!.0.label = words(900, "quay")
+    src.nodes["path"]!.0.value = "pier/4"
+    var sized = 0
+    for limit in stride(from: 118, through: 1100, by: 11) {
+      let plain = read(src, root: "path", max: limit, AXTree.Options(includeRoot: true))
+      let full = read(src, root: "path", max: limit, AXTree.Options(includeRoot: true, full: true))
+      XCTAssertEqual(plain.clipped, limit < 935 ? 1 : 0, "\(limit)")
+      XCTAssertTrue(full.text.contains("\" value=\"pier/4\""), "\(limit): \(full.text.suffix(80))")
+      XCTAssertLessThanOrEqual(full.clipped, plain.clipped, "\(limit)")
+      XCTAssertLessThanOrEqual(full.text.utf8.count, limit)
+      XCTAssertFalse(full.truncated, "\(limit)")
+      if full.clipped == 1, limit > 140 {
+        sized += 1
+        XCTAssertTrue(full.text.hasSuffix("…\" value=\"pier/4\" labelBytes=900\n"), "\(limit): \(full.text.suffix(80))")
+        XCTAssertEqual(full.text.utf8.count, limit, "the name takes all that is left")
+      }
+    }
+    XCTAssertGreaterThan(sized, 60)
+  }
+
+  func testFullWithAnExcerptShowsThePartOnlyWhereTheTextIsStillCut() {
+    // The words are on line 200 of 250. In 2,048 bytes the log is cut before them: its size, then the part. In
+    // 32,768 it is whole and the words are in it.
+    let opts = AXTree.Options(query: "deck notes", windowFrame: win, full: true, excerpt: true)
+    let cut = lines(read(log(), max: 2048, opts))
+    XCTAssertEqual(log().nodes["e2"]!.0.value!.utf8.count, 14875)
+    XCTAssertTrue(cut[0].hasSuffix("…\" valueBytes=14875 match=\"…see the deck notes for berth six. Line 201 of th…\" menu @0,40 800×400"), String(cut[0].suffix(140)))
+    XCTAssertEqual(cut[1], "e5 AXTextField \"Deck notes:\" @20,460 400×22")
+    let whole = read(log(), max: 32768, opts)
+    XCTAssertFalse(whole.text.contains("match="))
+    XCTAssertFalse(whole.text.contains("Bytes="))
+    XCTAssertTrue(whole.text.contains("Line 200: see the deck notes for berth six. Line 201"))
+    XCTAssertEqual(whole.clipped, 0)
+  }
+
+  func testFullListsEveryElementAPlainReadListsAtAnySize() {
+    // Whatever the limit, with or without a ref, a skeleton or a search: the same elements, and never more cut.
+    var src = app()
+    src.nodes["caption"]!.0.label = words(300, "berth")
+    src.nodes["fares"] = (NodeInfo(role: "AXGroup", label: words(100, "fare"), frame: at(4)), ["path"])
+    src.nodes["w"]!.1 = ["note", "caption", "fares", "save"]
+    let kinds: [(String, AXTree.Options)] = [
+      ("plain", AXTree.Options()), ("ref", AXTree.Options(includeRoot: true)), ("skeleton", AXTree.Options(skeleton: true)),
+      ("query", AXTree.Options(query: "pier")), ("ref and skeleton", AXTree.Options(includeRoot: true, skeleton: true)),
+    ]
+    for (name, base) in kinds {
+      var whole = base
+      whole.full = true
+      var grew = 0
+      for limit in stride(from: 30, through: 1200, by: 7) {
+        let plain = read(src, max: limit, base), full = read(src, max: limit, whole)
+        assertSameListing(full, plain, "\(name) at \(limit)")
+        XCTAssertLessThanOrEqual(full.clipped, plain.clipped, "\(name) at \(limit)")
+        XCTAssertEqual(full.clipped, cuts(full.text), "\(name) at \(limit): \(full.text)")
+        XCTAssertFalse(full.text.contains("\u{FFFD}"), "\(name) at \(limit)")
+        if base.includeRoot { XCTAssertLessThanOrEqual(full.text.utf8.count, limit, "\(name)") }
+        else if !base.skeleton { XCTAssertLessThanOrEqual(listed(full), max(limit, listed(plain)), "\(name) at \(limit)") }
+        if full.clipped < plain.clipped { grew += 1 }
+      }
+      XCTAssertGreaterThan(grew, 20, "\(name): with bytes left over, full shows more")
+    }
+  }
+
+  func testAScopedReadNeverPassesItsLimitAndIsTruncatedOnlyWhenItsLinesDoNotFit() {
     var src = app()
     src.nodes["caption"]!.0.label = String(repeating: "🍊", count: 81)
+    // Every line of a plain read, without the closing line it adds when there is room for it.
+    let plain = lines(read(src, AXTree.Options(includeRoot: true))).filter { !$0.hasPrefix("…") }
+    let whole = plain.reduce(0) { $0 + $1.utf8.count + 1 }
     for full in [false, true] {
       let opts = AXTree.Options(includeRoot: true, full: full)
-      // Every line of the read, without the closing note a listing adds when there is room for it.
-      let all = lines(read(src, opts)).filter { !$0.hasPrefix("…") }
-      let whole = all.reduce(0) { $0 + $1.utf8.count + 1 }
-      for limit in stride(from: 24, through: whole + 80, by: 7) {
+      for limit in stride(from: 24, through: whole + 400, by: 7) {
         let res = read(src, max: limit, opts)
         XCTAssertLessThanOrEqual(res.text.utf8.count, limit, "full \(full)")
         XCTAssertFalse(res.text.contains("\u{FFFD}"), "no character is cut in half")
@@ -406,7 +591,7 @@ final class AXTextTests: XCTestCase {
     XCTAssertTrue(small.text.contains(cutMessage), small.text)
     XCTAssertEqual(small.clipped, 3)
     XCTAssertFalse(small.truncated)
-    // And it takes at most half of the bytes left, so what comes after it in the sheet is still listed.
+    // It is whole only in bytes the listing left over, so what comes after it in the sheet is always listed.
     var late = dialog(message: message)
     let fillers = (0..<6).map { "filler\($0)" }
     for (i, name) in fillers.enumerated() {
@@ -418,13 +603,18 @@ final class AXTextTests: XCTestCase {
     let roomy = read(late, max: 2048)
     XCTAssertTrue(roomy.text.contains("message AXStaticText \"\(message)\"\n"), roomy.text)
     XCTAssertEqual(roomy.clipped, 0)
-    // 900 bytes: 630 are taken when the message comes, and its 200 are more than half of the 270 left.
-    let tight = read(late, max: 900)
+    // The listing takes 811 bytes, and the whole message 117 more than the cut one: 928 hold it, 927 do not.
+    XCTAssertEqual(listed(read(late, max: 900)), 811)
+    let tight = read(late, max: 927)
     XCTAssertTrue(tight.text.contains(cutMessage), tight.text)
     XCTAssertTrue(tight.text.contains("  ok AXButton \"Sail\" press\n"), tight.text)
     XCTAssertFalse(tight.truncated, tight.text)
     XCTAssertEqual(tight.clipped, 1)
     XCTAssertEqual(lines(tight).last, "… 1 text \(hint)")
+    let exact = read(late, max: 928)
+    XCTAssertTrue(exact.text.contains("message AXStaticText \"\(message)\"\n"), exact.text)
+    XCTAssertEqual(listed(exact), 928)
+    XCTAssertEqual(exact.clipped, 0)
   }
 
   func testAMessageIsWholeInASearchToo() {
@@ -433,6 +623,107 @@ final class AXTextTests: XCTestCase {
     XCTAssertEqual(res.text, "message AXStaticText \"\(message)\"\n")
     XCTAssertEqual(res.clipped, 0)
     XCTAssertNil(res.soleRef)
+  }
+
+  // MARK: whole text costs no element
+
+  /// A sheet with a message, and ten captions behind it.
+  func crowded(_ subrole: String, message: String) -> FakeAX {
+    var src = dialog(message: message)
+    src.nodes["sheet"]!.0 = NodeInfo(role: "AXGroup", subrole: subrole, label: "Confirm", frame: CGRect(x: 100, y: 40, width: 500, height: 300))
+    let behind = (0..<10).map { "behind\($0)" }
+    for (i, name) in behind.enumerated() {
+      src.nodes[name] = (NodeInfo(role: "AXStaticText", label: words(81, "quay"), frame: at(9 + i)), [])
+    }
+    src.nodes["w"]!.1 = ["sheet"] + behind
+    return src
+  }
+
+  func testAMessageShownWholeNeverCostsAnElement() {
+    // The same window twice: its group is a web page's alert dialog, or a plain landmark. A subrole is not on a
+    // line, so the released helper lists the two alike, and so must a read of any size: the message is whole only
+    // where that leaves every line of the other read in place.
+    let message = words(200, "sailing")
+    let alert = crowded("AXApplicationAlertDialog", message: message), landmark = crowded("AXLandmarkMain", message: message)
+    var whole = 0, cut = 0
+    for limit in stride(from: 100, through: 1700, by: 3) {
+      let a = read(alert, max: limit), b = read(landmark, max: limit)
+      assertSameListing(a, b, "\(limit) bytes")
+      XCTAssertLessThanOrEqual(listed(a), limit, "\(limit)")
+      if a.text.contains(message) {
+        whole += 1
+        XCTAssertEqual(a.clipped, b.clipped - 1, "\(limit)")
+      } else {
+        cut += 1
+        XCTAssertEqual(a.text, b.text, "\(limit)")
+      }
+    }
+    XCTAssertGreaterThan(whole, 50, "with bytes left over the message is whole")
+    XCTAssertGreaterThan(cut, 300, "and without them it is listed as the released helper lists it")
+    // The first size that holds it: the listing and 117 bytes more.
+    let all = listed(read(landmark))
+    XCTAssertFalse(read(alert, max: all + 116).text.contains(message))
+    XCTAssertTrue(read(alert, max: all + 117).text.contains(message))
+    XCTAssertEqual(read(alert, max: all + 116).refs, 14)
+  }
+
+  func testARefReadListsUnderItWhatTheReleasedHelperLists() {
+    // A window with a title of 120 characters, and the same window titled as a line shows that title: 80 characters
+    // and an ellipsis. Read by ref, both list the same elements under them at any size. The whole title takes only
+    // bytes those lines left over.
+    let title = words(120, "quay")
+    var long = app(), short = app()
+    long.nodes["w"]!.0.label = title
+    short.nodes["w"]!.0.label = String(title.prefix(80)) + "…"
+    let opts = AXTree.Options(includeRoot: true)
+    var whole = 0
+    for limit in stride(from: 40, through: 600, by: 3) {
+      let a = read(long, max: limit, opts), b = read(short, max: limit, opts)
+      assertSameListing(a, b, "\(limit) bytes")
+      XCTAssertLessThanOrEqual(a.text.utf8.count, limit)
+      if a.text.hasPrefix("w AXWindow \"\(title)\"\n") { whole += 1 }
+    }
+    XCTAssertGreaterThan(whole, 20)
+    // 426 bytes hold the released helper's five lines, and the whole title takes 37 more than the cut one. The
+    // title comes before the closing line, which is there once its own 63 bytes fit too.
+    let bare = read(long, max: 426, opts)
+    XCTAssertEqual(lines(bare).count, 5, "every line, and no room for more")
+    XCTAssertEqual(lines(bare)[0], "w AXWindow \"\(String(title.prefix(80)))…\"")
+    XCTAssertEqual(bare.clipped, 4)
+    XCTAssertFalse(bare.truncated)
+    XCTAssertTrue(read(long, max: 425, opts).truncated)
+    XCTAssertEqual(lines(read(long, max: 462, opts))[0], lines(bare)[0])
+    let titled = read(long, max: 463, opts)
+    XCTAssertEqual(lines(titled).count, 5)
+    XCTAssertEqual(lines(titled)[0], "w AXWindow \"\(title)\"")
+    XCTAssertEqual(titled.clipped, 3)
+    XCTAssertEqual(lines(read(long, max: 525, opts)).count, 5)
+    XCTAssertEqual(lines(read(long, max: 526, opts)).last, "… 3 texts \(hint)")
+  }
+
+  func testTheClosingLineCostsNoElement() {
+    // The same lines twice, byte for byte: cut texts, and texts that are just as long without being cut (an orange
+    // is one character of four bytes, an ellipsis one of three). Only the first read has a closing line to place,
+    // and it lists what the second lists at any size.
+    var same = app()
+    same.nodes["note"]!.0.value = String(flatNote.prefix(59)) + "🍊"
+    same.nodes["caption"]!.0.label = String(caption.prefix(79)) + "🍊"
+    same.nodes["path"]!.0.value = String(path.prefix(59)) + "🍊"
+    let opts = AXTree.Options(includeRoot: true)
+    XCTAssertEqual(read(same, opts).clipped, 0)
+    XCTAssertEqual(listed(read(same, opts)), listed(read(app(), opts)))
+    for limit in stride(from: 20, through: 420, by: 1) {
+      let a = read(app(), max: limit, opts), b = read(same, max: limit, opts)
+      assertSameListing(a, b, "\(limit) bytes")
+      XCTAssertLessThanOrEqual(a.text.utf8.count, limit)
+    }
+    // With room after the lines the closing line is there; without it the count still says what was cut.
+    let all = listed(read(app(), opts))
+    XCTAssertEqual(lines(read(app(), max: all + 64, opts)).last, "… 3 texts \(hint)")
+    let bare = read(app(), max: all, opts)
+    XCTAssertEqual(lines(bare).count, 5)
+    XCTAssertEqual(bare.clipped, 3)
+    XCTAssertFalse(bare.truncated)
   }
 
   // MARK: a query shows what matched, when the read asks
