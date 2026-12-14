@@ -418,15 +418,17 @@ public enum TextLines {
     "Ѕ": "S", "І": "I", "Ј": "J", "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x", "ѕ": "s", "і": "i", "ј": "j",
   ]
 
-  /// The text with Cyrillic look-alikes written as the Latin letters they were drawn as: `СВ-5503`, read with a
-  /// Cyrillic С and В, is `CB-5503`. Only inside a word that also holds a Latin letter or a digit and no other
-  /// Cyrillic letter, so a word of a Cyrillic page is left as it was read.
+  /// The text with Cyrillic look-alikes written as the Latin letters they were drawn as: `РK-3390`, read with a
+  /// Cyrillic Р beside the Latin K, is `PK-3390`. Only inside a word that is otherwise Latin: it holds a Latin
+  /// letter and no Cyrillic letter without a twin. A word made of look-alikes alone, digits or not, is left as it
+  /// was read, since nothing tells the code `CB-5503` from the Russian `ТУ-154`, and neither is a word of a
+  /// Cyrillic page.
   public static func latinized(_ text: String) -> String {
     guard text.unicodeScalars.contains(where: { (0x0400...0x04FF).contains($0.value) }) else { return text }
     return text.split(separator: " ", omittingEmptySubsequences: false).map { word -> String in
       var latin = false, alike = false
       for c in word {
-        if c.isASCII, c.isLetter || c.isNumber { latin = true }
+        if c.isASCII, c.isLetter { latin = true }
         else if lookAlikes[c] != nil { alike = true }
         else if c.unicodeScalars.contains(where: { (0x0400...0x04FF).contains($0.value) }) { return String(word) }
       }

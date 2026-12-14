@@ -530,21 +530,28 @@ final class TextLinesTests: XCTestCase {
 
   // MARK: look-alike letters
 
-  func testCyrillicLookAlikesInACodeAreWrittenAsTheLatinTheyWereDrawnAs() {
-    // С and В here are Cyrillic: the recognizer picks them for the same shapes.
-    XCTAssertEqual(TextLines.latinized("\u{0421}\u{0412}-5503"), "CB-5503")
+  func testACyrillicLookAlikeInAnOtherwiseLatinWordIsWrittenAsTheLatinItWasDrawnAs() {
+    // Р, С and А here are Cyrillic: the recognizer picks them for the same shapes, one letter of a code at a time.
+    XCTAssertEqual(TextLines.latinized("\u{0420}K-3390"), "PK-3390")
     XCTAssertEqual(TextLines.latinized("171.10 \u{0421}B-5503"), "171.10 CB-5503")
-    XCTAssertEqual(TextLines.latinized("\u{0420}K-3390 \u{0430}4"), "PK-3390 a4")
+    XCTAssertEqual(TextLines.latinized("\u{0410}H-3162 0x6ad\u{0441}"), "AH-3162 0x6adc")
     XCTAssertEqual(TextLines.latinized("Quay 4, 07:40"), "Quay 4, 07:40")
   }
 
-  func testWordsOfACyrillicPageAreLeftAsRead() {
-    // A word with a letter that has no Latin twin is Cyrillic, digits or not.
+  func testAWordOfLookAlikesAloneIsLeftAsRead() {
+    // ТУ-154 and АН-24 are aircraft on a Russian page, СССР a country: every letter has a Latin twin, and a
+    // digit beside them makes none of them Latin.
+    for word in ["\u{0422}\u{0423}-154", "\u{0410}\u{041D}-24", "\u{0421}\u{0421}\u{0421}\u{0420}", "\u{0421}\u{0412}-5503"] {
+      XCTAssertEqual(TextLines.latinized(word), word)
+    }
+    let flight = "\u{0420}\u{0435}\u{0439}\u{0441} \u{0422}\u{0423}-154 \u{0432} 9:40"
+    XCTAssertEqual(TextLines.latinized(flight), flight)
+    // A word with a letter that has no Latin twin is Cyrillic, with a Latin letter in it or not.
     let ticket = "\u{0411}\u{0438}\u{043B}\u{0435}\u{0442}2"
     XCTAssertEqual(TextLines.latinized(ticket), ticket)
-    // A word made only of look-alikes could be either, so it is not touched.
+    XCTAssertEqual(TextLines.latinized("0xe\u{0431}\u{0430}7"), "0xe\u{0431}\u{0430}7")
+    // Word by word: the code beside a Russian word is still folded.
     let owl = "\u{0421}\u{041E}\u{0412}\u{0410}"
-    XCTAssertEqual(TextLines.latinized(owl), owl)
-    XCTAssertEqual(TextLines.latinized("\(owl) \u{0421}\u{0412}-5503"), "\(owl) CB-5503", "word by word")
+    XCTAssertEqual(TextLines.latinized("\(owl) \u{0421}B-5503"), "\(owl) CB-5503")
   }
 }
