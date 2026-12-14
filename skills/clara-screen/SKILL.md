@@ -63,7 +63,7 @@ Use `desktop_intent` with `verb: "choose"`, the control as `target` and the opti
 
 ## Find a menu or status item
 
-On an app window, `desktop_ax` with `menubar: true` (CLI `--menubar`) reads the left-side main menu bar, including File and Edit.
+On an app window, `desktop_ax` with `menubar: true` (CLI `--menubar`) reads the left-side main menu bar, including File and Edit. The Apple menu is the Mac's, not the app's, and names what the owner opened recently: a read of the bar lists it as one line, and a `query` or `role` search does not look inside it and ends with a line that says so. Read it by its ref only when the task is about it.
 
 To choose a command, call `desktop_intent` with `verb: "menu"` and a `path` from the menu bar down to the command, such as `"Format>Font>Bold"` (CLI `intent menu --path`; `›` separates as `>` does). Each name is the whole title of an item under the one before it, so a title that repeats in another menu is not confused, and part of a title names nothing. Case does not matter, plain quotes and hyphens find the typographic ones an app writes (`What's New`, `Wi-Fi`), and a trailing `…` may be left out: `Save` finds `Save…`. Only the last item is pressed.
 

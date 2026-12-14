@@ -3441,6 +3441,16 @@ test('ranking is the same every time, and a menu-bar read is left in tree order'
   assert.deepEqual((await ax.findAll(11, { name: 'View' }, { menubar: true })).map(n => n.ref), ['m1', 'm9'])
   assert.deepEqual((await ax.findAll(11, { name: 'View' })).map(n => n.ref), ['m9', 'm1'], 'in a window, the open menu is on top')
   assert.equal((await ax.find(11, { name: 'View' }))?.ref, 'm9')
+
+  // A search of a menu bar ends with a line that says the Apple menu was not looked into, and names its ref. It
+  // is a note, not an element: nothing is found by it, and a search for its words finds no "Apple menu".
+  const closing = '… the Apple menu was not searched; read it with ref m1'
+  for (const text of [`m12 AXMenuItem "Export" press in Menu "File"\n${closing}\n`, `${closing}\n`]) {
+    const searched = new AxBackend(new HelperClient(new MemoryHelper(op => op === 'ax_tree' ? { text, refs: text.startsWith('m12') ? 1 : 0, truncated: false, window: 11 } : {})))
+    assert.deepEqual((await searched.findAll(11, { name: 'Export' }, { menubar: true })).map(n => n.ref), text.startsWith('m12') ? ['m12'] : [])
+    assert.deepEqual(await searched.findAll(11, { name: 'Apple menu' }, { menubar: true }), [])
+    assert.deepEqual(parseAxText(text).map(n => n.ref), text.startsWith('m12') ? ['m12'] : [])
+  }
 })
 
 test('a name is taken for a dropdown only where it fits one: a control that holds options, and no other like it', () => {

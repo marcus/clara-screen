@@ -220,9 +220,11 @@ public enum AXTree {
     public var skeleton = false
     /// Flat query and role results end with their nearest labelled container, `in Toolbar` or `in Dialog "Save"`.
     public var breadcrumbs = false
-    /// A menu-bar read lists the Apple menu as one line without its items (Recent Items alone filled almost half of
-    /// an 8 KB read), so the bytes go to the app's own menus. A query or role search, or a read of its ref, still
-    /// reaches inside.
+    /// A menu-bar read stays out of the Apple menu: it is the Mac's, not the app's, and its Recent Items names what
+    /// the owner has opened. A listing gives it one line without its items (Recent Items alone filled almost half
+    /// of an 8 KB read), so the bytes go to the app's own menus. A query or role search does not look inside it
+    /// either, and says so after its matches, since a match there is one it did not find. Only a read that starts
+    /// in it goes in: one of its ref, or of the ref of something in it.
     public var collapseAppleMenu = false
     /// More of every label and value than the `labelWidth` and `valueWidth` characters of a listing, from the bytes
     /// that listing leaves under the limit: the same elements are listed, the shortest of the cut texts are whole,
@@ -874,6 +876,7 @@ public enum AXTree {
     var rowsOutside = 0    // rows of a paged collection left unread for lying outside it; counted in `omitted` too
     var inWeb = false      // under a web area
     var webAreas = 0
+    var appleMenuPassed: String?   // a search passed the Apple menu by: its ref, for the line that says so
     var marks: [(ref: String, frame: CGRect)] = []
     var seen = Set<S.Element>()
     let windowClip = clip
@@ -969,9 +972,13 @@ public enum AXTree {
       let outerWeb = inWeb
       if info.role == "AXWebArea" { inWeb = true; webAreas += 1 }
       defer { inWeb = outerWeb }
-      if options.collapseAppleMenu, !filtering, raw > 0, isAppleMenu(info) {
-        if let listed, !counting {
-          let note = String(repeating: "  ", count: min(nextIndent, 16)) + "… Apple menu not expanded; read it with ref \(listed) or a query\n"
+      // The Apple menu is not gone into from above it, listing or searching (see `collapseAppleMenu`). A listing says
+      // so under its line. A search says so after its matches, with the ref to read it by, listed or not.
+      if options.collapseAppleMenu, raw > 0, isAppleMenu(info) {
+        if filtering {
+          appleMenuPassed = listed ?? ref(e, info)
+        } else if let listed, !counting {
+          let note = String(repeating: "  ", count: min(nextIndent, 16)) + "… Apple menu not expanded; read it with ref \(listed)\n"
           if out.utf8.count + note.utf8.count <= limit { appendLine(note) }
         }
         return
@@ -1136,6 +1143,7 @@ public enum AXTree {
     let noPage = options.webOnly && webAreas == 0 && !stopped && unanswered == 0
     func footer() -> String {
       var text = noPage ? "… no web page in this window\n" : ""
+      if let appleMenuPassed { text += appleMenuNote(ref: appleMenuPassed) }
       if outsideTotal > 0, !counting { text += outsideNote(outsideTotal, searched: filtering) }
       // Rows outside the window are in `omitted` as well; the line above has said them.
       let left = omitted - rowsOutside
@@ -1198,6 +1206,12 @@ public enum AXTree {
     return searched
       ? "… at least \(n) element\(s) out of view not searched; scroll, or search with offscreen\n"
       : "… at least \(n) more element\(s) out of view; scroll, or read with offscreen\n"
+  }
+
+  /// The line after a search of a menu bar, which does not look into the Apple menu: a match there is one the
+  /// search did not find, and the menu is read by its ref. Like the other closing lines it names no element.
+  static func appleMenuNote(ref: String) -> String {
+    "… the Apple menu was not searched; read it with ref \(ref)\n"
   }
 
   /// The line after a read in which elements did not answer when asked for their children.
@@ -1273,6 +1287,8 @@ public enum AXTree {
         let zero = !options.allowZeroFrame && (ci.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false)
         let shown = !zero && listedInTree(ci, parentLabel: parentLabel)
         if shown { total += 1; if isActionable(ci) { actionable += 1 } }
+        // A count goes no further into the Apple menu than a listing does (see `collapseAppleMenu`).
+        if options.collapseAppleMenu, isAppleMenu(ci) { continue }
         let container = !zero && isSkeletonContainer(ci)
         var index: Int?
         if container { index = entries.count; entries.append(Entry(element: c, info: ci, level: level + 1, away: away)) }
