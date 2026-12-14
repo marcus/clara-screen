@@ -232,6 +232,8 @@ export interface ReadTextResult {
   columns: typeof TEXT_COLUMNS
   /** In reading order: rows from the top, and from the left within a row. Confidence is the recognizer's own, from 0 to 1. */
   lines: TextRow[]
+  /** Set when the helper sent rows that were not a text and five numbers: how many were left out of `lines`. */
+  dropped?: number
   generation?: number
   /** Other windows fully cover the region, so the text may be what was last drawn. */
   occluded?: boolean
@@ -1035,6 +1037,7 @@ export class DesktopSession {
     const result: ReadTextResult = {
       window: options.window, ...(shot ? { shot: shot.id } : {}), unit: shot ? 'shot pixels' : 'window points', region: box(reply.rect), ...(crop?.cut ? { cut: true } : {}),
       scale: shot ? shot.scale : reply.scale, columns: TEXT_COLUMNS, lines,
+      ...(reply.dropped > 0 ? { dropped: reply.dropped } : {}),
       ...(reply.generation !== undefined ? { generation: reply.generation } : {}),
     }
     if (reply.raw.occluded === true) {

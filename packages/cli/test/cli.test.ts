@@ -778,6 +778,20 @@ test('read-text passes the languages to expect to the helper, and its word on on
   await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, languages: ['tlh'] }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request' && e.message === unknown)
 })
 
+test('read-text says how many rows of the helper it could not use', async t => {
+  const { helper, rt } = await runtime()
+  t.after(() => rt.session.close())
+  const sound = await callTool(rt, 'desktop_read_text', { window: 11 }) as object
+  assert.equal('dropped' in sound, false)
+  const original = helper.request.bind(helper)
+  helper.request = async (op, fields) => {
+    const reply = await original(op, fields)
+    return op === 'read_text' ? { ...reply, lines: [['Harbour', 20, 30, 64, 16, 1], ['Pier 2', 20, 50], [7, 1, 2, 3, 4, 1], ['07:40', 120, 30, 40, 16, 0.5], 'Quay'] } : reply
+  }
+  const read = await callTool(rt, 'desktop_read_text', { window: 11 }) as { lines: unknown; dropped: number }
+  assert.deepEqual([read.lines, read.dropped], [TIMETABLE, 3])
+})
+
 test('read-text takes a crop in the pixels of an earlier look, as a look does, and gives its boxes in them', async t => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })

@@ -210,6 +210,7 @@ test('the client names the ops, maps the replies and carries hidden bundles on e
   const read = await client.readText({ window: 11, rect: { x: 10, y: 20, width: 300, height: 40 }, agent: { id: 'a1', name: 'Agent One' } })
   assert.deepEqual([read.window, read.rect, read.scale, read.generation], [11, { x: 10, y: 20, width: 300, height: 40 }, 2, 4])
   assert.deepEqual(read.lines, [['Harbour', 20, 30, 64, 16, 1], ['07:40', 120, 30, 40, 16, 0.5]], 'a row that is not a text and five numbers is dropped, not guessed at')
+  assert.equal(read.dropped, 3, 'and counted')
   assert.deepEqual(port.of('read_text')[0], { window: 11, rect: { x: 10, y: 20, width: 300, height: 40 }, agent: { id: 'a1', name: 'Agent One', colour: '' }, hidden_bundles: ['com.1password.1password'] })
   await client.readText({ window: 11, languages: ['ja-JP', 'ko-KR'] })
   assert.deepEqual(port.of('read_text')[1], { window: 11, languages: ['ja-JP', 'ko-KR'], hidden_bundles: ['com.1password.1password'] })

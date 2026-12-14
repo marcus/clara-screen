@@ -287,6 +287,8 @@ export interface HelperReadTextReply {
   scale: number
   /** In reading order: rows from the top, and from the left within a row. */
   lines: TextRow[]
+  /** How many rows the helper sent that were not a text and five numbers. They are left out of `lines`. */
+  dropped: number
   generation?: number
   raw: HelperReply
 }
@@ -450,12 +452,14 @@ export class HelperClient {
     const agent = options.agent ? { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' } : undefined
     const reply = await this.request('read_text', defined({ window: options.window, rect: options.rect, languages: options.languages, agent }))
     const lines: TextRow[] = []
+    let dropped = 0
     for (const row of Array.isArray(reply.lines) ? reply.lines : []) {
-      // A row that is not a text and five numbers is dropped, never guessed at.
+      // A row that is not a text and five numbers is dropped, never guessed at, and counted so the caller hears of it.
       if (Array.isArray(row) && row.length >= 6 && typeof row[0] === 'string' && row.slice(1, 6).every(n => typeof n === 'number' && Number.isFinite(n))) lines.push(row.slice(0, 6) as TextRow)
+      else dropped++
     }
     return {
-      window: Number(reply.window ?? options.window), rect: frameOf(reply.rect), scale: Number(reply.scale ?? 1), lines,
+      window: Number(reply.window ?? options.window), rect: frameOf(reply.rect), scale: Number(reply.scale ?? 1), lines, dropped,
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       raw: reply,
     }
