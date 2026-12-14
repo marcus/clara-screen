@@ -11,6 +11,7 @@ import { Leases } from '../src/leases.ts'
 import { PolicyEngine } from '../src/policy/index.ts'
 import { SENSITIVE_BUNDLES } from '../src/router/index.ts'
 import type { PolicyConfig } from '../src/policy/index.ts'
+import { refusalFromHelper } from '../src/capabilities/index.ts'
 import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarget } from '../src/router/index.ts'
 import type { SessionOptions } from '../src/router/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
@@ -1134,6 +1135,101 @@ test('two agents on the same window take turns: the second waits, is told who ho
   session.end(bob)
   assert.equal(session.leases.all().length, 0)
   assert.equal(desktop.of('lease_clear').length, 3)
+})
+
+test('a window another client holds is busy here too: the holder and when its hold lapses are named, nothing is sent, and no lease is kept', async () => {
+  const clock = { now: 1_000_000 }
+  const { desktop, session } = sessionFor({ now: () => clock.now })
+  // What the helper answers while another client (a second MCP server, another CLI process) holds the window.
+  const taken = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'not_leased', detail: 'window 11 is held by Agent Z through another client. The hold lapses in 42 s unless it is renewed', retryable: true, held_by: 'agent-z', held_by_name: 'Agent Z', expires_in_ms: 42_000 })
+  const told = (e: unknown): boolean => {
+    const r = e as ScreenRefusal
+    return refusal('busy')(e) && r.retryable === true && /held by Agent Z through another client\. The hold lapses in 42 s unless it is renewed/.test(r.message)
+      && r.detail?.holder === 'Agent Z' && r.detail?.holderId === 'agent-z' && r.detail?.expiresInMs === 42_000
+  }
+  desktop.onLease = f => { if (f.window === MAIL) throw taken(); return {} }
+  await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }), told)
+  await assert.rejects(session.lease(alice, MAIL), told)
+  const viaIntent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([viaIntent.ok, viaIntent.error?.code, viaIntent.error?.retryable, (viaIntent.error?.detail as Record<string, unknown>).holder, viaIntent.triedBackends], [false, 'busy', true, 'Agent Z', []])
+  assert.deepEqual([desktop.of('act').length, session.leases.all().length], [0, 0], 'nothing was sent, and the window is not held here either')
+
+  // Another window is hers for the taking, and so is this one once the other client lets go.
+  assert.equal((await session.act(alice, { act: 'press', window: NOTES, target: { ref: 'e3' } })).methodUsed, 'auto')
+  desktop.onLease = () => ({})
+  assert.equal((await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })).methodUsed, 'auto')
+  assert.equal(session.leases.holds(MAIL, alice.id), true)
+
+  // She goes quiet, her lease lapses in the helper, and another client takes the window: the lease is not hers
+  // here either, and the next caller in this process is told about the same holder.
+  clock.now += 61_000
+  desktop.onLease = f => { if (f.window === MAIL) throw taken(); return {} }
+  await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }), told)
+  assert.equal(session.leases.get(MAIL), undefined)
+  await assert.rejects(session.act(bob, { act: 'press', window: MAIL, target: { ref: 'e3' } }), told)
+  assert.equal(desktop.of('act').length, 2)
+
+  // A refusal that names no holder is passed on as the helper gave it.
+  desktop.onLease = () => { throw refusalFromHelper({ ok: false, error: 'not_leased', detail: 'foreground lease held by Agent Z' }) }
+  await assert.rejects(session.lease(alice, 'foreground'), refusal('not_leased'))
+  await session.close()
+
+  // Taken in the middle of an intent, where a route tells the helper of the lease again: the intent ends there with
+  // that `busy`. No other route is tried, and nobody is asked to hand over the foreground on the way.
+  for (const profile of ['supervised', 'concurrent', 'unattended']) {
+    const asked: string[] = []
+    const made = sessionFor({ now: () => clock.now, config: { defaultProfile: profile }, approvals: { requestApproval: async request => { asked.push(request.actionClass); return { approved: true } } } })
+    await made.session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+    const before = { sets: made.desktop.of('lease_set').length, acts: made.desktop.of('act').length }
+    // The postcondition's first look at the window comes after the intent has its lease and before any route runs.
+    const request = made.desktop.request.bind(made.desktop)
+    let moved = false
+    made.desktop.request = async (op, fields = {}) => {
+      if (op === 'windows' && fields.owner_bundle && !moved) { moved = true; clock.now += 61_000; made.desktop.onLease = f => { if (f.window === MAIL) throw taken(); return {} } }
+      return request(op, fields)
+    }
+    const cut = await made.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect: { window: { titleChanged: true }, waitMs: 0 } })
+    assert.deepEqual([cut.ok, cut.error?.code, cut.error?.retryable, cut.error?.detail?.holder, cut.error?.detail?.expiresInMs, cut.attempts.map(a => `${a.backend}:${a.code}`)],
+      [false, 'busy', true, 'Agent Z', 42_000, ['ax:busy']], profile)
+    assert.deepEqual([asked, made.desktop.of('lease_set').slice(before.sets).map(l => l.foreground ? 'foreground' : l.window), made.desktop.of('act').length - before.acts], [[], [MAIL], 0], profile)
+    await made.session.close()
+  }
+})
+
+test('a hold is for a caller that could act in the window: one that policy lets do nothing there is refused, and keeps nobody out', async () => {
+  const asked: ApprovalRequest[] = []
+  const pointer = { name: 'pointer', effects: { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'deny', 'act.foreground': 'prompt', 'act.sensitive': 'deny', clipboard: 'deny' } } as const
+  const { desktop, session, audit } = sessionFor({
+    config: { bundles: { 'com.apple.Notes': 'look' }, callers: { 'agent-b': 'readonly', 'agent-c': 'pointer' }, profiles: { pointer } },
+    approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } },
+  })
+  // Bob only looks. His act in Mail is denied, and so is his hold on it, for the same reason.
+  await assert.rejects(session.act(bob, { act: 'press', window: MAIL, target: { ref: 'e3' } }), refusal('policy_denied'))
+  const denied = await session.hold(bob, MAIL).then(() => undefined, (e: ScreenRefusal) => e)
+  assert.deepEqual([denied?.code, denied?.detail, denied?.message], ['policy_denied', { profile: 'readonly', matchedRule: 'profile:readonly:act.background' },
+    'the profile bound to this caller (readonly) denies act.background. A window is held only by a caller that can act in it'])
+  // An app that is look-only by rule or for want of a bundle id, and a hidden one, are not held by anybody.
+  await assert.rejects(session.hold(alice, NOTES), refusal('look_only'))
+  await assert.rejects(session.hold(alice, NAMELESS), refusal('look_only'))
+  await assert.rejects(session.hold(alice, VAULT), refusal('hidden_app'))
+  assert.deepEqual([desktop.of('lease_set'), session.leases.all(), asked], [[], [], []], 'nothing reached the helper, nothing is held, nobody was asked')
+  assert.deepEqual(audit.filter(e => e.event === 'policy.decision' && e.effect === 'deny').map(e => [e.caller?.id, e.actionClass, e.bundle]),
+    [['agent-b', 'act.background', 'com.apple.Mail'], ['agent-b', 'act.background', 'com.apple.Mail'], ['agent-a', 'act.background', 'com.apple.Notes'], ['agent-a', 'act.background', undefined], ['agent-a', 'act.background', 'com.1password.1password']])
+
+  // Alice acts in Mail, so she holds it, as before.
+  const held = await session.hold(alice, MAIL)
+  assert.deepEqual([held.key, held.caller.id, desktop.of('lease_set').map(l => l.window)], [MAIL, 'agent-a', [MAIL]])
+  session.release(alice, MAIL)
+  // One kind of act is enough, and a hold asks nobody: the act under it does.
+  const carol: Caller = { id: 'agent-c', name: 'Agent C' }
+  assert.equal((await session.hold(carol, MAIL)).caller.id, 'agent-c')
+  assert.deepEqual(asked, [])
+  session.release(carol, MAIL)
+  // The foreground has no app to judge by. The helper asks the person for it, as it did.
+  assert.equal((await session.hold(alice, 'foreground')).key, 'foreground')
+  // Input calls take their lease themselves, after their own check: `lease` is not gated twice.
+  assert.equal((await session.lease(bob, SETTINGS)).key, SETTINGS)
+  await session.close()
 })
 
 test('the real pointer is one for everybody: foreground acts on different windows run one at a time', async () => {
@@ -2306,6 +2402,7 @@ test('partial typing, a secure field and takeover refusals never fall through to
     new ScreenRefusal('unavailable', 'lost focus', { detail: { reason: 'focus_changed' } }),
     new ScreenRefusal('user_active', 'user input'),
     new ScreenRefusal('not_leased', 'revoked'),
+    new ScreenRefusal('busy', 'window 11 is held by Agent Z through another client', { retryable: true, detail: { reason: 'other_client', holder: 'Agent Z', holderId: 'agent-z' } }),
   ]) {
     const { router, desktop } = setup()
     desktop.onAct = () => { throw error }
@@ -2313,6 +2410,11 @@ test('partial typing, a secure field and takeover refusals never fall through to
     assert.deepEqual([result.ok, result.error?.code, result.error?.detail], [false, error.code, error.detail])
     assert.deepEqual(desktop.acts(), ['set_value:ax'])
   }
+  // A `busy` that is about something else, as the pointer model's queue is, leaves the next route open.
+  const { router, desktop } = setup()
+  desktop.onAct = f => { if (f.method === 'ax') throw new ScreenRefusal('busy', 'still queued at position 2', { retryable: true, detail: { position: 2 } }); return { method_used: f.method } }
+  const result = await router.setField(MAIL, 'Subject', 'A\tB')
+  assert.deepEqual([result.ok, result.attempts.map(a => `${a.backend}:${a.code ?? 'ok'}`).slice(0, 2), desktop.acts().length > 1], [true, ['ax:busy', `${result.backendUsed}:ok`], true])
 })
 
 test('waits and exact-name acts require AX permission even when driving the window is allowed', async () => {

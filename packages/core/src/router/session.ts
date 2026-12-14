@@ -491,6 +491,18 @@ function noteVlaHandback(results: VlaRunResult[], restored: boolean | undefined,
   for (const result of taken) Object.assign(result, focus)
 }
 
+/**
+ * Each client (an MCP server, a CLI process) has a lease table of its own, so only the helper sees two of them
+ * after one window. Its refusal of a window another client holds is the `busy` a window held in this process gets:
+ * retryable, with the holder and the time its lease has left unless it is renewed.
+ */
+function heldByAnotherClient(error: unknown): ScreenRefusal | undefined {
+  if (!(error instanceof ScreenRefusal) || error.code !== 'not_leased' || typeof error.detail?.holderId !== 'string') return undefined
+  const { holder, holderId, expiresInMs } = error.detail
+  // `reason` tells the router that no other route gets around this: the window is not ours to drive.
+  return new ScreenRefusal('busy', error.message, { retryable: true, detail: { reason: 'other_client', holder: holder ?? holderId, holderId, ...(typeof expiresInMs === 'number' ? { expiresInMs } : {}) } })
+}
+
 type LeaveForeground = () => Promise<boolean | undefined>
 interface ForegroundHold { depth: number; owned?: Lease }
 
@@ -996,6 +1008,26 @@ export class DesktopSession {
 
   // Leases
 
+  /**
+   * A lease a caller asks for outright, to keep a window between calls. A hold keeps other callers and other clients
+   * out of the window, so it is for a caller that could act there: one that policy lets do nothing in that window
+   * (a profile that only looks, a look-only or hidden app) is refused as its act would be. Nobody is asked: an act
+   * under the hold is authorized like any other. The foreground has no app to judge by and is held as before.
+   */
+  async hold(caller: Caller, window: LeaseKey): Promise<Lease> {
+    if (window !== 'foreground') {
+      const info = await this.windowInfo(window)
+      const classes: ActionClass[] = this.actClass(info, false) === 'act.sensitive' ? ['act.sensitive'] : ['act.background', 'act.foreground']
+      const asked = (actionClass: ActionClass) => ({ caller, actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false })
+      if (classes.every(actionClass => this.policy.evaluate(asked(actionClass)).effect === 'deny')) {
+        // Authorizing what is denied asks nobody: it records the decision and gives the reason an act would get.
+        const denied = refusalFor(await this.policy.authorize(asked(classes[0]!)))
+        throw new ScreenRefusal(denied.code, `${denied.message}. A window is held only by a caller that can act in it`, { ...(denied.retryable !== undefined ? { retryable: denied.retryable } : {}), ...(denied.detail ? { detail: denied.detail } : {}) })
+      }
+    }
+    return this.lease(caller, window)
+  }
+
   /** The caller's lease on a window, waiting behind whoever holds it. Input calls take it themselves. */
   async lease(caller: Caller, window: LeaseKey, timeoutMs = this.options.leaseTimeoutMs ?? 10_000, reason?: string): Promise<Lease> {
     const previous = this.leases.get(window)
@@ -1029,7 +1061,15 @@ export class DesktopSession {
     const expires = now + HELPER_LEASE_MS
     // The foreground is the person's: the helper may ask them first, and shows them why it is wanted.
     const foreground = { foreground: true, ...(reason ? { reason } : {}), ...(this.options.promptForeground !== undefined ? { promptForeground: this.options.promptForeground } : {}) }
-    await helper.leaseSet({ lease: lease.id, agent: lease.caller, expires, ...(lease.key === 'foreground' ? foreground : { window: lease.key }) })
+    try {
+      await helper.leaseSet({ lease: lease.id, agent: lease.caller, expires, ...(lease.key === 'foreground' ? foreground : { window: lease.key }) })
+    } catch (error) {
+      const busy = heldByAnotherClient(error)
+      if (!busy) throw error
+      // The helper decides between clients. A window it gave to another one is not held here either.
+      if (this.leases.get(lease.key) === lease) this.leases.end(lease.key, 'revoked')
+      throw busy
+    }
     this.announced.set(lease.id, expires)
     if (this.leases.get(lease.key) !== lease) {
       this.forgetHelperLease(lease)

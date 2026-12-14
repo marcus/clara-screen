@@ -16,6 +16,24 @@ public struct Agent: Equatable {
     guard let name = (o["name"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) ?? id else { return nil }
     return Agent(id: id ?? name, name: name, colour: (o["colour"] as? String) ?? (o["color"] as? String) ?? "")
   }
+  /// A name or id as another client is told it: what it has of printable characters, on one line, `limit` at most.
+  /// Both are free text from the agent's own client, and a refusal that carries them is read by another agent.
+  public static func shown(_ text: String, limit: Int = 40) -> String {
+    var out = String.UnicodeScalarView()
+    var gap = false
+    for scalar in text.unicodeScalars {
+      // Any run of spaces, tabs and line ends is one space, and none begins or ends the line.
+      if scalar.properties.isWhitespace { gap = !out.isEmpty; continue }
+      switch scalar.properties.generalCategory {
+      case .control, .format, .surrogate, .privateUse, .unassigned: continue
+      default: break
+      }
+      if out.count + (gap ? 2 : 1) > limit { break }
+      if gap { out.append(" "); gap = false }
+      out.append(scalar)
+    }
+    return String(out)
+  }
 }
 
 public struct Lease: Equatable {
@@ -33,9 +51,16 @@ public final class LeaseTable {
   public static let userIdleInterval: TimeInterval = 5
   /// How long recent input warrants asking before an agent takes the foreground.
   public static let userRecent: TimeInterval = 15
+  /// How long a window lease keeps other clients out from when it was set or renewed, at most. Core asks for exactly
+  /// this term and renews well inside it. A client that asked for longer keeps its lease while nobody else wants the
+  /// window, and a holder that has gone this long without renewing gives way to another client.
+  public static let longestHold: TimeInterval = 60
 
   private let lock = NSLock()
   private var leases: [String: Lease] = [:]
+  /// The client (a socket connection) that set each window lease, and until when the lease keeps other clients out.
+  /// None: nobody said, or that client has gone.
+  private var clients: [String: (id: String, until: Date)] = [:]
   private var lastUserInput: [UInt32: Date] = [:]
   private var lastUserClick: [UInt32: Date] = [:]
   private var lastForegroundInput: Date?
@@ -53,31 +78,48 @@ public final class LeaseTable {
   public func lease(forWindow w: UInt32) -> Lease? { lock.withLock { leases.values.first { $0.window == w } } }
   public func agent(id: String) -> Agent? { lock.withLock { leases.values.first { $0.agent.id == id }?.agent } }
 
-  /// Replaces any lease with the same id, and any other lease on the same window (core moved it).
+  /// Replaces any lease with the same id, and another lease on the same window when the same client set it (core
+  /// moved it), when it has lapsed or gone `longestHold` without being renewed, or when its client named none or is
+  /// gone (`connected` says). Each core knows only its own leases, so a live window lease of another client stands:
+  /// the request is refused, naming the holder and when its hold lapses unless renewed. A lease id is its holder's proof, so a core that
+  /// reconnected goes on with the lease it has.
   @discardableResult
-  public func set(_ l: Lease) throws -> [Lease] {
+  public func set(_ l: Lease, client: String? = nil, now: Date = Date(), connected: (String) -> Bool = { _ in true }) throws -> [Lease] {
     try lock.withLock {
       guard _armed else { throw ScreenError(.stopped, "Screen control is stopped. The user can re-arm it") }
       if l.foreground, let other = leases.values.first(where: { $0.foreground && $0.id != l.id }) {
         throw ScreenError(.notLeased, "foreground lease held by \(other.agent.name)")
       }
+      if let w = l.window, let other = leases.values.first(where: {
+        guard $0.window == w, $0.id != l.id, let holder = clients[$0.id], holder.until > now else { return false }
+        return holder.id != client && connected(holder.id)
+      }), let until = clients[other.id]?.until {
+        let ms = Int((until.timeIntervalSince(now) * 1000).rounded(.up))
+        // The other client reads who holds the window. It is told a name, not whatever that client put in one.
+        let id = Agent.shown(other.agent.id)
+        let name = [Agent.shown(other.agent.name), id].first { !$0.isEmpty } ?? "another agent"
+        throw ScreenError(.notLeased, "window \(w) is held by \(name) through another client. The hold lapses in \((ms + 999) / 1000) s unless it is renewed",
+                          retryable: true, extra: ["held_by": id, "held_by_name": name, "expires_in_ms": ms])
+      }
       var displaced: [Lease] = []
       for (k, v) in leases where v.id == l.id || (l.window != nil && v.window == l.window) {
         if v.id != l.id { displaced.append(v) }
-        leases[k] = nil
+        leases[k] = nil; clients[k] = nil
       }
       leases[l.id] = l
+      // The holder chose its own expiry. It keeps others out no longer than core's own term, unless it renews.
+      if l.window != nil { clients[l.id] = client.map { ($0, min(l.expires, now.addingTimeInterval(Self.longestHold))) } }
       return displaced
     }
   }
 
   @discardableResult
-  public func clear(_ id: String) -> Lease? { lock.withLock { leases.removeValue(forKey: id) } }
+  public func clear(_ id: String) -> Lease? { lock.withLock { clients[id] = nil; return leases.removeValue(forKey: id) } }
 
   public func clear(agent id: String) -> [Lease] {
     lock.withLock {
       let gone = leases.values.filter { $0.agent.id == id }
-      for l in gone { leases[l.id] = nil }
+      for l in gone { leases[l.id] = nil; clients[l.id] = nil }
       return gone
     }
   }
@@ -85,7 +127,7 @@ public final class LeaseTable {
   public func expire(now: Date) -> [Lease] {
     lock.withLock {
       let gone = leases.values.filter { $0.expires <= now }
-      for l in gone { leases[l.id] = nil }
+      for l in gone { leases[l.id] = nil; clients[l.id] = nil }
       return gone
     }
   }
@@ -95,7 +137,7 @@ public final class LeaseTable {
     lock.withLock {
       _armed = false
       let gone = Array(leases.values)
-      leases = [:]
+      leases = [:]; clients = [:]
       return gone
     }
   }
