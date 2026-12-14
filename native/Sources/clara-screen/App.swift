@@ -205,7 +205,9 @@ final class Helper {
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
                              "set_value_keys": true, "watch_launch": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true,
-                             "ax_menubar_dialog": true]]
+                             "ax_menubar_dialog": true,
+                             // An act request's `paste: false` is read: such an act never puts text on the pasteboard.
+                             "act_no_paste": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a
