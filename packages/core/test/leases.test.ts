@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { FOREGROUND_MAX_MS, LEASE_IDLE_MS, LEASE_MAX_MS, Leases } from '../src/leases.ts'
 import type { EndReason, Lease } from '../src/leases.ts'
-import { Shots, globalRegion, windowPoint, windowRegion } from '../src/shots.ts'
+import { Shots, globalRegion, shotRegion, windowPoint, windowRegion } from '../src/shots.ts'
 import type { Shot } from '../src/shots.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { Caller } from '../src/types.ts'
@@ -280,4 +280,21 @@ test('a rectangle is held to the checks a point is, cut at the image\'s edge, an
 
 test('globalRegion converts a pixel rectangle to global points', () => {
   assert.deepEqual(globalRegion(shot(), { x: 20, y: 40, width: 100, height: 50 }), { x: 110, y: 70, width: 50, height: 25 })
+})
+
+test('a window rectangle maps back to whole pixels of a shot, the way a pixel rectangle maps to the window', () => {
+  assert.deepEqual(windowRegion(shot(), { shot: 's1', x: 20, y: 40, width: 100, height: 50 }, win), { x: 10, y: 20, width: 50, height: 25 })
+  assert.deepEqual(shotRegion(shot(), { x: 10, y: 20, width: 50, height: 25 }, win), { x: 20, y: 40, width: 100, height: 50 })
+  // A shot of part of the window starts that far into it, both ways.
+  const partial = shot({ frame: { x: 150, y: 80, width: 350, height: 270 }, windowFrame: win.frame, size: { width: 700, height: 540 } })
+  assert.deepEqual(windowRegion(partial, { shot: 's1', x: 0, y: 0, width: 700, height: 540 }, win), { x: 50, y: 30, width: 350, height: 270 })
+  assert.deepEqual(shotRegion(partial, { x: 60, y: 40, width: 30, height: 12 }, win), { x: 20, y: 20, width: 60, height: 24 })
+  // A display shot goes through global points.
+  const display = shot({ kind: 'display', window: undefined, display: 1, frame: { x: 0, y: 0, width: 1000, height: 800 }, size: { width: 2000, height: 1600 } })
+  assert.deepEqual(windowRegion(display, { shot: 's1', x: 300, y: 200, width: 100, height: 40 }, win), { x: 50, y: 50, width: 50, height: 20 })
+  assert.deepEqual(shotRegion(display, { x: 50, y: 50, width: 50, height: 20 }, win), { x: 300, y: 200, width: 100, height: 40 })
+  // In an image at half size each edge rounds on its own, and a sliver keeps one pixel.
+  const half = shot({ scale: 0.5, size: { width: 200, height: 150 } })
+  assert.deepEqual(shotRegion(half, { x: 201, y: 41, width: 39, height: 15 }, win), { x: 101, y: 21, width: 19, height: 7 })
+  assert.deepEqual(shotRegion(half, { x: 10, y: 10, width: 0.4, height: 0.4 }, win), { x: 5, y: 5, width: 1, height: 1 })
 })

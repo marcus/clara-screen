@@ -181,6 +181,18 @@ export function windowRegion(shot: Shot, r: ShotRegion, window: { window: number
   return { x: from.x, y: from.y, width: round(to.x - from.x), height: round(to.y - from.y) }
 }
 
+/**
+ * The way back: a rectangle in the window's own points as whole pixels of the shot, so that `{shot, x, y}` inside
+ * it lands on the same place. Each edge is rounded on its own, and nothing comes back thinner than a pixel.
+ */
+export function shotRegion(shot: Shot, r: Frame, window: { frame: Frame }): Frame {
+  const wf = shot.windowFrame ?? shot.frame
+  const origin = shot.kind === 'window' ? { x: shot.frame.x - wf.x, y: shot.frame.y - wf.y } : { x: shot.frame.x - window.frame.x, y: shot.frame.y - window.frame.y }
+  const edge = (at: number, start: number): number => Math.round((at - start) * shot.scale)
+  const x = edge(r.x, origin.x), y = edge(r.y, origin.y)
+  return { x, y, width: Math.max(1, edge(r.x + r.width, origin.x) - x), height: Math.max(1, edge(r.y + r.height, origin.y) - y) }
+}
+
 /** A rectangle in a shot's pixels as a global-point frame, for watching a region. */
 export function globalRegion(shot: Shot, r: Frame): Frame {
   return { x: round(shot.frame.x + r.x / shot.scale), y: round(shot.frame.y + r.y / shot.scale), width: round(r.width / shot.scale), height: round(r.height / shot.scale) }

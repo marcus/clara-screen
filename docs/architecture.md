@@ -42,7 +42,7 @@ Use `--strategy ax`, `cdp`, `event`, `vla` or `foreground` to constrain an inten
 
 | Task | CLI | MCP | Shared implementation |
 | --- | --- | --- | --- |
-| Discover and observe | `windows`, `ax`, `look` | `desktop_windows`, `desktop_ax`, `desktop_look` | Session observations |
+| Discover and observe | `windows`, `ax`, `look`, `read-text` | `desktop_windows`, `desktop_ax`, `desktop_look`, `desktop_read_text` | Session observations |
 | Open and quit apps | `open`, `quit` | `desktop_open`, `desktop_quit` | Session and app launcher |
 | Route an intent | `intent` | `desktop_intent` | Session and intent router |
 | Choose a primitive | `act`, `cdp`, `vla` | `desktop_act`, `desktop_cdp`, `desktop_vla` | Session input methods |

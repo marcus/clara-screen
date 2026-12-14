@@ -76,6 +76,7 @@ class MemoryHelper implements HelperPort {
     if (op === 'windows') return { windows: [...this.extraWindows, { window: 11, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true }, { window: 12, bundle: 'com.apple.Notes', app: 'Notes', title: 'Notes', frame: { x: 0, y: 0, width: 600, height: 400 }, onscreen: true }] }
     if (op === 'ax_tree') return { text: 'e1 AXWindow "Inbox"\n  e3 AXButton "Save" press', refs: 2, truncated: false, window: f.window, generation: 1 }
     if (op === 'capture') return { path: SHOT, size: { width: 1600, height: 1200 }, scale: 2, frame: { x: 0, y: 0, width: 800, height: 600 }, window: f.target.window, generation: 1 }
+    if (op === 'read_text') return { window: f.window, rect: f.rect ?? { x: 0, y: 0, width: 800, height: 600 }, scale: 2, lines: [['Harbour', 20, 30, 64, 16, 1], ['07:40', 120, 30, 40, 16, 0.5]], generation: 1, ms: 12 }
     if (op === 'stream_start') return { stream: 'S', window: f.window, roi: f.roi, frame: { x: 0, y: 0, width: 800, height: 600 }, width: 800, height: 600 }
     if (op === 'stream_frame') return { seq: 1, jpeg_base64: '/9j/2Q==' }
     if (op === 'act') { if (f.method === 'event' && !this.allowEvents) throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }); return { method_used: f.method ?? 'auto' } }
@@ -704,6 +705,124 @@ test('a crop is also given in the pixels of an earlier look: look at the whole w
   assert.deepEqual([sliver.code, sliver.message], ['bad_request', `crop is 0.5x0.5 points inside window 40: it needs at least 1 point each way, which is 4 px in shot ${zoom.shot}`])
   assert.equal(helper.of('capture').length, taken)
   await rt.session.close()
+})
+
+// Reading drawn text
+
+const TIMETABLE = [['Harbour', 20, 30, 64, 16, 1], ['07:40', 120, 30, 40, 16, 0.5]]
+
+test('read-text gives the CLI, MCP, the API and a batch step the same lines, and the audit trail never holds the text', async t => {
+  assert.deepEqual(toolCall(['read-text'], { window: '11', crop: '10,20,300,40' }), { name: 'desktop_read_text', args: { window: 11, crop: { x: 10, y: 20, width: 300, height: 40 } } })
+  assert.deepEqual(toolCall(['read-text'], { window: '11', shot: 'shot_a1', crop: '{"x":1,"y":2,"w":30,"h":4}' }).args, { window: 11, crop: { x: 1, y: 2, width: 30, height: 4 }, shot: 'shot_a1' })
+  const wrong = await run('read-text', '--window', '11', '--crop', '1,2,3', ...OFF)
+  assert.deepEqual([wrong.code, /--crop is \{x, y, width, height\} or "x,y,w,h" in window points/.test(wrong.err)], [2, true])
+  const inShot = await run('read-text', '--window', '11', '--shot', 'shot_a1', '--crop', '1,2,0,4', ...OFF)
+  assert.deepEqual([inShot.code, /in the pixels of the shot/.test(inShot.err)], [2, true])
+  assert.ok((await run('help')).out.includes('read-text --window N [--crop x,y,w,h] [--shot id]'))
+
+  const auditPath = join(scratch, 'read-text-audit')
+  const { helper, rt } = await runtime({ auditPath })
+  t.after(() => rt.session.close())
+  const whole = { window: 11, region: { x: 0, y: 0, width: 800, height: 600 }, scale: 2, columns: ['text', 'x', 'y', 'width', 'height', 'confidence'], lines: TIMETABLE, generation: 1, ms: 12 }
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_read_text', arguments: { window: 11 } } })
+  assert.deepEqual((reply!.result as any).structuredContent, whole)
+  assert.deepEqual((reply!.result as any).content.map((c: { type: string }) => c.type), ['text'], 'words, never the picture they were read from')
+  assert.deepEqual(await rt.session.readText(rt.caller, { window: 11 }), whole)
+  // A crop reaches the helper as it was given. Nothing names a file: the picture is never written anywhere.
+  const cut = await callTool(rt, 'desktop_read_text', { window: 11, crop: '10,20,300,40' }) as { region: unknown }
+  assert.deepEqual(cut.region, { x: 10, y: 20, width: 300, height: 40 })
+  const asked = helper.of('read_text').at(-1)!
+  assert.deepEqual([asked.window, asked.rect, asked.agent.id, asked.out, asked.path], [11, { x: 10, y: 20, width: 300, height: 40 }, 'tester', undefined, undefined])
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_read_text', args: { window: 11, crop: { x: 0, y: 0, w: 400, h: 60 } } }] }) as { ok: boolean; results: { ok: boolean; result: { lines: unknown } }[] }
+  assert.deepEqual([batch.ok, batch.results[0]!.result.lines], [true, TIMETABLE])
+  assert.deepEqual([helper.of('read_text').length, helper.of('capture').length], [4, 0])
+
+  for (const bad of [{ crop: [1, 2, 3, 4] }, { crop: { x: 0, y: 0, width: 0, height: 5 } }, { shot: 7 }]) await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, ...bad }), refusedAs('bad_request'), JSON.stringify(bad))
+  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, shot: 'shot_none' }), refusedAs('no_shot'))
+  assert.equal(helper.of('read_text').length, 4)
+
+  const audit = readFileSync(auditPath, 'utf8')
+  const read = audit.trim().split('\n').map(line => JSON.parse(line)).filter(entry => entry.event === 'screen.read_text')
+  assert.deepEqual(read.map(entry => [entry.actionClass, entry.bundle, entry.effect, entry.detail]), Array.from({ length: 4 }, () => ['observe.pixels', 'com.apple.Mail', 'ok', { window: 11, lines: 2 }]))
+  assert.doesNotMatch(audit, /Harbour|07:40/)
+})
+
+test('read-text with a shot takes its crop, and gives its boxes, in the pixels of that image', async t => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  t.after(() => rt.session.close())
+  // A look at half size of the part of the window from (100, 50): one pixel of the image is two points of the window.
+  helper.capture = { size: { width: 300, height: 200 }, scale: 0.5, frame: { x: 100, y: 50, width: 600, height: 400 }, window_frame: { x: 0, y: 0, width: 800, height: 600 }, rect: { x: 100, y: 50, width: 600, height: 400 } }
+  const look = await callTool(rt, 'desktop_look', { window: 11, crop: '100,50,600,400' }) as { shot: string }
+  const original = helper.request.bind(helper)
+  helper.request = async (op, fields) => {
+    const reply = await original(op, fields)
+    return op === 'read_text' ? { ...reply, lines: [['Harbour', 140, 90, 64, 16, 1], ['07:40', 301, 91, 39, 15, 0.5]] } : reply
+  }
+  const read = await callTool(rt, 'desktop_read_text', { window: 11, shot: look.shot, crop: { x: 10, y: 10, width: 200, height: 100 } }) as { shot: string; region: unknown; lines: unknown[][] }
+  assert.deepEqual(helper.of('read_text').at(-1)!.rect, { x: 120, y: 70, width: 400, height: 200 })
+  assert.deepEqual([read.shot, read.region, read.lines], [look.shot, { x: 10, y: 10, width: 200, height: 100 }, [['Harbour', 20, 20, 32, 8, 1], ['07:40', 101, 21, 19, 7, 0.5]]])
+  // The middle of a box, as a target in the same shot, lands on the word.
+  await callTool(rt, 'desktop_act', { act: 'click', window: 11, target: { shot: look.shot, x: 36, y: 24 } })
+  assert.deepEqual(helper.of('act').at(-1)!.target, { point: { x: 172, y: 98 } })
+  // No crop: everything the image shows.
+  const all = await callTool(rt, 'desktop_read_text', { window: 11, shot: look.shot }) as { region: unknown }
+  assert.deepEqual([helper.of('read_text').at(-1)!.rect, all.region], [{ x: 100, y: 50, width: 600, height: 400 }, { x: 0, y: 0, width: 300, height: 200 }])
+  // A crop that runs past the image is cut at its edge, as a look's is.
+  const past = await callTool(rt, 'desktop_read_text', { window: 11, shot: look.shot, crop: '250,10,100,50' }) as { region: unknown }
+  assert.deepEqual([helper.of('read_text').at(-1)!.rect, past.region], [{ x: 600, y: 70, width: 100, height: 100 }, { x: 250, y: 10, width: 50, height: 50 }])
+  // A crop with nothing in the image, a shot of another window, and a window resized since the shot are refused before the helper is asked.
+  const before = helper.of('read_text').length
+  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, shot: look.shot, crop: '300,10,100,50' }), refusedAs('bad_point'))
+  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 12, shot: look.shot }), refusedAs('bad_point'))
+  helper.extraWindows = [{ window: 11, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 900, height: 600 }, onscreen: true }]
+  const later = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  later.session.shots.add(rt.session.shots.get(look.shot))
+  await assert.rejects(callTool(later, 'desktop_read_text', { window: 11, shot: look.shot }), refusedAs('stale_shot'))
+  assert.equal(helper.of('read_text').length, before)
+  later.session.close()
+})
+
+test('read-text is a look to policy: a hidden app and a profile that may not look are refused before the helper is asked', async t => {
+  const { helper, rt } = await runtime()
+  t.after(() => rt.session.close())
+  helper.extraWindows = [{ window: 13, bundle: 'com.1password.1password', app: 'Vault', title: 'Vault', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true }]
+  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 13 }), refusedAs('hidden_app'))
+  assert.equal(helper.of('read_text').length, 0)
+  // Notes is look-only in this policy file, and reading is looking.
+  assert.deepEqual((await callTool(rt, 'desktop_read_text', { window: 12 }) as { lines: unknown }).lines, TIMETABLE)
+  for (const profile of ['readonly', 'supervised', 'concurrent', 'unattended']) {
+    const built = await runtime({ profile })
+    assert.deepEqual((await callTool(built.rt, 'desktop_read_text', { window: 11 }) as { lines: unknown }).lines, TIMETABLE, profile)
+    built.rt.session.close()
+  }
+  const file = join(scratch, 'no-look.json')
+  writeFileSync(file, JSON.stringify({ version: 1, profiles: { blind: { name: 'blind', effects: { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'deny', 'act.background': 'deny', 'act.foreground': 'deny', 'act.sensitive': 'deny', clipboard: 'deny' } } } }))
+  const blind = new MemoryHelper()
+  const strict = await createRuntime({ helper: blind, policyPath: file, profile: 'blind', caller: 'tester' })
+  for (const tool of ['desktop_read_text', 'desktop_look']) await assert.rejects(callTool(strict, tool, { window: 11 }), refusedAs('policy_denied'), tool)
+  assert.deepEqual([blind.of('read_text').length, blind.of('capture').length], [0, 0])
+  strict.session.close()
+})
+
+test('read-text says the helper is older when it does not know the op, and passes on a locked screen and a missing helper as they are', async t => {
+  const { helper, rt } = await runtime()
+  t.after(() => rt.session.close())
+  const original = helper.request.bind(helper)
+  // What a helper from before the op answers, word for word.
+  let answer: HelperReply = { ok: false, error: 'bad_request', detail: 'unknown op "read_text"' }
+  helper.request = async (op, fields) => { const reply = await original(op, fields); if (op === 'read_text') throw refusalFromHelper(answer); return reply }
+  const old = await callTool(rt, 'desktop_read_text', { window: 11 }).then(() => assert.fail('the call was not refused'), (e: unknown) => e as ScreenRefusal)
+  assert.deepEqual(old.toJSON(), { code: 'unavailable', message: 'the Clara Screen helper that is running is older than this command and cannot read text; update the app, then try again', detail: { reason: 'read_text_unsupported' } })
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_read_text', arguments: { window: 11 } } })
+  assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent.error.code], [true, 'unavailable'])
+  // Any other bad_request is the caller's to read, and so is a locked screen.
+  answer = { ok: false, error: 'bad_request', detail: 'crop rect is outside window' }
+  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11, crop: '900,0,10,10' }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request' && e.message === 'crop rect is outside window')
+  answer = { ok: false, error: 'locked', detail: 'the screen is locked or asleep' }
+  await assert.rejects(callTool(rt, 'desktop_read_text', { window: 11 }), refusedAs('locked'))
+  const none = await run('read-text', '--window', '11', ...OFF)
+  assert.deepEqual([none.code, none.json.error.code], [1, 'unavailable'])
 })
 
 test('an act reports its effect at the top level, and a batch step that requires one stops the batch when nothing changed', async () => {
@@ -1974,7 +2093,7 @@ const PLAIN: Record<string, Record<string, unknown>> = {
   desktop_ax: { window: 11 }, desktop_act: { act: 'press', window: 11, target: 'ref:e3' }, desktop_vla: { window: 11, instruction: 'Click Save' },
   desktop_open: { app: 'Timetable' }, desktop_quit: { app: 'Timetable' }, desktop_batch: { steps: [{ tool: 'desktop_health' }] },
   desktop_cdp: { window: 11, method: 'Page.reload' }, desktop_lease: { action: 'hold', window: 11 }, desktop_health: {}, desktop_policy: {},
-  desktop_clipboard: { action: 'read' },
+  desktop_clipboard: { action: 'read' }, desktop_read_text: { window: 11 },
 }
 // No app by any name: a call that should have been refused never starts or stops a real one.
 const noApps = { launcher: { bundleOf: async () => undefined, launch: async () => {} } }
@@ -2196,11 +2315,11 @@ test('the options a command lists are the ones it reads, and each reaches its to
     query: 'Save', role: 'button', 'exact-name': 'Save', ref: 'e3', 'max-bytes': '4096', 'wait-ms': '100', target: 'ref:e3', from: 'ref:e4', to: 'ref:e5', container: 'ref:e6',
     text: 'Harbour', path: 'File>Export', 'target-text': 'Sailing 9', strategy: 'ax', hint: 'in the toolbar', button: 'right', count: '2', direction: 'down', 'max-steps': '5', step: '3',
     expect: '{"window":{"titleChanged":true}}', roi: '1,2,30,40', 'no-progress-ms': '900', 'no-progress-calls': '4', method: 'event', keys: 'cmd+s', name: 'AXShowMenu', dx: '0', dy: '3', unit: 'line', mods: 'shift',
-    instruction: 'Click Save', 'end-rule': 'status', params: '{"ignoreCache":true}', steps: '[{"tool":"desktop_health"}]', args: '{"force":true}', class: 'act.background', bundle: 'com.example.timetable', for: 'agent-7', 'trust-tier': 'local',
+    instruction: 'Click Save', 'end-rule': 'status', params: '{"ignoreCache":true}', steps: '[{"tool":"desktop_health"}]', args: '{"force":true}', class: 'act.background', bundle: 'com.example.timetable', for: 'agent-7', 'trust-tier': 'local', shot: 'shot_a1',
   }
   const LINE: Record<string, string[]> = {
     health: ['health'], policy: ['policy', 'check'], windows: ['windows'], window: ['window', '11'], open: ['open'], quit: ['quit'], look: ['look'], ax: ['ax'], intent: ['intent', 'click'],
-    act: ['act', 'press'], vla: ['vla'], cdp: ['cdp'], batch: ['batch'], lease: ['lease', 'hold'], call: ['call', 'desktop_health'], clipboard: ['clipboard', 'copy'],
+    act: ['act', 'press'], vla: ['vla'], cdp: ['cdp'], batch: ['batch'], lease: ['lease', 'hold'], call: ['call', 'desktop_health'], clipboard: ['clipboard', 'copy'], 'read-text': ['read-text'],
   }
   assert.deepEqual(Object.keys(COMMAND_OPTIONS).filter(command => !LINE[command]), ['setup', 'launch-at-login', 'version', 'tools', 'vla-check', 'mcp'], 'the commands that are not a tool call')
   for (const [command, line] of Object.entries(LINE)) {

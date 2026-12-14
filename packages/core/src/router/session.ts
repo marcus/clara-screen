@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface } from '../capabilities/cdp-backend.ts'
-import type { AxTreeOptions } from '../capabilities/helper-port.ts'
+import type { AxTreeOptions, HelperReadTextReply, TextRow } from '../capabilities/helper-port.ts'
 import { HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
@@ -23,7 +23,7 @@ import type { Lease, LeaseKey } from '../leases.ts'
 import { PolicyEngine, refusalFor } from '../policy/index.ts'
 import { guardedHelper, pinAction } from './target-facts.ts'
 import type { ActionClass, PolicyConfig, TargetFacts } from '../policy/index.ts'
-import { Shots, windowPoint, windowRegion } from '../shots.ts'
+import { Shots, shotRegion, windowPoint, windowRegion } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
@@ -203,6 +203,33 @@ export interface LookResult {
    * pixels ran past that picture: `requested` is then the part that was inside it.
    */
   crop?: { requested: Frame; applied: boolean; rect?: Frame; cut?: true }
+}
+export interface ReadTextOptions {
+  window: number
+  /** Only this part of the window: window points from its top left, or pixels of `shot` when one is given. */
+  crop?: Frame
+  /** A shot of this window. `crop` is then in that image's pixels and defaults to all of it, and so are the boxes that come back. */
+  shot?: string
+}
+/** What each entry of `lines` holds, in order. */
+export const TEXT_COLUMNS = ['text', 'x', 'y', 'width', 'height', 'confidence'] as const
+export interface ReadTextResult {
+  window: number
+  /** Set when a shot was given: `region` and the boxes are in that image's pixels, usable as `{shot, x, y}` targets. */
+  shot?: string
+  /** What was read: window points from the window's top left, usable as `{point: {x, y}}` targets, unless `shot` says otherwise. */
+  region: Frame
+  /** Pixels per point of the picture the text was read from. */
+  scale: number
+  columns: typeof TEXT_COLUMNS
+  /** In reading order: rows from the top, and from the left within a row. Confidence is the recognizer's own, from 0 to 1. */
+  lines: TextRow[]
+  generation?: number
+  /** Other windows fully cover the region, so the text may be what was last drawn. */
+  occluded?: boolean
+  occludedBy?: number[]
+  /** How long the helper took to take the picture and read it. */
+  ms?: number
 }
 export interface WindowFrameRequest extends Partial<Frame> {
   window: number
@@ -968,6 +995,43 @@ export class DesktopSession {
     if (crop) result.crop = { requested: crop.rect, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}), ...(crop.cut ? { cut: true } : {}) }
     this.shots.add(shot)
     this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id } })
+    return result
+  }
+
+  /**
+   * The text drawn in a window, for what accessibility cannot see: a canvas grid, a chart, a terminal, a remote
+   * view. It is a look that comes back as words, so policy treats it as one. The picture never leaves the helper,
+   * and the audit trail gets the window and a count, never the text.
+   */
+  async readText(caller: Caller, options: ReadTextOptions): Promise<ReadTextResult> {
+    const info = await this.windowInfo(options.window)
+    await this.authorize(caller, 'observe.pixels', info)
+    if (options.window < 0) throw new ScreenRefusal('unavailable', 'text is recognized in native windows only; read a page attached over CDP with desktop_ax or desktop_cdp')
+    const helper = this.requireHelper()
+    const shot = options.shot !== undefined ? this.shots.get(options.shot) : undefined
+    const rect = shot ? windowRegion(shot, { shot: shot.id, ...(options.crop ?? { x: 0, y: 0, ...shot.size }) }, info, 0, info.generation) : options.crop
+    let reply: HelperReadTextReply
+    try {
+      reply = await helper.readText({ window: options.window, agent: caller, ...(rect ? { rect } : {}) })
+    } catch (error) {
+      if (!isUnknownOp(error)) throw error
+      throw new ScreenRefusal('unavailable', 'the Clara Screen helper that is running is older than this command and cannot read text; update the app, then try again', { detail: { reason: 'read_text_unsupported' } })
+    }
+    const box = (r: Frame): Frame => shot ? shotRegion(shot, r, info) : r
+    const lines = shot
+      ? reply.lines.map(([text, x, y, width, height, confidence]): TextRow => { const b = box({ x, y, width, height }); return [text, b.x, b.y, b.width, b.height, confidence] })
+      : reply.lines
+    const result: ReadTextResult = {
+      window: options.window, ...(shot ? { shot: shot.id } : {}), region: box(reply.rect), scale: reply.scale, columns: TEXT_COLUMNS, lines,
+      ...(reply.generation !== undefined ? { generation: reply.generation } : {}),
+    }
+    if (reply.raw.occluded === true) {
+      result.occluded = true
+      const covers = reply.raw.occludedBy ?? reply.raw.occluded_by
+      if (Array.isArray(covers)) result.occludedBy = covers.filter(id => Number.isInteger(id) && id > 0 && id !== options.window)
+    }
+    if (typeof reply.raw.ms === 'number') result.ms = reply.raw.ms
+    this.record('screen.read_text', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, lines: lines.length, ...(shot ? { shot: shot.id } : {}) } })
     return result
   }
 

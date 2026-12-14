@@ -189,6 +189,7 @@ test('the client names the ops, maps the replies and carries hidden bundles on e
     if (op === 'windows') return { windows: [{ window: 11, pid: 90, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 1, y: 2, width: 800, height: 600 }, display: 1, front: true, minimized: false, onscreen: true, held_by: 'agent-1' }, { window: 12, bundle: '', app: 'Helper', title: '', frame: { x: 0, y: 0, width: 10, height: 10 }, onscreen: false }] }
     if (op === 'capture') return { path: '/tmp/x.jpg', size: { width: 1600, height: 1200 }, scale: 2, frame: { x: 1, y: 2, width: 800, height: 600 }, window: 11, generation: 4, bytes: 9 }
     if (op === 'ax_tree') return { text: 'e1 AXButton "Save"\n', refs: 1, generation: 4, truncated: false, window: 11, unique_ref: 'e1' }
+    if (op === 'read_text') return { window: 11, rect: { x: 10, y: 20, width: 300, height: 40 }, scale: 2, generation: 4, ms: 31, lines: [['Harbour', 20, 30, 64, 16, 1], ['07:40', 120, 30, 40, 16, 0.5, 'more'], ['Pier 2', 20, 50], [7, 1, 2, 3, 4, 1], ['Quay', 20, '70', 30, 16, 1]] }
     if (op === 'act') return { method_used: 'ax', generation: 5, took_focus: false, effect: 'changed', chrome_opened: [61477], acted: { role: 'button', label: 'Save' }, blocked_by: { window: 3, title: 'Replace?', app: 'Mail' } }
     return {}
   })
@@ -205,6 +206,11 @@ test('the client names the ops, maps the replies and carries hidden bundles on e
   const tree = await client.axTree({ window: 11, exactName: 'Save', role: 'button', maxBytes: 4096 })
   assert.equal(tree.uniqueRef, 'e1')
   assert.deepEqual(port.of('ax_tree')[0], { window: 11, role: 'button', exact_name: 'Save', max_bytes: 4096, hidden_bundles: ['com.1password.1password'] })
+
+  const read = await client.readText({ window: 11, rect: { x: 10, y: 20, width: 300, height: 40 }, agent: { id: 'a1', name: 'Agent One' } })
+  assert.deepEqual([read.window, read.rect, read.scale, read.generation], [11, { x: 10, y: 20, width: 300, height: 40 }, 2, 4])
+  assert.deepEqual(read.lines, [['Harbour', 20, 30, 64, 16, 1], ['07:40', 120, 30, 40, 16, 0.5]], 'a row that is not a text and five numbers is dropped, not guessed at')
+  assert.deepEqual(port.of('read_text')[0], { window: 11, rect: { x: 10, y: 20, width: 300, height: 40 }, agent: { id: 'a1', name: 'Agent One', colour: '' }, hidden_bundles: ['com.1password.1password'] })
 
   const acted = await client.act({ act: 'click', window: 11, lease: 'L1', target: { ref: 'e1' }, method: 'event', settleMs: 50 })
   assert.deepEqual([acted.methodUsed, acted.generation, acted.tookFocus, acted.effect, acted.chromeOpened, acted.acted, acted.blockedBy], ['ax', 5, false, 'changed', [61477], { role: 'button', label: 'Save' }, { window: 3, title: 'Replace?', app: 'Mail' }])

@@ -7,7 +7,7 @@ export {
 } from './types.ts'
 export type {
   AxTreeOptions, AxTreeReply, CaptureOptions, CaptureReply, HelperEvent, HelperHello, HelperPort, HelperReply, HelperState, HelperVlaSurfaceOptions,
-  HelperClientOptions, LeaseSetOptions, SocketHelperOptions, StreamFrame, StreamFrameOptions, StreamInfo, StreamStartOptions,
+  HelperClientOptions, HelperReadTextOptions, HelperReadTextReply, LeaseSetOptions, SocketHelperOptions, StreamFrame, StreamFrameOptions, StreamInfo, StreamStartOptions, TextRow,
 } from './helper-port.ts'
 export { FOREGROUND_LEASE_MS, HELPER_PROTOCOL_VERSION, HELPER_SOCKET, HelperClient, HelperVlaSurface, OffHelperPort, SocketHelperPort, refusalFromHelper, windowFromHelper } from './helper-port.ts'
 export type { AxMatchOptions, AxNode, AxQuery, AxSurface } from './ax-backend.ts'

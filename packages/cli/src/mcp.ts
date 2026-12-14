@@ -3,8 +3,8 @@
  * clara-screen as a stdio MCP server: JSON-RPC 2.0, one message per line, no SDK. The same tool table backs the
  * CLI (`clara-screen call <tool>` and its named commands), so neither surface can do something the other cannot.
  *
- * Porcelain: desktop_intent, desktop_open, desktop_quit, desktop_batch. Plumbing: desktop_windows, desktop_window, desktop_look, desktop_ax,
- * desktop_clipboard, desktop_act, desktop_vla, desktop_cdp, desktop_lease, desktop_health, desktop_policy.
+ * Porcelain: desktop_intent, desktop_open, desktop_quit, desktop_batch. Plumbing: desktop_windows, desktop_window, desktop_look, desktop_read_text,
+ * desktop_ax, desktop_clipboard, desktop_act, desktop_vla, desktop_cdp, desktop_lease, desktop_health, desktop_policy.
  */
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
@@ -220,6 +220,11 @@ export const TOOLS: readonly ToolDef[] = [
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side of the image in pixels (default 1280; the helper has a ceiling).' }, crop: { description: 'Part of the window in window points from its top left: {x, y, width, height} or "x,y,w,h". Or a rectangle seen in an earlier look, in that image\'s pixels, whatever its crop and scale: {shot, x, y, width, height} or "shot:<id>:x,y,w,h". Past that image\'s edge it is cut, and the result\'s crop says cut.', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image.' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
   },
   {
+    name: 'desktop_read_text',
+    description: 'Read text drawn in a window that desktop_ax cannot see (canvas grid, chart, terminal, remote view), recognized on the Mac. Returns lines in reading order as [text, x, y, width, height, confidence], boxes in window points for point targets. With shot, crop and boxes are in that desktop_look image\'s pixels. Look-alike characters (0 and O, 1 and l) can be misread at full confidence. Read small text in a wide window from a crop.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: { type: 'integer', minimum: 1, description: 'Native app window number from desktop_windows.' }, crop: { description: 'Part to read: {x, y, width, height} or "x,y,w,h" in window points from the top left, or in shot pixels.', anyOf: [{ type: 'object' }, { type: 'string' }] }, shot: { type: 'string', description: 'A desktop_look shot id for this window.' } } },
+  },
+  {
     name: 'desktop_ax',
     description: 'Read a window as text with element refs. ' + MENUBAR + ' If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. CDP pages support query for waits.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' } } },
@@ -377,7 +382,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
       input.expect = expectations[0]
     }
     if (isOpened(input.window)) {
-      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_window', 'desktop_act', 'desktop_intent', 'desktop_vla'].includes(s.tool)) {
+      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_window', 'desktop_act', 'desktop_intent', 'desktop_vla'].includes(s.tool)) {
         throw bad(`steps[${i}]: $new needs a prior act or intent with a window number`)
       }
       if (s.waitMs !== undefined && input.waitMs !== undefined && s.waitMs !== input.waitMs) throw bad('conflicting window waits')
@@ -390,7 +395,7 @@ async function runBatch(runtime: Runtime, args: Args): Promise<BatchResult> {
   if (args.holdForeground !== undefined && typeof args.holdForeground !== 'boolean') throw bad('holdForeground must be boolean')
   let focusWindow: number | undefined
   if (args.holdForeground) {
-    const target = calls.find(c => ['desktop_act', 'desktop_intent', 'desktop_ax', 'desktop_look', 'desktop_window', 'desktop_vla'].includes(c.tool))
+    const target = calls.find(c => ['desktop_act', 'desktop_intent', 'desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_window', 'desktop_vla'].includes(c.tool))
     if (!target) throw bad('holdForeground needs a step targeting a native window')
     focusWindow = windowOf(target.args)
     for (const { tool, args: input } of calls) {
@@ -664,9 +669,11 @@ type Region = { x: number; y: number; width: number; height: number }
  */
 export function cropOf(value: unknown, name?: 'crop'): Region | (Region & { shot: string })
 export function cropOf(value: unknown, name: 'roi'): Region
-export function cropOf(value: unknown, name: 'crop' | 'roi' = 'crop'): Region | (Region & { shot: string }) {
-  const byShot = name === 'crop'
-  const wrong = (): ScreenRefusal => bad(`${name} is {x, y, width, height} or "x,y,w,h" in window points${byShot ? ', or {shot, x, y, width, height} or "shot:<id>:x,y,w,h" in the pixels of an earlier look' : ''}, with a width and height above zero`)
+export function cropOf(value: unknown, name: 'crop', unit: string | undefined): Region
+export function cropOf(value: unknown, name: 'crop' | 'roi' = 'crop', unit?: string): Region | (Region & { shot: string }) {
+  // With a unit the rectangle is in that unit alone: desktop_read_text names its shot beside the crop.
+  const byShot = name === 'crop' && unit === undefined
+  const wrong = (): ScreenRefusal => bad(`${name} is {x, y, width, height} or "x,y,w,h" in ${unit ?? 'window points'}${byShot ? ', or {shot, x, y, width, height} or "shot:<id>:x,y,w,h" in the pixels of an earlier look' : ''}, with a width and height above zero`)
   let n: unknown[], shot: unknown
   if (typeof value === 'string') {
     let numbers = value
@@ -767,6 +774,12 @@ export async function callTool(runtime: Runtime, name: string, args: Args = {}):
       if (args.edge !== undefined && args.edge !== null && (!finite(args.edge) || args.edge < 1)) throw bad('edge is the longest side of the image in pixels')
       const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop) : undefined
       return session.look(caller, { window: windowOf(args), ...pick(args, ['out', 'edge', 'quality', 'annotate']), ...(crop ? { crop } : {}) })
+    }
+    case 'desktop_read_text': {
+      if (args.shot !== undefined && args.shot !== null && typeof args.shot !== 'string') throw bad('shot is the shot id a desktop_look returned')
+      const shot = typeof args.shot === 'string' ? args.shot : undefined
+      const crop = args.crop !== undefined && args.crop !== null ? cropOf(args.crop, 'crop', shot ? 'the pixels of the shot' : 'window points') : undefined
+      return session.readText(caller, { window: windowOf(args), ...(crop ? { crop } : {}), ...(shot ? { shot } : {}) })
     }
     case 'desktop_ax': args = axArgs(args); return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'fresh', 'waitMs', 'maxBytes']) })
     case 'desktop_act': {
