@@ -51,7 +51,7 @@ Commands
                                         terminal), recognized on this Mac. lines come in reading order as
                                         [text, x, y, width, height, confidence], boxes in window points. With
                                         --crop shot:<id>:x,y,w,h, a rectangle in an earlier look's pixels, the
-                                        boxes are in that look's pixels too
+                                        boxes are in that look's pixels too, and unit says which
                                         Latin and Cyrillic are read. --languages names what else to expect,
                                         most likely first (ja-JP, zh-Hans, ko-KR, th-TH, ar-SA): with it each
                                         line is read in the script it is detected as, which takes longer

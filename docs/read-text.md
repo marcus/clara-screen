@@ -14,15 +14,15 @@ Replace 123 with a native app window from `clara-screen windows`. The TypeScript
 ## The reply
 
 ```json
-{"window":123,"region":{"x":0,"y":60,"width":640,"height":290},"scale":2,
+{"window":123,"unit":"window points","region":{"x":0,"y":60,"width":640,"height":290},"scale":2,
  "columns":["text","x","y","width","height","confidence"],
  "lines":[["Outer quay",52,90,61,14,1],["42.75",299,89,31,17,1],["Ferry",437,90,34,14,0.5]],
  "generation":4,"ms":210}
 ```
 
-`lines` are in reading order: rows from the top, and from the left within a row. Each line has its text, its box and the recognizer's confidence from 0 to 1. Boxes are whole window points from the window's top left, the same space as `crop` and as a `point:x,y` target, so the middle of a box is a place to click. `region` is the part of the window that was read and `scale` is the picture's pixels per point. `generation` works as it does for `desktop_ax` and `desktop_look`. `occluded: true` means other windows cover the region and the text may be what was last drawn.
+`lines` are in reading order: rows from the top, and from the left within a row. Each line has its text, its box and the recognizer's confidence from 0 to 1. Boxes are whole window points from the window's top left, the same space as `crop` and as a `point:x,y` target, so the middle of a box is a place to click. `unit` names that space, so the numbers are not taken for the pixels of a picture. `region` is the part of the window that was read and `scale` is the picture's pixels per point. `generation` works as it does for `desktop_ax` and `desktop_look`. `occluded: true` means other windows cover the region and the text may be what was last drawn.
 
-A `crop` is spelled as `desktop_look` takes it. Besides window points it can be a rectangle in the pixels of an earlier `desktop_look` image of the same window: `{shot, x, y, width, height}` or `"shot:<id>:x,y,w,h"`. Then `region` and the boxes come back in that image's pixels too, under its `shot` id, ready for `shot:<id>:x,y` targets, and `scale` is that image's pixels per point. A rectangle that runs past the image is cut at its edge. The text is read from a new picture, not from the stored image. A shot of another window, or one taken before the window was resized, is refused as it is for a target.
+A `crop` is spelled as `desktop_look` takes it. Besides window points it can be a rectangle in the pixels of an earlier `desktop_look` image of the same window: `{shot, x, y, width, height}` or `"shot:<id>:x,y,w,h"`. Then `unit` is `shot pixels`: `region` and the boxes come back in that image's pixels too, under its `shot` id, ready for `shot:<id>:x,y` targets, and `scale` is that image's pixels per point. A rectangle that runs past the image is cut at its edge. The text is read from a new picture, not from the stored image. A shot of another window, or one taken before the window was resized, is refused as it is for a target.
 
 A grid costs about 27 bytes a cell: a 1400 point wide window of one, about 125 cells with their row and column headers, came back as 162 lines in 4.3 KB.
 

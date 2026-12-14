@@ -221,6 +221,8 @@ export interface ReadTextResult {
   window: number
   /** Set when the crop was in a shot's pixels: `region` and the boxes are in that image's pixels, usable as `{shot, x, y}` targets. */
   shot?: string
+  /** What `region` and the boxes are counted in: points from the window's top left, or the pixels of `shot`. Never the pixels of the picture the text was read from. */
+  unit: 'window points' | 'shot pixels'
   /** What was read: window points from the window's top left, usable as `{point: {x, y}}` targets, unless `shot` says otherwise. */
   region: Frame
   /** Set when a crop given in a shot's pixels ran past that image: `region` is the part of it inside the image. */
@@ -1031,7 +1033,7 @@ export class DesktopSession {
       ? reply.lines.map(([text, x, y, width, height, confidence]): TextRow => { const b = box({ x, y, width, height }); return [text, b.x, b.y, b.width, b.height, confidence] })
       : reply.lines
     const result: ReadTextResult = {
-      window: options.window, ...(shot ? { shot: shot.id } : {}), region: box(reply.rect), ...(crop?.cut ? { cut: true } : {}),
+      window: options.window, ...(shot ? { shot: shot.id } : {}), unit: shot ? 'shot pixels' : 'window points', region: box(reply.rect), ...(crop?.cut ? { cut: true } : {}),
       scale: shot ? shot.scale : reply.scale, columns: TEXT_COLUMNS, lines,
       ...(reply.generation !== undefined ? { generation: reply.generation } : {}),
     }

@@ -734,7 +734,7 @@ test('read-text gives the CLI, MCP, the API and a batch step the same lines, and
   const auditPath = join(scratch, 'read-text-audit')
   const { helper, rt } = await runtime({ auditPath })
   t.after(() => rt.session.close())
-  const whole = { window: 11, region: { x: 0, y: 0, width: 800, height: 600 }, scale: 2, columns: ['text', 'x', 'y', 'width', 'height', 'confidence'], lines: TIMETABLE, generation: 1, ms: 12 }
+  const whole = { window: 11, unit: 'window points', region: { x: 0, y: 0, width: 800, height: 600 }, scale: 2, columns: ['text', 'x', 'y', 'width', 'height', 'confidence'], lines: TIMETABLE, generation: 1, ms: 12 }
   const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_read_text', arguments: { window: 11 } } })
   assert.deepEqual((reply!.result as any).structuredContent, whole)
   assert.deepEqual((reply!.result as any).content.map((c: { type: string }) => c.type), ['text'], 'words, never the picture they were read from')
@@ -790,12 +790,14 @@ test('read-text takes a crop in the pixels of an earlier look, as a look does, a
     const reply = await original(op, fields)
     return op === 'read_text' ? { ...reply, lines: [['Harbour', 140, 90, 64, 16, 1], ['07:40', 301, 91, 39, 15, 0.5]] } : reply
   }
-  const read = await callTool(rt, 'desktop_read_text', { window: 11, crop: { shot: look.shot, x: 10, y: 10, width: 200, height: 100 } }) as { shot: string; region: unknown; scale: number; lines: unknown[][] }
+  const read = await callTool(rt, 'desktop_read_text', { window: 11, crop: { shot: look.shot, x: 10, y: 10, width: 200, height: 100 } }) as { shot: string; unit: string; region: unknown; scale: number; lines: unknown[][] }
   assert.deepEqual(helper.of('read_text').at(-1)!.rect, { x: 120, y: 70, width: 400, height: 200 })
   assert.deepEqual([read.shot, read.region, read.lines], [look.shot, { x: 10, y: 10, width: 200, height: 100 }, [['Harbour', 20, 20, 32, 8, 1], ['07:40', 101, 21, 19, 7, 0.5]]])
   // The scale goes with the boxes: the look's half pixel a point, not the two of the picture the text was read from.
   assert.equal(read.scale, 0.5)
   assert.equal('cut' in read, false, 'the picture\'s edge cut nothing')
+  // The reply names the space its numbers are in: a caller with a picture in hand must not take window points for its pixels.
+  assert.equal(read.unit, 'shot pixels')
   // The middle of a box, as a target in the same shot, lands on the word.
   await callTool(rt, 'desktop_act', { act: 'click', window: 11, target: { shot: look.shot, x: 36, y: 24 } })
   assert.deepEqual(helper.of('act').at(-1)!.target, { point: { x: 172, y: 98 } })
