@@ -251,8 +251,11 @@ test('policy show, profiles and check print the engine\'s answers as JSON', asyn
 
   const show = await run(...OFF, 'policy', 'show', '--caller', 'agent-7')
   assert.deepEqual([show.json.caller, show.json.profile.name, show.json.source, show.json.file], ['agent-7', 'concurrent', 'default', POLICY])
-  assert.deepEqual(show.json.bundles.find((b: { bundle: string }) => b.bundle === 'com.apple.Notes'), { bundle: 'com.apple.Notes', access: 'look', source: 'set' })
-  assert.ok(show.json.bundles.some((b: { bundle: string; access: string }) => b.bundle === 'com.1password.*' && b.access === 'hidden'))
+  assert.deepEqual(show.json.bundles, [{ bundle: 'com.apple.Notes', access: 'look', source: 'set' }], 'the rules in the file')
+  // The built-in hidden list by its keys alone: 14 entries in under 500 bytes, where a rule object each took 1,400.
+  assert.equal(show.json.builtinHidden.length, 14)
+  for (const key of ['com.1password.*', 'com.apple.Passwords', 'com.apple.AuthenticationServices*']) assert.ok(show.json.builtinHidden.includes(key), key)
+  assert.ok(JSON.stringify(show.json.builtinHidden).length < 500)
   assert.equal((await run(...OFF, '--profile', 'readonly', 'policy', 'show')).json.profile.name, 'readonly')
 
   const idle = await run(...OFF, 'policy', 'check', '--class', 'act.foreground', '--bundle', 'com.apple.Mail', '--user-idle', '--compact')
