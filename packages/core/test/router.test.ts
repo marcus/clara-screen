@@ -933,6 +933,50 @@ test('set_field replaces by keys where the helper can, and stops when a value we
   assert.deepEqual([wentOn.ok, wentOn.backendUsed, wentOn.triedBackends, f.desktop.acts(), checks], [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:auto', 'set_value:event', 'set_value:foreground'], 1])
 })
 
+test('set_field empties a field, and types over one that kept its text, on the typing routes of a helper that replaces by keys', async () => {
+  const able = () => { const made = setup(); made.desktop.hello = { ...made.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }; return made }
+  // An empty text. The helper's keyboard way selects what the field holds and deletes it, so the routes that send
+  // a set_value are not skipped for it, and the strategy a refusal names is one that can run.
+  const a = able()
+  a.desktop.only('foreground')
+  const emptied = await a.router.setField(MAIL, { ref: 'e5' }, '')
+  assert.deepEqual([emptied.ok, emptied.backendUsed, emptied.triedBackends, a.desktop.acts()], [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:auto', 'set_value:event', 'set_value:foreground']])
+  assert.deepEqual(a.desktop.of('act').at(-1), { window: MAIL, act: 'set_value', target: { ref: 'e5' }, text: '', method: 'foreground' })
+  const b = able()
+  const pinned = await b.router.setField(MAIL, 'Subject', '', { strategy: 'foreground' })
+  assert.deepEqual([pinned.ok, pinned.backendUsed, b.desktop.acts()], [true, 'foreground', ['set_value:foreground']])
+  // A point has no element to empty, so there the routes stand aside as before.
+  const c = able()
+  const byPoint = await c.router.setField(MAIL, { point: { x: 20, y: 70 } }, '', { strategy: 'event' })
+  assert.deepEqual([byPoint.ok, byPoint.error?.code, c.desktop.of('act')], [false, 'bad_request', []])
+
+  // With submit the helper refuses to submit a field that did not take the accessibility write. One that holds
+  // other text is not left there: the next route sends the same set_value by keys, which types over what the field
+  // holds and submits. Typing at the caret would have added to it, so an older helper's routes still stand aside.
+  const field = (made: ReturnType<typeof setup>, held: string) => {
+    const state = { value: held }
+    const request = made.desktop.request.bind(made.desktop)
+    made.desktop.request = async (op, fields) => {
+      const reply = await request(op, fields)
+      return op === 'ax_tree' && fields?.ref === 'e5' ? { ...reply, element: { ref: 'e5', role: 'AXTextField', value: state.value, valueTruncated: false } } : reply
+    }
+    made.desktop.onAct = f => {
+      if (f.method !== 'event') throw new ScreenRefusal('unavailable', 'the field did not accept the text; nothing was submitted', { retryable: false, detail: { helper: true, helperCode: 'failed' } })
+      state.value = f.act === 'set_value' ? f.text : state.value + f.text
+      return { method_used: 'event', effect: 'unknown' }
+    }
+    return { ...made, state, router: new IntentRouter(made.registry, { scrollSettleMs: 0, focusSettleMs: 0, sleep: async () => {} }) }
+  }
+  const d = field(able(), 'Ferry Aurora')
+  const submitted = await d.router.setField(MAIL, 'Subject', 'Ferry Borealis', { submit: true })
+  assert.deepEqual([submitted.ok, submitted.backendUsed, submitted.triedBackends, d.desktop.acts(), d.state.value], [true, 'window_event', ['ax', 'window_event'], ['set_value:ax', 'set_value:event'], 'Ferry Borealis'])
+  assert.deepEqual(d.desktop.of('act').at(-1), { window: MAIL, act: 'set_value', target: { ref: 'e5' }, text: 'Ferry Borealis', confirm: true, method: 'event' })
+  const old = field(setup(), 'Ferry Aurora')
+  const left = await old.router.setField(MAIL, 'Subject', 'Ferry Borealis', { submit: true })
+  assert.deepEqual([left.ok, left.triedBackends, old.desktop.acts(), old.state.value], [false, ['ax'], ['set_value:ax'], 'Ferry Aurora'])
+  assert.deepEqual(left.skipped.slice(-2).map(s => s.backend), ['window_event', 'foreground'])
+})
+
 test('set_field does not type after a write that may have happened: the text would be in the field twice', async () => {
   // A field that takes the write when `lands`, and a helper that then answers with `refusal`. Keys land at the caret.
   const after = <T extends { desktop: Desktop }>(refusal: ScreenRefusal, made: T, lands = true) => {
