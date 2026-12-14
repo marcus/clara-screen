@@ -354,7 +354,9 @@ test('an act whose reply is lost ends an intent: no other route sends the input 
 })
 
 test('the client names the ops, maps the replies and carries hidden bundles on every request', async () => {
-  const port = new MemoryHelper(op => {
+  const port = new MemoryHelper((op, fields) => {
+    // A password field, as the helper replies for one: the role, a mark and no name.
+    if (op === 'act' && fields.act === 'focus') return { method_used: 'ax', acted: { role: 'textField', label: '', secure: true } }
     if (op === 'windows') return { windows: [{ window: 11, pid: 90, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 1, y: 2, width: 800, height: 600 }, display: 1, front: true, minimized: false, onscreen: true, held_by: 'agent-1' }, { window: 12, bundle: '', app: 'Helper', title: '', frame: { x: 0, y: 0, width: 10, height: 10 }, onscreen: false }] }
     if (op === 'capture') return { path: '/tmp/x.jpg', size: { width: 1600, height: 1200 }, scale: 2, frame: { x: 1, y: 2, width: 800, height: 600 }, window: 11, generation: 4, bytes: 9 }
     if (op === 'ax_tree') return { text: 'e1 AXButton "Save"\n', refs: 1, generation: 4, truncated: false, window: 11, unique_ref: 'e1' }
@@ -378,6 +380,7 @@ test('the client names the ops, maps the replies and carries hidden bundles on e
   const acted = await client.act({ act: 'click', window: 11, lease: 'L1', target: { ref: 'e1' }, method: 'event', settleMs: 50 })
   assert.deepEqual([acted.methodUsed, acted.generation, acted.tookFocus, acted.effect, acted.chromeOpened, acted.acted, acted.blockedBy], ['ax', 5, false, 'changed', [61477], { role: 'button', label: 'Save' }, { window: 3, title: 'Replace?', app: 'Mail' }])
   assert.deepEqual(port.of('act')[0], { act: 'click', window: 11, lease: 'L1', target: { ref: 'e1' }, method: 'event', settle_ms: 50, hidden_bundles: ['com.1password.1password'] })
+  assert.deepEqual((await client.act({ act: 'focus', window: 11, lease: 'L1', target: { ref: 'e2' } })).acted, { role: 'textField', label: '', secure: true }, 'the mark of a password field reaches the caller')
 
   await client.leaseSet({ lease: 'L1', agent: { id: 'a1', name: 'Agent One', colour: '#f80' }, window: 11, expires: 99 })
   await client.leaseSet({ lease: 'L2', agent: { id: 'a1', name: 'Agent One' }, foreground: true })

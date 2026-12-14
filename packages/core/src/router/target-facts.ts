@@ -9,8 +9,14 @@ function unavailable(): never {
   throw new ScreenRefusal('policy_denied', 'Live target facts are unavailable')
 }
 
+/**
+ * Text that reads like a URL or a path. Target facts refuse it. An audit line leaves it out as well, along with
+ * more that this test lets through (act-audit.ts): widening it here would refuse acts a guarded session takes today.
+ */
+export const URL_LIKE = /:\/\/|(?:^|\s)(?:[^\s/]+\.[^\s/]+)?\/\S/
+
 function field(value: unknown): string {
-  if (typeof value !== 'string' || value.length > 512 || /:\/\/|(?:^|\s)(?:[^\s/]+\.[^\s/]+)?\/\S/.test(value)) unavailable()
+  if (typeof value !== 'string' || value.length > 512 || URL_LIKE.test(value)) unavailable()
   return value
 }
 

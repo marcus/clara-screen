@@ -72,6 +72,20 @@ The MCP server ends a window lease after a minute without input. A lease that a 
 
 Pass `--audit` or `CLARA_SCREEN_AUDIT` to append JSON lines to a private file. Create its parent directory and restrict access first. Audit entries may include caller names, bundles, target descriptions and decisions. Logging is best effort. A failed write does not stop an action.
 
+An act line (`screen.act`) says what was acted on. Its `detail` holds the target as given (a ref, a point, a shot pixel or an exact name), the element the helper reports under `acted`, the length of text and the names of keys.
+
+```json
+{ "window": 12, "act": "type", "methodUsed": "ax", "target": { "ref": "e5" }, "acted": { "role": "textField", "label": "Subject" }, "textLength": 21 }
+```
+
+- The line never holds what its own act typed. Text is a length. A key that types a character is written `char`, so `cmd+a, 4, 2, return` is recorded as `cmd+a`, `char`, `char`, `return`. Shift, Option and Fn do not make a character key a shortcut (`opt+n` is `char`); Command and Control do, and a shortcut is named. A key that types nothing keeps its name whatever is held (`opt+left`, `fn+f5`). A refusal that quotes keys it could not read is recorded as `bad_request`, without its message. A label that holds the text of its own act is left out.
+- That is all the rule covers. A label is whatever the screen shows, so once typed text is on screen, a later act on an element that shows it records it as that element’s label: a click on a line reading `You typed: …` holds those words, cut to 64 characters.
+- A label is on-screen text and can be private: a button’s name, a file name or the first words of a message. It is cut to 64 characters. It is left out when the act typed into an element that may be named by what it holds, whether with `type`, `set_value` or `keys` aimed at the element. A text control, a slider, a check box and the like are named by a title or a caption and keep their label. A pop-up or menu button does not: one with no title is named by its current choice.
+- A label that reads like an address or a path is left out, since that is where tokens, account names and file names sit: a URL or anything else with a scheme (`mailto:`), a host with a path, a query (`token=abc123`), a path from the root, from home (`~/`) or from a drive letter, names joined by backslashes, three or more names joined by slashes, and a folder with a file (`Desktop/Tax Return 2025.pdf`). Two words with one slash between them stay (`Q3/Q4 plan`), and so do a date, an email address, a host name with nothing after it and a file name on its own. A guarded session’s target facts keep their own narrower test and refuse nothing new.
+- A password field is never named. The helper marks it and sends no label, and the line holds `"secure": true` where the label would be. A helper from before this mark sends the label and no mark, so with it the line holds a password field’s label, cut to 64 characters like any other.
+- A refused act’s line holds the refusal’s message as `reason`. A ref, a shot id or an action name that the caller wrote is cut there to 64 characters, as a ref is in `detail`, so a line does not grow with what a caller sends.
+- A session with a [target classifier](target-policy.md) keeps labels, roles and names out of the line. An exact name is recorded as `true`.
+
 Embedders can pass `{ approvals, audit }` to [PolicyEngine](../packages/core/src/policy/engine.ts) and the same audit sink to [DesktopSession](../packages/core/src/router/session.ts). Implement `requestApproval(request)` to obtain a decision from a trusted person and `record(entry)` to store events. A refusal, missing handler or exception cannot grant a prompted request. A `sensitiveBundles` list passed to the session replaces the built-in list of system prompts.
 
 Keep screenshots, tool transcripts and logs private. `--shots-file off` disables the cross-process shot index at `~/Library/Caches/clara-screen/shots.json`. It does not delete image files. Review [VLA data flow](vla-dexter.md) before setting a model endpoint.

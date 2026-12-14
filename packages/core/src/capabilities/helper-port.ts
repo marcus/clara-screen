@@ -505,7 +505,7 @@ export class HelperClient {
       ...(chromeOpened ? { chromeOpened } : {}),
       ...(chromeClosed ? { chromeClosed } : {}),
       ...(blockedBy ? { blockedBy } : {}),
-      ...(reply.acted && typeof reply.acted === 'object' ? { acted: { role: reply.acted.role, label: reply.acted.label } } : {}),
+      ...(reply.acted && typeof reply.acted === 'object' ? { acted: { role: reply.acted.role, label: reply.acted.label, ...(reply.acted.secure === true ? { secure: true } : {}) } } : {}),
       raw: reply,
     }
   }

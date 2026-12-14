@@ -2040,6 +2040,187 @@ test('every call leaves an audit entry: the decision, and what came of it', asyn
   assert.equal((await broken.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })).ok, true)
 })
 
+test('an act line says what was acted on, and never what was typed', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const lines = () => audit.filter(e => e.event === 'screen.act').map(e => e.detail)
+  const last = () => lines().at(-1)
+  // The element is the one the helper names in its reply. The target is the one the caller gave.
+  const named: Record<string, HelperReply> = { press: { role: 'button', label: 'Save' }, type: { role: 'textField', label: 'Subject' }, click: { role: 'staticText', label: 'Message 1' } }
+  desktop.onAct = f => ({ method_used: 'ax', ...(named[f.act] ? { acted: named[f.act] } : {}) })
+  const look = await session.look(alice, { window: MAIL })
+  await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  await session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text: 'hunter2 for the vault' })
+  await session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 40, y: 110 } } })
+  await session.act(alice, { act: 'click', window: MAIL, target: { shot: look.shot, x: 400, y: 300 } })
+  await session.act(alice, { act: 'drag', window: MAIL, target: { ref: 'e8' }, path: [{ point: { x: 100, y: 200 } }, { point: { x: 300, y: 400 } }] })
+  assert.deepEqual(lines(), [
+    { window: MAIL, act: 'press', methodUsed: 'ax', target: { ref: 'e3' }, acted: { role: 'button', label: 'Save' } },
+    { window: MAIL, act: 'type', methodUsed: 'ax', target: { ref: 'e5' }, acted: { role: 'textField', label: 'Subject' }, textLength: 21 },
+    { window: MAIL, act: 'click', methodUsed: 'ax', target: { point: { x: 40, y: 110 } }, acted: { role: 'staticText', label: 'Message 1' } },
+    { window: MAIL, act: 'click', methodUsed: 'ax', target: { shot: look.shot, x: 400, y: 300 }, acted: { role: 'staticText', label: 'Message 1' } },
+    { window: MAIL, act: 'drag', methodUsed: 'ax', target: { ref: 'e8' }, to: { point: { x: 300, y: 400 } } },
+  ])
+
+  // Keys are named. One that types a character is not: it is typed text, however it was sent.
+  await session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+a', 'h', 'shift+i', '2', 'period', 'space', 'return', 'Command+Shift+Z', 'opt+left', 'ctrl+comma'] })
+  assert.deepEqual(last()?.keys, ['cmd+a', 'char', 'char', 'char', 'char', 'char', 'return', 'cmd+shift+z', 'opt+left', 'ctrl+comma'])
+  await session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+a delete', 'p,i,n,tab', 'cmd+,,esc'] })
+  assert.deepEqual(last()?.keys, ['cmd+a', 'delete', 'char', 'char', 'char', 'tab', 'cmd+,', 'esc'], 'a written sequence is read as the helper reads it')
+  await session.act(alice, { act: 'keys', window: MAIL, text: 's', mods: ['cmd'] })
+  assert.deepEqual(last(), { window: MAIL, act: 'keys', methodUsed: 'ax', keys: ['cmd+s'] }, 'one key in text with mods is a key, not typed text')
+  await session.act(alice, { act: 'keys', window: MAIL, keys: ['hunter2', 'hyper+k', 'cmd+hunter2', '+'] })
+  assert.deepEqual(last()?.keys, ['?', '?', '?', '?'], 'a word that is not a key is not repeated')
+  // A character key types a character unless Command or Control is held: Option picks another one, Fn the same one.
+  await session.act(alice, { act: 'keys', window: MAIL, keys: ['fn+h', 'opt+n', 'shift+fn+t', 'opt+shift+2', 'opt+space', 'alt+period'] })
+  assert.deepEqual(last()?.keys, ['char', 'char', 'char', 'char', 'char', 'char'])
+  // With Command or Control it is a shortcut. A key that types nothing keeps its name whatever is held.
+  await session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+opt+n', 'opt+ctrl+e', 'ctrl+space', 'fn+f5', 'opt+delete', 'shift+tab', 'fn+left', 'opt+return'] })
+  assert.deepEqual(last()?.keys, ['cmd+opt+n', 'opt+ctrl+e', 'ctrl+space', 'fn+f5', 'opt+delete', 'shift+tab', 'fn+left', 'opt+return'])
+  // A character the helper has no key for is not a key, alone or in a shortcut.
+  await session.act(alice, { act: 'keys', window: MAIL, keys: ['é', 'cmd+é', '!', 'shift+ß'] })
+  assert.deepEqual(last()?.keys, ['?', '?', '?', '?'])
+
+  // A label is on-screen text. It is cut short, and a URL, a path or a password field's label is left out.
+  const acted = async (reply: HelperReply, act: 'click' | 'type' | 'set_value' = 'click') => {
+    desktop.onAct = () => ({ method_used: 'ax', acted: reply })
+    await session.act(alice, { act, window: MAIL, target: { ref: 'e8' }, ...(act === 'click' ? {} : { text: 'hunter2' }) })
+    return last()?.acted
+  }
+  assert.deepEqual(await acted({ role: 'staticText', label: 'Dear Sam,\n  the figures you asked for are in the attached sheet, with last year beside them' }),
+    { role: 'staticText', label: 'Dear Sam, the figures you asked for are in the attached sheet, w…' }, '64 characters on one line, and a mark that it was cut')
+  assert.deepEqual(await acted({ role: 'link', label: 'https://example.test/reset?token=abc123' }), { role: 'link' })
+  assert.deepEqual(await acted({ role: 'staticText', label: 'open /Volumes/Vault/keys.txt' }), { role: 'staticText' })
+  // A password field as macOS reports one: a text field by role, secure by subrole. The helper marks it and sends no name.
+  assert.deepEqual(await acted({ role: 'textField', label: '', secure: true }), { role: 'textField', secure: true })
+  assert.deepEqual(await acted({ role: 'textField', label: '', secure: true }, 'type'), { role: 'textField', secure: true })
+  // The mark drops a name by itself, should a reply carry both, and so does a role that says secure.
+  assert.deepEqual(await acted({ role: 'textField', label: 'Password for alex@bakery.example', secure: true }), { role: 'textField', secure: true })
+  assert.deepEqual(await acted({ role: 'secureTextField', label: 'Password' }), { role: 'secureTextField', secure: true })
+  // A helper from before the mark names such a field like any text field, and nothing here can tell them apart.
+  assert.deepEqual(await acted({ role: 'textField', label: 'Password for alex@bakery.example' }), { role: 'textField', label: 'Password for alex@bakery.example' })
+  assert.deepEqual(await acted({ role: 'button', label: '' }), { role: 'button' })
+  assert.deepEqual(await acted({ label: 'Save' }), { label: 'Save' })
+  assert.deepEqual(await acted({ role: 7, label: ['Save'] }), undefined, 'a reply that names nothing readable adds nothing')
+  // Typing into something that is not a text control: its label may be its own content, so only the role is kept.
+  assert.deepEqual(await acted({ role: 'group', label: 'hunter2 so far' }, 'type'), { role: 'group' })
+  assert.deepEqual(await acted({ role: 'searchField', label: 'Search' }, 'set_value'), { role: 'searchField', label: 'Search' })
+  // A pop-up or menu button with no title is named by the text inside it, which is its current choice.
+  assert.deepEqual(await acted({ role: 'popUpButton', label: 'Quarterly' }, 'set_value'), { role: 'popUpButton' })
+  assert.deepEqual(await acted({ role: 'menuButton', label: 'Quarterly' }, 'type'), { role: 'menuButton' })
+  assert.deepEqual(await acted({ role: 'popUpButton', label: 'Frequency' }), { role: 'popUpButton', label: 'Frequency' }, 'a press or a click names it')
+  // What the helper names by a title or a caption alone keeps its name.
+  assert.deepEqual(await acted({ role: 'slider', label: 'Volume' }, 'set_value'), { role: 'slider', label: 'Volume' })
+  assert.deepEqual(await acted({ role: 'checkBox', label: 'Remember me' }, 'set_value'), { role: 'checkBox', label: 'Remember me' })
+  // Keys aimed at an element type into it as `type` does, so the same holds.
+  const keyed = async (reply: HelperReply) => {
+    desktop.onAct = () => ({ method_used: 'ax', acted: reply })
+    await session.act(alice, { act: 'keys', window: MAIL, target: { ref: 'e8' }, keys: ['h', 'i', 'return'] })
+    return last()
+  }
+  assert.deepEqual(await keyed({ role: 'group', label: 'hunter2 so far' }), { window: MAIL, act: 'keys', methodUsed: 'ax', target: { ref: 'e8' }, acted: { role: 'group' }, keys: ['char', 'char', 'return'] })
+  assert.deepEqual((await keyed({ role: 'textField', label: 'Subject' }))?.acted, { role: 'textField', label: 'Subject' })
+
+  // A refused act is on the trail with its target too.
+  desktop.onAct = () => { throw new ScreenRefusal('stale_ref', 'e9 is not in the last read') }
+  await assert.rejects(session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e9' }, text: 'hunter2' }), refusal('stale_ref'))
+  assert.equal(audit.at(-1)?.effect, 'refused')
+  assert.deepEqual(last(), { window: MAIL, act: 'type', target: { ref: 'e9' }, textLength: 7 })
+  // The helper quotes keys it cannot read. The caller is told which. The trail keeps the code in place of the words.
+  desktop.onAct = () => { throw new ScreenRefusal('bad_request', 'unknown key "hunter2" in "cmd+hunter2"') }
+  await assert.rejects(session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+hunter2'] }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request' && e.message.includes('"hunter2"'))
+  assert.deepEqual([audit.at(-1)?.reason, last()], ['bad_request', { window: MAIL, act: 'keys', keys: ['?'] }])
+  // Every other refusal keeps its own words, for keys as for any act.
+  desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'Mail does not say which window has keyboard focus, so keys could go elsewhere; retry with foreground: true') }
+  await assert.rejects(session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+s'] }), refusal('needs_foreground'))
+  assert.equal(audit.at(-1)?.reason, 'Mail does not say which window has keyboard focus, so keys could go elsewhere; retry with foreground: true')
+  desktop.onAct = () => { throw new ScreenRefusal('bad_request', 'count is 1 to 3') }
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' }, count: 4 }), refusal('bad_request'))
+  assert.equal(audit.at(-1)?.reason, 'count is 1 to 3')
+  assert.doesNotMatch(JSON.stringify(audit), /hunter2|vault|token=|keys\.txt/i)
+})
+
+test('what an act typed stays out of its own line, and a later act on text that shows it records that text', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const named = () => audit.filter(e => e.event === 'screen.act').at(-1)?.detail?.acted
+  const typed = async (reply: HelperReply, act: 'type' | 'set_value', text: string) => {
+    desktop.onAct = () => ({ method_used: 'ax', acted: reply })
+    await session.act(alice, { act, window: MAIL, target: { ref: 'e5' }, text })
+    return named()
+  }
+  // A text control that the app names by what it holds, and that already holds the text: the name would be the text.
+  assert.deepEqual(await typed({ role: 'textField', label: 'sesame42' }, 'type', 'sesame42'), { role: 'textField' })
+  assert.deepEqual(await typed({ role: 'searchField', label: 'Find:  open sesame42' }, 'set_value', 'open\tsesame42'), { role: 'searchField' }, 'whatever the spacing')
+  assert.deepEqual(await typed({ role: 'textField', label: 'Subject' }, 'type', 'sesame42'), { role: 'textField', label: 'Subject' })
+  assert.deepEqual(await typed({ role: 'textField', label: 'Subject' }, 'set_value', ''), { role: 'textField', label: 'Subject' }, 'clearing a field types nothing')
+  assert.deepEqual(await typed({ role: 'textField', label: 'Subject' }, 'type', ' \n'), { role: 'textField', label: 'Subject' }, 'and neither does white space')
+  assert.doesNotMatch(JSON.stringify(audit), /sesame/)
+
+  // That is all "never what was typed" covers. A label is whatever the screen shows, so a later act on text that
+  // shows what was typed records it, cut like any label.
+  desktop.onAct = () => ({ method_used: 'ax', acted: { role: 'staticText', label: 'You typed: sesame42' } })
+  await session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 40, y: 110 } } })
+  assert.deepEqual(named(), { role: 'staticText', label: 'You typed: sesame42' })
+})
+
+test('a refused act keeps as much of the caller\'s ref, shot id or action name in its reason as a line keeps of a label', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const long = (start: string) => start + '9'.repeat(300), cut = (text: string) => `${text.slice(0, 64)}…`
+  const ref = long('e'), shot = long('shot-'), name = long('press')
+  // The helper quotes the ref it was sent, and the caller is told in full.
+  desktop.onAct = () => { throw new ScreenRefusal('stale_ref', `${ref} is not in window ${MAIL}'s current tree; read it again`) }
+  await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref } }), (e: unknown) => e instanceof ScreenRefusal && e.message.startsWith(`${ref} is not`))
+  assert.deepEqual([audit.at(-1)?.reason, audit.at(-1)?.detail], [`${cut(ref)} is not in window ${MAIL}'s current tree; read it again`, { window: MAIL, act: 'press', target: { ref: cut(ref) } }])
+  // The same for the end of a drag.
+  desktop.onAct = () => { throw new ScreenRefusal('stale_ref', `${ref} is no longer in the window; read it again`) }
+  await assert.rejects(session.act(alice, { act: 'drag', window: MAIL, target: { point: { x: 1, y: 2 } }, to: { ref } }), refusal('stale_ref'))
+  assert.equal(audit.at(-1)?.reason, `${cut(ref)} is no longer in the window; read it again`)
+  // A shot id no look gave out is quoted by the session itself.
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { shot, x: 1, y: 2 } }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'no_shot' && e.message.includes(shot))
+  assert.match(audit.at(-1)?.reason ?? '', new RegExp(`^no shot ${cut(shot)}; `))
+  assert.deepEqual(audit.at(-1)?.detail, { window: MAIL, act: 'click', target: { shot: cut(shot), x: 1, y: 2 } })
+  // An action is named by the caller too.
+  desktop.onAct = () => { throw new ScreenRefusal('bad_request', `no action "${name}"; it has: press, showMenu`) }
+  await assert.rejects(session.act(alice, { act: 'action', window: MAIL, target: { ref: 'e3' }, name }), refusal('bad_request'))
+  assert.equal(audit.at(-1)?.reason, `no action "${cut(name)}"; it has: press, showMenu`)
+  // A ref of ordinary length is quoted as it is.
+  desktop.onAct = () => { throw new ScreenRefusal('stale_ref', 'e9 is no longer in the window; read it again') }
+  await assert.rejects(session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e9' } }), refusal('stale_ref'))
+  assert.equal(audit.at(-1)?.reason, 'e9 is no longer in the window; read it again')
+  assert.ok(audit.every(e => JSON.stringify(e).length < 600), 'no line grows with what the caller sent')
+})
+
+test('an act line leaves out a label that reads like an address or a path, and keeps ordinary ones', async () => {
+  const { desktop, session, audit } = sessionFor()
+  const recorded = async (label: string) => {
+    desktop.onAct = () => ({ method_used: 'ax', acted: { role: 'link', label } })
+    await session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e8' } })
+    return (audit.filter(e => e.event === 'screen.act').at(-1)?.detail?.acted as { label?: string }).label
+  }
+  const leftOut = [
+    // An address: with a scheme, as a host with a path, a host with a query, a host and port, or a query on its own.
+    'https://bakery.example/reset?token=abc123', 'file:///Volumes/Vault/plan.txt', 'bakery.example/reset?token=abc123',
+    'bakery.example?token=abc123', 'www.bakery.example', 'localhost:8080', 'mailto:alex@bakery.example?subject=Order', 'tel:5550100',
+    'see mailto:alex@bakery.example', 'token=abc123&session=xyz', 'token=abc123',
+    // A path: from the root, from home, from here, with a drive letter, with backslashes, down three folders, or to a file.
+    '/Volumes/Vault/keys.txt', 'open /Volumes/Vault/keys.txt', '~/Desktop/Tax Return 2025.pdf', '~sam/plan.txt', './notes.txt', '../plans/q3.txt',
+    'C:\\Users\\sam\\plan.txt', 'Users\\sam\\plan.txt', 'Projects/Clients/Harbour', 'Desktop/Tax Return 2025.pdf', 'see docs/readme.md for more',
+    // The price of "down three folders": three words joined by slashes go too.
+    'Day/Week/Month',
+  ]
+  const kept = [
+    'Save', 'Message 1', 'Subject', 'Tax Return 2025.pdf', 'alex@bakery.example',
+    // One slash between words is ordinary writing, and so is a date.
+    'Q3/Q4 plan', 'Show/Hide Sidebar', 'and/or', 'n/a', '24/7', '1/2', '12/31/2025',
+    // A colon or an equals sign with a space after it, a time, an abbreviation, a version.
+    'Re: Order 42', 'Today at 3:45 PM', '10:30', 'Total = 42', 'Dr. Lund', 'e.g. apples', 'v1.2',
+    // Nothing marks these as an address or a path, so they stay: a host on its own, two names, a path spelt with its own separator.
+    'bakery.example', 'Clients/Orchard', 'Disk > Clients > Orchard',
+  ]
+  for (const label of leftOut) assert.equal(await recorded(label), undefined, `left out: ${label}`)
+  for (const label of kept) assert.equal(await recorded(label), label, `kept: ${label}`)
+  assert.doesNotMatch(JSON.stringify(audit), /token=|Vault|Harbour|5550100|Desktop|readme|plan\.txt|notes\.txt|q3\.txt|localhost|www\./)
+})
+
 test('health names what works, what is in the way and who holds what', async () => {
   const { vla } = pointerModel({ down: true })
   const { desktop, session } = sessionFor({ vla })

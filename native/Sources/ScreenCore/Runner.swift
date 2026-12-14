@@ -502,7 +502,9 @@ public final class Runner<P: Platform> {
     // A disabled control takes nothing: say so plainly rather than an uncertain failure. Scrolling over one still
     // scrolls what contains it. Follows vercel-labs/agent-desktop (Apache-2.0), core/actionability/gates.rs.
     if let info = elementInfo, !info.enabled, a.op != .scroll, case let .ref(r)? = a.target {
-      throw ScreenError(.failed, "\(r) (\(AXTree.shortRole(info.role))\(info.label.isEmpty ? "" : " \"\(AXTree.clean(info.label, 40))\"")) is disabled; nothing was done",
+      // A password field goes unnamed here as in the reply: a refusal's words are kept by callers too.
+      let name = info.secure || info.label.isEmpty ? "" : " \"\(AXTree.clean(info.label, 40))\""
+      throw ScreenError(.failed, "\(r) (\(AXTree.shortRole(info.role))\(name)) is disabled; nothing was done",
                         retryable: false, extra: ["reason": "disabled"])
     }
     // Dangerous session menu items (Log Out, Lock Screen, Force Quit, Empty Trash) are refused by ref too, not only
@@ -1047,7 +1049,13 @@ public final class Runner<P: Platform> {
        let now = platform.window(w.id), !platform.overlapping(now, behind: true).isDisjoint(with: coveredBefore) {
       reply["raised"] = true
     }
-    if let acted { reply["acted"] = ["role": AXTree.shortRole(acted.role), "label": AXTree.displayLabel(acted)] }
+    if let acted {
+      // A password field is told apart by a mark and never named: its label can say whose password it is, and a
+      // caller that keeps the reply (an audit line) would keep that. describe leaves the label out the same way.
+      var named: JSON = ["role": AXTree.shortRole(acted.role), "label": acted.secure ? "" : AXTree.displayLabel(acted)]
+      if acted.secure { named["secure"] = true }
+      reply["acted"] = named
+    }
     if let after = platform.window(w.id), after.title != w.title { reply["window_title"] = after.title }
 
     var effect: Effect
@@ -1586,7 +1594,8 @@ public final class Runner<P: Platform> {
       changed.append("its role was \(AXTree.shortRole(role)) and is now \(AXTree.shortRole(info.role))")
     }
     if let label = entry.label, label != AXTree.displayLabel(info) {
-      changed.append("its name was \"\(AXTree.clean(label, 40))\" and is now \"\(AXTree.clean(AXTree.displayLabel(info), 40))\"")
+      changed.append(info.secure ? "its name changed"
+        : "its name was \"\(AXTree.clean(label, 40))\" and is now \"\(AXTree.clean(AXTree.displayLabel(info), 40))\"")
     }
     if !changed.isEmpty {
       refs.drop(r, window: w.id)
