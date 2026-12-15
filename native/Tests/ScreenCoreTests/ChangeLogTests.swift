@@ -432,13 +432,13 @@ final class ChangeLogTests: XCTestCase {
     XCTAssertGreaterThan(woken.waited, 0.05)
     XCTAssertLessThan(woken.waited, 4)
     // Nothing comes: it answers when its time is up, with no entry and what feeds the log. Never "nothing changed".
-    let quiet = try log.wait(window: 7, after: woken.seq, timeout: 0.1)
-    XCTAssertTrue(quiet.entries.isEmpty)
-    XCTAssertFalse(quiet.gap)
-    XCTAssertGreaterThanOrEqual(quiet.waited, 0.09)
-    XCTAssertEqual(quiet.json["waited_ms"] as? Int, Int((quiet.waited * 1000).rounded()))
-    XCTAssertNil(quiet.json["changed"])
-    XCTAssertNotNil(quiet.json["sources"])
+    let timedOutRead = try log.wait(window: 7, after: woken.seq, timeout: 0.1)
+    XCTAssertTrue(timedOutRead.entries.isEmpty)
+    XCTAssertFalse(timedOutRead.gap)
+    XCTAssertGreaterThanOrEqual(timedOutRead.waited, 0.09)
+    XCTAssertEqual(timedOutRead.json["waited_ms"] as? Int, Int((timedOutRead.waited * 1000).rounded()))
+    XCTAssertNil(timedOutRead.json["changed"])
+    XCTAssertNotNil(timedOutRead.json["sources"])
   }
 
   func testAHoldIsBoundedInTimeAndInNumber() throws {
@@ -518,7 +518,7 @@ final class ChangeLogTests: XCTestCase {
     XCTAssertEqual(reply.json["notify"] as? String, "on")
     XCTAssertNil(reply.json["notify_why"])
     XCTAssertEqual(reply.heard, 4, "what the tick saw is not something the app said")
-    // A page that posts nothing: the reply says so and does not pass for a quiet window.
+    // A page that posts nothing: the reply says so and does not pass for an unchanged window.
     log.setNotify(pid: 1, .webOff)
     reply = try log.read(window: 7, after: nil)
     XCTAssertEqual(reply.json["notify"] as? String, "web_off")

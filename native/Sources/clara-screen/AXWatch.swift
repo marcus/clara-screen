@@ -235,7 +235,7 @@ final class AXWatch: ChangeObserving {
     let wait = lock.withLock { () -> TimeInterval? in
       guard let t = tags[tag], let kind = ChangeKind.of(notification: name, onWindow: t.window != nil) else { return nil }
       let first = intake.note(pid: t.pid, window: t.window, kind: kind, element: t.window == nil ? El(e: element) : nil, at: at)
-      // The first after a quiet time is drained at once; one that follows a drain waits out the merge window.
+      // The first after a gap in notifications is drained at once; one that follows a drain waits out the merge window.
       return first ? max(0, lastDrain + ChangeLog.mergeWindow - at) : nil
     }
     if let wait { queue.asyncAfter(deadline: .now() + wait) { [weak self] in self?.drain() } }
