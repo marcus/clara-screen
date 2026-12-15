@@ -463,6 +463,57 @@ final class KeysTests: XCTestCase {
     XCTAssertEqual(ev[4].keyCode, 36); XCTAssertNil(ev[4].unicode)
   }
 
+  /// A listener for keys reads the key code and not the text: a page's `code`, an editor that binds keys by
+  /// position. Each character that has a key on a US keyboard goes out as that key, with Shift where the key needs
+  /// it, and the string beside it is still the character. Every character went out as the first letter key before.
+  func testTypedTextCarriesTheKeyOfEachCharacter() throws {
+    func keys(_ text: String) -> [String] {
+      Keys.textEvents(text).filter(\.down).map { k in
+        let shift = k.flags == [.maskShift] ? "s" : k.flags == [] ? "" : "?"
+        let char = k.unicode ?? "-"
+        return "\(k.keyCode)\(shift):\(char)"
+      }
+    }
+    XCTAssertEqual(keys("a z"), ["0:a", "49: ", "6:z"])
+    XCTAssertEqual(keys("Kb"), ["40s:K", "11:b"])
+    XCTAssertEqual(keys("19"), ["18:1", "25:9"])
+    XCTAssertEqual(keys(",.<>"), ["43:,", "47:.", "43s:<", "47s:>"])
+    XCTAssertEqual(keys("!?~|\""), ["18s:!", "44s:?", "50s:~", "42s:|", "39s:\""])
+    // A character with no key there keeps the first letter key and no Shift, and its string.
+    XCTAssertEqual(keys("éÉ👍🏽ß"), ["0:é", "0:É", "0:👍🏽", "0:ß"])
+    // A to Z only: a letter from elsewhere that lowers to one of them is not on its key.
+    XCTAssertEqual(keys("\u{212A}"), ["0:\u{212A}"])
+    // Return and Tab are their own keys with no string, as before, and a row ending is one Return.
+    XCTAssertEqual(keys("\n\t\r\n"), ["36:-", "48:-", "36:-"])
+    // Down and up are the same key with the same flag and the same string.
+    let ev = Keys.textEvents("Q")
+    XCTAssertEqual(ev.map(\.keyCode), [12, 12])
+    XCTAssertEqual(ev.map(\.down), [true, false])
+    XCTAssertEqual(ev.map(\.flags), [[.maskShift], [.maskShift]])
+    XCTAssertEqual(ev.map(\.unicode), ["Q", "Q"])
+    // The key of a typed character is the key that `keys` names for it, and with Shift the key of its lower one.
+    for ch in "abcdefghijklmnopqrstuvwxyz0123456789-=[]\\;',./`" {
+      let named = try Keys.parseCombo(String(ch))
+      XCTAssertEqual(Keys.textEvents(String(ch)).first?.keyCode, named.keyCode, String(ch))
+      XCTAssertEqual(Keys.textEvents(String(ch)).first?.flags, [], String(ch))
+    }
+    for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" {
+      let named = try Keys.parseCombo(String(ch).lowercased())
+      XCTAssertEqual(Keys.textEvents(String(ch)).first?.keyCode, named.keyCode, String(ch))
+      XCTAssertEqual(Keys.textEvents(String(ch)).first?.flags, [.maskShift], String(ch))
+    }
+    // No typed character is sent as a key that does something else: Return, Tab, Delete, Escape or an arrow.
+    let acts: Set<UInt16> = [36, 48, 51, 53, 117, 123, 124, 125, 126]
+    for scalar in 32..<127 {
+      let ch = Character(UnicodeScalar(UInt8(scalar)))
+      let k = Keys.textEvents(String(ch))[0]
+      XCTAssertFalse(acts.contains(k.keyCode), String(ch))
+      XCTAssertEqual(k.unicode, String(ch))
+      // Every printable ASCII character has a key on that keyboard, so none is left on the first letter key but "a" and "A".
+      if ch != "a", ch != "A" { XCTAssertNotEqual(k.keyCode, 0, String(ch)) }
+    }
+  }
+
   // Session shortcuts: log out, Force Quit, lock screen, Empty Trash; matched by key code and modifier superset.
   func testSessionShortcutsAreRefusedWhenParsedWithEveryModifierSuperset() throws {
     let blocked = [
