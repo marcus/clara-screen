@@ -2628,6 +2628,58 @@ test('the name attribute finds a field that takes text, as a whole and after wha
   }
 })
 
+test('a word that is only part of the name attribute of a field finds no field for a set_field, and what shows the word is not pressed for it: beside a button that says the word, or plain text that does, nothing is clicked and nothing is typed', async () => {
+  // A page on a connection that keeps what it was sent. Its search for a target is the page's own script, run here
+  // against these elements, and after a click for the keyboard it says that what was clicked has it. An answer
+  // ends with what the page was sent, and with the element that lies where it was pressed.
+  const pageOf = (parts: ReturnType<typeof element>[]) => {
+    const world = formWorld(parts)
+    const scripts = { ...world, document: {
+      querySelectorAll: (selector: string) => parts.filter(part => part.matches(selector)), querySelector: () => null,
+      elementFromPoint: (_x: number, y: number) => parts.find(part => { const r = part.getBoundingClientRect(); return y >= r.top && y < r.bottom }) ?? null,
+    } }
+    const { page, sockets } = scriptedPage(call => {
+      if (call.method !== 'Runtime.evaluate') return {}
+      const asked = String(call.params.expression)
+      if (asked.startsWith('((q, x, y) =>')) return { result: { value: true } }
+      return asked.startsWith('(q =>') ? { result: { value: runInNewContext(asked, scripts) } } : onePage(call)
+    })
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    let seen = 0
+    return async (name: string, how: object = {}) => {
+      const result = await session.intent(agent, { verb: 'set_field', window, target: { name }, text: 'Bo Reed', ...how })
+      const input = sockets.flatMap(socket => socket.sent).filter(call => call.method.startsWith('Input.')).slice(seen)
+      seen += input.length
+      const pressed = input.filter(call => call.params.type === 'mousePressed').map(call => parts[(call.params.y - 22) / 30]?.tagName.toLowerCase())
+      return [result.ok, result.error?.code, result.error?.retryable, result.sent, result.error?.detail, result.error?.message, brief(input), pressed]
+    }
+  }
+  const named = (name: string) => holding('', 'input', { name })
+  const says = (text: string) => holding('', 'button', {}, text)
+  const ways = [{}, { strategy: 'cdp' }, { submit: true }, { strategy: 'cdp', submit: true }]
+  const none = (words: string, has: string) => [false, 'not_found', false, false, { reason: 'target_not_found' },
+    `"${words}" was not found: no field that takes text has those words. ${has} To fill a field, name it by its label, its placeholder or a selector`, [], []]
+  const filled = [true, undefined, undefined, true, undefined, undefined, ['mouseMoved', 'mousePressed', 'mouseReleased', 'insert Bo Reed'], ['input']]
+
+  // A search field that only its name attribute names, beside the button that says Search. The word is a part of
+  // the attribute and not the whole of it, so it finds no field. It is on the button, which is not pressed for a
+  // field: no click, no text, and no Return of a submit, which would press the button again.
+  const search = pageOf([named('search_query'), says('Search')])
+  const button = 'button "Search" has them, which is a button, and a set_field does not press it: nothing was clicked and nothing was typed. To press it, send an intent click.'
+  for (const how of ways) assert.deepEqual(await search('Search', how), none('Search', button), JSON.stringify(how))
+  // The same where plain text shows the word beside the field.
+  const mail = pageOf([element('span', {}, 'Email'), named('user_email')])
+  const word = 'span "Email" has them, and a set_field does not press it: nothing was clicked and nothing was typed.'
+  for (const how of ways) assert.deepEqual(await mail('Email', how), none('Email', word), JSON.stringify(how))
+  // The whole of the attribute still finds its field, beside the word and beside a button that says it, and so
+  // does a part of a placeholder: the field is what is clicked, and the text goes into it.
+  assert.deepEqual(await pageOf([element('span', {}, 'Email'), named('email')])('Email'), filled)
+  assert.deepEqual(await pageOf([named('search'), says('Search')])('Search'), filled)
+  assert.deepEqual(await pageOf([holding('', 'input', { name: 'q', placeholder: 'Search the timetable' }), says('Search')])('Search'), filled)
+})
+
 test('a real page: words find the button that shows them and not a checkbox, a radio button or a button of that name attribute, and a field whose label is not linked to it is still found and filled by its name attribute', needsChrome, async () => {
   const chrome = await headlessChrome()
   try {
@@ -2637,6 +2689,8 @@ test('a real page: words find the button that shows them and not a checkbox, a r
       <div><input id="lower" type="radio" name="deck"> <input id="upper" type="radio" name="deck"> <button id="deck" type="button">Deck</button></div>
       <div><button id="go" type="button" name="search">Go</button> <button id="search" type="button">Search</button></div>
       <div><select id="route" name="line"><option>All routes</option></select></div>
+      <div><input id="query" name="search_query"></div>
+      <div><span id="pier">Harbour</span> <input id="harbour" name="home_harbour"></div>
       <script>
         const clicks = []
         window.__clicks = () => clicks.splice(0)
@@ -2661,9 +2715,22 @@ test('a real page: words find the button that shows them and not a checkbox, a r
     // the role of a text field to the field, which only its name attribute ties to the word.
     assert.deepEqual(await click({ name: 'Email' }), [true, true, undefined, ['word']])
     assert.deepEqual(await click({ name: 'Email', role: 'textfield' }), [true, true, undefined, ['mail']])
-    // So text for the field by that word still goes into the field.
+    // So text for the field by that word still goes into the field, and the field is what hears the click.
     const set = await session.intent(agent, { verb: 'set_field', window, target: { name: 'Email' }, text: 'ada@ferry.example', strategy: 'cdp' })
-    assert.deepEqual([set.ok, await page.evaluate('document.getElementById("mail").value')], [true, 'ada@ferry.example'])
+    assert.deepEqual([set.ok, await clicks(), await page.evaluate('document.getElementById("mail").value')], [true, ['mail'], 'ada@ferry.example'])
+    // A word that is only a part of a field's name attribute finds no field. It is on the button that says Search,
+    // and as plain text beside the field named home_harbour: neither is pressed for a set_field, with a Return to
+    // follow or without. Nothing is sent, the page hears no click and both fields stay empty.
+    const fill = async (name: string, how: object = {}) => {
+      const result = await session.intent(agent, { verb: 'set_field', window, target: { name }, text: 'Lark', strategy: 'cdp', ...how })
+      return [name, result.ok, result.error?.code, result.error?.detail?.reason, result.sent, (await clicks()).join(' '), await page.evaluate('["query", "harbour"].map(id => document.getElementById(id).value).join("|")')]
+    }
+    const none = (name: string) => [name, false, 'not_found', 'target_not_found', false, '', '|']
+    assert.deepEqual([await fill('Search'), await fill('Search', { submit: true }), await fill('Harbour'), await fill('Harbour', { submit: true })], [none('Search'), none('Search'), none('Harbour'), none('Harbour')])
+    // By the whole of its name attribute a field is found and filled as before, and by a selector.
+    assert.deepEqual(await fill('home_harbour'), ['home_harbour', true, undefined, undefined, true, 'harbour', '|Lark'])
+    const named = await session.intent(agent, { verb: 'set_field', window, target: { selector: '#query' }, text: 'Lark', strategy: 'cdp' })
+    assert.deepEqual([named.ok, await clicks(), await page.evaluate('document.getElementById("query").value')], [true, ['query'], 'Lark'])
   } finally { await chrome.stop() }
 })
 
