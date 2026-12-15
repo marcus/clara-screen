@@ -412,7 +412,7 @@ final class ForegroundHandoffTests: XCTestCase {
     XCTAssertFalse(mac.log.contains("activate 100"))
   }
 
-  func testAHoldDoesNotTakeOverAFrontThatHadMovedOnByNothingTheHelperSaw() throws {
+  func testAHoldTakesOverAFrontThatHadMovedOnAndHandsBackToTheAppThatWasInFrontJustBefore() throws {
     try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
     mac.apps[200] = ("Target", "com.example.target")
     mac.apps[400] = ("Notes", "com.example.notes")
@@ -420,8 +420,9 @@ final class ForegroundHandoffTests: XCTestCase {
     runner.spawn = { looks.append($0) }
     runner.watchFront(window: 7, token: "act-1", agent: clara)
     var pauses = 0
-    // The person goes to another app by nothing the helper reads as a switch. The watch sees it there. Then the
-    // act's app comes forward and a hold of the agent begins.
+    // Another app comes to the front by nothing the helper reads as a switch. The watch sees it there. Then the
+    // act's app comes forward and a hold of the agent begins: it takes over the hand-back the watch owed, which
+    // goes to the app that was in front at the watch's latest look.
     mac.onPause = { [unowned self] in
       pauses += 1
       if pauses == 1 { mac.front = 400 }
@@ -430,9 +431,9 @@ final class ForegroundHandoffTests: XCTestCase {
     looks.removeFirst()()
     mac.onPause = nil
     XCTAssertNotNil(leases.foregroundLease)
-    XCTAssertEqual(try foregroundClick()["took_focus"] as? Bool, false)
-    XCTAssertNil(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))))
-    XCTAssertEqual(mac.front, 200, "not handed back to the app the person had left")
+    XCTAssertEqual(try foregroundClick()["took_focus"] as? Bool, true)
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)
+    XCTAssertEqual(mac.front, 400, "back to the app that was in front just before, not to the one from the act's start")
     XCTAssertFalse(mac.log.contains("activate 100"))
   }
 

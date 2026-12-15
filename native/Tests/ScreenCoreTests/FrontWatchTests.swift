@@ -282,24 +282,46 @@ extension RunnerTests {
     XCTAssertEqual(handBacks, 1)
   }
 
-  func testAFrontThatMovedOnByNothingTheHelperSawIsNotHandedBackToTheAppThePersonLeft() {
+  func testAFrontThatMovedOnByNothingTheHelperSawGoesBackToTheAppThatWasInFrontJustBefore() {
     watchBrowser()
     mac.apps[400] = ("Notes", "com.example.notes")
     var pauses = 0
-    // The person opens another app from the one they are in, by nothing the helper reads as a switch, and works
-    // there. Then the browser comes forward.
+    // Another app comes to the front by nothing the helper reads as a switch: the person went there by a key it
+    // does not count, or the app came forward by itself, as a password prompt does. Their keys go there now. Then
+    // the browser comes forward over it.
     mac.onPause = { [unowned self] in pauses += 1; if pauses == 2 { mac.front = 400 }; if pauses == 5 { mac.front = 300 } }
     held.removeFirst()()
-    XCTAssertEqual(mac.front, 300, "left: the app they were in at the act's start is not where they are")
-    XCTAssertFalse(mac.log.contains("activate 100"))
-    XCTAssertFalse(mac.log.contains("activate 400"))
-    XCTAssertEqual(late.first?["restored"] as? Bool, false)
+    XCTAssertEqual(mac.front, 400, "back to the app that was in front at the look just before")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("activate") }, ["activate 400"], "and to no other: never the app from the act's start")
+    XCTAssertEqual(late.first?["restored"] as? Bool, true)
+    XCTAssertNil(late.first?["note"])
     XCTAssertNil(late.first?["user_input"])
     mac.onPause = nil
     let reply = read()
     XCTAssertEqual(reply["took_focus"] as? Bool, true)
+    XCTAssertEqual(reply["focus_restored"] as? Bool, true)
+    XCTAssertNil(reply["focus_note"])
+  }
+
+  func testAnAppThatWasInFrontJustBeforeAndDoesNotComeBackIsSaidAsNotRestored() {
+    watchBrowser()
+    mac.apps[400] = ("Passing", "com.example.passing")
+    var pauses = 0
+    // The app that was in front at the look just before has gone by the time the browser is seen in front. It is
+    // asked forward and does not come. The app from the act's start is not asked in its place.
+    mac.onPause = { [unowned self] in
+      pauses += 1
+      if pauses == 2 { mac.front = 400 }
+      if pauses == 5 { mac.front = 300; mac.activateWorks = false }
+    }
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 300)
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("activate") }, ["activate 400"])
+    XCTAssertEqual(late.first?["restored"] as? Bool, false)
+    mac.onPause = nil
+    let reply = read()
+    XCTAssertEqual(reply["took_focus"] as? Bool, true)
     XCTAssertEqual(reply["focus_restored"] as? Bool, false)
-    XCTAssertEqual(reply["focus_note"] as? String, Left.moved.note)
   }
 
   func testAnAppThatComesForwardAfterItsActsTimeIsReportedAndLeftInFront() {

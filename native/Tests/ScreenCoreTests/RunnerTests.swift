@@ -635,19 +635,20 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(late.first?["user_input"] as? Bool, nil, "a click in the current app is not a switch away from it")
   }
 
-  func testAfterAnAppCameForwardOnItsOwnAGrabIsSaidAndNoAppIsBroughtBackOverIt() throws {
+  func testAGrabAfterAnotherAppCameForwardOnItsOwnGoesBackToThatApp() throws {
     holdWatches()
     _ = try act(.click, ref("ok"))
     var polls = 0
     mac.onPause = { polls += 1; if polls == 2 { self.mac.front = 300 }; if polls == 6 { self.mac.front = 200 } }
     held.removeFirst()()
-    // The app that came forward on its own is not adopted as where the person was. It may be where they are by
-    // now, though, by a move the helper did not see, so the app they were in before is not brought back over it.
-    XCTAssertEqual(mac.front, 200)
+    // The app that came forward on its own was in front at the look just before the grab, so the person's keys
+    // were going there. The front goes back to it, and not to the app from the act's start, which they may have
+    // left by a move the helper did not see.
+    XCTAssertEqual(mac.front, 300)
     XCTAssertFalse(mac.log.contains("activate 100"))
-    XCTAssertFalse(mac.log.contains("activate 300"))
-    XCTAssertEqual(late.first?["restored"] as? Bool, false)
-    XCTAssertEqual(late.first?["note"] as? String, Left.moved.note)
+    XCTAssertEqual(mac.log.filter { $0 == "activate 300" }.count, 1)
+    XCTAssertEqual(late.first?["restored"] as? Bool, true)
+    XCTAssertNil(late.first?["note"])
     XCTAssertNil(late.first?["user_input"])
   }
 
