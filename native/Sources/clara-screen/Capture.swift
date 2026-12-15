@@ -318,4 +318,18 @@ enum Capture {
       if let d = (try? fm.attributesOfItem(atPath: p))?[.modificationDate] as? Date, d < cutoff { try? fm.removeItem(atPath: p) }
     }
   }
+
+  /// Where a picture goes that was given no path: the helper's own folder. One taken after an act is named as such
+  /// (AfterPictures.name), and its name is all that tells it from a look there.
+  static func ownPath(after: Bool, at: Date = Date(), id: UUID = UUID()) -> String {
+    shotsDir + "/" + (after ? AfterPictures.name(at: at, id: id) : "\(id.uuidString).jpg")
+  }
+
+  /// Holds the pictures taken after acts in `dir` to `ceiling`: the oldest over it are removed (AfterPictures.over).
+  /// No other file is, so never a look. Those go by their age alone (sweep), as these do when they are not over.
+  static func holdAfterPictures(in dir: String = Capture.shotsDir, ceiling: Int = AfterPictures.ceiling) {
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: dir) else { return }
+    for name in AfterPictures.over(names, ceiling: ceiling) { try? fm.removeItem(atPath: dir + "/" + name) }
+  }
 }

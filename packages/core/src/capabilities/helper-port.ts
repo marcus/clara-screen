@@ -625,6 +625,12 @@ export interface CaptureOptions {
   rect?: Frame
   /** Calling agent identity, used by the helper to refresh active cursor liveness on reads. */
   agent?: { id: string; name: string; colour?: string }
+  /**
+   * The picture is one taken after an act. Where the helper chooses its file (no `out`), it names such a picture
+   * apart from a look and keeps only the newest of that kind in its folder, so no look is ever removed to make room
+   * for one. A helper from before this takes no notice of the word.
+   */
+  after?: boolean
 }
 export interface CaptureReply {
   path: string
@@ -1095,7 +1101,7 @@ export class HelperClient {
   async capture(options: CaptureOptions): Promise<CaptureReply> {
     const target = options.window !== undefined ? { window: options.window } : { display: options.display ?? 0 }
     const agent = options.agent ? { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' } : undefined
-    const reply = await this.request('capture', defined({ target, out: options.out, edge: options.edge, quality: options.quality, annotate: options.annotate, max_bytes: options.maxBytes, rect: options.rect, agent }))
+    const reply = await this.request('capture', defined({ target, out: options.out, edge: options.edge, quality: options.quality, annotate: options.annotate, max_bytes: options.maxBytes, rect: options.rect, agent, after: options.after ? true : undefined }))
     return {
       path: String(reply.path), size: { width: Number(reply.size?.width ?? 0), height: Number(reply.size?.height ?? 0) }, scale: Number(reply.scale ?? 1),
       frame: frameOf(reply.frame),
