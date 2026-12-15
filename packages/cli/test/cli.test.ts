@@ -2495,6 +2495,55 @@ class EventfulHelper extends ScriptedHelper {
   emit(event: HelperEvent): void { for (const l of this.listeners) l(event) }
 }
 
+test('a client that called a tool before it introduced itself keeps the id it called under, so a lease and the person\'s stop stay with one caller', async () => {
+  const hello = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-client', version: '1' } } }
+  // A server that nobody named, with the caller that was made up for it.
+  const start = async () => {
+    const helper = new EventfulHelper()
+    const rt = await createRuntime({ helper, policyPath: POLICY })
+    const server = new McpServer(rt)
+    const tool = async (name: string, args: object = {}) => ((await server.handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } }))!.result as { structuredContent: any }).structuredContent
+    return { helper, rt, server, tool, madeUp: rt.caller }
+  }
+  const type = { act: 'type', window: 11, text: 'hello' }
+  const saved = process.env.CLARA_SCREEN_CALLER
+  delete process.env.CLARA_SCREEN_CALLER
+  try {
+    // Only a tool call is served. Everything else the server answers reads nothing of the caller and asks the helper
+    // nothing, a tool and a method it does not have among it: after all of that the client is still named.
+    const quiet = await start(), asked = quiet.helper.calls.length
+    for (const [method, params] of [
+      ['ping', {}], ['tools/list', {}], ['resources/list', {}], ['resources/templates/list', {}], ['prompts/list', {}], ['completion/complete', {}], ['logging/setLevel', { level: 'info' }],
+      ['tools/call', { name: 'desktop_nothing', arguments: {} }], ['initialize', { protocolVersion: '2025-06-18' }], ['initialize', { protocolVersion: '2025-06-18', clientInfo: { name: '' } }],
+    ] as const) await quiet.server.handle({ jsonrpc: '2.0', id: 3, method, params })
+    for (const method of ['notifications/initialized', 'notifications/cancelled']) await quiet.server.handle({ jsonrpc: '2.0', method, params: { requestId: 3 } })
+    assert.deepEqual([quiet.rt.caller, quiet.helper.calls.length], [quiet.madeUp, asked])
+    await quiet.server.handle(hello)
+    assert.equal(quiet.rt.caller.id, `mcp-test-client-${process.pid}`)
+
+    // A lease taken first, then the client names itself: the caller is the one that holds the lease, and gives it back.
+    const held = await start()
+    assert.equal((await held.tool('desktop_lease', { action: 'hold', window: 11 })).held, true)
+    await held.server.handle(hello)
+    const lease = [held.rt.caller === held.madeUp, (await held.tool('desktop_lease', { action: 'release' })).released, await held.tool('desktop_lease')]
+    // An act, then the person's stop on the agent, then the client names itself: the stop holds, and nothing more is sent.
+    const stopped = await start()
+    assert.equal((await stopped.tool('desktop_act', type)).error, undefined)
+    stopped.helper.emit({ event: 'agent_stop', agent: stopped.madeUp.id, leases: stopped.helper.of('lease_set').map(l => l.lease) })
+    await stopped.server.handle(hello)
+    const again = (await stopped.tool('desktop_act', type)).error
+    const stop = [stopped.rt.caller === stopped.madeUp, again?.code, again?.detail, again?.sent, stopped.helper.of('act').length]
+    assert.deepEqual({ lease, stop }, { lease: [true, 1, { leases: [] }], stop: [true, 'stopped', { reason: 'agent_stopped' }, false, 1] })
+
+    // A client that introduces itself first, as the protocol has it, is named before it calls anything, and stays so.
+    const usual = await start()
+    await usual.server.handle(hello)
+    await usual.tool('desktop_lease', { action: 'hold', window: 11 })
+    await usual.server.handle({ ...hello, params: { ...hello.params, clientInfo: { name: 'other-client', version: '1' } } })
+    assert.deepEqual([usual.rt.caller.id, (await usual.tool('desktop_lease', { action: 'release' })).released], [`mcp-test-client-${process.pid}`, 1])
+  } finally { if (saved === undefined) delete process.env.CLARA_SCREEN_CALLER; else process.env.CLARA_SCREEN_CALLER = saved }
+})
+
 test('an agent the person stopped is told so by every tool that changes something until the helper is re-armed', async () => {
   const helper = new EventfulHelper()
   // Never the real launcher: this one writes down what it is asked and does nothing.
