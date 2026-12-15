@@ -2686,6 +2686,303 @@ test('a page says whether the field that was clicked for the keyboard has it, an
   assert.deepEqual(await asked({ selector: '#hold' }, row(hold), hold), [true, [], 0])
 })
 
+test('set_field over DevTools presses only what text can go into: words that are on a button find no field, a selector that names a control of another kind is not pressed, and a click that left the keyboard on such a control is followed by no text and no Return', async () => {
+  const { says, page, window, session, input } = fieldPage()
+  const at = { x: 60, y: 22 }
+  const set = async (target: { selector: string } | { name: string; role?: string } | { point: { x: number; y: number } }, how: object = {}) => {
+    const result = await session.intent(agent, { verb: 'set_field', window, target, text: 'Bo Reed', ...how })
+    return [result.ok, result.error?.code, result.error?.retryable, result.sent, result.error?.detail, result.triedBackends, input()]
+  }
+  const message = async (target: { selector: string } | { name: string } | { point: { x: number; y: number } }) => {
+    const result = await session.intent(agent, { verb: 'set_field', window, target, text: 'Bo Reed', submit: true })
+    input()
+    return result.error?.message
+  }
+  const ways = [{}, { strategy: 'cdp' }, { submit: true }, { strategy: 'cdp', submit: true }]
+  const click = ['mouseMoved', 'mousePressed', 'mouseReleased']
+
+  // The page says of what the search found that it is not one for text: the words are on a button. That is no
+  // field found. Nothing is pressed, with a strategy or none, with a Return to follow or without, and it ends there.
+  says.found = { notField: { name: 'button "Search"', kind: 'button' } }
+  const none = [false, 'not_found', false, false, { reason: 'target_not_found' }, ['cdp'], []]
+  for (const target of [{ name: 'Search' }, { name: 'Search', role: 'button' }]) for (const how of ways) assert.deepEqual(await set(target, how), none, JSON.stringify([target, how]))
+  const fill = 'To fill a field, name it by its label, its placeholder or a selector'
+  assert.equal(await message({ name: 'Search' }),
+    `"Search" was not found: no field that takes text has those words. button "Search" has them, which is a button, and a set_field does not press it: nothing was clicked and nothing was typed. To press it, send an intent click. ${fill}`)
+  // What has the words is said as the page says it. A heading is no control of any kind, a select is picked from
+  // with choose, the label of a checkbox is the label of one, and a file input is pressed by nothing here.
+  const said = async (notField: object) => { says.found = { notField }; return (await message({ name: 'Search' }))!.replace('"Search" was not found: no field that takes text has those words. ', '').replace(` ${fill}`, '') }
+  assert.deepEqual([
+    await said({ name: 'h2 "Search"' }), await said({ name: 'select "Search"', kind: 'select' }),
+    await said({ name: 'label "Search"', kind: 'checkbox', label: true }), await said({ name: 'input', kind: 'file' }), await said({}),
+  ], [
+    'h2 "Search" has them, and a set_field does not press it: nothing was clicked and nothing was typed.',
+    'select "Search" has them, which is a select, and a set_field does not press it: nothing was clicked and nothing was typed. To pick one of its options, send an intent choose.',
+    'label "Search" has them, which is the label of a checkbox, and a set_field does not press it: nothing was clicked and nothing was typed. To press it, send an intent click.',
+    'input has them, which is a file input, and a set_field does not press it: nothing was clicked and nothing was typed.',
+    'another element has them, and a set_field does not press it: nothing was clicked and nothing was typed.',
+  ])
+
+  // A selector names its element, and the page says that it is a control of another kind. It takes no text, so it
+  // is not pressed either: the refusal is the one for an element that does not take an act, with the intent that fits.
+  says.found = { notField: { name: 'button "Go"', kind: 'button' } }
+  const control = [false, 'unavailable', false, false, { reason: 'unsupported_action' }, ['cdp'], []]
+  for (const how of ways) assert.deepEqual(await set({ selector: '#go' }, how), control, JSON.stringify(how))
+  assert.equal(await message({ selector: '#go' }), 'button "Go" is a button, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed. To press it, send an intent click')
+  says.found = { notField: { name: 'select "Route"', kind: 'select' } }
+  assert.equal(await message({ selector: '#route' }), 'select "Route" is a select, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed. To pick one of its options, send an intent choose')
+  says.found = { notField: { name: 'input', kind: 'color' } }
+  assert.equal(await message({ selector: '#hull' }), 'input is a colour input, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed')
+  says.found = { notField: { name: 'option "Express"', kind: 'option' } }
+  assert.equal(await message({ selector: '#fast' }), 'option "Express" is an option of a select, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed. To pick it, send an intent choose that names its select')
+  // Every kind in the words of a refusal, with the intent that fits it where one does. A kind the page words in
+  // its own way is a control of another kind.
+  const kinds: Record<string, string> = {}
+  for (const kind of ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'summary', 'select', 'option', 'slider', 'file', 'color', 'dial']) {
+    says.found = { notField: { name: 'it', kind } }
+    kinds[kind] = (await message({ selector: '#it' }))!.replace(/^it is /, '').replace(', which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed', '')
+  }
+  const press = '. To press it, send an intent click'
+  assert.deepEqual(kinds, {
+    button: `a button${press}`, link: `a link${press}`, checkbox: `a checkbox${press}`, radio: `a radio button${press}`, switch: `a switch${press}`, tab: `a tab${press}`,
+    menuitem: `a menu item${press}`, menuitemcheckbox: `a menu item${press}`, menuitemradio: `a menu item${press}`, summary: `a summary${press}`,
+    select: 'a select. To pick one of its options, send an intent choose', option: 'an option of a select. To pick it, send an intent choose that names its select',
+    slider: 'a slider', file: 'a file input', color: 'a colour input', dial: 'a control of another kind',
+  })
+  // What a page says of a name is held to its limit here too, and a page that names nothing is answered in plain words.
+  says.found = { notField: { name: 'é'.repeat(300), kind: 'button' } }
+  assert.ok((await message({ selector: '#go' }))!.startsWith(`${'é'.repeat(60)} is a button, `))
+  assert.ok((await message({ name: 'Search' }))!.includes(`those words. ${'é'.repeat(60)} has them, `))
+  says.found = { notField: { name: 7, kind: 'button' } }
+  assert.ok((await message({ selector: '#go' }))!.startsWith('the element is a button, '))
+  // The page's own method for it asks the same. Words on something else find no field, and a control that a
+  // selector names is refused: nothing is pressed for either.
+  says.found = { notField: { name: 'button "Go"', kind: 'button' } }
+  const refused = await page.focus({ selector: '#go' }).then(() => undefined, (thrown: unknown) => thrown as ScreenRefusal)
+  assert.deepEqual([refused?.code, refused?.retryable, refused?.detail, await page.focus({ name: 'Go' }), input()], ['unavailable', false, { reason: 'unsupported_action' }, false, []])
+
+  // The element is pressed where the page says nothing against it: a field, a box around one, a bare point. After
+  // the click the page says that a control of another kind has the keyboard. The click went out and nothing else:
+  // no text, and no Return of a submit, which would press that control again. What the click did is not known.
+  says.found = {}
+  says.under = { name: 'div "Toolbar"' }
+  says.took = { other: 'button' }
+  const pressed = [false, 'unavailable', false, true, { point: at, reason: 'delivery_unknown', focusClick: true, pressesSent: 1, releasesSent: 1 }, ['cdp'], click]
+  for (const target of [{ selector: '#bar' }, { name: 'Toolbar' }]) for (const how of ways) assert.deepEqual(await set(target, how), pressed, JSON.stringify([target, how]))
+  assert.equal(await message({ selector: '#bar' }),
+    'the click on div "Toolbar" went out and the keyboard is on a button after it, which takes no text, so nothing was selected, nothing was typed and no Return was sent. What the click did there is not known: read the page before sending anything else')
+  says.under = {}
+  says.took = { other: 'checkbox' }
+  assert.deepEqual(await set({ point: at }, { submit: true }), pressed)
+  assert.equal(await message({ point: at }),
+    'the click at that point went out and the keyboard is on a checkbox after it, which takes no text, so nothing was selected, nothing was typed and no Return was sent. What the click did there is not known: read the page before sending anything else')
+  // A kind the page words in its own way is said as a control of another kind, and the page's own method refuses the same way.
+  says.took = { other: 'constructor' }
+  assert.match((await message({ point: at }))!, /^the click at that point went out and the keyboard is on a control of another kind after it, which takes no text, /)
+  const after = await page.focus({ selector: '#bar' }).then(() => undefined, (thrown: unknown) => thrown as ScreenRefusal)
+  assert.deepEqual([after?.code, after?.retryable, after?.detail, input()], ['unavailable', false, { reason: 'delivery_unknown', focusClick: true, pressesSent: 1, releasesSent: 1 }, click])
+  says.under = { name: 'é'.repeat(300) }
+  says.took = { other: 'link' }
+  const long = await page.focus({ selector: '#bar' }).then(() => undefined, (thrown: unknown) => thrown as ScreenRefusal)
+  assert.ok(long!.message.startsWith(`the click on ${'é'.repeat(60)} went out and the keyboard is on a link after it, `), long!.message)
+  input()
+  says.under = {}
+  // A page that names no kind has said nothing against the field: the text goes, and the Return of a submit.
+  for (const took of [{ other: '' }, { other: 7 }, { kind: 'button' }] as unknown[]) {
+    says.took = took
+    assert.deepEqual(await set({ selector: '#bar' }, { submit: true }), [true, undefined, undefined, true, undefined, ['cdp'], [...click, 'insert Bo Reed', 'down Enter', 'up Enter']], JSON.stringify(took))
+  }
+
+  // What the page is asked. Both searches of a set_field are for a field, and the search of a click is not.
+  const asks: string[] = []
+  const plain = scriptedPage(call => {
+    if (call.method !== 'Runtime.evaluate') return {}
+    const asked = String(call.params.expression)
+    if (!asked.startsWith('(q =>')) return onePage(call)
+    asks.push(asked.slice(asked.lastIndexOf('})(') + 2))
+    return { result: { value: null } }
+  })
+  const registry = new CapabilityRegistry()
+  const board = registry.attachCdp(plain.page)
+  const asking = new DesktopSession({ registry })
+  await asking.intent(agent, { verb: 'set_field', window: board, target: { name: 'Search' }, text: 'Bo Reed', strategy: 'cdp' })
+  await asking.intent(agent, { verb: 'click', window: board, target: { name: 'Search' }, strategy: 'cdp' })
+  assert.deepEqual(asks, ['({"name":"Search","role":"textfield","look":true,"field":true})', '({"name":"Search","look":true,"field":true})', '({"name":"Search","look":true})'])
+})
+
+test('a page says of what a search for a field found whether text can go into it, before anything is scrolled: words find a field, a label of one or an editing host, a selector is held back only for a control of another kind, and a click finds what it found before', async () => {
+  // Elements one to a row, as a page's scripts see them. `scrolls` counts what the page was asked to bring into view.
+  type El = ReturnType<typeof element> & Record<string, any>
+  let scrolls = 0
+  const make = (id: string, tag: string, attrs: Record<string, string> = {}, text = '', more: Record<string, unknown> = {}): El =>
+    Object.assign(element(tag, { id, ...attrs }, text), { isContentEditable: false, closest: () => null, scrollIntoView: () => { scrolls += 1 }, ...more })
+  const labelOf = (id: string, text: string, control: El) => { const label: El = make(id, 'label', {}, text, { control }); label.closest = () => label; return label }
+  const pageOf = (parts: El[]) => {
+    const world = formWorld(parts as never)
+    return formPage([], { ...world, document: {
+      querySelectorAll: (selector: string) => parts.filter(part => part.matches(selector)),
+      querySelector: (selector: string) => parts.find(part => `#${part.getAttribute('id')}` === selector) ?? null,
+      elementFromPoint: (_x: number, y: number) => parts.find(part => { const r = part.getBoundingClientRect(); return y >= r.top && y < r.bottom }) ?? null,
+    } })
+  }
+  // What a search says: the tag where the element is one to press, what is not a field where it is not, and
+  // whether the point was looked at.
+  const found = async (parts: El[], query: { name?: string; selector?: string; role?: string }, field = true) => {
+    const at = await pageOf(parts).locate(query, { look: true, ...(field ? { field: true } : {}) })
+    return !at ? undefined : at.notField ? [{ ...at.notField }, at.under === undefined] : [at.tag, at.under !== undefined]
+  }
+  const input = (id: string, attrs: Record<string, string> = {}) => make(id, 'input', attrs)
+  const port = () => input('port')
+  const boxed = () => { const box = input('trip', { type: 'checkbox' }); return [box, labelOf('label', 'Return trip', box)] }
+
+  // By words. Text can go into a field, into an element with the role of one, and into an editing host or a
+  // paragraph inside one. A label, or text inside a label, leads to its control where that takes text.
+  assert.deepEqual({
+    field: await found([input('q', { placeholder: 'Search' })], { name: 'Search' }),
+    area: await found([make('note', 'textarea', { placeholder: 'Notes' })], { name: 'Notes' }),
+    role: await found([make('find', 'div', { role: 'textbox', 'aria-label': 'Search' })], { name: 'Search' }),
+    host: await found([make('log', 'div', { contenteditable: 'plaintext-only' }, 'Deck notes', { isContentEditable: true })], { name: 'Deck notes' }),
+    inHost: await found([make('line', 'p', {}, 'Calm sea', { isContentEditable: true })], { name: 'Calm sea' }),
+    label: await (async () => { const field = port(); return found([field, labelOf('label', 'Harbour of call', field)], { name: 'Harbour of call' }) })(),
+    inLabel: await (async () => { const field = port(), label = labelOf('label', '', field); return found([field, label, make('words', 'span', {}, 'Harbour of call', { closest: () => label })], { name: 'Harbour of call' }) })(),
+  }, { field: ['input', true], area: ['textarea', true], role: ['div', true], host: ['div', true], inHost: ['p', true], label: ['label', true], inLabel: ['span', true] })
+  // Anything else that has the words is not pressed for a field, whatever role was asked for. A control of
+  // another kind is named by its kind, and the label of one as the label. Nothing was looked at.
+  assert.deepEqual({
+    button: await found([make('go', 'button', {}, 'Search')], { name: 'Search' }),
+    asButton: await found([make('go', 'button', {}, 'Search')], { name: 'Search', role: 'button' }),
+    submit: await found([input('go', { type: 'submit', 'aria-label': 'Search' })], { name: 'Search' }),
+    link: await found([make('fares', 'a', { href: '#fares' }, 'Fares')], { name: 'Fares' }),
+    checkbox: await found([input('trip', { type: 'checkbox', 'aria-label': 'Return trip' })], { name: 'Return trip' }),
+    select: await found([make('route', 'select', { 'aria-label': 'Route' }, 'All routes')], { name: 'Route' }),
+    tab: await found([make('fares', 'div', { role: 'tab' }, 'Fares')], { name: 'Fares' }),
+    labelOfBox: await found(boxed(), { name: 'Return trip' }),
+    heading: await found([make('title', 'h2', {}, 'Search')], { name: 'Search' }),
+    box: await found([make('bar', 'div', {}, 'Search')], { name: 'Search' }),
+    built: await found([make('find', 'ferry-search', { 'aria-label': 'Search' })], { name: 'Search' }),
+    // A control of another kind inside the label of a field is that control: a press on it does not reach the field.
+    buttonInLabel: await (async () => { const field = port(), label = labelOf('label', 'Port', field); return found([field, label, make('help', 'button', {}, 'Help', { closest: () => label })], { name: 'Help' }) })(),
+  }, {
+    button: [{ name: 'button "Search"', kind: 'button' }, true], asButton: [{ name: 'button "Search"', kind: 'button' }, true],
+    submit: [{ name: 'input "Search"', kind: 'button' }, true], link: [{ name: 'a "Fares"', kind: 'link' }, true],
+    checkbox: [{ name: 'input "Return trip"', kind: 'checkbox' }, true], select: [{ name: 'select "Route"', kind: 'select' }, true],
+    tab: [{ name: 'tab "Fares"', kind: 'tab' }, true], labelOfBox: [{ name: 'label "Return trip"', kind: 'checkbox', label: true }, true],
+    heading: [{ name: 'h2 "Search"' }, true], box: [{ name: 'div "Search"' }, true], built: [{ name: 'ferry-search "Search"' }, true],
+    buttonInLabel: [{ name: 'button "Help"', kind: 'button' }, true],
+  })
+  // By a selector the caller named the element. Only a control of another kind is held back, and the label of
+  // one: a box around a field, an element the page built and a link with no address are pressed.
+  assert.deepEqual({
+    button: await found([make('go', 'button', {}, 'Go')], { selector: '#go' }),
+    reset: await found([input('go', { type: 'reset' })], { selector: '#go' }),
+    radio: await found([input('deck', { type: 'radio' })], { selector: '#deck' }),
+    range: await found([input('bikes', { type: 'range' })], { selector: '#bikes' }),
+    file: await found([input('ticket', { type: 'file' })], { selector: '#ticket' }),
+    colour: await found([input('hull', { type: 'color' })], { selector: '#hull' }),
+    select: await found([make('route', 'select', {}, 'All routes')], { selector: '#route' }),
+    option: await found([make('fast', 'option', {}, 'Express')], { selector: '#fast' }),
+    summary: await found([make('more', 'summary', {}, 'More')], { selector: '#more' }),
+    asButton: await found([make('go', 'div', { role: 'button' }, 'Go')], { selector: '#go' }),
+    asSwitch: await found([make('wifi', 'span', { role: 'switch', 'aria-label': 'Wi-Fi' })], { selector: '#wifi' }),
+    labelOfBox: await found(boxed(), { selector: '#label' }),
+  }, {
+    button: [{ name: 'button "Go"', kind: 'button' }, true], reset: [{ name: 'input', kind: 'button' }, true], radio: [{ name: 'input', kind: 'radio' }, true],
+    range: [{ name: 'input', kind: 'slider' }, true], file: [{ name: 'input', kind: 'file' }, true], colour: [{ name: 'input', kind: 'color' }, true],
+    select: [{ name: 'select "All routes"', kind: 'select' }, true], option: [{ name: 'option "Express"', kind: 'option' }, true], summary: [{ name: 'summary "More"', kind: 'summary' }, true],
+    asButton: [{ name: 'button "Go"', kind: 'button' }, true], asSwitch: [{ name: 'switch "Wi-Fi"', kind: 'switch' }, true],
+    labelOfBox: [{ name: 'label "Return trip"', kind: 'checkbox', label: true }, true],
+  })
+  assert.deepEqual({
+    field: await found([port()], { selector: '#port' }),
+    box: await found([make('bar', 'div', {}, 'Search')], { selector: '#bar' }),
+    built: await found([make('find', 'ferry-search')], { selector: '#find' }),
+    anchor: await found([make('top', 'a', {}, 'Top')], { selector: '#top' }),
+    label: await (async () => { const field = port(); return found([field, labelOf('label', 'Port', field)], { selector: '#label' }) })(),
+    // A control of another kind that is edited as text is one for text.
+    edited: await found([make('go', 'div', { role: 'button' }, 'Go', { isContentEditable: true })], { selector: '#go' }),
+  }, { field: ['input', true], box: ['div', true], built: ['ferry-search', true], anchor: ['a', true], label: ['label', true], edited: ['div', true] })
+  // Every kind there is, by the selector of one element of it: its tag, the type of an input, or its role.
+  const kindOf = async (tag: string, attrs: Record<string, string>) => (await pageOf([make('it', tag, attrs)]).locate({ selector: '#it' }, { look: true, field: true }))?.notField?.kind ?? null
+  const kinds: [string | null, string, Record<string, string>][] = [
+    ['button', 'button', {}], ['select', 'select', {}], ['option', 'option', {}], ['summary', 'summary', {}], ['link', 'a', { href: '#fares' }], ['link', 'area', { href: '#fares' }],
+    ['checkbox', 'input', { type: 'checkbox' }], ['radio', 'input', { type: 'radio' }], ['slider', 'input', { type: 'range' }], ['file', 'input', { type: 'file' }], ['color', 'input', { type: 'color' }],
+    ['button', 'input', { type: 'button' }], ['button', 'input', { type: 'submit' }], ['button', 'input', { type: 'reset' }], ['button', 'input', { type: 'image' }],
+    ...['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'slider'].map((role): [string, string, Record<string, string>] => [role, 'div', { role }]),
+    // A role is read whatever its case and the space around it.
+    ['button', 'span', { role: ' Button ' }],
+    // No kind: text goes into it, or a page script cannot tell what a press on it leads to.
+    [null, 'input', {}], [null, 'input', { type: 'search' }], [null, 'input', { type: 'number' }], [null, 'textarea', {}], [null, 'div', { role: 'textbox' }], [null, 'input', { role: 'button' }],
+    [null, 'div', {}], [null, 'a', {}], [null, 'area', {}], [null, 'div', { role: 'heading' }], [null, 'div', { role: 'searchbox' }], [null, 'details', {}], [null, 'label', {}], [null, 'ferry-search', {}],
+  ]
+  for (const [kind, tag, attrs] of kinds) assert.equal(await kindOf(tag, attrs), kind, `${tag} ${JSON.stringify(attrs)}`)
+  // A search that is not for a field finds what it found before: a click's, the ends of a drag. And a search for
+  // a field scrolls nothing for an element it does not press, where one that is pressed is brought into view.
+  assert.deepEqual([await found([make('go', 'button', {}, 'Search')], { name: 'Search' }, false), await found([make('go', 'button', {}, 'Go')], { selector: '#go' }, false)], [['button', true], ['button', true]])
+  const far = (tag: string, attrs: Record<string, string>) => make('far', tag, attrs, '', { getBoundingClientRect: () => ({ left: 10, top: 900, right: 210, bottom: 924, width: 200, height: 24 }) })
+  scrolls = 0
+  assert.deepEqual([await found([far('button', {})], { selector: '#far' }), scrolls, await found([far('input', {})], { selector: '#far' }), scrolls], [[{ name: 'button', kind: 'button' }, true], 0, ['input', true], 1])
+})
+
+test('a page says after the click for the keyboard when a control of another kind has it: nothing is selected, a control that hands the keyboard on to a field is waited for, and what a script cannot see into is taken as before', async () => {
+  // A page of rows, one element to a row. `has` is what has the keyboard, and what was selected is written down.
+  type El = ReturnType<typeof element> & Record<string, any>
+  const selected: string[] = []
+  let waits = 0, meanwhile: (() => void) | undefined
+  const make = (id: string, tag: string, attrs: Record<string, string> = {}, more: Record<string, unknown> = {}): El =>
+    Object.assign(element(tag, { id, ...attrs }), { id, isContentEditable: false, select() { selected.push(id) }, closest: () => null, ...more })
+  const who = make('who', 'input'), go = make('go', 'button'), fares = make('fares', 'a', { href: '#fares' }), trip = make('trip', 'input', { type: 'checkbox' })
+  const label = make('label', 'label', {}, { control: trip })
+  label.closest = () => label
+  const bar = make('bar', 'div'), menu = make('menu', 'div', { role: 'menuitem' }), built = make('built', 'ferry-search'), crew = make('crew', 'iframe')
+  bar.contains = (other: unknown) => other === bar || other === go || other === who
+  Object.defineProperty(crew, 'contentDocument', { get() { throw new Error('a frame of another origin') } })
+  const mute: El = Object.assign(make('mute', 'button'), { matches: undefined })
+  const all = [who, go, fares, trip, label, bar, menu, built, crew, mute]
+  const body: El = { tagName: 'BODY', isContentEditable: false, contains: () => true } as never
+  const doc: Record<string, any> = {
+    body, activeElement: body,
+    querySelectorAll: (selector: string) => all.filter(e => typeof e.matches === 'function' && e.matches(selector)),
+    querySelector: (selector: string) => all.find(e => `#${e.id}` === selector) ?? null,
+    elementFromPoint: (_x: number, y: number) => all.find(e => { const r = e.getBoundingClientRect(); return y >= r.top && y < r.bottom }) ?? body,
+    execCommand: (command: string) => { selected.push(command) },
+  }
+  const world = { ...formWorld(all as never), document: doc, setTimeout: (again: () => void) => { waits += 1; meanwhile?.(); again() } }
+  for (const e of [...all, body]) e.ownerDocument = doc
+  const page = Object.assign(formPage([], world), { click: async () => ({}) })
+  const row = (e: El) => 22 + 30 * all.indexOf(e)
+  const asked = async (query: { selector?: string }, at: El, has: El, then?: () => void) => {
+    selected.length = 0; waits = 0; meanwhile = then; doc.activeElement = has
+    return [await page.focusAt({ x: 100, y: row(at) }, query), [...selected], waits]
+  }
+  assert.deepEqual({
+    // The field has the keyboard: what it holds is selected at once.
+    field: await asked({ selector: '#who' }, who, who),
+    // A button, a link, an element with the role of a menu item, at a point or by a selector: each took the
+    // keyboard and takes no text. The page is asked to the end of the wait, and nothing is selected.
+    button: await asked({}, go, go),
+    link: await asked({}, fares, fares),
+    item: await asked({ selector: '#menu' }, menu, menu),
+    // The label of a checkbox was pressed, and the checkbox has the keyboard.
+    behindLabel: await asked({ selector: '#label' }, label, trip),
+    // A box around a button and a field: the button in it took the keyboard, and then the field.
+    inBox: await asked({ selector: '#bar' }, bar, go),
+    handedOn: await asked({ selector: '#bar' }, bar, go, () => { if (waits === 2) doc.activeElement = who }),
+    // What a script cannot see into is taken to have the keyboard for text, as before: an element the page
+    // built, which can keep a field where no script sees it, a frame of another origin, and an element that
+    // cannot be asked what it is.
+    built: await asked({ selector: '#built' }, built, built),
+    frame: await asked({ selector: '#crew' }, crew, crew),
+    mute: await asked({}, mute, mute),
+    // The keyboard stayed with a button that had it before, while a field that is disabled was clicked: it is
+    // elsewhere, as before, and that is not the answer for a control that was pressed.
+    elsewhere: await asked({ selector: '#who' }, who, go),
+  }, {
+    field: [true, ['who'], 0], button: [{ other: 'button' }, [], 5], link: [{ other: 'link' }, [], 5], item: [{ other: 'menuitem' }, [], 5],
+    behindLabel: [{ other: 'checkbox' }, [], 5], inBox: [{ other: 'button' }, [], 5], handedOn: [true, ['who'], 2],
+    built: [true, ['built'], 0], frame: [true, ['crew'], 0], mute: [true, ['mute'], 0], elsewhere: [false, [], 5],
+  })
+})
+
 test('a click over DevTools whose point is outside the part of the page that shows is not sent, and an element that the page scrolled into view to find says so', async () => {
   const { says, window, session, input } = fieldPage()
   const at = { x: 60, y: 22 }
@@ -2923,6 +3220,97 @@ test('a real page: set_field types only into a field that took the keyboard when
     assert.deepEqual(await set({ point: { x: 110, y: 325 } }), [true, null, true, ['Ada Lark', '', '', '', 'Bo Reed', '', 'Bo Reed', '']])
     assert.deepEqual(await set({ selector: '#deck' }), [true, null, true, ['Ada Lark', '', '', 'Bo Reed', 'Bo Reed', '', 'Bo Reed', '']])
     assert.deepEqual(await set({ name: 'Passenger' }), [true, null, true, ['Bo Reed', '', '', 'Bo Reed', 'Bo Reed', '', 'Bo Reed', '']])
+  } finally { await chrome.stop() }
+})
+
+test('a real page: set_field presses only what text can go into: words that only a button, a select or a checkbox has find no field and nothing is sent, a selector that names such a control is not pressed, a point on a button gets its click and no text and no Return, and a field behind a second label, an editing host and a box around a field are filled as before', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const box = (top: number, left = 20) => `position: absolute; left: ${left}px; top: ${top}px; width: 200px; height: 30px; margin: 0; box-sizing: border-box`
+    const fills = 'display: block; width: 100%; height: 100%; margin: 0; box-sizing: border-box'
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0">
+      <button id="go" type="button" style="${box(20)}">Search</button>
+      <input id="who" placeholder="Passenger" style="${box(70)}">
+      <label for="port" style="${box(120)}">Port</label>
+      <input id="port" style="${box(170)}">
+      <label id="call" for="port" style="${box(220)}">Harbour of call</label>
+      <div id="log" contenteditable="plaintext-only" style="${box(270)}">Deck notes</div>
+      <div id="bar" style="${box(320)}"><input id="find" style="${fills}"></div>
+      <div id="tools" style="${box(370)}"><button id="menu" type="button" style="${fills}">Menu</button></div>
+      <select id="route" aria-label="Route" style="${box(20, 260)}"><option>All routes</option><option>Express</option></select>
+      <input id="trip" type="checkbox" style="position: absolute; left: 260px; top: 70px; width: 20px; height: 20px; margin: 0">
+      <label id="back" for="trip" style="position: absolute; left: 290px; top: 70px; width: 170px; height: 20px">Return trip</label>
+      <script>
+        const heard = []
+        const said = event => event.target.id || event.target.tagName.toLowerCase()
+        const by = id => document.getElementById(id)
+        document.addEventListener('click', event => heard.push('click ' + said(event)))
+        document.addEventListener('keydown', event => heard.push('key ' + event.key + ' ' + said(event)))
+        window.__state = () => [heard.splice(0).join(', '), by('who').value, by('port').value, by('find').value, by('log').innerText.trim(), by('trip').checked, by('route').value,
+          document.activeElement.id || document.activeElement.tagName.toLowerCase()]
+        // The page as it was loaded: nothing typed, nothing ticked or chosen, and the keyboard nowhere.
+        window.__fresh = () => {
+          for (const id of ['who', 'port', 'find']) by(id).value = ''
+          by('log').textContent = 'Deck notes'
+          by('trip').checked = false
+          by('route').selectedIndex = 0
+          if (document.activeElement !== document.body) document.activeElement.blur()
+          heard.length = 0
+          return true
+        }
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    // One set_field on the page as it was loaded. After the answer (whether it is ok, the refusal's code and
+    // reason, whether anything was sent): the clicks and keys the page heard, each with the element that heard it;
+    // what the passenger field, the port field and the field in the box hold; the text of the editing host; whether
+    // the box is ticked; what the select has chosen; and what has the keyboard.
+    const set = async (target: { selector: string } | { name: string } | { point: { x: number; y: number } }, how: object = {}) => {
+      await page.evaluate('window.__fresh()')
+      const result = await session.intent(agent, { verb: 'set_field', window, target, text: 'Bo Reed', strategy: 'cdp', ...how })
+      return [result.ok, result.error?.code ?? null, result.error?.detail?.reason ?? null, result.sent, ...await page.evaluate<unknown[]>('window.__state()')]
+    }
+    const asWas = ['', '', '', 'Deck notes', false, 'All routes']
+    const none = [false, 'not_found', 'target_not_found', false, '', ...asWas, 'body'], control = [false, 'unavailable', 'unsupported_action', false, '', ...asWas, 'body']
+    assert.deepEqual({
+      // Only a button says Search. By those words no field is found: the button is not pressed, and no text and no
+      // Return go anywhere. The same for the words of a select and of a checkbox.
+      words: await set({ name: 'Search' }),
+      wordsThenReturn: await set({ name: 'Search' }, { submit: true }),
+      wordsOfSelect: await set({ name: 'Route' }),
+      wordsOfCheckbox: await set({ name: 'Return trip' }, { submit: true }),
+      // A selector that names the button, or the select: not pressed either.
+      selector: await set({ selector: '#go' }),
+      selectorThenReturn: await set({ selector: '#go' }, { submit: true }),
+      selectorOfSelect: await set({ selector: '#route' }),
+      // A point on the button is pressed as it was aimed, and so is a box that a selector names, whose middle is on
+      // a button. The button heard the click and has the keyboard: no text follows, and no Return that would press
+      // it again.
+      point: await set({ point: { x: 120, y: 35 } }, { submit: true }),
+      boxAroundButton: await set({ selector: '#tools' }, { submit: true }),
+      // What text can go into is filled as before: a field by its placeholder, with the Return of a submit; a
+      // field by the words of its second label, which is pressed for it; an editing host that the role of a text
+      // field does not name, by the text it shows; and a box around a field, by a selector.
+      field: await set({ name: 'Passenger' }, { submit: true }),
+      secondLabel: await set({ name: 'Harbour of call' }),
+      editingHost: await set({ name: 'Deck notes' }),
+      boxAroundField: await set({ selector: '#bar' }),
+    }, {
+      words: none, wordsThenReturn: none, wordsOfSelect: none, wordsOfCheckbox: none, selector: control, selectorThenReturn: control, selectorOfSelect: control,
+      point: [false, 'unavailable', 'delivery_unknown', true, 'click go', ...asWas, 'go'],
+      boxAroundButton: [false, 'unavailable', 'delivery_unknown', true, 'click menu', ...asWas, 'menu'],
+      field: [true, null, null, true, 'click who, key Enter who', 'Bo Reed', '', '', 'Deck notes', false, 'All routes', 'who'],
+      secondLabel: [true, null, null, true, 'click call, click port', '', 'Bo Reed', '', 'Deck notes', false, 'All routes', 'port'],
+      editingHost: [true, null, null, true, 'click log', '', '', '', 'Bo Reed', false, 'All routes', 'log'],
+      boxAroundField: [true, null, null, true, 'click find', '', '', 'Bo Reed', 'Deck notes', false, 'All routes', 'find'],
+    })
+    // The sentences name what has the words, or what the selector names, and the intent that fits it.
+    const told = async (target: { selector: string } | { name: string }) => (await session.intent(agent, { verb: 'set_field', window, target, text: 'Bo Reed', strategy: 'cdp' })).error?.message
+    assert.deepEqual([await told({ name: 'Search' }), await told({ selector: '#route' })], [
+      '"Search" was not found: no field that takes text has those words. button "Search" has them, which is a button, and a set_field does not press it: nothing was clicked and nothing was typed. To press it, send an intent click. To fill a field, name it by its label, its placeholder or a selector',
+      'select "Route" is a select, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed. To pick one of its options, send an intent choose',
+    ])
   } finally { await chrome.stop() }
 })
 

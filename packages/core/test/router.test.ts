@@ -7994,6 +7994,33 @@ test('a set_field over DevTools whose click did not give its field the keyboard 
   assert.match(pointed.message!, /^the click at that point went out and what is there did not take the keyboard, so nothing was selected and nothing was typed: /)
 })
 
+test('a set_field over DevTools whose target the page says is not one for text presses nothing and ends there, and one whose click left the keyboard on a button types nothing: no later route presses or types, and a check is read only after the click that went out', async () => {
+  const went = async (target: { name: string } | { selector: string; name?: string } | { point: { x: number; y: number } }, script: { notField?: { name: string; kind?: string }; other?: string }) => {
+    const page = fakePage({ locate: () => ({ x: 300, y: 120, frame: { x: 200, y: 100, width: 200, height: 40 }, under: {}, ...(script.notField ? { notField: script.notField } : {}) }) })
+    if (script.other) Object.assign(page.cdp, { focusAt: async (p: { x: number; y: number }) => { noteSent(); page.log.push(`focus ${p.x},${p.y}`); return { other: script.other } } })
+    const { desktop, session } = sessionFor({ page: page.cdp })
+    desktop.tree = `${TREE}\n${WEB_AREA}`
+    const field = await session.intent(alice, { verb: 'set_field', window: MAIL, target, text: 'rye', submit: true, expect: { ax: { exactName: 'Subject', exists: true }, waitMs: 0 } })
+    await session.close()
+    return [field.ok, field.error?.code, field.error?.retryable, field.error?.detail, field.sent, field.triedBackends.at(-1), page.log.filter(line => !line.startsWith('locate')), desktop.of('act').length, field.verification?.outcome]
+  }
+  // The window's tree has no such field, and the page says that the words are on a button. The page route ends the
+  // intent: nothing was sent to the page, and window events, which would press what the tree calls by that name,
+  // are not tried. Nothing was sent, so the check that was asked for is not read.
+  assert.deepEqual(await went({ name: 'Sailings' }, { notField: { name: 'button "Sailings"', kind: 'button' } }),
+    [false, 'not_found', false, { reason: 'target_not_found' }, false, 'cdp', [], 0, undefined])
+  // A selector that names a button: the element does not take the act, and nothing is sent. With words beside
+  // the selector, which a route by the tree would go by, that still ends the intent.
+  for (const target of [{ selector: '#go' }, { selector: '#go', name: 'Sailings' }]) {
+    assert.deepEqual(await went(target, { notField: { name: 'button "Go"', kind: 'button' } }),
+      [false, 'unavailable', false, { reason: 'unsupported_action' }, false, 'cdp', [], 0, undefined], JSON.stringify(target))
+  }
+  // A point on a button: the click went out and the button has the keyboard. No text and no Return follow, on
+  // this route or the next, and the check is read, since what the click did is not known.
+  assert.deepEqual(await went({ point: { x: 300, y: 200 } }, { other: 'button' }),
+    [false, 'unavailable', false, { point: { x: 300, y: 120 }, reason: 'delivery_unknown', focusClick: true, pressesSent: 1, releasesSent: 1 }, true, 'cdp', ['focus 300,120'], 0, 'verified'])
+})
+
 test('scroll_until goes on by the container it took from a picture: its own scroll steps end no route of it, and the picture is stale for the call after', async () => {
   // "Message 40" comes into view after four scroll steps. `refuse` decides each step before it is delivered.
   const run = async (o: { refuse?: (f: Record<string, any>, delivered: number) => void; page?: ReturnType<typeof fakePage> } = {}) => {

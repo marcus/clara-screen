@@ -9,7 +9,7 @@
  */
 import { AX_CANDIDATES, AX_CHOICE_ROLES, awayFromView, axLine, choiceTarget, parseAxText } from '../capabilities/ax-backend.ts'
 import type { AxReveal } from '../capabilities/ax-backend.ts'
-import { CdpVlaSurface, clickRefusal, keyboardElsewhere, pagePoint, replyTaken, sentPartWay } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, clickRefusal, controlRefusal, keyboardElsewhere, keyboardOnControl, noFieldWords, pagePoint, replyTaken, sentPartWay } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpLocated, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
 import { HelperVlaSurface, neverWritten, replyLost } from '../capabilities/helper-port.ts'
@@ -980,11 +980,12 @@ export class IntentRouter {
    * scrolls an element whose middle is out of view into view to find it, which moves the page under every picture
    * of the window whatever the route then does, so the pictures are marked as after a scroll. A search that failed
    * may have scrolled first (its reply was lost, a dialog took it, or the page threw part-way) and marks them too.
-   * One that a dialog kept from being written reached no page.
+   * One that a dialog kept from being written reached no page. `field`: the search is for a field that text is to
+   * go into, and an element that is not one for text is not scrolled to (CdpLocated.notField).
    */
-  private async pageFind(cdp: CdpBackend, ctx: RouteContext, query: CdpQuery, look = false): Promise<CdpLocated | undefined> {
+  private async pageFind(cdp: CdpBackend, ctx: RouteContext, query: CdpQuery, look = false, field = false): Promise<CdpLocated | undefined> {
     let at: CdpLocated | undefined
-    try { at = await cdp.locate(query, look ? { look: true } : {}) } catch (error) {
+    try { at = await cdp.locate(query, { ...(look ? { look: true } : {}), ...(field ? { field: true } : {}) }) } catch (error) {
       if (!(error instanceof ScreenRefusal) || error.code !== 'dialog_open' || replyTaken(error)) ctx.scrolled?.()
       throw error
     }
@@ -1006,11 +1007,23 @@ export class IntentRouter {
    * page that shows. Nothing was sent, and no other route reaches the element past that, so it ends the intent.
    * `known` is what a click that goes says of where it went, and `name` the element in the words of a refusal.
    * Undefined when the page has no such element.
+   *
+   * `field`: the click is to take the keyboard to a field for text, and `field` is the target in the words of a
+   * refusal. An element that is not one for text is not pressed (LOCATE with `field`). Words that are on something
+   * else found no field: `not_found`, with what has the words. A selector that names a control of another kind is
+   * refused as an element that does not take the act (controlRefusal). Either ends the intent with nothing sent: no
+   * other route is to press for a field what the page says is none.
    */
-  private async pageAim(cdp: CdpBackend, ctx: RouteContext, query: CdpQuery): Promise<{ point: Point; known: Record<string, unknown>; name?: string; refused?: Extract<Outcome, { ok: false }> } | undefined> {
-    const at = await this.pageFind(cdp, ctx, query, true)
+  private async pageAim(cdp: CdpBackend, ctx: RouteContext, query: CdpQuery, field?: string): Promise<{ point: Point; known: Record<string, unknown>; name?: string; refused?: Extract<Outcome, { ok: false }> } | undefined> {
+    const at = await this.pageFind(cdp, ctx, query, true, field !== undefined)
     if (!at) return undefined
     const point = { x: at.x, y: at.y }
+    if (at.notField) {
+      const named = query.selector ? controlRefusal(at.notField) : undefined
+      return { point, known: {}, refused: named
+        ? { ok: false, code: named.code, message: named.message, terminal: true, retryable: false, unsent: true, detail: { ...named.detail } }
+        : { ok: false, code: 'not_found', message: `${field} was not found: ${noFieldWords(at.notField)}`, terminal: true, retryable: false, unsent: true, detail: { reason: 'target_not_found' } } }
+    }
     const brought = at.scrolled ? { offscreen: true, scrolledIntoView: at.under?.away !== true } : {}
     const elsewhere = clickRefusal(at.under)
     if (elsewhere) return { point, known: brought, refused: { ok: false, code: 'bad_point', message: elsewhere.message, terminal: true, retryable: false, unsent: true, detail: { point, ...elsewhere.detail, ...brought } } }
@@ -1527,17 +1540,23 @@ export class IntentRouter {
           // that name after. That click is looked at as an intent's click is (pageAim). One that would land on
           // something else, on a password field that is not the field named, or outside what the page shows is not
           // sent, and no text follows it: the text, and the Return of a submit, would go to whatever took the click.
+          // What the second search finds has the words and need not be a field. Only an element for text is
+          // pressed: a button of that name would be pressed, and the Return of a submit would press it again.
+          const what = describeTarget(t) ?? 'the field'
           let found: CdpQuery = { ...query, ...(t.role ? {} : { role: 'textfield' }) }
-          let aim = await this.pageAim(cdp, ctx, found)
-          if (!aim) { found = query!; aim = await this.pageAim(cdp, ctx, found) }
-          if (!aim) return noTarget(describeTarget(t) ?? 'the field')
+          let aim = await this.pageAim(cdp, ctx, found, what)
+          if (!aim) { found = query!; aim = await this.pageAim(cdp, ctx, found, what) }
+          if (!aim) return noTarget(what)
           if (aim.refused) return aim.refused
           // The click has gone out. The text follows only where the field has the keyboard after it: a field that
           // is disabled does not take it, and a page can keep it where it is. Text sent then would go to whatever
-          // has the keyboard, so nothing is selected or typed, and no other route types it there either.
-          if (await cdp.focusAt(aim.point, found) === false) {
-            const elsewhere = keyboardElsewhere(aim.name)
-            return { ok: false, code: 'no_effect', message: elsewhere.message, terminal: true, retryable: false, detail: { point: aim.point, ...elsewhere.detail, ...aim.known } }
+          // has the keyboard, so nothing is selected or typed, and no other route types it there either. Nor where
+          // the click left the keyboard on a control of another kind, which a point or a box around a field can
+          // lead to: a button takes no text, and a Return would press it.
+          const took = await cdp.focusAt(aim.point, found)
+          if (took !== true) {
+            const refusal = took === false ? keyboardElsewhere(aim.name) : keyboardOnControl(took.other, aim.name)
+            return { ok: false, code: refusal.code, message: refusal.message, terminal: true, retryable: false, detail: { point: aim.point, ...refusal.detail, ...aim.known } }
           }
           // The click that took the keyboard to the field has gone out. A dialog, or a stop, that keeps the text or
           // its Return from following does not leave the field as it was: the refusal says what went out.

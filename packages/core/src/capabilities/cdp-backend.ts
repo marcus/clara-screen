@@ -62,7 +62,19 @@ export interface CdpLocated {
    * (LOCATE). What the page shows has moved: a picture of it from before is a picture of the page as it was.
    */
   scrolled?: true
+  /**
+   * Asked for with `field`: the element is not one for text (PAGE_FIELD), so nothing is to be pressed for it. The
+   * page was not scrolled for it, and the answer says nothing of what is at the point (`under`).
+   */
+  notField?: PageNotField
 }
+/**
+ * An element that a search for a field found and that is not one for text. `name` is the element in the words of
+ * a refusal, its role and its label, never a value. `kind` is there where the element is known to take no text,
+ * because it is a control of another kind: a word such as `button`, `link`, `checkbox` or `select`. With
+ * `label` the element is the label of such a control, or inside one, and the kind is the control's.
+ */
+export interface PageNotField { name?: string; kind?: string; label?: true }
 /**
  * What a page has at a point, looked at before a click is pressed there (LOOK). `covered`: what is on top there is
  * neither the element the click is meant for nor inside it, and `cover` names it by its role and its label. A
@@ -177,6 +189,64 @@ export function keyboardElsewhere(name?: string): ScreenRefusal {
   const what = typeof name === 'string' && name.trim() ? `the click on ${heldTo(name, 120)} went out and it` : 'the click at that point went out and what is there'
   return new ScreenRefusal('no_effect', `${what} did not take the keyboard, so nothing was selected and nothing was typed: the text would have gone to whatever has the keyboard. A field that is disabled takes none, and a page can keep the keyboard where it is. Read the page before sending anything else`, {
     retryable: false, detail: { reason: 'focus_elsewhere', focusClick: true, pressesSent: 1, releasesSent: 1 },
+  })
+}
+
+/** A control of another kind in the words of a refusal, and the intent that fits it, where one does. */
+interface ControlKind { said: string; tool?: 'click' | 'choose' | 'choose it' }
+const CONTROL_KINDS: Readonly<Record<string, ControlKind>> = {
+  button: { said: 'a button', tool: 'click' }, link: { said: 'a link', tool: 'click' }, checkbox: { said: 'a checkbox', tool: 'click' },
+  radio: { said: 'a radio button', tool: 'click' }, switch: { said: 'a switch', tool: 'click' }, tab: { said: 'a tab', tool: 'click' },
+  menuitem: { said: 'a menu item', tool: 'click' }, menuitemcheckbox: { said: 'a menu item', tool: 'click' }, menuitemradio: { said: 'a menu item', tool: 'click' },
+  summary: { said: 'a summary', tool: 'click' }, select: { said: 'a select', tool: 'choose' }, option: { said: 'an option of a select', tool: 'choose it' },
+  slider: { said: 'a slider' }, file: { said: 'a file input' }, color: { said: 'a colour input' },
+}
+const controlKind = (found: PageNotField | string): ControlKind => {
+  const word = String(typeof found === 'string' ? found : found.kind)
+  const kind: ControlKind = Object.hasOwn(CONTROL_KINDS, word) ? CONTROL_KINDS[word]! : { said: 'a control of another kind' }
+  return typeof found !== 'string' && found.label === true ? { ...kind, said: `the label of ${kind.said}` } : kind
+}
+const fitting = (tool: ControlKind['tool']) => tool === 'choose' ? 'To pick one of its options, send an intent choose' : tool === 'choose it' ? 'To pick it, send an intent choose that names its select' : tool === 'click' ? 'To press it, send an intent click' : undefined
+
+/**
+ * What a set_field by words says of the element that has the words, where that is not one for text (LOCATE with
+ * `field`): the sentence that follows "was not found". Nothing was pressed for it. A set_field puts text into a
+ * field, and the words are on something else: a button, a link, a heading. A press there would press that, and the
+ * text, and the Return of a submit, would go to whatever has the keyboard afterwards.
+ */
+export function noFieldWords(found: PageNotField): string {
+  const kind = found.kind ? controlKind(found) : undefined
+  const has = typeof found.name === 'string' && found.name.trim() ? heldTo(found.name, 120) : 'another element'
+  const way = fitting(kind?.tool)
+  return `no field that takes text has those words. ${has} has them${kind ? `, which is ${kind.said}` : ''}, and a set_field does not press it: nothing was clicked and nothing was typed. ${way ? `${way}. ` : ''}To fill a field, name it by its label, its placeholder or a selector`
+}
+
+/**
+ * The refusal of a set_field whose selector names a control of another kind (LOCATE with `field`): a button, a
+ * link, a checkbox, a select. It takes no text, so it is not pressed, and nothing is typed. The reason is the one
+ * for an element that does not take an act, and the sentence names the kind and the intent that fits it.
+ */
+export function controlRefusal(found: PageNotField): ScreenRefusal {
+  const kind = controlKind(found)
+  const what = typeof found.name === 'string' && found.name.trim() ? heldTo(found.name, 120) : 'the element'
+  const way = fitting(kind.tool)
+  return new ScreenRefusal('unavailable', `${what} is ${kind.said}, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed${way ? `. ${way}` : ''}`, {
+    retryable: false, detail: { reason: 'unsupported_action' },
+  })
+}
+
+/**
+ * The refusal of text after a click that went for the keyboard and left it on a control of another kind (TOOK): a
+ * button, a link, a checkbox. That takes no text, and the Return of a submit would press it, so nothing was
+ * selected or typed and no Return was sent. The click went out and reached that control: what it did there is not
+ * known, which is the reason for input that went out with its effect unknown. `kind` is the control in a word, as
+ * the page says it, and `name` the element that was clicked in the words of a refusal (PageUnder.name), or nothing
+ * for a click at a bare point.
+ */
+export function keyboardOnControl(kind: string, name?: string): ScreenRefusal {
+  const what = typeof name === 'string' && name.trim() ? `the click on ${heldTo(name, 120)}` : 'the click at that point'
+  return new ScreenRefusal('unavailable', `${what} went out and the keyboard is on ${controlKind(kind).said} after it, which takes no text, so nothing was selected, nothing was typed and no Return was sent. What the click did there is not known: read the page before sending anything else`, {
+    retryable: false, detail: { reason: 'delivery_unknown', focusClick: true, pressesSent: 1, releasesSent: 1 },
   })
 }
 
@@ -464,6 +534,40 @@ const PAGE_ROLE = `role => String(role).toLowerCase().replace(/^ax/, '')`
 const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type=submit],input[type=reset],input[type=image]', link: 'a,[role=link]', textfield: 'input${['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'range', 'color'].map(type => `:not([type=${type}])`).join('')},textarea,[contenteditable=true],[role=textbox]', textarea: 'textarea,[contenteditable=true]', checkbox: 'input[type=checkbox],[role=checkbox]', radiobutton: 'input[type=radio],[role=radio]', radio: 'input[type=radio],[role=radio]', slider: 'input[type=range],[role=slider]', heading: 'h1,h2,h3,h4,h5,h6,[role=heading]', menuitem: '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],li,a,button' }`
 
 /**
+ * Whether text can go into an element of a page, and what an element is where it cannot. Evaluates to an object of
+ * functions, for a search that looks for a field (LOCATE with `field`) and for the look at what has the keyboard
+ * after the click that went for it (TOOK).
+ *
+ * `takes`: text can go into the element. It is what the role `textfield` names (an input that takes text, a text
+ * area, an element with the role `textbox`), or it is edited as text itself: an editing host, or inside one.
+ * `leads`: the element is a label, or inside one, whose control takes text, so a press on it gives that control
+ * the keyboard. `control` is the control of the label an element is, or is in.
+ *
+ * `other`: the element is known to take no text, because it is a control of another kind, and the answer is the
+ * kind in a word. A button, a link with an address, a select and its options, a summary, an input that is none of
+ * the text kinds (a checkbox, a radio button, a button, a range, a file, a colour), and an element with the role of
+ * a button, a link, a checkbox, a radio button, a switch, a tab, a menu item, an option or a slider.
+ * Nothing for any other element: a box around a field, or an element the page built, may take text or hand the
+ * keyboard on to what does, and a page script cannot tell. An element that cannot be asked says nothing either.
+ */
+const PAGE_FIELD = `(() => {
+  const text = (${ROLE_TAGS}).textfield;
+  const roles = ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'slider'];
+  const asks = e => !!e && typeof e.matches === 'function';
+  const takes = e => asks(e) && (e.isContentEditable === true || e.matches(text));
+  const control = e => { const l = e && typeof e.closest === 'function' ? e.closest('label') : null; return l ? l.control : null; };
+  const other = e => {
+    if (!asks(e) || takes(e)) return '';
+    const role = String((typeof e.getAttribute === 'function' && e.getAttribute('role')) || '').trim().toLowerCase(), tag = String(e.tagName || '').toLowerCase();
+    if (roles.includes(role)) return role;
+    if (tag === 'input') return { checkbox: 'checkbox', radio: 'radio', range: 'slider', file: 'file', color: 'color' }[String(e.type || '').toLowerCase()] || 'button';
+    if (tag === 'a' || tag === 'area') return e.matches('[href]') ? 'link' : '';
+    return tag === 'button' || tag === 'select' || tag === 'option' || tag === 'summary' ? tag : '';
+  };
+  return { takes, leads: e => takes(control(e)), control, other };
+})()`
+
+/**
  * What the page has at a point, as a click there would find it. Evaluates to a function of the test for a credential
  * field (SECRET_FIELD) that gives the look: `(x, y, el)`, in viewport CSS pixels, `el` being the element the click
  * is meant for, or null for a click at a bare point.
@@ -546,6 +650,14 @@ const LOOK = `(secret => {
  *
  * With `find` it evaluates to the element itself and scrolls nothing: for a page script that asks about the
  * element a search found (TOOK). No caller of the backend can ask for that.
+ *
+ * With `field` the search is for a field that text is to go into, and an element that is not one for text is not
+ * pressed: the answer says so (`notField`) before anything is scrolled or looked at (PAGE_FIELD). An element that
+ * words found has to take text, or to be a label, or inside one, whose control does, and no control of another
+ * kind itself: a button inside the label of a field is a button. Anything else that has the words is what the
+ * lookup chose and nobody named: a button, a link, a heading. An element that a selector names
+ * was named by its caller, so only a control of another kind is held back there, and a label of one: a box around a
+ * field, or an element the page built, is pressed, and what has the keyboard after the click is looked at (TOOK).
  */
 const LOCATE = `(q => {
   const secret = ${SECRET_FIELD};
@@ -570,12 +682,21 @@ const LOCATE = `(q => {
   }
   if (!el) return null;
   if (q.find) return el;
+  const look = ${LOOK}(secret);
+  if (q.field) {
+    const field = ${PAGE_FIELD};
+    const own = field.other(el), kind = own || (field.takes(el) ? '' : field.other(field.control(el)));
+    if (q.selector ? kind : own || !(field.takes(el) || field.leads(el))) {
+      const b = el.getBoundingClientRect(), x = b.left + b.width / 2, y = b.top + b.height / 2;
+      return { x, y, frame: { x: b.left, y: b.top, width: b.width, height: b.height }, tag: el.tagName.toLowerCase(), notField: { name: look(x, y, el).name, ...(kind ? { kind } : {}), ...(kind && !own ? { label: true } : {}) } };
+    }
+  }
   let r = el.getBoundingClientRect();
   const away = b => { const x = b.left + b.width / 2, y = b.top + b.height / 2; return x < 0 || y < 0 || x >= innerWidth || y >= innerHeight; };
   const scrolled = away(r);
   if (scrolled) { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); r = el.getBoundingClientRect(); }
   const found = { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : valueText(el.value)) || '').slice(0, 120), ...(secret(el) ? { secure: true } : {}), ...(scrolled ? { scrolled: true } : {}) };
-  if (q.look) found.under = ${LOOK}(secret)(found.x, found.y, el);
+  if (q.look) found.under = look(found.x, found.y, el);
   return found;
 })`
 
@@ -602,9 +723,17 @@ const KEYBOARD_WAIT_MS = 250, KEYBOARD_STEP_MS = 50
  * field that is disabled leaves it there, or leaves it where it was. A page can hand the keyboard on a moment
  * after the click, as one does that builds the field when it is clicked: the page is asked again at short steps
  * (KEYBOARD_STEP_MS) until the field has the keyboard, and the answer is no once KEYBOARD_WAIT_MS have gone by.
+ *
+ * A third answer, `{ other }`: what was clicked has the keyboard and is known to take no text, because it is a
+ * control of another kind (PAGE_FIELD), named in a word. A button that was pressed keeps the keyboard, and so
+ * does a link or a checkbox. Text would go nowhere there and the Return of a submit would press the control again,
+ * so nothing is selected. It is asked again like a no, since a control can hand the keyboard on to a field. What a
+ * page script cannot see into has the keyboard as before: a frame of another origin, and the host of a closed
+ * shadow root, which is a plain element to a script.
  */
 const TOOK = `((q, x, y) => {
   const el = q ? ${LOCATE}(Object.assign({}, q, { find: true })) : null;
+  const other = ${PAGE_FIELD}.other;
   const took = () => {
     let at = document.elementFromPoint(x, y), has = document.activeElement, px = x, py = y;
     for (let i = 0; at && has && at === has && i < 32; i++) {
@@ -629,13 +758,16 @@ const TOOK = `((q, x, y) => {
     if (!has || (page && (has === page.body || has === page.documentElement) && has.isContentEditable !== true)) return false;
     const holds = e => !!e && (e === has || e.contains(has));
     const control = e => { const l = e && typeof e.closest === 'function' ? e.closest('label') : null; return l ? l.control : null; };
-    return holds(el) || holds(at) || (has.isContentEditable === true && !!at && has.contains(at)) || holds(control(el)) || holds(control(at));
+    if (!(holds(el) || holds(at) || (has.isContentEditable === true && !!at && has.contains(at)) || holds(control(el)) || holds(control(at)))) return false;
+    const kind = other(has);
+    return kind ? { other: kind } : true;
   };
   const select = () => { const e = document.activeElement; if (e && typeof e.select === "function") e.select(); else if (e && e.isContentEditable) document.execCommand("selectAll"); return true; };
-  if (took()) return select();
+  let last = took();
+  if (last === true) return select();
   return new Promise(done => {
     let waited = 0;
-    const again = () => { if (took()) return done(select()); waited += ${KEYBOARD_STEP_MS}; if (waited >= ${KEYBOARD_WAIT_MS}) return done(false); setTimeout(again, ${KEYBOARD_STEP_MS}); };
+    const again = () => { last = took(); if (last === true) return done(select()); waited += ${KEYBOARD_STEP_MS}; if (waited >= ${KEYBOARD_WAIT_MS}) return done(last); setTimeout(again, ${KEYBOARD_STEP_MS}); };
     setTimeout(again, ${KEYBOARD_STEP_MS});
   });
 })`
@@ -1125,11 +1257,13 @@ export class CdpBackend implements CapabilityBackend {
 
   /**
    * The element a query names, or a bare point. Undefined when the page has no such element. With `look`, for a
-   * click: what the page has at the point comes with it (`under`), asked before anything is pressed there.
+   * click: what the page has at the point comes with it (`under`), asked before anything is pressed there. With
+   * `field`, for a click that takes the keyboard to a field: an element that is not one for text says so
+   * (`notField`), and is the answer whatever point the query has to fall back on.
    */
-  async locate(query: CdpQuery, options: { look?: boolean } = {}): Promise<CdpLocated | undefined> {
+  async locate(query: CdpQuery, options: { look?: boolean; field?: boolean } = {}): Promise<CdpLocated | undefined> {
     if (query.selector || query.text || query.name) {
-      const found = await this.evaluate<CdpLocated | null>(`${LOCATE}(${JSON.stringify({ selector: query.selector, text: query.text, name: query.name, role: query.role, ...(options.look ? { look: true } : {}) })})`)
+      const found = await this.evaluate<CdpLocated | null>(`${LOCATE}(${JSON.stringify({ selector: query.selector, text: query.text, name: query.name, role: query.role, ...(options.look ? { look: true } : {}), ...(options.field ? { field: true } : {}) })})`)
       if (found) return found
       if (!query.point) return undefined
     }
@@ -1407,13 +1541,21 @@ export class CdpBackend implements CapabilityBackend {
    * took its click. True once the click has gone out whole and the element has the keyboard (focusAt). Where it
    * does not have it after the click, nothing is selected and the refusal says so (keyboardElsewhere): text that
    * followed would go to whatever has the keyboard.
+   *
+   * The element has to be one for text (LOCATE with `field`). Words that are on something else find no field:
+   * false, with nothing pressed. A selector that names a control of another kind is refused with nothing pressed
+   * (controlRefusal). And where the click left the keyboard on such a control, nothing is selected and the refusal
+   * says that the click went out (keyboardOnControl).
    */
   async focus(query: CdpQuery): Promise<boolean> {
-    const at = await this.locate(query, { look: true })
+    const at = await this.locate(query, { look: true, field: true })
     if (!at) return false
+    if (at.notField) { if (query.selector) throw controlRefusal(at.notField); return false }
     const elsewhere = clickRefusal(at.under)
     if (elsewhere) throw elsewhere
-    if (!await this.focusAt(at, query)) throw keyboardElsewhere(at.under?.name)
+    const took = await this.focusAt(at, query)
+    if (took === false) throw keyboardElsewhere(at.under?.name)
+    if (took !== true) throw keyboardOnControl(took.other, at.under?.name)
     return true
   }
 
@@ -1424,16 +1566,20 @@ export class CdpBackend implements CapabilityBackend {
    *
    * Resolves once the click has gone out whole, one press and one release, with whether the field has the keyboard
    * after it (TOOK). False: it does not, nothing was selected, and text that followed would go to whatever has the
-   * keyboard, so none is to follow. A page that answers with anything but that no is taken to have said nothing
-   * against it. A page that shows a dialog by then takes no selection and is asked nothing, and whoever asked hears
-   * of the dialog with the next thing it sends.
+   * keyboard, so none is to follow. `{ other }`: a control of another kind has it, named in a word, which takes
+   * no text: none is to follow either, and no Return. A page that answers with anything but one of those two is
+   * taken to have said nothing against it. A page that shows a dialog by then takes no selection and is asked
+   * nothing, and whoever asked hears of the dialog with the next thing it sends.
    */
-  async focusAt(point: Point, query: CdpQuery = {}): Promise<boolean> {
+  async focusAt(point: Point, query: CdpQuery = {}): Promise<boolean | { other: string }> {
     await this.click(point.x, point.y)
     if (this.openDialog) return true
     const found = query.selector || query.text || query.name ? { selector: query.selector, text: query.text, name: query.name, role: query.role } : null
     try {
-      return await this.evaluate<unknown>(`${TOOK}(${JSON.stringify(found)}, ${Number(point.x)}, ${Number(point.y)})`) !== false
+      const took = await this.evaluate<unknown>(`${TOOK}(${JSON.stringify(found)}, ${Number(point.x)}, ${Number(point.y)})`)
+      if (took === false) return false
+      const other = took !== null && typeof took === 'object' ? (took as { other?: unknown }).other : undefined
+      return typeof other === 'string' && other ? { other } : true
     } catch (error) { if (!(error instanceof ScreenRefusal) || error.code !== 'dialog_open') throw error }
     return true
   }
