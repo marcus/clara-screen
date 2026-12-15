@@ -1499,7 +1499,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       if (typeof args.method !== 'string') throw bad('method is a DevTools method name such as Page.navigate')
       const window = windowOf(args)
       // The browser may come forward for what the call did (a dialog, a window): the helper hands the front back and says so.
-      let front: { tookFocus: true; focusRestored: boolean } | undefined
+      let front: { tookFocus: true; focusRestored: boolean; focusNote?: string } | undefined
       const result = await session.cdp(caller, { window, method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) }, taken => { front = taken })
       // A call whose reply a JavaScript dialog took has none to give: the dialog is what there is to say.
       const dialog = registry.cdpFor(window)?.dialog

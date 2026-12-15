@@ -1149,6 +1149,12 @@ function unconfirmedOpen(error: unknown): unknown {
 }
 
 /**
+ * The DevTools methods that ask the browser to bring a page forward. A call of one is the act's own word that the
+ * browser in front is its doing: the watch on the front hands it back whatever the person did just before.
+ */
+const TO_FRONT = new Set(['Page.bringToFront', 'Target.activateTarget'])
+
+/**
  * The refusal of a page with what the focus watch saw while the browser was asked: it came in front of the
  * person's app, and `focusRestored` says whether that app has the front again. Nothing is added when the watch saw
  * nothing.
@@ -3721,30 +3727,41 @@ export class DesktopSession {
    * Has the helper watch the front for an act that reaches a window's app past it, as a page act over DevTools
    * reaches a browser. The browser can come forward by its own doing (a dialog, a window it opens), and only the
    * helper sees that: it hands the front back to where the person was. What this returns is called before the
-   * reply. It answers `tookFocus` and `focusRestored` when the app took the front. It answers nothing when the app
-   * stayed behind, when the person's own input may have brought it forward, and when no helper is there to see
-   * (`--socket off`, or a helper that keeps no such watch). What the helper finds in the two seconds after that is
-   * kept for this caller's next reply (`lateFocusOf`). A page with no window of its own, as a headless browser's
-   * has none, is not watched: nothing on the screen can come forward for it, and an app with the same bundle id
-   * that did would be the person's own.
+   * reply. It answers `tookFocus` and `focusRestored` when the app took the front, with the helper's reason beside
+   * a false when the front was left as it is (`focusNote`): the person's own input may have brought the app
+   * forward, they had moved on, or nothing may be brought forward just then. It answers nothing when the app stayed
+   * behind, when the person clicked it themselves, and when no helper is there to see (`--socket off`, or a helper
+   * that keeps no such watch). What the helper finds in the two seconds after that is kept for this caller's next
+   * reply (`lateFocusOf`). The watch is for the process that owns the window. A page with no window of its own, as
+   * a headless browser's has none, is not watched: nothing on the screen can come forward for it.
+   *
+   * The read tells the helper when the act itself is known to have brought its app forward: the act asked the
+   * browser to come forward (`toFront`), or a dialog is open on the page after it that was not open before it, as
+   * the dialog an act raised is known everywhere else. The helper then hands the front back even when a click or a
+   * key of the person's came just before.
    */
-  private async keepFront(caller: Caller, info: WindowInfo): Promise<() => Promise<FrontTaken | undefined>> {
-    const watch = info.bundle && info.window >= 0
-      ? await this.registry.helper?.watchFront(info.bundle, caller, found => { this.lateFront.set(caller.id, { window: info.window, ...found }) })
+  private async keepFront(caller: Caller, info: WindowInfo): Promise<(toFront?: boolean) => Promise<FrontTaken | undefined>> {
+    const watch = info.window >= 0
+      ? await this.registry.helper?.watchFront(info.window, caller, found => { this.lateFront.set(caller.id, { window: info.window, ...found }) })
       : undefined
-    return async () => watch?.read()
+    const page = this.registry.cdpFor(info.window)
+    const openBefore = page?.dialog
+    return async (toFront = false) => watch?.read(toFront || (!!page?.dialog && page.dialog !== openBefore))
   }
-  /** Runs an act under `keepFront`. What the watch found is told with the act's result, or put on its refusal. */
-  private async keepingFront<T>(caller: Caller, info: WindowInfo, run: () => Promise<T>, tell: (result: T, taken: FrontTaken) => void): Promise<T> {
+  /**
+   * Runs an act under `keepFront`. What the watch found is told with the act's result, or put on its refusal.
+   * `toFront`: the act is one that asks the browser to come forward.
+   */
+  private async keepingFront<T>(caller: Caller, info: WindowInfo, run: () => Promise<T>, tell: (result: T, taken: FrontTaken) => void, toFront = false): Promise<T> {
     const front = await this.keepFront(caller, info)
     let result: T
     try { result = await run() } catch (error) {
-      const taken = await front()
+      const taken = await front(toFront)
       // The same refusal, so whoever knows it by what it is still does.
       if (taken && error instanceof ScreenRefusal) Object.assign(error, { detail: { ...error.detail, ...taken } })
       throw error
     }
-    const taken = await front()
+    const taken = await front(toFront)
     if (taken) tell(result, taken)
     return result
   }
@@ -3828,7 +3845,7 @@ export class DesktopSession {
       if (!replyTaken(error) || !page.dialog) throw error
       this.raisedByAct.add(page.dialog)
       return undefined
-    }), (_, taken) => { took?.(taken) })
+    }), (_, taken) => { took?.(taken) }, TO_FRONT.has(request.method))
     this.leases.touch(request.window)
     this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: request.method, ...answer } })
     return result

@@ -8197,11 +8197,11 @@ test('a headless page is a window of its own: routed over DevTools, leased, and 
 
 /** The fake helper says it watches the front. `found` answers each read of a watch, by its token. */
 function watching(desktop: Desktop, found: (token: string) => HelperReply = () => ({})): void {
-  desktop.hello = { ...desktop.hello, capabilities: { ...(desktop.hello.capabilities as object), watch_front: true } }
+  desktop.hello = { ...desktop.hello, capabilities: { ...(desktop.hello.capabilities as object), watch_front: true, watch_front_window: true } }
   const asked = desktop.request.bind(desktop)
   desktop.request = async (op, fields = {}) => {
     const reply = await asked(op, fields)
-    return op === 'watch_front' && fields.bundle === undefined ? found(String(fields.watch)) : reply
+    return op === 'watch_front' && fields.window === undefined && fields.renew !== true ? found(String(fields.watch)) : reply
   }
 }
 
@@ -8226,7 +8226,7 @@ test('a page act has the helper watch the front and says when its app took it: t
   mark = desktop.calls.length
   const behind = await session.act(alice, click)
   const asked = since(mark), watches = desktop.of('watch_front')
-  assert.deepEqual(watches.map(w => [typeof w.watch, w.bundle, w.agent]), [['string', 'com.apple.Mail', { id: 'agent-a', name: 'Agent A' }], ['string', undefined, undefined]])
+  assert.deepEqual(watches.map(w => [typeof w.watch, w.window, w.bundle, w.agent]), [['string', MAIL, undefined, { id: 'agent-a', name: 'Agent A' }], ['string', undefined, undefined, undefined]], 'for the window the act goes to: the helper finds the process that owns it')
   assert.equal(watches[0]!.watch, watches[1]!.watch)
   assert.deepEqual([count(asked, 'watch_front'), asked.filter(op => op !== 'watch_front' && !known.has(op)), count(asked, 'ax_tree'), count(asked, 'capture')], [2, [], count(plain, 'ax_tree'), 0])
   assert.deepEqual([asked.indexOf('watch_front') < asked.indexOf('ax_tree'), asked.at(-1)], [true, 'watch_front'], 'armed before the page is touched, read after it')
@@ -8251,9 +8251,75 @@ test('a page act has the helper watch the front and says when its app took it: t
   // A read that the helper does not answer says nothing, and the act stands.
   found = {}
   const answered = desktop.request.bind(desktop)
-  desktop.request = async (op, fields = {}) => { if (op === 'watch_front' && fields.bundle === undefined) throw new ScreenRefusal('timeout', 'Clara Screen did not answer'); return answered(op, fields) }
+  desktop.request = async (op, fields = {}) => { if (op === 'watch_front' && fields.window === undefined && fields.renew !== true) throw new ScreenRefusal('timeout', 'Clara Screen did not answer'); return answered(op, fields) }
   const unread = await session.act(alice, click)
   assert.deepEqual([unread.methodUsed, 'tookFocus' in unread], ['cdp', false])
+  await session.close()
+})
+
+test('a page act tells the helper when the browser in front is its own doing, and passes on why a front was left as it is', async () => {
+  const page = fakePage()
+  const { desktop, session } = sessionFor({ page: page.cdp, config: { defaultProfile: 'unattended' } })
+  desktop.tree = `${TREE}\n${WEB_AREA}`
+  let found: HelperReply = {}
+  watching(desktop, () => found)
+  const click = { act: 'click', window: MAIL, target: { point: { x: 300, y: 200 } }, method: 'cdp' } as const
+  const read = (): Record<string, any> => desktop.of('watch_front').at(-1)!
+  // A front the helper left as it is comes with its reason: the person's click or key just before may explain it.
+  const why = 'the user clicked or pressed Return, Enter or Space just before the app came forward, so it was left in front'
+  found = { took_focus: true, focus_restored: false, focus_note: why }
+  const left = await session.act(alice, click) as { tookFocus?: unknown; focusRestored?: unknown; focusNote?: unknown }
+  assert.deepEqual([left.tookFocus, left.focusRestored, left.focusNote], [true, false, why])
+  assert.deepEqual([read().watch === desktop.of('watch_front').at(-2)!.watch, read().by_act], [true, undefined], 'a click says nothing of whose doing the front is')
+  // A front that was handed back has no reason to give.
+  found = { took_focus: true, focus_restored: true, focus_note: 'not passed on' }
+  assert.equal('focusNote' in await session.act(alice, click), false)
+  // A dialog that the act raised is the act's own word: the browser came forward for it. The page says that one
+  // opened as a real page does, by its event.
+  const says = page.cdp as unknown as { event(method: string, params: Record<string, unknown>): void }
+  const clicking = page.cdp.click.bind(page.cdp) as (x: number, y: number) => Promise<unknown>
+  Object.assign(page.cdp, { click: async (x: number, y: number) => { const done = await clicking(x, y); says.event('Page.javascriptDialogOpening', { type: 'alert', message: 'Saved' }); return done } })
+  let reads = desktop.of('watch_front').length
+  await session.act(alice, click).catch(() => undefined)
+  assert.deepEqual([desktop.of('watch_front').length - reads, read().by_act], [2, true])
+  // One that was open before the act is not.
+  Object.assign(page.cdp, { click: clicking })
+  reads = desktop.of('watch_front').length
+  await session.act(alice, click).catch(() => undefined)
+  assert.deepEqual([desktop.of('watch_front').length - reads, read().by_act], [2, undefined])
+  says.event('Page.javascriptDialogClosed', {})
+  // A bring-to-front that the caller sent is, and another method is not.
+  await session.cdp(alice, { window: MAIL, method: 'Page.bringToFront' })
+  assert.equal(read().by_act, true)
+  await session.cdp(alice, { window: MAIL, method: 'Runtime.evaluate', params: { expression: '1' } })
+  assert.equal(read().by_act, undefined)
+  // What the helper finds while the read is on its way comes as its event, and the reason comes with it.
+  watching(desktop, token => {
+    desktop.emit({ event: 'took_focus', late: true, pid: 1, restored: false, watches: [token], note: 'said by the event' })
+    return { took_focus: true, focus_restored: false, focus_note: 'said by the reply' }
+  })
+  const during = await session.act(alice, click) as { focusRestored?: unknown; focusNote?: unknown }
+  assert.deepEqual([during.focusRestored, during.focusNote], [false, 'said by the event'])
+  await session.close()
+})
+
+test('one hand-back that answers a read watch and a running act of the same caller is told once, by the running act', async () => {
+  const page = fakePage()
+  const { desktop, session } = sessionFor({ page: page.cdp, config: { defaultProfile: 'unattended' } })
+  desktop.tree = `${TREE}\n${WEB_AREA}`
+  const tokens = (): string[] => desktop.of('watch_front').filter(w => w.window !== undefined).map(w => String(w.watch))
+  // The read of the second act answers that the front was handed back, and the helper's one event for that hand-back
+  // names both watches: the first act's, which was read and is in its two seconds after, and the second act's.
+  watching(desktop, token => {
+    if (token !== tokens()[1]) return {}
+    desktop.emit({ event: 'took_focus', late: true, pid: 1, restored: true, watches: tokens() })
+    return { took_focus: true, focus_restored: true }
+  })
+  const click = { act: 'click', window: MAIL, target: { point: { x: 300, y: 200 } }, method: 'cdp' } as const
+  await session.act(alice, click)
+  const second = await session.act(alice, click)
+  assert.deepEqual([second.tookFocus, second.focusRestored, second.lateFocus], [true, true, undefined])
+  assert.equal((await session.act(alice, click)).lateFocus, undefined, 'and not on the next reply either')
   await session.close()
 })
 
@@ -8263,7 +8329,7 @@ test('the raw DevTools call, an intent by the page and a pointer model on a page
   desktop.tree = `${TREE}\n${WEB_AREA}`
   let found: HelperReply = { took_focus: true, focus_restored: true }
   watching(desktop, () => found)
-  const armed = (): number => desktop.of('watch_front').filter(w => w.bundle !== undefined).length
+  const armed = (): number => desktop.of('watch_front').filter(w => w.window !== undefined).length
 
   // The raw call returns the page's own answer, so its words come beside it.
   const told: unknown[] = []
@@ -8298,7 +8364,7 @@ test('a drag that an intent leaves to the pointer model on a page is watched as 
   // The model moves the pointer in the page over DevTools, past the helper, as the page route does.
   const dragged = await session.intent(alice, { verb: 'drag', window: MAIL, from: 'Buy milk', to: 'Done', strategy: 'vla' })
   assert.deepEqual([dragged.ok, dragged.backendUsed, dragged.detail?.tookFocus, dragged.detail?.focusRestored], [true, 'vla+cdp', true, false])
-  assert.equal(desktop.of('watch_front').filter(w => w.bundle !== undefined).length, 1)
+  assert.equal(desktop.of('watch_front').filter(w => w.window !== undefined).length, 1)
   await session.close()
 })
 
@@ -8317,7 +8383,7 @@ test('a helper that keeps no watch on the front is never asked, and one that ref
   for (const _ of [1, 2]) assert.equal((await session.act(alice, click)).methodUsed, 'cdp')
   assert.deepEqual(desktop.of('watch_front'), [])
   // One that says it does and then refuses is asked once. Every act goes on, as before.
-  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, watch_front: true } }
+  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, watch_front: true, watch_front_window: true } }
   for (const _ of [1, 2, 3]) {
     const done = await session.act(alice, click)
     assert.deepEqual([done.methodUsed, 'tookFocus' in done], ['cdp', false])
@@ -8328,11 +8394,11 @@ test('a helper that keeps no watch on the front is never asked, and one that ref
   await session.act(alice, click)
   assert.equal(desktop.of('watch_front').length, 1)
   // A new connection may be a new helper: it is asked again, once.
-  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, watch_front: true } }
+  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, watch_front: true, watch_front_window: true } }
   for (const _ of [1, 2]) await session.act(alice, click)
   assert.equal(desktop.of('watch_front').length, 2)
   // A request that was lost says nothing about the helper: that act has no watch, and the next act asks again.
-  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, watch_front: true } }
+  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, watch_front: true, watch_front_window: true } }
   refuse(() => new ScreenRefusal('unavailable', 'Clara Screen went away before watch_front was sent', { retryable: true }))
   for (const _ of [1, 2]) assert.equal((await session.act(alice, click)).methodUsed, 'cdp')
   assert.equal(desktop.of('watch_front').length, 4)

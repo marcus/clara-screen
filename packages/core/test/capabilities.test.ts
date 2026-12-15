@@ -15,7 +15,7 @@ import {
 import type { CaptureRect, VlaObs, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
 import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
 import { identifyBrowser, localProbe, machineProbe } from '../src/capabilities/cdp-browser.ts'
-import { CONNECTION_LOST, neverWritten } from '../src/capabilities/helper-port.ts'
+import { CONNECTION_LOST, FRONT_RENEW_MS, neverWritten } from '../src/capabilities/helper-port.ts'
 import type { BrowserIdentity, BrowserProbe } from '../src/capabilities/cdp-browser.ts'
 import { DesktopSession, IntentRouter } from '../src/router/index.ts'
 import { AX_CANDIDATES, AX_CHOICE_ROLES, bestAxNodes, exactAxTarget } from '../src/capabilities/ax-backend.ts'
@@ -297,6 +297,17 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   // A choose aimed at what holds no options: the role that was found.
   const notOne = refusalFromHelper({ error: 'bad_request', retryable: false, detail: 'e3 is a button "Save"; nothing was sent', reason: 'not_a_dropdown', role: 'AXButton' })
   assert.deepEqual([notOne.code, notOne.retryable, notOne.detail?.reason, notOne.detail?.role], ['bad_request', false, 'not_a_dropdown', 'AXButton'])
+})
+
+test('an act that left its app in front says why beside the false, and a front that was handed back has no reason to give', async () => {
+  const why = 'the user clicked or pressed Return, Enter or Space just before the app came forward, so it was left in front'
+  let reply: Record<string, unknown> = { method_used: 'ax', effect: 'changed', took_focus: true, focus_restored: false, focus_note: why }
+  const client = new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {}))
+  const press = () => client.act({ act: 'press', window: 11, target: { ref: 'e5' } })
+  const left = await press()
+  assert.deepEqual([left.tookFocus, left.focusRestored, left.focusNote], [true, false, why])
+  reply = { method_used: 'ax', effect: 'changed', took_focus: true, focus_restored: true, focus_note: 'not passed on' }
+  assert.equal('focusNote' in await press(), false)
 })
 
 test('what a type did to get the keyboard onto its field is on the result itself, not only in raw', async () => {
@@ -2412,17 +2423,54 @@ test('an event backend can ask for a field\'s text to be replaced, and a refusal
 
 // The watch on the front for an act that goes past the helper
 
+test('a front watch is asked for by the act\'s window, of a helper that watches the process that owns it, and its client says that the act is running until it reads it', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const port = new MemoryHelper((op, fields) => op === 'watch_front' && fields.window === undefined && fields.renew !== true ? { took_focus: true, focus_restored: false, focus_note: 'left' } : {})
+  const client = new HelperClient(port)
+  const agent = { id: 'agent-a', name: 'Agent A' }
+  const settled = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
+  // A helper that watches by bundle id, as an older one does, is not asked: it would count the person's own browser.
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, watch_front: true } }
+  assert.equal(await client.watchFront(11, agent, () => {}), undefined)
+  assert.deepEqual(port.of('watch_front'), [])
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, watch_front: true, watch_front_window: true } }
+  const watch = await client.watchFront(11, agent, () => {})
+  assert.ok(watch)
+  const sent = (): unknown[] => port.of('watch_front').map(f => [f.window, f.bundle, f.renew, f.by_act])
+  assert.deepEqual(sent(), [[11, undefined, undefined, undefined]])
+  // The act is still running: said every four seconds, so that the helper goes on handing the front back.
+  t.mock.timers.tick(FRONT_RENEW_MS)
+  t.mock.timers.tick(FRONT_RENEW_MS)
+  await settled()
+  assert.deepEqual(sent().slice(1), [[undefined, undefined, true, undefined], [undefined, undefined, true, undefined]])
+  // Read with the act's own word. The helper's reason comes beside a front it left as it is.
+  assert.deepEqual(await watch.read(true), { tookFocus: true, focusRestored: false, focusNote: 'left' })
+  assert.deepEqual(sent().at(-1), [undefined, undefined, undefined, true])
+  // Once read, nothing more is said for it.
+  const said = sent().length
+  t.mock.timers.tick(FRONT_RENEW_MS * 3)
+  await settled()
+  assert.equal(sent().length, said)
+  // A watch that nobody reads, as when its act threw before its reply, is spoken for for two minutes and no longer:
+  // that is how long the helper keeps it.
+  assert.ok(await client.watchFront(11, agent, () => {}))
+  const armed = sent().length
+  for (let i = 0; i < 40; i += 1) t.mock.timers.tick(FRONT_RENEW_MS)
+  await settled()
+  assert.equal(sent().length - armed, 30)
+})
+
 test('a front watch that was read holds nothing up: it hears what the helper finds afterwards on a timer no process waits for, and stops hearing then', async () => {
   const port = new MemoryHelper()
-  port.hello = { ...port.hello, capabilities: { skylight_post: true, watch_front: true } }
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, watch_front: true, watch_front_window: true } }
   let listening = 0
   const listen = port.onEvent.bind(port)
   port.onEvent = listener => { listening += 1; const stop = listen(listener); return () => { listening -= 1; stop() } }
   const client = new HelperClient(port)
   const timers = (): number => process.getActiveResourcesInfo().filter(resource => resource === 'Timeout').length
-  const watch = await client.watchFront('com.example.browser', { id: 'agent-a', name: 'Agent A' }, () => {})
+  const watch = await client.watchFront(11, { id: 'agent-a', name: 'Agent A' }, () => {})
   assert.ok(watch)
-  assert.deepEqual(port.of('watch_front').map(f => [typeof f.watch, f.bundle, f.agent]), [['string', 'com.example.browser', { id: 'agent-a', name: 'Agent A' }]])
+  assert.deepEqual(port.of('watch_front').map(f => [typeof f.watch, f.window, f.agent]), [['string', 11, { id: 'agent-a', name: 'Agent A' }]])
   const before = timers()
   assert.equal(await watch.read(), undefined)
   // It hears the helper's event for two and a half seconds. A one-shot command that has replied does not wait for that.
