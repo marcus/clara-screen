@@ -129,6 +129,46 @@ final class RefusedSubmitTests: XCTestCase {
     }
   }
 
+  /// A write can show late: the field reads as it did at the looks of the way that made the write, and holds the
+  /// text by the time the keys that were to repair it are refused. That field took the write. It is looked at once
+  /// before the keys' refusal is given, and where it holds the text the act's own check finds the value and
+  /// submits, as it did before that refusal was the answer. A field that holds anything else by then did not take
+  /// the write, and the refusal stands.
+  func testWithConfirmAWriteThatShowsWhileItsRepairIsAtWorkIsSubmitted() throws {
+    // The fake puts a text into the field as the repair's own input goes, and the app then names another field.
+    let late: [(name: String, mark: String, prepare: (RefusedSubmitTests, String) -> Void)] = [
+      ("at the press of Select All in the menu", "combos_sent", { t, shows in
+        t.selectAllInTheMenu()
+        t.mac.focused = "field"
+        t.mac.onMenuPress = { [unowned t] _ in t.mac.focused = "other"; t.mac.values["field"] = shows }
+      }),
+      ("as the field's own selection is written", "selection_written", { t, shows in
+        t.mac.focused = "field"
+        t.mac.onSelectWhole = { [unowned t] _ in t.mac.focused = "other"; t.mac.values["field"] = shows; return true }
+      }),
+    ]
+    for c in late {
+      setUp()
+      mac.ignoreSetValue = true
+      c.prepare(self, "Pier 9")
+      let r = try set("Pier 9", confirm: true)
+      XCTAssertEqual(r["confirmed"] as? String, "ax_confirm", c.name)
+      XCTAssertTrue(submitted, "\(c.name): \(mac.log)")
+      XCTAssertEqual(mac.values, ["field": "Pier 9", "other": "Ada"], "\(c.name): the field holds the text, and none went anywhere else")
+      XCTAssertTrue(mac.posted.isEmpty, "\(c.name): no key was typed")
+
+      // The same field with another text in it by then: the keys' refusal, and nothing is submitted.
+      setUp()
+      mac.ignoreSetValue = true
+      c.prepare(self, "Pier")
+      let e = try XCTUnwrap(refusal { try self.set("Pier 9", confirm: true) }, c.name)
+      XCTAssertTrue(e.detail.hasPrefix("nothing was submitted: "), "\(c.name): \(e.detail)")
+      XCTAssertEqual(e.extra["reason"] as? String, "selection_unconfirmed", "\(c.name): \(e.detail)")
+      XCTAssertNotNil(e.extra[c.mark], "\(c.name): the refusal names what the keys sent: \(e.extra)")
+      XCTAssertFalse(submitted, "\(c.name): \(mac.log)")
+    }
+  }
+
   /// What each of them leaves behind, which is why the window is read first: everything selected where the
   /// keyboard is, or the whole of the field's own text.
   func testWhatTheRepairSentIsStillThereAfterTheRefusal() throws {

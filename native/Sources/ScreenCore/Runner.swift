@@ -3528,11 +3528,20 @@ public final class Runner<P: Platform> {
     // keys that repair the writes were refused after input of their own (a Select All that was pressed, a click for
     // the keyboard, the field's own selection written), that refusal is the answer, as it is without confirm, and
     // it says first that nothing was submitted.
+    //
+    // The field is looked at once before that refusal. A write can show late: after the looks of the way that
+    // made it, while the keys were at work. A field that holds the text by now took the write, so "did not take
+    // the accessibility write" would be untrue of it. The caller's check compares the same way (sameValue), finds
+    // the value there and submits, as it did before the keys' refusal was the answer.
     let repairSent = Self.sentBesidesTheWrite(d, extra)
     if a.confirm {
       if let keysRefused, repairSent {
-        let refused = Self.notTyped(info, verdict: last, expected: text, actual: platform.value(e), why: keysRefused, sent: true)
-        throw ScreenError(refused.code, "nothing was submitted: \(refused.detail)", retryable: refused.retryable, extra: refused.extra)
+        let now = platform.value(e)
+        let holdsIt = now.map { Self.sameValue($0, text, role: info.role) } ?? false
+        if !holdsIt {
+          let refused = Self.notTyped(info, verdict: last, expected: text, actual: now, why: keysRefused, sent: true)
+          throw ScreenError(refused.code, "nothing was submitted: \(refused.detail)", retryable: refused.retryable, extra: refused.extra)
+        }
       }
       return (method, nil)
     }
