@@ -41,10 +41,12 @@ extension Runner {
   /// followed by another, over both parts.
   ///
   /// The first part (`staged`) is taken with the text still on the pasteboard (Runner.paste), so it is also what an
-  /// app that reads the pasteboard late is given to find the text there. No look of it begins once half a second
-  /// has passed. A look the app does not answer takes as long as a call is given, so that one is its last. The
-  /// second part comes once the pasteboard is put back, and takes the looks that are left: a field can show a
-  /// moment late what its app took in time.
+  /// app that reads the pasteboard late is given to find the text there. No pause of it begins once half a second
+  /// has passed, so its last look begins within 0.55 s. A look is one read of the field's value, which on the Mac
+  /// is three calls (MacPlatform.value): the field's role and its subrole, since a password field's value is never
+  /// asked for, and the value. A look the app does not answer takes as long as three calls are given, 6 s as the
+  /// helper sets it, and that one is its last. The second part comes once the pasteboard is put back, and takes
+  /// the looks that are left: a field can show a moment late what its app took in time.
   private func pasteLooks(_ pauses: inout Int, staged: Bool, _ again: () -> Bool) {
     let began = clock()
     while again(), pauses < Self.pasteReadLooks, !staged || clock() - began < Self.pasteReadTime {
