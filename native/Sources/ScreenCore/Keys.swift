@@ -173,16 +173,47 @@ public enum Keys {
     return out
   }
 
+  /// The characters a US keyboard types with Shift held, each with the character of the key it is on.
+  static let shifted: [Character: Character] = [
+    "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+    "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", "\"": "'", "<": ",", ">": ".", "?": "/", "~": "`",
+  ]
+
+  /// The key a typed character is on, and whether Shift is held for it, on a US keyboard: the same table that
+  /// names a key in `keys`. Nil for a character with no key there, such as an accented letter or an emoji.
+  static func textKey(_ ch: Character) -> (keyCode: UInt16, shift: Bool)? {
+    if ch == " " { return (49, false) }
+    if let code = chars[ch] { return (code, false) }
+    if let base = shifted[ch], let code = chars[base] { return (code, true) }
+    // A to Z only: a capital with an accent has no key of its own.
+    if ch.isASCII, ch.isUppercase, let lower = ch.lowercased().first, let code = chars[lower] { return (code, true) }
+    return nil
+  }
+
   /// Typed text: each character as a unicode key event (whole grapheme clusters in one event); newline and tab
   /// as their real keys so fields that act on them do.
+  ///
+  /// The unicode string is what a field takes, whatever the key code beside it. The key code is what a listener
+  /// for keys reads: a web page's `code`, a game, an editor that binds keys by position. So a character that has
+  /// a key on a US keyboard goes out as that key, with the Shift flag where the key needs it, and such a listener
+  /// hears the key that types it there. It heard the first letter key for every character before. A character with
+  /// no key there keeps that key code, since there is none that means "no key", and the unicode string carries it.
+  /// The table is not the layout that is active: on another one the character is still what the string says, and
+  /// the key code names the US position.
   public static func textEvents(_ text: String) -> [KeyEventSpec] {
     var out: [KeyEventSpec] = []
     for ch in text {
       // Swift treats CRLF as one Character. A pasted row ending should commit once on every platform.
-      let code: UInt16? = ch == "\n" || ch == "\r" || ch == "\r\n" ? 36 : ch == "\t" ? 48 : nil
-      let u = code == nil ? String(ch) : nil
-      out.append(KeyEventSpec(keyCode: code ?? 0, down: true, flags: [], unicode: u))
-      out.append(KeyEventSpec(keyCode: code ?? 0, down: false, flags: [], unicode: u))
+      let own: UInt16? = ch == "\n" || ch == "\r" || ch == "\r\n" ? 36 : ch == "\t" ? 48 : nil
+      if let own {
+        out.append(KeyEventSpec(keyCode: own, down: true, flags: [], unicode: nil))
+        out.append(KeyEventSpec(keyCode: own, down: false, flags: [], unicode: nil))
+        continue
+      }
+      let key = textKey(ch)
+      let flags: CGEventFlags = key?.shift == true ? [.maskShift] : []
+      out.append(KeyEventSpec(keyCode: key?.keyCode ?? 0, down: true, flags: flags, unicode: String(ch)))
+      out.append(KeyEventSpec(keyCode: key?.keyCode ?? 0, down: false, flags: flags, unicode: String(ch)))
     }
     return out
   }

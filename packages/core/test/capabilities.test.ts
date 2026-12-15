@@ -1366,6 +1366,28 @@ test('full goes only to a helper whose hello says it reads it, and the count of 
   assert.equal('clipped' in await old.axTree({ window: 11 }), false)
 })
 
+test('borrowFocus goes only to a helper whose hello says it reads it, and only when it is true', async () => {
+  const port = new MemoryHelper(op => op === 'act' ? { method_used: 'ax_focus_key', effect: 'changed', took_focus: true, focus_restored: true } : {})
+  const client = new HelperClient(port)
+  const click = { act: 'click' as const, window: 11, lease: 'L1', target: { ref: 'e1' } }
+  // A helper reads only the fields it knows, so one from before borrow_focus would send the click without it, and
+  // that click would pass for the one that was asked for.
+  await assert.rejects(client.act({ ...click, borrowFocus: true }), (e: unknown) =>
+    refusal('unavailable')(e) && (e as ScreenRefusal).retryable === false && (e as ScreenRefusal).detail?.reason === 'borrow_focus_unsupported' && (e as ScreenRefusal).detail?.helperVersion === '1.0.0'
+      && /older than borrowFocus and would drop it, so nothing was sent\. Update the app, or send the click without it$/.test((e as ScreenRefusal).message))
+  assert.equal(port.of('act').length, 0)
+  // Without the word, or with false, no helper is sent it.
+  await client.act(click)
+  await client.act({ ...click, borrowFocus: false })
+  assert.deepEqual(port.of('act'), [click, click])
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, borrow_focus: true } }
+  const borrowed = await client.act({ ...click, borrowFocus: true })
+  assert.deepEqual(port.of('act')[2], { ...click, borrow_focus: true })
+  assert.deepEqual([borrowed.methodUsed, borrowed.tookFocus, borrowed.focusRestored], ['ax_focus_key', true, true])
+  await client.act({ ...click, borrowFocus: false })
+  assert.deepEqual(port.of('act')[3], click, 'false is not sent to a helper that reads it either')
+})
+
 test('cut texts are counted from the text of a helper that did not count them', () => {
   const label = 'quay/'.repeat(16), value = 'pier/'.repeat(12)
   assert.equal(countCutTexts(`e1 AXStaticText "${label}…"\n  e2 AXTextArea "${label}…" value="${value}…" menu\n`), 3)

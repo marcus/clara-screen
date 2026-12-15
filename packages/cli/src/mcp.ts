@@ -16,14 +16,14 @@ import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
   SocketHelperPort, VlaBackend, callerColour, countingSent, hexColour, listedAs, parsePolicyConfig, refuseUnknownKeys, strayKeys,
 } from '../../core/src/index.ts'
-import { InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, validateExpectation, waitBudget, waitsOnPage } from '../../core/src/router/session.ts'
+import { InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, borrowRefused, validateExpectation, waitBudget, waitsOnPage } from '../../core/src/router/session.ts'
 import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.ts'
 import { chooses, optionText } from '../../core/src/router/target-facts.ts'
 import { ELSEWHERE, HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
 import type { ExitDialog, ExitDialogs, Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
 import type { ActKind, ActionClass, AddressProbe, AfterShot, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
-export const VERSION = '0.3.4'
+export const VERSION = '0.4.0'
 /**
  * The revisions of the protocol the server speaks, the latest first. A client that asks for one of them is answered
  * with it, and one that asks for any other with the first. Beyond 2025-06-18, 2025-11-25 asks this of a server that
@@ -169,6 +169,18 @@ const POINT_TARGET = {
 export const MAX_BATCH_IMAGES = 8
 export const MAX_BATCH_REPLY_BYTES = 1_000_000
 
+/** What desktop_ax reads of a window when no size is asked for, and the least a read takes. */
+const DEFAULT_READ_BYTES = 8192, LEAST_READ_BYTES = 512
+/**
+ * How large the result of a desktop_windows call with `orient` may be, as JSON: the default read of a window, a
+ * quarter over for how JSON writes that text, and 2 KB for the listing and the rest of the block. Like any result
+ * it goes out as text and once more as structuredContent, and the picture asked for with `look` is beside it. To
+ * keep within it the listing gives way first, then the read (orientIn).
+ */
+export const MAX_ORIENT_REPLY_BYTES = 12_288
+/** How many of the other windows that fit an orient call names by number. Their lines are in its listing. */
+export const MAX_ORIENT_OTHERS = 8
+
 const WAIT = { type: 'integer', minimum: 0, maximum: 30000 }
 const BOOL = { type: 'boolean' }
 const VLA_CONTROLS = {
@@ -248,7 +260,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_windows',
-    description: 'List windows: number, app, bundle, title, frame. Start here. If only attached pages answered, nativeError says why. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive).',
+    description: 'List windows: number, app, bundle, title, frame. Start here. If only attached pages answered, nativeError says why. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive). orient: true with app or titleContains also reads the best window (the one in front, else the first on screen) in this call: orient has window, others that fit, any blocker, down (backends), policy (may: what each action class may do there) and ax, a first desktop_ax read. A part that failed has error in its place.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
       app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' },
       titleContains: { type: 'string', description: 'Only titles containing this, in any case.' },
@@ -256,6 +268,8 @@ export const TOOLS: readonly ToolDef[] = [
       waitMs: { ...WAIT, description: 'Wait this long for a window that fits app or titleContains. A timeout fails the call.' },
       gone: { type: 'boolean', description: 'With waitMs: wait until none fits. neverSeen: none ever did.' },
       lines: { type: 'boolean', description: 'A line per window instead of an object, in about a third of the bytes. No bundle id or pid.' }, systemChrome: { type: 'boolean', description: 'false leaves out what sits above app windows: the menu bar, the Dock, status items, open menus.' },
+      orient: { type: 'boolean', description: `Add orient. The listing is lines, the reply at most ${MAX_ORIENT_REPLY_BYTES} bytes.` },
+      look: { type: 'boolean', description: 'With orient: attach the annotated picture of that window.' },
     } },
   },
   {
@@ -296,7 +310,9 @@ export const TOOLS: readonly ToolDef[] = [
       properties: {
         expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match.' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
         method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
-        mods: { type: 'array', items: { type: 'string' } }, text: { type: 'string' }, keys: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Keys in order, such as ["cmd+a","delete"]. A string is a list of one. Commas and spaces separate combinations. Write space for the space bar.' }, name: { type: 'string', description: 'For dialog: accept or dismiss. For act "action": choose with text for a dropdown option, an action the element lists, or a state verb that reaches a state and reads it back (already: true when it was so): check, uncheck, expand, collapse, clear, scroll_to, select (the element\'s own selected state: a row, a tab, a cell through its row; not a dropdown\'s option).' },
+        mods: { type: 'array', items: { type: 'string' } },
+        borrowFocus: { type: 'boolean', description: 'For click or press on a ref, method auto or ax. A control in a page that a press leaves closed can need keyboard focus and its key. Behind other apps that way is left out (tried says ax_focus_key not_in_front), since the focus write can bring the app forward. true allows it: the app may come forward for the key, the front is handed back, and tookFocus and focusRestored say what was taken.' },
+        text: { type: 'string' }, keys: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Keys in order, such as ["cmd+a","delete"]. A string is a list of one. Commas and spaces separate combinations. Write space for the space bar.' }, name: { type: 'string', description: 'For dialog: accept or dismiss. For act "action": choose with text for a dropdown option, an action the element lists, or a state verb that reaches a state and reads it back (already: true when it was so): check, uncheck, expand, collapse, clear, scroll_to, select (the element\'s own selected state: a row, a tab, a cell through its row; not a dropdown\'s option).' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
         generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since. Refused over DevTools (method cdp, or a headless page), where no act is held to one.' },
         settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Ms to wait before the effect is read (default 200). Raise it when a window that is slow to show a change, such as a browser window, reads no_effect. Over DevTools (method cdp, or a headless page) no effect is read, so a wait is refused there: use expect with waitMs.' },
@@ -311,7 +327,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_open',
-    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled); settling: the windows were still changing. unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. An app that policy hides or makes look-only is refused before it starts. With url it opens a web page in a browser window of your own instead: app is then the browser (Safari when left out; Safari Technology Preview, Chrome, Chromium, Edge and Brave also work, and another is refused with reason browser_unsupported). Without activate the browser is not asked to come forward. A new window can bring it forward all the same (by its source a Chromium-family browser does), so the call is refused user_active while the person is using that browser, or the Mac at all when the browser is of the Chromium family: send it again after five idle seconds. While an agent holds the foreground a Chromium-family browser is asked for no window either (busy with reason foreground_held): send it again once the foreground is free, or with activate when the hold is your own. unexpectedActivation with focusRestored says that the browser did come forward and whether the person\'s app has the front again. frontRestored: false: your window is in front of the browser\'s other windows, which is how a browser that is not the app in front is left. The reply has window (desktop_windows marks it own), url as the browser was given it, and reused when the page went into a window you opened there before (reuse: false asks for a new one; 3 of your own at most unless the host set another number, then reason window_cap until one is closed). occluded: the window is wholly covered, and note says what that means for reading it. Only http and https addresses with no user name in them are opened (reason url_scheme_refused); this Mac, link-local addresses and the policy file\'s protectedHosts are refused (reason url_host_refused). The first page in a browser makes macOS ask a person whether Clara Screen may control it; until they allow it the call is no_grant with reason no_automation. inconclusive with reason open_url_unconfirmed: a window may have opened and is not yours. Do not open the page again: list the windows.',
+    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled); settling: the windows were still changing. unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. An app that policy hides or makes look-only is refused before it starts. With url it opens a web page in a browser window of your own instead: app is then the browser (Safari when left out; Safari Technology Preview, Chrome, Chromium, Edge and Brave also work, and another is refused with reason browser_unsupported). Without activate the browser is not asked to come forward. A new window can bring it forward all the same (by its source a Chromium-family browser does), so the call is refused user_active while the person is using that browser, or the Mac at all when the browser is of the Chromium family: send it again after five idle seconds. While an agent holds the foreground a new window is held back the same way (busy with reason foreground_held; in a Chromium-family browser in any case, in the Safari family while that browser is in front): send it again once the foreground is free, or with activate when the hold is your own. unexpectedActivation with focusRestored says that the browser did come forward and whether the person\'s app has the front again. frontRestored: false: your window is in front of the browser\'s other windows, which is how a browser that is not the app in front is left. The reply has window (desktop_windows marks it own), url as the browser was given it, and reused when the page went into a window you opened there before (reuse: false asks for a new one; 3 of your own at most unless the host set another number, then reason window_cap until one is closed). occluded: the window is wholly covered, and note says what that means for reading it. Only http and https addresses with no user name in them are opened (reason url_scheme_refused); this Mac, link-local addresses and the policy file\'s protectedHosts are refused (reason url_host_refused). The first page in a browser makes macOS ask a person whether Clara Screen may control it; until they allow it the call is no_grant with reason no_automation. inconclusive with reason open_url_unconfirmed: a window may have opened and is not yours. Do not open the page again: list the windows.',
     inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", its bundle id or the full path of its bundle. With url: the browser, Safari when left out.' }, url: { type: 'string', description: 'An http or https address to open in a browser window of your own, such as https://example.com/page.' }, reuse: { type: 'boolean', description: 'With url: false always opens a new window. Default: the page goes into the newest window you opened in that browser, when you have one.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
   },
   {
@@ -321,13 +337,13 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default, and so does a click by point, or one sent to an element as a pointer event, that only moved keyboard focus: the keys would go wherever the keyboard is. It stops too when the click says stillClosed, whatever effect stands beside it: the control still reads closed, so nothing shows where those keys would go. One that says already passes when it says focused too (the field had the keyboard), and stops when it says selected: nothing read says where the keys would go. Each of these stops names detail.reason click_unseen. A step between the click and those keys changes nothing of this unless it places the keyboard itself: a click or a press, or a focus, type or keys with a target. A scroll, a set_value, a set_field, an action, a drag or a menu command leaves the keyboard where it was. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures, except after a step whose input went out and is not known to have done what was asked (delivery_unknown, wrong_field, or inconclusive), and after a failed click or press that untargeted keys or type follow, unless its error says sent false: those keys are held back with or without continueOnError. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify: steps with no observed change, and clicks that said stillClosed. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
+    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default, and so does a click by point, or one sent to an element as a pointer event, that only moved keyboard focus: the keys would go wherever the keyboard is. It stops too when the click says stillClosed, whatever effect stands beside it: the control still reads closed, so nothing shows where those keys would go. One that says already passes when it says focused too (the field had the keyboard), and stops when it says selected: nothing read says where the keys would go. Each of these stops names detail.reason click_unseen. A step between the click and those keys changes nothing of this unless it places the keyboard itself: a click or a press, or a focus, type or keys with a target. A scroll, a set_value, a set_field, an action, a drag or a menu command leaves the keyboard where it was. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures, except after a step whose input went out and is not known to have done what was asked (delivery_unknown, wrong_field, focus_changed, a count in typedChars or combosSent, or inconclusive) or that a password field stopped (secure_field), and after a failed click or press that untargeted keys or type follow, unless its error says sent false: those keys are held back with or without continueOnError. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify: steps with no observed change, and clicks that said stillClosed. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['steps'],
       properties: {
         steps: { type: 'array', minItems: 1, items: STEP },
         holdForeground: { type: 'boolean', description: 'Focus the first native target before step one and hold through reads and input. Keys and type on that target default to foreground. Hand back once at the end unless already held.' },
-        expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean', description: 'A step whose input went out and is not known to have done what was asked still ends the batch: delivery unknown (detail.reason delivery_unknown), a value that went into another field (detail.reason wrong_field), or a check that could not be made (code inconclusive). So does a failed click or press that keys or type with no target follow in its window, unless its error says sent false: those keys are not sent. Read the window first.' },
+        expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean', description: 'A step whose input went out and is not known to have done what was asked still ends the batch: delivery unknown (detail.reason delivery_unknown), a value that went into another field (detail.reason wrong_field), a check that could not be made (code inconclusive), or keys that stopped part-way (detail.reason focus_changed, or a count in detail.typedChars or detail.combosSent). A step that a password field stopped (detail.reason secure_field) ends it too. So does a failed click or press that keys or type with no target follow in its window, unless its error says sent false: those keys are not sent. Read the window first.' },
         afterShot: { type: 'boolean', description: 'One picture when the batch ends or stops, of the window its last act or intent step went to: afterShot on the result, as on desktop_act. Where the last step that ran took one for itself, it is that one. A step asks for its own in args.' },
       },
     },
@@ -339,8 +355,8 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_lease',
-    description: 'Window leases: list who holds what, hold a window before a run of calls, or release it when done. Input calls hold their window on their own. For inline rename or popovers that dismiss on focus loss, use a single desktop_batch with holdForeground true.',
-    inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['list', 'hold', 'release'] }, window: { description: 'A window number, or "foreground".' } } },
+    description: 'Window leases: list who holds what, hold a window before a run of calls, or release it when done. A release with no window gives back everything this caller holds, answers released with how many that was, and takes its cursor off the screen at once: the way to say the work is done. Input calls hold their window on their own. For inline rename or popovers that dismiss on focus loss, use a single desktop_batch with holdForeground true.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['list', 'hold', 'release'] }, window: { description: 'A window number, or "foreground". Left out of a release: everything this caller holds.' } } },
   },
   {
     name: 'desktop_health',
@@ -422,7 +438,12 @@ const isMutation = (tool: string) => tool === 'desktop_act' || tool === 'desktop
  * A step that failed after its input went out, so that the window may not be the one the steps after it were
  * planned for: its reply was lost (`delivery_unknown`), its value went into another field than the one named
  * (`wrong_field`), or the check that was to tell could not be made (`inconclusive`: an expect, or the look after a
- * submit). A tool throws it as a refusal, an act or an intent returns it in its result.
+ * submit). So is one that names what it sent before it was refused: the keyboard left the window while keys went
+ * (`focus_changed`), or a count of the characters typed or the keys pressed (`typedChars`, `combosSent`), which is
+ * part of a text, or a Select All that selected something else than the field, so that the next key would replace
+ * it. A step that a password field stopped (`secure_field`) ends the batch as well: the keyboard is where the
+ * steps after it were not planned to find it. These are the marks that end an intent before it tries another
+ * route. A tool throws its refusal, an act or an intent returns it in its result.
  *
  * `keysNext`: the step is a click or a press that keys naming no target follow in its window. Those keys were
  * planned for what it was to do and go wherever the keyboard is, so such a step counts however it failed, unless
@@ -430,9 +451,11 @@ const isMutation = (tool: string) => tool === 'desktop_act' || tool === 'desktop
  * own stop for it (`click_unseen`, whose sentence says that the keys were not sent), and the step's own refusal
  * after input went: a press that was delivered and then found its ref covered.
  */
+const READ_FIRST: ReadonlySet<unknown> = new Set(['delivery_unknown', 'wrong_field', 'focus_changed', 'secure_field'])
 const inputWent = (entry: BatchStepResult, keysNext = false): boolean => {
   const result = isObject(entry.result) ? entry.result : undefined
-  if ([entry.error, result?.error].some(e => isObject(e) && (e.code === 'inconclusive' || (isObject(e.detail) && (e.detail.reason === 'delivery_unknown' || e.detail.reason === 'wrong_field'))))) return true
+  if ([entry.error, result?.error].some(e => isObject(e) && (e.code === 'inconclusive'
+    || (isObject(e.detail) && (READ_FIRST.has(e.detail.reason) || Number(e.detail.typedChars) > 0 || Number(e.detail.combosSent) > 0))))) return true
   return keysNext && (entry.error ? entry.error.sent : result?.sent) !== false
 }
 const isOpened = (window: unknown) => window === '$new' || window === '$opened'
@@ -500,7 +523,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     if (!target) throw bad('holdForeground needs a step targeting a native window')
     focusWindow = windowOf(target.args)
     for (const { tool, args: input } of calls) {
-      if (tool === 'desktop_lease' && input.action === 'release' && (input.window === 'foreground' || Number(input.window) === focusWindow)) {
+      // A release that names no window gives back both.
+      if (tool === 'desktop_lease' && input.action === 'release' && (input.window === undefined || input.window === null || input.window === 'foreground' || Number(input.window) === focusWindow)) {
         throw bad('Cannot release the held foreground or target window during the batch')
       }
       if (tool === 'desktop_act' && Number(input.window) === focusWindow && (input.act === 'keys' || input.act === 'type')) {
@@ -634,10 +658,10 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       results.push(entry)
       if (pictured) own = isMutation(call.tool) ? ownAfterShot(entry) : undefined
       // continueOnError is for a step that did nothing. One whose reply was lost may have run, and one whose check
-      // could not be made, or whose value went into another field, did run: the steps after it were planned for a
-      // window it may have changed, so the batch ends there. So it does at a click or a press that keys naming no
-      // target follow, unless it sent nothing: those keys are held back for it in this mode as in the other. The
-      // step's error says what to read.
+      // could not be made, whose value went into another field, or that names keys it sent before it was refused,
+      // did run: the steps after it were planned for a window it may have changed, so the batch ends there. So it
+      // does at a click or a press that keys naming no target follow, unless it sent nothing: those keys are held
+      // back for it in this mode as in the other. The step's error says what to read.
       if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true || inputWent(entry, beforeKeys.has(call))) break }
     }
     // The one picture asked of the batch, of the window its last act or intent went to, taken before a foreground
@@ -1167,7 +1191,7 @@ export const KINDS: Readonly<Record<string, { by: string; takes: Readonly<Record
   desktop_act: {
     by: 'act',
     takes: {
-      press: ['target', 'button', 'count', 'mods'], action: ['target', 'name'], dialog: ['name', 'text'], click: ['target', 'button', 'count', 'mods'],
+      press: ['target', 'button', 'count', 'mods', 'borrowFocus'], action: ['target', 'name'], dialog: ['name', 'text'], click: ['target', 'button', 'count', 'mods', 'borrowFocus'],
       drag: ['target', 'to', 'path', 'button', 'mods'], scroll: ['target', 'dx', 'dy', 'unit'], type: ['target', 'text', 'confirm'],
       keys: ['target', 'keys', 'text', 'mods'], set_value: ['target', 'text', 'confirm'], focus: ['target'],
     } satisfies Record<ActKind, readonly string[]>,
@@ -1216,7 +1240,9 @@ function kindKeys(tool: string, kind: string, args: Args): void {
   // afterShot is every kind's too and says nothing of what the act does. This sentence is held to 200 bytes, and
   // the longest would pass them with it, so it is not listed here. The refusal of a key that the tool does not
   // take at all names every key of the tool, this one among them.
-  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && key !== 'afterShot' && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key))
+  // borrowFocus is a click's and a press's, and is not listed for the same bound: with it a press that says a name
+  // back would pass the 200 bytes and lose the name. A kind that does not take it is told which kinds do.
+  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && key !== 'afterShot' && key !== 'borrowFocus' && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key))
     && !(tool === 'desktop_act' && (key === 'settleMs' || key === 'generation') && (toPage(args) || kind === 'dialog')))
   // The name is said back where it fits, as the target to give. Where it would take the refusal past 200 bytes it is not.
   const say = (echo: boolean): string => `${by} ${kind} does not take ${stray.map(key => {
@@ -1380,6 +1406,122 @@ function windowLines(windows: readonly Listed[]): string[] {
   ].join(' '))
 }
 
+const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value))
+/** A part of an orient block that could not be read: the refusal its call met, in the part's place. */
+const unread = (error: unknown): { error: Failure } =>
+  ({ error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } })
+/** The fields of a read beside its text (window, refs, truncated, generation, the counts), and the key they go under. */
+const READ_FIELDS_BYTES = 256
+/** The file of the picture an orient call took (`look: true`), when it took one. */
+const orientPicture = (result: unknown): string | undefined =>
+  isObject(result) && isObject(result.orient) && isObject(result.orient.look) && typeof result.orient.look.path === 'string' ? result.orient.look.path : undefined
+
+/** What an orient call asks of its arguments, asked before the listing is so that a batch knows before its first step. */
+function orientNeeds(args: Args): void {
+  const named = (key: string): boolean => typeof args[key] === 'string' && args[key].trim() !== ''
+  if (!named('app') && !named('titleContains')) throw bad('orient needs app or titleContains: say which window to start in')
+  if (args.gone === true) throw bad('orient reads a window that is there, and gone waits until none is: leave one of them out')
+}
+
+/**
+ * What policy decides for each action class on a window, with nobody asked: allow, prompt or deny. It is the
+ * decision `desktop_policy` with `action: "check"` previews, made with the window's own facts as an act on it
+ * gives them (its app, whether it is the system's own, a page whose browser is not known) and with the person idle,
+ * as the checks that come before any act are made. The clipboard is the person's and no app's, so its class is
+ * decided with no app, as a clipboard call is. A profile that gives the foreground only while the person is idle
+ * says so beside it.
+ */
+function mayIn({ session, caller }: Runtime, window: Listed): { profile: string; may: Record<string, string>; idleOnlyForeground?: true } {
+  const { profile } = session.policy.profileFor(caller)
+  const facts = {
+    ...(window.bundle ? { bundle: window.bundle } : {}), ...(window.systemChrome ? { systemChrome: true } : {}),
+    ...(window.detail ? { unidentified: window.detail.unidentified, ...(window.detail.undecided ? { undecided: true as const } : {}), ...(window.detail.unasked ? { unasked: true as const } : {}) } : {}),
+  }
+  const may = Object.fromEntries(ACTION_CLASSES.map(actionClass =>
+    [actionClass, session.policy.evaluate({ caller, actionClass: session.actionClassFor(actionClass, window.bundle), ...(actionClass === 'clipboard' ? {} : facts), userActive: false }).effect]))
+  return { profile: profile.name, may, ...(profile.idleOnlyForeground && may['act.foreground'] !== 'deny' ? { idleOnlyForeground: true } : {}) }
+}
+
+/**
+ * A desktop_windows call with `orient`: the listing as lines, and `orient`, one block for the best window with what
+ * a caller otherwise makes three more calls for before its first act.
+ *
+ * The best window is the one in front on the desktop when it is among those listed, else the first listed that is on
+ * screen and not minimized (the list runs front to back), an app's own window before a status item or other system
+ * chrome. `rule` says which, and `others` names the rest of those on screen by number.
+ *
+ * The block is built from calls that exist, each made as a caller makes it: desktop_health for the backends that are
+ * down and any blocker, desktop_ax for the first read, desktop_look for the picture. So each passes policy, is
+ * recorded and may ask a person exactly as when it is called alone, and an app policy hides is in no listing to be
+ * chosen from. A part whose call was refused has the refusal in its place, and the listing and the other parts
+ * stand. With no window on screen nothing is read, and `reason` says which it is.
+ *
+ * The result stays within MAX_ORIENT_REPLY_BYTES. The lines other than the best window's get half of it at most
+ * (`linesOmitted` counts those left out, from the back of the list), and the read is asked for what is left, between
+ * the least a read takes and its default. A read that still does not fit is left out and says so, and a reply that
+ * is over with no read in it is refused, before the picture and the read when the listing alone is over.
+ */
+async function orientIn(runtime: Runtime, windows: readonly Listed[], metadata: Record<string, unknown>, look: boolean, cancelled?: AbortSignal): Promise<unknown> {
+  const { session, registry, caller } = runtime
+  const shown = windows.filter(w => w.onScreen !== false && !w.minimized)
+  const best = shown.find(w => w.front) ?? shown.find(w => !w.systemChrome) ?? shown[0]
+  let head: Record<string, unknown>
+  if (best) {
+    const others = shown.filter(w => w !== best).map(w => w.window)
+    head = { window: best.window, rule: best.front ? 'front' : 'first', ...(others.length ? { others: others.slice(0, MAX_ORIENT_OTHERS) } : {}), ...(others.length > MAX_ORIENT_OTHERS ? { othersMore: others.length - MAX_ORIENT_OTHERS } : {}) }
+  } else if (!windows.length) {
+    head = { reason: 'no_window', message: 'no window fits, so none was read. desktop_open starts an app that is not running' }
+  } else {
+    // The call that brings one back is named to a caller policy would let make it, as a refused read names it.
+    const minimized = windows.find(w => w.minimized)
+    const restore = minimized && await session.mayAct(caller, minimized.window) ? '. desktop_window with action "restore" brings a minimized one back' : ''
+    head = { reason: 'none_on_screen', message: `every window that fits is minimized or off screen, so none was read${restore}` }
+  }
+
+  let health: { backends: Record<string, { available: boolean; reason?: string }>; blocker?: BlockerInfo } | undefined
+  let down: unknown
+  try {
+    health = await callTool(runtime, 'desktop_health', {}) as NonNullable<typeof health>
+    down = Object.fromEntries(Object.entries(health.backends).filter(([, state]) => !state.available).map(([id, state]) => [id, state.reason ?? 'unavailable']))
+  } catch (error) { down = unread(error) }
+  // A page's wall is found only through its window, so a best window that shows a page is asked itself.
+  const paged = best !== undefined && registry.cdpFor(best.window) !== undefined
+  const blocker = paged || !health ? await lookForBlocker(runtime, best?.window) : health.blocker
+  const policy = best ? mayIn(runtime, best) : undefined
+
+  const lines = windowLines(windows), at = best ? windows.indexOf(best) : -1
+  let room = MAX_ORIENT_REPLY_BYTES / 2
+  const kept = lines.filter((line, i) => i === at || (room -= jsonBytes(line) + 1) >= 0)
+  let picture: unknown, ax: unknown
+  const reply = (): Record<string, unknown> => ({
+    ...metadata, lines: kept, ...(kept.length < lines.length ? { linesOmitted: lines.length - kept.length } : {}),
+    orient: {
+      ...head, ...(blocker ? { blocker } : {}), down, ...(policy ? { policy } : {}), ...(ax !== undefined ? { ax } : {}),
+      ...(picture !== undefined ? { look: picture } : {}), ...(runtime.warnings.length ? { warnings: runtime.warnings } : {}),
+    },
+  })
+  const over = (): ScreenRefusal => new ScreenRefusal('unavailable', `an orient reply for these windows is over its ${MAX_ORIENT_REPLY_BYTES} bytes with no read in it. Narrow app or titleContains, or call desktop_windows, desktop_health and desktop_ax one by one`, { retryable: false, detail: { reason: 'over_budget' } })
+  // Said before a picture is taken or the window is read for a reply that could not carry them.
+  if (jsonBytes(reply()) > MAX_ORIENT_REPLY_BYTES) throw over()
+
+  if (best && look) {
+    // The tree an annotated look carries is the read below, so it is not said twice.
+    try { const { ax: _tree, window: _same, ...shot } = await callTool(runtime, 'desktop_look', { window: best.window, annotate: true }, cancelled) as Record<string, unknown>; picture = shot } catch (error) { picture = unread(error) }
+  }
+  if (best) {
+    // What is left for the text of the read, with a quarter held back for how JSON writes it. The default read is
+    // asked for as a caller asks for it, with no size, and a smaller one only when the rest of the reply needs the room.
+    const maxBytes = Math.max(LEAST_READ_BYTES, Math.floor((MAX_ORIENT_REPLY_BYTES - jsonBytes(reply()) - READ_FIELDS_BYTES) / 1.25))
+    try { ax = await callTool(runtime, 'desktop_ax', { window: best.window, ...(maxBytes < DEFAULT_READ_BYTES ? { maxBytes } : {}) }, cancelled) } catch (error) { ax = unread(error) }
+    const bytes = jsonBytes(reply())
+    if (bytes > MAX_ORIENT_REPLY_BYTES) {
+      ax = { error: { code: 'unavailable', message: `what the first read of window ${best.window} answered is left out: with it this reply is ${bytes} bytes, over its ${MAX_ORIENT_REPLY_BYTES}. Read the window with desktop_ax`, retryable: false, detail: { reason: 'over_budget', bytes } } }
+    }
+  }
+  if (jsonBytes(reply()) > MAX_ORIENT_REPLY_BYTES) throw over()
+  return reply()
+}
+
 /**
  * Runs one tool. Throws a ScreenRefusal for anything refused; desktop_intent reports refusals in its result.
  *
@@ -1437,11 +1579,15 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       return session.windowAction(caller, { window, action: args.action as WindowAction })
     }
     case 'desktop_windows': {
+      const orient = args.orient === true
+      if (orient) orientNeeds(args)
+      else if (args.look === true) throw bad('look is the picture of the window an orient call reads: give orient: true beside it. desktop_look takes a picture of any window')
       const filter = { ...(typeof args.app === 'string' ? { app: args.app } : {}), ...pick(args, ['titleContains', 'systemChrome']), onScreenOnly: args.onScreenOnly === true }
       // waitMs makes the listing a wait. gone alone goes there too, to be refused: listed, it would read as "none left".
       const wait = pick(args, ['waitMs', 'gone'])
       const { windows, ...metadata } = (wait.waitMs === undefined && (wait.gone === undefined || wait.gone === false)) ? await session.listing(caller, filter)
         : await session.waitWindows(caller, { ...filter, ...wait, ...(cancelled ? { signal: cancelled } : {}) } as WindowsWait)
+      if (orient) return orientIn(runtime, windows, metadata, args.look === true, cancelled)
       return args.lines === true ? { ...metadata, lines: windowLines(windows) } : { ...metadata, windows }
     }
     case 'desktop_look': {
@@ -1465,7 +1611,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
     }
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
-      const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive', 'afterShot'])
+      const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive', 'afterShot', 'borrowFocus'])
       // One string is a list of one, for the helper and a page alike. The helper reads a string itself and a page
       // pressed it letter by letter. It is not split here: how a written sequence divides is the helper's to say.
       if (args.act === 'keys' && typeof picked.keys === 'string') picked.keys = [picked.keys]
@@ -1489,6 +1635,10 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       actNeeds(args)
       // The session refuses it for a page. Said here in the same words, so that a batch knows before its first step.
       if (picked.generation !== undefined && (toPage(args) || args.act === 'dialog')) throw bad(PAGE_GENERATION_ERROR)
+      if (picked.borrowFocus === true) {
+        const why = borrowRefused({ act: String(args.act), window: Number(args.window), method: typeof picked.method === 'string' ? picked.method : undefined, target: picked.target })
+        if (why) throw bad(why)
+      }
       const request = { ...picked, window: windowOf(args) } as unknown as SessionActRequest
       return actReceipt(await session.act(caller, request, batchShot))
     }
@@ -1533,6 +1683,12 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       const action = args.action ?? 'list'
       // A host can put several callers in one session, so a holder is listed as another caller may read it.
       if (action === 'list') return { leases: session.leases.all().map(l => ({ key: l.key, caller: listedAs(l.caller), since: l.since, lastInput: l.lastInput })) }
+      // A release that names no window gives back everything the caller holds: it answers how many that was, and
+      // the caller's cursor comes down at once, where a release of one window leaves it for a while.
+      if (action === 'release' && (args.window === undefined || args.window === null)) {
+        const { released, focusRestored } = await session.end(caller, 'released')
+        return { released, ...(focusRestored !== undefined ? session.handback(caller, focusRestored) : {}) }
+      }
       const key = args.window === 'foreground' ? 'foreground' as const : windowOf(args)
       if (action === 'hold') { const lease = await session.hold(caller, key); return { held: true, key: lease.key, lease: lease.id } }
       if (action === 'release') {
@@ -1666,7 +1822,7 @@ export class McpServer {
           protocolVersion: MCP_PROTOCOL_VERSIONS.includes(asked) ? asked : MCP_PROTOCOL_VERSIONS[0],
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: 'clara-screen', version: VERSION },
-          instructions: 'See and drive desktop windows. Start with desktop_windows (desktop_open starts an app that is not running, desktop_quit stops one), then desktop_ax or desktop_look. ' + MENUBAR + ' Prefer desktop_intent, which picks a backend and falls back on its own; use desktop_act, desktop_vla and desktop_cdp when you need a specific route. Send a run of steps you have already planned as one desktop_batch. A result with a blocker needs a person: stop and say so.',
+          instructions: 'See and drive desktop windows. Start with desktop_windows: with orient: true and an app or part of a title, that one call lists the windows and reads the best one, with any blocker and what policy lets you do there (desktop_open starts an app that is not running, desktop_quit stops one). Read more with desktop_ax or desktop_look. ' + MENUBAR + ' Prefer desktop_intent, which picks a backend and falls back on its own; use desktop_act, desktop_vla and desktop_cdp when you need a specific route. Then send the steps you have planned as one desktop_batch that ends with its check: an expect, a read or a look. Read again when it stopped or lists a step as unverified. A result with a blocker needs a person: stop and say so.',
         })
       }
       case 'notifications/initialized': this.initialized = true; return undefined
@@ -1694,6 +1850,11 @@ export class McpServer {
           const content: unknown[] = [{ type: 'text', text: JSON.stringify(result) }]
           if (name === 'desktop_look' && args.image !== false) {
             try { content.push({ type: 'image', data: (await readFile((result as { path: string }).path)).toString('base64'), mimeType: 'image/jpeg' }) } catch { /* the path is still in the text */ }
+          }
+          // The picture an orient call asked for is attached as a look attaches its own.
+          const pictured = name === 'desktop_windows' ? orientPicture(result) : undefined
+          if (pictured) {
+            try { content.push({ type: 'image', data: (await readFile(pictured)).toString('base64'), mimeType: 'image/jpeg' }) } catch { /* the path is still in the text */ }
           }
           if (pictures) content.push(...pictures.content)
           return reply({ content, ...structured(result), isError: toolFailed(name, result) })

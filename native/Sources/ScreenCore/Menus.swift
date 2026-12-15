@@ -64,7 +64,7 @@ public struct MenuShortcut: Equatable {
     return n(a) == n(b)
   }
 
-  /// Whether pressing `combo` would trigger this equivalent. Session shortcuts still match here; MenuShortcuts.find
+  /// Whether pressing `combo` would trigger this equivalent. Session shortcuts still match here; MenuShortcuts.search
   /// is what refuses them.
   public func matches(_ combo: Keys.Combo) -> Bool {
     if combo.mods.contains(.fn) { return false }
@@ -94,33 +94,96 @@ public struct MenuShortcut: Equatable {
 }
 
 public enum MenuShortcuts {
-  /// The first enabled menu item under a menu bar whose key equivalent `combo` triggers, with its path of titles
+  /// Why a search ended before it had read every menu.
+  public enum Unread: Equatable {
+    case silent   // the app left a read unanswered: an item's attributes, or the items of a menu
+    case slow     // the search's time ran out
+    case large    // the menu bar has more elements than one search reads
+  }
+
+  /// What a search of a menu bar for a key equivalent came to. A bar that was not read to the end is kept apart
+  /// from one that lists no such item, so an app that is busy, or has more menus than a search reads, never reads
+  /// as an app with no command for the keys.
+  public enum Search<Element: Equatable>: Equatable {
+    case found(element: Element, path: String)
+    case unlisted         // every menu was read, and no enabled item has the equivalent
+    case unread(Unread)   // some menu was not read, and may list it
+  }
+
+  /// One search reads at most this many elements.
+  public static let maxNodes = 6000
+  /// And starts no read after this long, which is what a read of the menu bar gets. A read the app does not answer
+  /// costs its messaging timeout, so a search of an app that has stopped answering ends after a few of them.
+  public static let budget: TimeInterval = 6
+
+  /// Searches a menu bar for the enabled menu item whose key equivalent `combo` triggers, with its path of titles
   /// ("Edit > Select All"). A session shortcut (log out, Force Quit, lock screen, Empty Trash, by modifier superset)
-  /// finds nothing, so the menu route cannot press what the key route refuses. Disabled menus are skipped with their items, and so is the Apple menu (Lock Screen,
-  /// Force Quit), which no window's shortcut should reach.
-  public static func find<S: AXSource>(root: S.Element, source: S, combo: Keys.Combo, maxNodes: Int = 6000) -> (element: S.Element, path: String)? {
-    if Keys.blockedReason(combo) != nil { return nil }
+  /// is listed nowhere for this search, so the menu route cannot press what the key route refuses. Disabled menus
+  /// are skipped with their items, and so is the Apple menu (Lock Screen, Force Quit), which no window's shortcut
+  /// should reach.
+  ///
+  /// The bar is read level by level: the menus' own items before any submenu, and a submenu's items before what is
+  /// under them. An app may build a closed menu only when the menu is asked for its items, and a submenu that it
+  /// fills from elsewhere can then be slow to answer, or keep the app busy. A command of the first level is found
+  /// before any submenu is asked. Of two items with the same equivalent the one nearer the bar is found, and of two
+  /// at one level the first in menu order.
+  ///
+  /// With nothing found, a search that ended at `maxNodes` elements or after `budget` seconds says `unread`, and so
+  /// does one in which the app left a read unanswered (`AXSource.unanswered`): the item may be where it did not look.
+  public static func search<S: AXSource>(root: S.Element, source: S, combo: Keys.Combo, maxNodes: Int = MenuShortcuts.maxNodes,
+                                         budget: TimeInterval = MenuShortcuts.budget, now: () -> Date = Date.init) -> Search<S.Element> {
+    if Keys.blockedReason(combo) != nil { return .unlisted }
+    let deadline = now().addingTimeInterval(budget), unansweredBefore = source.unanswered
+    // The time ran out. An app that left a read unanswered is the likelier cause than one with many menus.
+    func outOfTime() -> Search<S.Element> { .unread(source.unanswered > unansweredBefore ? .silent : .slow) }
     var visited = 0
     var seen: Set<S.Element> = [root]
-    func walk(_ e: S.Element, path: [String], depth: Int) -> (S.Element, String)? {
-      for c in source.children(e) where seen.insert(c).inserted {
-        visited += 1
-        if visited > maxNodes || depth > 12 { return nil }
-        let i = source.info(c)
-        if !i.enabled { continue }
-        if AXTree.isAppleMenu(i) { continue }
-        let titled = (i.role == "AXMenuBarItem" || i.role == "AXMenuItem") && !i.label.isEmpty
-        let p = titled ? path + [i.label] : path
-        // An item whose own equivalent is a session shortcut (Finder's Empty Trash, a Log Out outside the Apple menu)
-        // is never pressed, whatever combination reached it.
-        if i.role == "AXMenuItem", let s = i.shortcut, s.matches(combo), !(s.combo.map { Keys.blockedReason($0) != nil } ?? false) {
-          return (c, p.joined(separator: " > "))
+    var level: [(element: S.Element, path: [String])] = [(root, [])]
+    while !level.isEmpty {
+      var below: [(element: S.Element, path: [String])] = []
+      for (e, path) in level {
+        if now() >= deadline { return outOfTime() }
+        for c in source.children(e) where seen.insert(c).inserted {
+          visited += 1
+          if visited > maxNodes { return .unread(.large) }
+          if now() >= deadline { return outOfTime() }
+          let i = source.info(c)
+          if !i.enabled { continue }
+          if AXTree.isAppleMenu(i) { continue }
+          let titled = (i.role == "AXMenuBarItem" || i.role == "AXMenuItem") && !i.label.isEmpty
+          let p = titled ? path + [i.label] : path
+          // An item whose own equivalent is a session shortcut (Finder's Empty Trash, a Log Out outside the Apple menu)
+          // is never pressed, whatever combination reached it.
+          if i.role == "AXMenuItem", let s = i.shortcut, s.matches(combo), !(s.combo.map { Keys.blockedReason($0) != nil } ?? false) {
+            return .found(element: c, path: p.joined(separator: " > "))
+          }
+          below.append((c, p))
         }
-        if let hit = walk(c, path: p, depth: depth + 1) { return hit }
       }
-      return nil
+      level = below
     }
-    return walk(root, path: [], depth: 0)
+    return source.unanswered > unansweredBefore ? .unread(.silent) : .unlisted
+  }
+
+  /// The item `search` finds, for a caller that presses it: nil where no menu lists the equivalent, and where the
+  /// bar was not read to the end. Either way there is no item to press.
+  public static func find<S: AXSource>(root: S.Element, source: S, combo: Keys.Combo, maxNodes: Int = MenuShortcuts.maxNodes) -> (element: S.Element, path: String)? {
+    if case .found(let element, let path) = search(root: root, source: source, combo: combo, maxNodes: maxNodes) { return (element, path) }
+    return nil
+  }
+}
+
+/// What an app's menu bar says of a key combination: the menu item that has it, and whether that item or a menu
+/// above it is disabled; that no menu lists it; or that the bar was not read to the end, so that a menu may list it.
+public enum MenuEquivalent: Equatable {
+  case item(path: String, disabled: Bool)
+  case unlisted
+  case unread(MenuShortcuts.Unread)
+
+  /// The item, where the bar lists one.
+  public var item: (path: String, disabled: Bool)? {
+    if case .item(let path, let disabled) = self { return (path, disabled) }
+    return nil
   }
 }
 

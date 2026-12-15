@@ -1502,6 +1502,63 @@ test('a compact batch step keeps what a type did for its focus, and a batch stop
   rt.session.close()
 })
 
+test('a batch told to go on ends at a step that names the keys it sent before it was refused, and at a password stop', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  type Batch = { ok: boolean; completed: number; failedAt?: number; stopped?: boolean; results: { ok: boolean; result?: any; error?: { code: string; retryable?: boolean; detail?: any } }[] }
+  const set = { tool: 'desktop_act', args: { act: 'set_value', window: 11, text: 'Pier 9', target: { ref: 'e3' } } }
+  const after = { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'after' } }
+  const sent = (): string[] => helper.of('act').map(a => a.text)
+  const go = async (first: object, refused: Record<string, unknown>, continueOnError = true) => {
+    helper.calls = []
+    helper.act = f => { if (f.target) throw refusalFromHelper(refused); return { method_used: 'event', effect: 'changed' } }
+    return await callTool(rt, 'desktop_batch', { steps: [first, after], ...(continueOnError ? { continueOnError } : {}) }) as Batch
+  }
+
+  // continueOnError is for a step that did nothing. Each of these sent keys that did something else than the step
+  // was for, or stopped at a password field, and the step after it would type into a window the steps were not
+  // planned for.
+  const ends: Record<string, unknown>[] = [
+    // Select All went and selected what another element holds: the next key would replace it.
+    { error: 'failed', retryable: false, reason: 'selection_unconfirmed', combos_sent: 1, detail: 'after Select All Mail has its keyboard focus on textArea "Logbook", not on textField "Cabin note", so nothing was typed; read the window before sending anything more' },
+    // The keyboard left the window while the keys went.
+    { error: 'failed', retryable: false, reason: 'focus_changed', detail: 'keyboard focus left window 11 during input, so the remaining keys were not sent' },
+    // Part of a text went, whatever the reason reads: the field holds something else than was sent.
+    { error: 'failed', retryable: false, reason: 'value_mismatch', typed_chars: 3, expected_length: 6, actual_length: 2, detail: 'the field value did not match expected text (2 chars vs 6 expected)' },
+    // A password field has the page's focus, where the value would go.
+    { error: 'failed', retryable: false, reason: 'secure_field', detail: 'Mail has its keyboard focus in a password field, where a value written to textField "Cabin note" in a web page would go; nothing was written' },
+  ]
+  for (const refused of ends) {
+    const batch = await go(set, refused)
+    assert.deepEqual([batch.ok, batch.completed, batch.failedAt, batch.stopped, batch.results.length], [false, 0, 0, true, 1], String(refused.reason))
+    assert.equal(batch.results[0]!.error!.detail.reason, refused.reason)
+    assert.deepEqual(sent(), ['Pier 9'], `${refused.reason}: the step after it was not sent`)
+  }
+  // An intent returns its refusal in its result: the batch ends there as well.
+  const intent = { tool: 'desktop_intent', args: { verb: 'set_field', window: 11, target: { ref: 'e3' }, text: 'Pier 9', strategy: 'ax' } }
+  const within = await go(intent, ends[0]!)
+  assert.deepEqual([within.ok, within.failedAt, within.stopped, within.results.length, within.results[0]!.result.error.detail.reason, within.results[0]!.result.error.detail.combosSent],
+    [false, 0, true, 1, 'selection_unconfirmed', 1])
+  assert.deepEqual(sent(), ['Pier 9'], 'the step after it was not sent')
+
+  // A step that sent nothing lets the batch go on, as before: the field ignored the write, no Select All went, or
+  // there was none to press.
+  const nothing: Record<string, unknown>[] = [
+    { error: 'failed', retryable: false, reason: 'write_ignored', detail: 'textField "Cabin note" did not take the value: it reads as it did before, and nothing else was sent' },
+    { error: 'failed', retryable: false, reason: 'selection_unconfirmed', detail: 'textField "Cabin note" reports no text selection that would show it, so no Select All was pressed and nothing was typed' },
+    { error: 'needs_foreground', retryable: true, detail: 'Mail has no Select All to press in the background, so the text in textField "Cabin note" could not be replaced; nothing was typed' },
+  ]
+  for (const refused of nothing) {
+    const batch = await go(set, refused)
+    assert.deepEqual([batch.ok, batch.failedAt, batch.stopped, batch.results.map(r => r.ok)], [false, 0, undefined, [false, true]], String(refused.detail))
+    assert.deepEqual(sent(), ['Pier 9', 'after'], String(refused.detail))
+  }
+  // A batch that was not told to go on ends at any of them.
+  const halted = await go(set, nothing[0]!, false)
+  assert.deepEqual([halted.ok, halted.failedAt, halted.stopped, sent()], [false, 0, true, ['Pier 9']])
+  rt.session.close()
+})
+
 test('a crop is also given in the pixels of an earlier look: look at the whole window, zoom in twice, click what the last picture shows', async () => {
   // Both spellings, as a shot point has them.
   assert.deepEqual(toolCall(['look'], { window: '11', crop: 'shot:shot_ab12:10,20,300,40' }).args.crop, { shot: 'shot_ab12', x: 10, y: 20, width: 300, height: 40 })
@@ -2015,7 +2072,7 @@ test('initialize negotiates a version and names the server; notifications get no
   const result = init!.result as { protocolVersion: string; capabilities: unknown; serverInfo: unknown; instructions: string }
   assert.equal(result.protocolVersion, '2024-11-05')
   assert.deepEqual(result.capabilities, { tools: { listChanged: false } })
-  assert.deepEqual(result.serverInfo, { name: 'clara-screen', version: '0.3.4' })
+  assert.deepEqual(result.serverInfo, { name: 'clara-screen', version: '0.4.0' })
   assert.match(result.instructions, /desktop_windows/)
   assert.match(result.instructions, /menubar: true.*left-side.*Window Server.*Menubar.*desktop_ax.*query/)
   const newer = await server.handle({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2099-01-01' } })
@@ -4210,6 +4267,442 @@ test('windows --lines says each window on a line with what it is picked by, and 
   await rt.session.close()
 })
 
+// Orient: one call that starts a task in a window. Its import stands here so that all of it is one block.
+import { MAX_ORIENT_OTHERS, MAX_ORIENT_REPLY_BYTES } from '../src/mcp.ts'
+
+const FERRY = { pid: 5300, bundle: 'com.example.ferrydesk', app: 'Ferry Desk', display: 1, front: false, minimized: false, onscreen: true }
+const FERRY_TREE = ['e1 AXWindow "Timetable" @40,38 1440x900', ...Array.from({ length: 40 }, (_, i) => `  e${i + 2} AXButton "Sailing ${i + 1} to Island" @${60 + i * 7},${90 + i * 20} 220x24 press`)].join('\n')
+const NOTHING_DOWN_BUT = { cdp: 'unconfigured', vla: 'unconfigured' }
+
+/**
+ * A helper with two windows of one app ahead of the two every MemoryHelper lists, the first of them in front. A read
+ * of one of its windows answers with a tree of forty-one lines, cut at the size asked for as the helper cuts one,
+ * and an annotated picture carries that tree. `refuse` makes an op fail.
+ */
+class FerryHelper extends MemoryHelper {
+  tree = FERRY_TREE
+  /** Answers a read with all of the tree whatever size was asked for, as a helper from before `max_bytes` would. */
+  whole = false
+  refuse: Record<string, Error> = {}
+  override extraWindows: Record<string, unknown>[] = [
+    { ...FERRY, window: 4800, title: 'Timetable', frame: { x: 40, y: 38, width: 1440, height: 900 }, front: true },
+    { ...FERRY, window: 4802, title: 'Fares', frame: { x: 300, y: 200, width: 800, height: 500 } },
+  ]
+  override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
+    const refused = this.refuse[op]
+    if (refused) { this.calls.push({ op, fields }); throw refused }
+    const reply = await super.request(op, fields)
+    if (op === 'ax_tree' && Number(fields.window) >= 4800) {
+      const text = this.whole ? this.tree : Buffer.from(this.tree).subarray(0, Number(fields.max_bytes ?? 8192)).toString()
+      return { ...reply, text, refs: text.split('\n').length, truncated: text.length < this.tree.length }
+    }
+    return op === 'capture' && fields.annotate ? { ...reply, ax: this.tree, refs: 41 } : reply
+  }
+}
+
+type OrientPart = Record<string, any>
+type Oriented = {
+  lines: string[]; linesOmitted?: number; waitedMs?: number
+  orient: {
+    window?: number; rule?: string; others?: number[]; othersMore?: number; reason?: string; message?: string; blocker?: OrientPart; down: OrientPart
+    policy?: { profile: string; may: Record<string, string>; idleOnlyForeground?: boolean }; ax?: OrientPart; look?: OrientPart; warnings?: string[]
+  }
+}
+let ferryPolicies = 0
+/** A runtime on a FerryHelper: under the test policy file, or under one with these app rules and a profile of its own as the default. */
+async function ferry(options: { profile?: string; effects?: Record<string, string>; bundles?: Record<string, string>; auditPath?: string } = {}) {
+  const helper = new FerryHelper()
+  let policyPath = POLICY
+  if (options.effects || options.bundles) {
+    policyPath = join(scratch, `orient-policy-${++ferryPolicies}.json`)
+    const effects = { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt', clipboard: 'prompt', ...options.effects }
+    writeFileSync(policyPath, JSON.stringify({ version: 1, bundles: options.bundles ?? {}, ...(options.effects ? { profiles: { [options.profile!]: { name: options.profile, effects } } } : {}) }))
+  }
+  const rt = await createRuntime({ helper, policyPath, caller: 'tester', ...(options.profile ? { profile: options.profile } : {}), ...(options.auditPath ? { auditPath: options.auditPath } : {}) })
+  const orient = (args: Record<string, unknown> = { app: 'Ferry' }) => callTool(rt, 'desktop_windows', { orient: true, ...args }) as Promise<Oriented>
+  return { helper, rt, orient }
+}
+const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value))
+
+test('windows --orient lists the windows and reads the best one in the same call: which it is, the others that fit, what is down, what policy allows there and a first read', async () => {
+  assert.deepEqual(toolCall(['windows'], { orient: true, look: true, app: 'Ferry Desk' }), { name: 'desktop_windows', args: { app: 'Ferry Desk', orient: true, look: true } })
+  // Both are switches: the command runs, here as far as the helper that is off.
+  const off = await run(...OFF, 'windows', '--app', 'Ferry Desk', '--orient', '--look')
+  assert.deepEqual([off.code, off.json?.error?.code, off.err], [1, 'unavailable', ''])
+  const help = (await run('help')).out.replace(/\s+/g, ' ')
+  for (const words of ['[--orient [--look]]', 'the one in front when it fits, else the first on screen and not minimized', 'A part that could not be read has error in its place', `The reply is at most ${MAX_ORIENT_REPLY_BYTES} bytes`]) assert.ok(help.includes(words), words)
+  const tool = TOOLS.find(t => t.name === 'desktop_windows')!
+  const properties = tool.inputSchema.properties as Record<string, { type: string; description: string }>
+  assert.deepEqual([properties.orient?.type, properties.look?.type], ['boolean', 'boolean'])
+  // The schema goes to every client on every connection: each option in a line, with the cap where the option is.
+  for (const key of ['orient', 'look']) assert.ok(JSON.stringify(properties[key]).length < 140, key)
+  assert.ok(properties.orient!.description.includes(`at most ${MAX_ORIENT_REPLY_BYTES} bytes`))
+  assert.match(tool.description, /orient: true with app or titleContains also reads the best window \(the one in front, else the first on screen\)/)
+  assert.deepEqual([MAX_ORIENT_REPLY_BYTES, MAX_ORIENT_OTHERS], [12_288, 8])
+
+  const { helper, rt, orient } = await ferry()
+  const reply = await orient()
+  assert.deepEqual(reply, {
+    lines: ['4800 Ferry Desk "Timetable" @40,38 1440×900 front', '4802 Ferry Desk "Fares" @300,200 800×500'],
+    orient: {
+      window: 4800, rule: 'front', others: [4802], down: NOTHING_DOWN_BUT,
+      policy: { profile: 'concurrent', may: { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt', clipboard: 'prompt' }, idleOnlyForeground: true },
+      ax: { window: 4800, text: FERRY_TREE, refs: 41, truncated: false, generation: 1 },
+    },
+  })
+
+  // Each part is what the call it stands for answers.
+  const listed = await callTool(rt, 'desktop_windows', { app: 'Ferry', lines: true }) as { lines: string[] }
+  const health = await callTool(rt, 'desktop_health') as { backends: Record<string, { available: boolean; reason?: string }> }
+  const read = await callTool(rt, 'desktop_ax', { window: 4800 })
+  assert.deepEqual([reply.lines, reply.orient.ax], [listed.lines, read])
+  assert.deepEqual(reply.orient.down, Object.fromEntries(Object.entries(health.backends).filter(([, backend]) => !backend.available).map(([id, backend]) => [id, backend.reason])))
+  for (const [actionClass, effect] of Object.entries(reply.orient.policy!.may)) {
+    const check = await callTool(rt, 'desktop_policy', { action: 'check', actionClass, bundle: 'com.example.ferrydesk', userActive: false }) as { effect: string }
+    assert.equal(check.effect, effect, actionClass)
+  }
+  // One reply in place of four, in fewer bytes than the four, and the helper read the window once, at the default size.
+  const four = [listed, health, await callTool(rt, 'desktop_policy', {}), read]
+  assert.ok(jsonBytes(reply) < four.map(jsonBytes).reduce((sum, bytes) => sum + bytes, 0))
+  helper.calls.length = 0
+  await orient()
+  assert.deepEqual(helper.of('ax_tree').map(f => [f.window, 'max_bytes' in f]), [[4800, false]])
+  assert.deepEqual([helper.of('capture').length, helper.of('act').length], [0, 0])
+
+  // Part of a title picks the window too. The app's front window does not fit it, so this is the first on screen.
+  const fares = await orient({ titleContains: 'fares' })
+  assert.deepEqual([fares.lines, fares.orient.window, fares.orient.rule, 'others' in fares.orient], [['4802 Ferry Desk "Fares" @300,200 800×500'], 4802, 'first', false])
+  // A wait for a window to be there comes first, and what it says of itself stays.
+  const waited = await orient({ app: 'Ferry', waitMs: 0 })
+  assert.deepEqual([typeof waited.waitedMs, waited.orient.window, waited.orient.ax?.refs], ['number', 4800, 41])
+
+  // What policy allows is said for the app of that window. Notes is look-only in this policy file, and the
+  // clipboard is no app's: it is decided as a clipboard call is.
+  const notes = await orient({ app: 'Notes' })
+  assert.deepEqual([notes.orient.window, notes.orient.ax?.window], [12, 12])
+  assert.deepEqual(notes.orient.policy, { profile: 'concurrent', may: { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'deny', 'act.foreground': 'deny', 'act.sensitive': 'deny', clipboard: 'prompt' } })
+  // A caller that may only look reads all the same, and is told that it may not act.
+  const readonly = await ferry({ profile: 'readonly' })
+  const seen = await readonly.orient()
+  assert.deepEqual(seen.orient.policy, { profile: 'readonly', may: { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'deny', 'act.foreground': 'deny', 'act.sensitive': 'deny', clipboard: 'deny' } })
+  assert.equal(seen.orient.ax?.text, FERRY_TREE)
+
+  // What the runtime warned of when it started is in the block, as desktop_health and desktop_policy have it.
+  rt.warnings.push('policy: an entry was not read')
+  assert.deepEqual((await orient()).orient.warnings, ['policy: an entry was not read'])
+  for (const made of [rt, readonly.rt]) await made.session.close()
+})
+
+test('an orient call reads the window in front when it fits, else the first on screen, an app window before a status item, and names the others that fit', async () => {
+  const { helper, rt, orient } = await ferry()
+  const at = (window: number, title: string, extra: object = {}) => ({ ...FERRY, window, title, frame: { x: 0, y: 0, width: 400, height: 300 }, ...extra })
+  const picked = async (args?: Record<string, unknown>) => { const { orient: block } = await orient(args); return [block.window, block.rule, block.others, block.othersMore] }
+
+  // The window in front, wherever it stands in the list: a status item of the app is listed ahead of it.
+  helper.extraWindows = [at(4810, '', { system_chrome: true }), at(4802, 'Fares'), at(4800, 'Timetable', { front: true })]
+  assert.deepEqual(await picked(), [4800, 'front', [4810, 4802], undefined])
+  assert.equal(helper.of('ax_tree').at(-1)!.window, 4800)
+  // No window of the app is in front: the first that is on screen and not minimized, an app window before a status item.
+  helper.extraWindows = [at(4810, '', { system_chrome: true }), at(4801, 'Crew', { minimized: true, onscreen: false }), at(4803, 'Berths', { onscreen: false }), at(4802, 'Fares'), at(4800, 'Timetable')]
+  assert.deepEqual(await picked(), [4802, 'first', [4810, 4800], undefined])
+  assert.equal(helper.of('ax_tree').at(-1)!.window, 4802)
+  // Only what sits above app windows fits: the first of those.
+  helper.extraWindows.unshift({ ...FERRY, window: 61, pid: 410, bundle: 'com.apple.WindowServer', app: 'Window Server', title: 'Menubar', frame: { x: 0, y: 0, width: 1728, height: 37 }, system_chrome: true })
+  assert.deepEqual(await picked({ app: 'Window Server' }), [61, 'first', undefined, undefined])
+
+  // More than eight others: the first eight by number and a count of the rest. Every one of them has its line.
+  helper.extraWindows = Array.from({ length: 12 }, (_, i) => at(4800 + i, `Deck ${i}`, i === 3 ? { front: true } : {}))
+  const many = await orient()
+  assert.deepEqual([many.orient.window, many.orient.others, many.orient.othersMore, many.lines.length], [4803, [4800, 4801, 4802, 4804, 4805, 4806, 4807, 4808], 3, 12])
+
+  // No window on screen that fits: nothing is read and no picture is taken, and the reply says which it is and what to call.
+  helper.extraWindows = [at(4801, 'Crew', { minimized: true, onscreen: false })]
+  helper.calls.length = 0
+  assert.deepEqual(await orient({ app: 'Ferry', look: true }), {
+    lines: ['4801 Ferry Desk "Crew" @0,0 400×300 minimized offscreen'],
+    orient: { reason: 'none_on_screen', message: 'every window that fits is minimized or off screen, so none was read. desktop_window with action "restore" brings a minimized one back', down: NOTHING_DOWN_BUT },
+  })
+  helper.extraWindows = []
+  assert.deepEqual(await orient({ app: 'Ferry', look: true }), { lines: [], orient: { reason: 'no_window', message: 'no window fits, so none was read. desktop_open starts an app that is not running', down: NOTHING_DOWN_BUT } })
+  assert.deepEqual([helper.of('ax_tree').length, helper.of('capture').length], [0, 0])
+  // The call that restores a window is named only to a caller policy lets make it.
+  const readonly = await ferry({ profile: 'readonly' })
+  readonly.helper.extraWindows = [at(4801, 'Crew', { minimized: true, onscreen: false })]
+  assert.equal((await readonly.orient()).orient.message, 'every window that fits is minimized or off screen, so none was read')
+  for (const made of [rt, readonly.rt]) await made.session.close()
+})
+
+test('an orient call says a blocker in full, the wall of the page in that window too, and its caller counts as told', async () => {
+  const prompt = { window: 77, bundle: 'com.apple.UserNotificationCenter', app: 'UserNotificationCenter', title: '', frame: { x: 0, y: 0, width: 300, height: 200 }, onscreen: true }
+  const { helper, rt, orient } = await ferry()
+  assert.equal('blocker' in (await orient()).orient, false)
+  helper.extraWindows.push(prompt)
+  const whole = await rt.session.blocker()
+  assert.deepEqual([whole?.kind, whole?.window, typeof whole?.message], ['tcc_modal', 77, 'string'])
+  // All of it, as desktop_health says it. The rest is read all the same: a blocker is no reason to say less.
+  const blocked = await orient()
+  assert.deepEqual(blocked.orient.blocker, whole)
+  assert.deepEqual(blocked.orient.blocker, (await callTool(rt, 'desktop_health') as { blocker?: unknown }).blocker)
+  assert.deepEqual([blocked.orient.window, blocked.orient.ax?.text], [4800, FERRY_TREE])
+
+  // Told here, a caller is told by its kind alone on the next result that succeeds, as after desktop_health.
+  const again = await ferry()
+  again.helper.extraWindows.push(prompt)
+  await again.orient()
+  const click = await callTool(again.rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' }) as { ok: boolean; blocker?: unknown }
+  assert.deepEqual([click.ok, click.blocker], [true, { kind: 'tcc_modal' }])
+
+  // A page's wall is found only through its window, and desktop_health does not see it: the window that is read is asked.
+  const paged = await ferry()
+  const wall = { kind: 'verification_gate', message: 'a human verification page is waiting for a person (Just a moment)', surface: 'local-macos', detectedBy: 'page_text', title: 'Just a moment' }
+  paged.rt.registry.attachCdp(Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.ferrydesk', title: 'Timetable', webSocket: () => { throw new Error('the fake page has no socket') } }), { blocker: async () => wall as BlockerInfo }), { window: 4800 })
+  assert.equal((await callTool(paged.rt, 'desktop_health') as { blocker?: unknown }).blocker, undefined)
+  assert.deepEqual((await paged.orient()).orient.blocker, { ...wall, window: 4800 })
+  // The app's other window shows no page and has no wall.
+  assert.equal('blocker' in (await paged.orient({ titleContains: 'Fares' })).orient, false)
+  for (const made of [rt, again.rt, paged.rt]) await made.session.close()
+})
+
+test('a part of an orient reply that could not be read has the refusal in its place, and the listing and the other parts stand', async () => {
+  const { helper, rt, orient } = await ferry()
+  const whole = await orient()
+  const without = (reply: Oriented, part: 'ax' | 'look' | 'down') => { const { [part]: _left, ...others } = reply.orient; return { ...reply, orient: others } }
+  const refusedBy = async (tool: string, args: Record<string, unknown>) => ({ error: (await refusal(callTool(rt, tool, args))).toJSON() })
+
+  // The read: what the helper refused is said as desktop_ax says it, never left out as if the window were empty.
+  helper.refuse.ax_tree = new ScreenRefusal('no_grant', 'Clara Screen has no Accessibility grant', { detail: { grant: 'accessibility' } })
+  const unread = await orient()
+  assert.deepEqual(unread.orient.ax, await refusedBy('desktop_ax', { window: 4800 }))
+  assert.equal(unread.orient.ax!.error.code, 'no_grant')
+  assert.deepEqual(without(unread, 'ax'), without(whole, 'ax'))
+  // The listing answered, so the call did not fail: the part says what did.
+  assert.equal(toolFailed('desktop_windows', unread), false)
+  // What failed without a refusal is said too.
+  helper.refuse.ax_tree = new Error('the socket closed')
+  assert.deepEqual((await orient()).orient.ax, { error: { code: 'failed', message: 'the socket closed' } })
+  delete helper.refuse.ax_tree
+
+  // The picture: refused, look says so, and the read beside it stands.
+  helper.refuse.capture = new ScreenRefusal('no_grant', 'Clara Screen has no Screen Recording grant', { detail: { grant: 'screen_recording' } })
+  const unseen = await orient({ app: 'Ferry', look: true })
+  assert.deepEqual(unseen.orient.look, await refusedBy('desktop_look', { window: 4800, annotate: true }))
+  assert.equal(unseen.orient.look!.error.code, 'no_grant')
+  assert.deepEqual(without(unseen, 'look'), whole)
+  delete helper.refuse.capture
+
+  // The backends: a health read that failed is said in down, and what is in the way is still looked for.
+  helper.extraWindows.push({ window: 77, bundle: 'com.apple.UserNotificationCenter', app: 'UserNotificationCenter', title: '', frame: { x: 0, y: 0, width: 300, height: 200 }, onscreen: true })
+  const health = rt.session.health.bind(rt.session)
+  rt.session.health = async () => { throw new ScreenRefusal('unavailable', 'the helper did not answer', { retryable: true }) }
+  const unsure = await orient()
+  assert.deepEqual(unsure.orient.down, { error: { code: 'unavailable', message: 'the helper did not answer', retryable: true } })
+  assert.deepEqual([unsure.orient.blocker?.kind, unsure.orient.window, unsure.orient.ax?.refs, unsure.orient.policy?.profile], ['tcc_modal', 4800, 41, 'concurrent'])
+  rt.session.health = health
+  await rt.session.close()
+})
+
+test('an orient call shows a caller nothing that the calls it stands for refuse it: an app policy hides, a picture or a read its profile forbids', async () => {
+  // An app policy hides is in no listing, so it is never the window that is read, and the helper is asked nothing about it.
+  const hidden = await ferry({ bundles: { 'com.example.ferrydesk': 'hidden' } })
+  hidden.helper.extraWindows.push({ ...FERRY, window: 4803, title: 'Inbox rules', frame: { x: 0, y: 0, width: 400, height: 300 } })
+  const none = await hidden.orient({ app: 'Ferry', look: true })
+  assert.deepEqual(none, { lines: [], orient: { reason: 'no_window', message: 'no window fits, so none was read. desktop_open starts an app that is not running', down: NOTHING_DOWN_BUT } })
+  assert.deepEqual(none.lines, (await callTool(hidden.rt, 'desktop_windows', { app: 'Ferry', lines: true }) as { lines: string[] }).lines)
+  assert.equal((await refusal(callTool(hidden.rt, 'desktop_ax', { window: 4800 }))).code, 'hidden_app')
+  // A title that a hidden window and one that is not both have picks the one that is not, though a hidden one is in front.
+  const inbox = await hidden.orient({ titleContains: 'inbox', look: true })
+  assert.deepEqual([inbox.lines, inbox.orient.window, inbox.orient.rule, 'others' in inbox.orient], [['11 Mail "Inbox" @0,0 800×600'], 11, 'first', false])
+  assert.deepEqual(hidden.helper.calls.filter(c => c.op === 'ax_tree' || c.op === 'capture').map(c => [c.op, c.fields.window ?? c.fields.target.window]), [['capture', 11], ['ax_tree', 11]])
+  assert.doesNotMatch(JSON.stringify([none, inbox]), /480\d|Timetable|Fares|Inbox rules|ferrydesk/i)
+
+  // A profile that forbids pictures: the look is refused as desktop_look is and none is taken. The read stands.
+  const blind = await ferry({ profile: 'blind', effects: { 'observe.pixels': 'deny' } })
+  const unseen = await blind.orient({ app: 'Ferry', look: true })
+  const noLook = await refusal(callTool(blind.rt, 'desktop_look', { window: 4800, annotate: true }))
+  assert.deepEqual([noLook.code, unseen.orient.look], ['policy_denied', { error: noLook.toJSON() }])
+  assert.deepEqual([blind.helper.of('capture').length, unseen.orient.ax?.text, unseen.orient.policy?.may['observe.pixels']], [0, FERRY_TREE, 'deny'])
+  const sent = await new McpServer(blind.rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_windows', arguments: { orient: true, app: 'Ferry', look: true } } })
+  assert.deepEqual((sent!.result as { content: { type: string }[] }).content.map(c => c.type), ['text'], 'and no picture is attached')
+
+  // A profile that forbids the tree: the read is refused as desktop_ax is, and the helper is not asked for one. The
+  // picture it may take is annotated, and the tree the helper sends with that is not passed on in the read's place.
+  const treeless = await ferry({ profile: 'pictures', effects: { 'observe.ax': 'deny' } })
+  const pictured = await treeless.orient({ app: 'Ferry', look: true })
+  const noRead = await refusal(callTool(treeless.rt, 'desktop_ax', { window: 4800 }))
+  assert.deepEqual([noRead.code, pictured.orient.ax, pictured.orient.policy?.may['observe.ax']], ['policy_denied', { error: noRead.toJSON() }, 'deny'])
+  assert.deepEqual([treeless.helper.of('ax_tree').length, treeless.helper.of('capture').length, pictured.orient.look?.path, 'ax' in pictured.orient.look!], [0, 1, SHOT, false])
+  assert.doesNotMatch(JSON.stringify(pictured), /AXButton|Sailing/)
+
+  // A profile that forbids the listing: the call is refused whole, as desktop_windows is.
+  const listless = await ferry({ profile: 'unlisted', effects: { 'observe.metadata': 'deny' } })
+  const noList = await refusal(callTool(listless.rt, 'desktop_windows', { app: 'Ferry' }))
+  assert.deepEqual([noList.code, (await refusal(listless.orient({ app: 'Ferry', look: true }))).toJSON()], ['policy_denied', noList.toJSON()])
+  assert.equal(listless.helper.calls.some(c => ['windows', 'ax_tree', 'capture'].includes(c.op)), false)
+
+  // A read that waits on a person's yes, with nobody set up to ask: said as desktop_ax says it, and may says prompt.
+  const asking = await ferry({ profile: 'asking', effects: { 'observe.ax': 'prompt' } })
+  const unasked = await asking.orient()
+  const noYes = await refusal(callTool(asking.rt, 'desktop_ax', { window: 4800 }))
+  assert.deepEqual([noYes.code, unasked.orient.ax, unasked.orient.policy?.may['observe.ax']], ['approval_unavailable', { error: noYes.toJSON() }, 'prompt'])
+  assert.equal(asking.helper.of('ax_tree').length, 0)
+  for (const made of [hidden, blind, treeless, listless, asking]) await made.rt.session.close()
+})
+
+test('an orient call is recorded as the calls it stands for are: the same lines on the audit trail, in the order it makes them', async () => {
+  const trail = async (calls: (made: Awaited<ReturnType<typeof ferry>>) => Promise<unknown>) => {
+    const auditPath = join(scratch, `orient-audit-${++ferryPolicies}.jsonl`)
+    const made = await ferry({ auditPath })
+    await calls(made)
+    await made.rt.session.close()
+    return readFileSync(auditPath, 'utf8').trim().split('\n').map(line => { const { event, actionClass, bundle, effect } = JSON.parse(line); return [event, actionClass, bundle, effect] })
+  }
+  const one = await trail(made => made.orient({ app: 'Ferry', look: true }))
+  const each = await trail(async ({ rt }) => {
+    await callTool(rt, 'desktop_windows', { app: 'Ferry', lines: true })
+    await callTool(rt, 'desktop_health')
+    await callTool(rt, 'desktop_look', { window: 4800, annotate: true })
+    await callTool(rt, 'desktop_ax', { window: 4800 })
+  })
+  assert.ok(one.length >= 3, JSON.stringify(one))
+  assert.deepEqual(one, each)
+})
+
+test('an orient reply stays within its bytes: lines past half of them are counted and not sent, the read gets what is left, and a read that does not fit is left out and said', async () => {
+  const { helper, rt, orient } = await ferry()
+  const fleet = (count: number, title = 'Sailings from the harbour to the outer islands, summer') => Array.from({ length: count }, (_, i) => ({ ...FERRY, window: 5000 + i, title: `${title} ${i}`, frame: { x: 10 * i, y: 20, width: 1200, height: 800 }, ...(i === count - 1 ? { front: true } : {}) }))
+  const long = Array.from({ length: 2000 }, (_, i) => `  e${i + 2} AXButton "Sailing ${i + 1} to Island" @60,${90 + i * 20} 220x24 press`).join('\n')
+  helper.tree = long
+
+  // One window: the read is asked for as desktop_ax asks, with no size, and the reply has room for all 8,192 bytes of it.
+  helper.extraWindows = fleet(1)
+  const alone = await orient()
+  assert.deepEqual([helper.of('ax_tree').at(-1)!.max_bytes, Buffer.byteLength(alone.orient.ax!.text), alone.orient.ax!.truncated, 'linesOmitted' in alone], [undefined, 8192, true, false])
+  assert.ok(jsonBytes(alone) <= MAX_ORIENT_REPLY_BYTES)
+
+  // Two hundred windows, the one in front last: its line is kept, with the lines from the front of the list that fit
+  // in half the bytes. The rest are counted.
+  helper.extraWindows = fleet(200)
+  const crowd = await orient()
+  assert.equal(crowd.orient.window, 5199)
+  assert.ok(crowd.lines[0]!.startsWith('5000 ') && crowd.lines.at(-1)!.startsWith('5199 '), crowd.lines.at(-1))
+  assert.deepEqual(crowd.lines.slice(0, -1), (await callTool(rt, 'desktop_windows', { app: 'Ferry', lines: true }) as { lines: string[] }).lines.slice(0, crowd.lines.length - 1))
+  assert.ok(crowd.linesOmitted! > 100 && crowd.lines.length + crowd.linesOmitted! === 200)
+  assert.ok(jsonBytes(crowd.lines.slice(0, -1)) <= MAX_ORIENT_REPLY_BYTES / 2)
+  assert.deepEqual([crowd.orient.others!.length, crowd.orient.othersMore], [MAX_ORIENT_OTHERS, 199 - MAX_ORIENT_OTHERS])
+  // The read is asked for what is left, so the reply holds a read and is within its bytes.
+  const asked = helper.of('ax_tree').at(-1)!.max_bytes
+  assert.ok(asked >= 512 && asked < 8192, String(asked))
+  assert.deepEqual([Buffer.byteLength(crowd.orient.ax!.text), crowd.orient.ax!.truncated], [asked, true])
+  assert.ok(jsonBytes(crowd) <= MAX_ORIENT_REPLY_BYTES && jsonBytes(crowd) > MAX_ORIENT_REPLY_BYTES * 0.8, String(jsonBytes(crowd)))
+
+  // A read that outgrows its room once it is written as JSON, or a helper that sends all of a tree whatever size was
+  // asked: what it answered is left out, the part says so with the bytes, and the rest stands.
+  for (const [tree, whole] of [['"'.repeat(60_000), false], [long, true]] as const) {
+    Object.assign(helper, { tree, whole })
+    const cut = await orient()
+    assert.deepEqual([cut.orient.ax!.error.code, cut.orient.ax!.error.detail.reason, cut.orient.ax!.error.retryable], ['unavailable', 'over_budget', false])
+    assert.match(cut.orient.ax!.error.message, /^what the first read of window 5199 answered is left out: with it this reply is \d+ bytes, over its 12288\. Read the window with desktop_ax$/)
+    assert.ok(cut.orient.ax!.error.detail.bytes > MAX_ORIENT_REPLY_BYTES && jsonBytes(cut) <= MAX_ORIENT_REPLY_BYTES)
+    assert.deepEqual([cut.orient.window, cut.lines, cut.orient.policy?.profile], [5199, crowd.lines, 'concurrent'])
+  }
+  Object.assign(helper, { tree: long, whole: false })
+
+  // A listing that is over with no read in it (a title of many kilobytes) is refused before a picture is taken or the
+  // window is read, and the refusal names the calls to make.
+  helper.extraWindows = [{ ...FERRY, window: 5000, title: 'T'.repeat(13_000), frame: { x: 0, y: 0, width: 400, height: 300 }, front: true }]
+  helper.calls.length = 0
+  const over = await refusal(orient({ app: 'Ferry', look: true }))
+  assert.deepEqual(over.toJSON(), { code: 'unavailable', message: 'an orient reply for these windows is over its 12288 bytes with no read in it. Narrow app or titleContains, or call desktop_windows, desktop_health and desktop_ax one by one', retryable: false, detail: { reason: 'over_budget' } })
+  assert.deepEqual([helper.of('ax_tree').length, helper.of('capture').length], [0, 0])
+
+  // Whatever the windows and the tree are, a reply is within its bytes or the call is refused for them.
+  const trees = [FERRY_TREE, long, '"'.repeat(60_000), 'é'.repeat(30_000), '\u0001'.repeat(20_000)]
+  for (const count of [1, 30, 150]) for (const title of ['Deck', 'T'.repeat(400)]) for (const tree of trees) for (const whole of [false, true]) {
+    Object.assign(helper, { tree, whole, extraWindows: fleet(count, title) })
+    const bytes = await orient({ app: 'Ferry', look: true }).then(jsonBytes, (error: unknown) => { assert.ok(error instanceof ScreenRefusal && error.detail?.reason === 'over_budget', String(error)); return 0 })
+    assert.ok(bytes <= MAX_ORIENT_REPLY_BYTES, `${count} windows, a title of ${title.length}, a tree of ${tree.length}: ${bytes} bytes`)
+  }
+  // So it is where the listing alone only just fits, and what stands in for the read that was left out no longer does.
+  Object.assign(helper, { tree: long, whole: false })
+  const outcomes = new Set<string>()
+  for (let length = 11_000; length <= 12_400; length += 20) {
+    helper.extraWindows = fleet(1, 'T'.repeat(length))
+    const made = await orient().then(reply => reply, (error: unknown) => { assert.ok(error instanceof ScreenRefusal && error.detail?.reason === 'over_budget', String(error)); return undefined })
+    const bytes = made ? jsonBytes(made) : 0
+    assert.ok(bytes <= MAX_ORIENT_REPLY_BYTES, `a title of ${length}: ${bytes} bytes`)
+    outcomes.add(!made ? 'refused' : made.orient.ax!.error ? 'read left out' : 'read')
+  }
+  assert.deepEqual([...outcomes].sort(), ['read', 'read left out', 'refused'])
+  await rt.session.close()
+})
+
+test('without orient every reply of desktop_windows is what it was, byte for byte, and orient or look given wrongly is refused before the helper hears of it', async () => {
+  const { helper, rt } = await runtime()
+  const say = async (args: Record<string, unknown>) => JSON.stringify(await callTool(rt, 'desktop_windows', args))
+  // The bytes this tool answered with before it took orient.
+  const plain = '{"windows":[{"window":11,"frame":{"x":0,"y":0,"width":800,"height":600},"bundle":"com.apple.Mail","app":"Mail","title":"Inbox","onScreen":true},{"window":12,"frame":{"x":0,"y":0,"width":600,"height":400},"bundle":"com.apple.Notes","app":"Notes","title":"Notes","onScreen":true}]}'
+  const lines = '{"lines":["11 Mail \\"Inbox\\" @0,0 800×600","12 Notes \\"Notes\\" @0,0 600×400"]}'
+  assert.deepEqual([await say({}), await say({ lines: true })], [plain, lines])
+  // Off is as left out.
+  for (const off of [{ orient: false }, { look: false }, { orient: false, look: false }]) assert.deepEqual([await say(off), await say({ ...off, lines: true })], [plain, lines], JSON.stringify(off))
+  helper.extraWindows = [
+    { ...FERRY, window: 61, pid: 410, bundle: 'com.apple.WindowServer', app: 'Window Server', title: 'Menubar', frame: { x: 0, y: 0, width: 1728, height: 37 }, system_chrome: true },
+    { ...FERRY, window: 4800, title: 'Timetable', frame: { x: 40, y: 38, width: 1440, height: 900 }, front: true, held_by: 'agent-7' },
+    { ...FERRY, window: 4801, title: '', frame: { x: -1200, y: 64, width: 980, height: 700 }, minimized: true, onscreen: false },
+    { ...FERRY, window: 4802, title: 'Fares', frame: { x: 300, y: 200, width: 800, height: 500 } },
+  ]
+  assert.equal(await say({ app: 'Ferry' }), '{"windows":[{"window":4800,"frame":{"x":40,"y":38,"width":1440,"height":900},"pid":5300,"bundle":"com.example.ferrydesk","app":"Ferry Desk","title":"Timetable","display":1,"minimized":false,"onScreen":true,"front":true,"heldBy":"agent-7"},{"window":4801,"frame":{"x":-1200,"y":64,"width":980,"height":700},"pid":5300,"bundle":"com.example.ferrydesk","app":"Ferry Desk","title":"","display":1,"minimized":true,"onScreen":false,"front":false},{"window":4802,"frame":{"x":300,"y":200,"width":800,"height":500},"pid":5300,"bundle":"com.example.ferrydesk","app":"Ferry Desk","title":"Fares","display":1,"minimized":false,"onScreen":true,"front":false}]}')
+  assert.equal(await say({ app: 'Ferry', lines: true, onScreenOnly: true }), '{"lines":["4800 Ferry Desk \\"Timetable\\" @40,38 1440×900 front held by \\"agent-7\\"","4802 Ferry Desk \\"Fares\\" @300,200 800×500"]}')
+  assert.equal(await say({ titleContains: 'fares', systemChrome: false }), '{"windows":[{"window":4802,"frame":{"x":300,"y":200,"width":800,"height":500},"pid":5300,"bundle":"com.example.ferrydesk","app":"Ferry Desk","title":"Fares","display":1,"minimized":false,"onScreen":true,"front":false}]}')
+  assert.equal(await say({ app: 'Nowhere' }), '{"windows":[]}')
+
+  // What is asked wrongly is refused as it is read: the helper is not asked, and a batch knows before its first step.
+  helper.calls.length = 0
+  const said = async (args: Record<string, unknown>) => { const refused = await refusal(callTool(rt, 'desktop_windows', args)); return [refused.code, refused.message] }
+  const which = ['bad_request', 'orient needs app or titleContains: say which window to start in']
+  assert.deepEqual([await said({ orient: true }), await said({ orient: true, app: '  ', lines: true })], [which, which])
+  assert.deepEqual(await said({ orient: true, app: 'Mail', gone: true, waitMs: 0 }), ['bad_request', 'orient reads a window that is there, and gone waits until none is: leave one of them out'])
+  assert.deepEqual(await said({ look: true, app: 'Mail' }), ['bad_request', 'look is the picture of the window an orient call reads: give orient: true beside it. desktop_look takes a picture of any window'])
+  const batch = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' } }, { tool: 'desktop_windows', args: { orient: true } }] }))
+  assert.deepEqual([batch.code, batch.message], ['bad_request', `steps[1]: ${which[1]}`])
+  assert.equal(helper.calls.length, 0)
+  const cli = await run(...OFF, 'windows', '--orient')
+  assert.deepEqual([cli.code, cli.json?.error?.code, cli.json?.error?.message], [1, ...which])
+  assert.equal((await run(...OFF, 'windows', '--look', '--app', 'Mail')).json?.error?.code, 'bad_request')
+  await rt.session.close()
+})
+
+test('over MCP an orient call with look attaches its picture, and the server and the skill teach orient, then one batch that ends with its check', async () => {
+  const { helper, rt } = await ferry()
+  const server = new McpServer(rt)
+  type Sent = { content: { type: string; text?: string; data?: string; mimeType?: string }[]; structuredContent: any; isError: boolean }
+  const call = async (args: Record<string, unknown>, name = 'desktop_windows') => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!.result as Sent
+  const pictured = await call({ orient: true, app: 'Ferry', look: true })
+  assert.deepEqual(pictured.content.map(c => [c.type, c.mimeType]), [['text', undefined], ['image', 'image/jpeg']])
+  assert.equal(pictured.content[1]!.data, readFileSync(SHOT).toString('base64'))
+  assert.deepEqual(JSON.parse(pictured.content[0]!.text!), pictured.structuredContent)
+  // The picture's part has what a look says of one. The tree an annotated look carries is the read, said once.
+  const { shot, ...look } = (pictured.structuredContent as Oriented).orient.look!
+  assert.match(shot, /^shot_/)
+  assert.deepEqual(look, { path: SHOT, size: { width: 1600, height: 1200 }, scale: 2, generation: 1 })
+  assert.deepEqual(helper.of('capture').map(f => [f.target.window, f.annotate]), [[4800, true]])
+  assert.deepEqual([pictured.isError, pictured.structuredContent.orient.ax.text], [false, FERRY_TREE])
+
+  // Without look the text goes alone. So it does when the orient call is a step of a batch: its picture is the file the step names.
+  assert.deepEqual((await call({ orient: true, app: 'Ferry' })).content.map(c => c.type), ['text'])
+  const batch = await call({ steps: [{ tool: 'desktop_windows', args: { orient: true, app: 'Ferry', look: true } }] }, 'desktop_batch')
+  assert.deepEqual([batch.content.map(c => c.type), batch.structuredContent.ok, batch.structuredContent.results[0].result.orient.look.path], [['text'], true, SHOT])
+
+  const init = await server.handle({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: MCP_PROTOCOL_VERSIONS[0] } })
+  const { instructions } = init!.result as { instructions: string }
+  assert.match(instructions, /Start with desktop_windows: with orient: true and an app or part of a title, that one call lists the windows and reads the best one, with any blocker and what policy lets you do there/)
+  assert.match(instructions, /Then send the steps you have planned as one desktop_batch that ends with its check: an expect, a read or a look\. Read again when it stopped or lists a step as unverified\./)
+  // The skill says the same of both surfaces, and keeps the calls one by one for what orient leaves out.
+  const skill = skillSource.replace(/\s+/g, ' ')
+  for (const words of ['**Start with one orient call.** `desktop_windows` with `orient: true` and `app` or `titleContains` (CLI `windows --app "Ferry Desk" --orient`)', 'A part that could not be read has `error` in its place', 'End a batch with its own check: an `expect`', 'Read again in a call of its own only when the batch stopped or lists a step in `unverified`', '1. Call `desktop_windows` with `lines: true`', '2. Call `desktop_health`', '3. Call `desktop_policy`']) assert.ok(skill.includes(words), words)
+  await rt.session.close()
+})
+
 test('batch reports its final handback and leaves an explicit replacement foreground lease alone', async () => {
   const { helper, rt } = await runtime()
   const request = helper.request.bind(helper)
@@ -4686,7 +5179,7 @@ test('a batch told to go on still holds keys with no target back for a click tha
   assert.deepEqual([aimed.batch.failedAt, aimed.batch.stopped, oks(aimed.batch), aimed.step.error.detail.reason], [0, undefined, [false, true], undefined])
   // And where a batch is written: the description, the help and the skill say that the stop holds in either mode.
   assert.match(TOOLS.find(t => t.name === 'desktop_batch')!.description, /and after a failed click or press that untargeted keys or type follow, unless its error says sent false: those keys are held back with or without continueOnError\./)
-  assert.match((await run('help')).out, /and after a failed click or press that untargeted keys\/type follow, unless its error says\n\s+sent false: those keys are held back with or without it/)
+  assert.match((await run('help')).out, /\(secure_field\) ends it too\n\s+so does a failed click or press that untargeted keys\/type follow, unless its error says\n\s+sent false: those keys are held back with or without it/)
   assert.match(skillSource, /The batch stops before the keys, with `continueOnError` too/)
   await rt.session.close()
 })
@@ -5259,6 +5752,53 @@ test('desktop_lease hold is refused for a caller that policy lets do nothing in 
   const held = await callTool(acting.rt, 'desktop_lease', hold) as { held: boolean; key: number }
   assert.deepEqual([held.held, held.key, acting.helper.of('lease_set').map(l => l.window)], [true, 11, [11]])
   await acting.rt.session.close()
+})
+
+test('desktop_lease release with no window gives back everything the caller holds, says how many that was and takes its cursor down, as a tool, over MCP, in a batch and from the command line', async () => {
+  const helper = new ScriptedHelper()
+  helper.extraWindows = [{ window: 21, bundle: 'com.example.Timetable', app: 'Timetable', title: 'Sailings', frame: { x: 40, y: 40, width: 640, height: 480 }, onscreen: true }]
+  // The helper says what became of focus when a lease on the foreground is given back.
+  const scripted = helper.request.bind(helper)
+  helper.request = async (op, fields) => {
+    const reply = await scripted(op, fields)
+    return op === 'lease_clear' && helper.of('lease_set').some(l => l.lease === fields?.lease && l.foreground) ? { ...reply, focus_restored: true } : reply
+  }
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const downs = (): unknown[] => helper.of('cursor').map(c => [c.agent, c.visible])
+  const hold = (window: number) => callTool(rt, 'desktop_lease', { action: 'hold', window })
+  // Where a caller reads of it: the tool's description, and the command line's help.
+  assert.match(TOOLS.find(t => t.name === 'desktop_lease')!.description, /A release with no window gives back everything this caller holds, answers released with how many that was, and takes its cursor off the screen at once/)
+  assert.ok((await run('help')).out.includes('release with no --window gives back everything the caller holds'))
+  assert.deepEqual(toolCall(['lease', 'release'], {}).args, { action: 'release' })
+
+  // One window by name answers as it did, and its cursor is left to the helper, which keeps it up for a while.
+  await hold(11)
+  await hold(21)
+  assert.deepEqual([await callTool(rt, 'desktop_lease', { action: 'release', window: 21 }), downs()], [{ released: true, key: 21 }, []])
+  // No window: everything, with the count, and then the cursor is taken down by the caller's id.
+  await hold(21)
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_lease', arguments: { action: 'release' } } })
+  assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent], [false, { released: 2 }])
+  assert.deepEqual([await callTool(rt, 'desktop_lease'), helper.of('lease_clear').length, downs()], [{ leases: [] }, 3, [['tester', false]]])
+  // With nothing held it answers none, where a window that is not held is refused by name.
+  assert.deepEqual(await callTool(rt, 'desktop_lease', { action: 'release', window: null }), { released: 0 })
+  await assert.rejects(callTool(rt, 'desktop_lease', { action: 'release', window: 11 }), refusedAs('not_held'))
+
+  // In a batch it is a step like any other. The foreground that an earlier step took is one of the things given
+  // back: the step says what became of focus, and the batch does not say it a second time as it ends.
+  const press = { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' } }
+  const done = { tool: 'desktop_lease', args: { action: 'release' } }
+  const batch = await callTool(rt, 'desktop_batch', { steps: [press, { tool: 'desktop_act', args: { act: 'focus', window: 11, method: 'foreground' } }, done] }) as Record<string, any>
+  assert.deepEqual([batch.ok, batch.results[2].result, batch.focusRestored, downs().length], [true, { released: 2, focusRestored: true }, undefined, 3])
+  // A batch that holds the foreground for its target keeps both to its end: the step is refused before the first.
+  const acts = helper.of('act').length
+  await assert.rejects(callTool(rt, 'desktop_batch', { holdForeground: true, steps: [press, done] }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request' && /Cannot release the held foreground or target window during the batch/.test(e.message))
+  assert.equal(helper.of('act').length, acts)
+  await rt.session.close()
+
+  // A command line that runs once holds nothing when it ends, so it has nothing to give back and asks no helper.
+  const once = await run(...OFF, 'lease', 'release', '--compact')
+  assert.deepEqual([once.code, once.json], [0, { released: 0 }])
 })
 
 test('window policy refusals do not claim a lease', async () => {
@@ -6687,7 +7227,7 @@ test('a batch checks the keys of every step before step one: a typo in a later s
   assert.match(aimless.message, /^steps\[2\]: desktop_act does not take ref \(did you mean target\?\)\. It takes expect, act, /)
   assert.deepEqual([aimless.detail?.unknown, aimless.detail?.suggestions], [['ref'], { ref: 'target' }])
   // A reading that lost its filter would have been every window.
-  assert.match((await said(type('Harbour'), { tool: 'desktop_windows', args: { apps: 'Timetable' } })).message, /^steps\[1\]: desktop_windows does not take apps \(did you mean app\?\)\. It takes app, titleContains, onScreenOnly, waitMs, gone, lines, systemChrome$/)
+  assert.match((await said(type('Harbour'), { tool: 'desktop_windows', args: { apps: 'Timetable' } })).message, /^steps\[1\]: desktop_windows does not take apps \(did you mean app\?\)\. It takes app, titleContains, onScreenOnly, waitMs, gone, lines, systemChrome, orient, look$/)
   // Keys inside a target or a region, and the step's own.
   assert.match((await said(type('Harbour'), { tool: 'desktop_act', args: { act: 'press', window: 11, target: { exactName: 'Save', rol: 'button' } } })).message, /^steps\[1\]: target does not take rol \(did you mean role\?\)/)
   assert.match((await said(type('Harbour'), { tool: 'desktop_act', args: { act: 'drag', window: 11, target: 'e3', path: [{ point: { x: 1, y: 2, z: 3 } }] } })).message, /^steps\[1\]: path\[0\]\.point does not take z\. It takes x, y$/)
@@ -6728,6 +7268,11 @@ test('a batch checks the keys of every step before step one: a typo in a later s
 
 // Strict values
 
+/** A helper that reads `borrow_focus`: its hello says so. The stock one stands for a helper from before that. */
+class BorrowingHelper extends MemoryHelper {
+  override hello: Record<string, unknown> = { ...new MemoryHelper().hello, capabilities: { act_no_paste: true, borrow_focus: true } }
+}
+
 /**
  * What each kind of act, verb of an intent and action of the clipboard reads, as calls that work. `always` is what
  * every kind takes, the `calls` of a kind use every key it reads between them, and `value` has one for each key that
@@ -6737,11 +7282,11 @@ test('a batch checks the keys of every step before step one: a typo in a later s
 const KINDS: Record<string, { by: string; always: string[]; base: Record<string, unknown>; value: Record<string, unknown>; idle: Record<string, unknown[]>; calls: Record<string, Record<string, unknown>[]> }> = {
   desktop_act: {
     by: 'act', always: ['act', 'window', 'method', 'expect', 'sensitive', 'generation', 'settleMs', 'afterShot'], base: { window: 11, sensitive: false, generation: 1, settleMs: 100, afterShot: false },
-    value: { target: 'ref:e3', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'right', count: 2, mods: ['shift'], text: 'Harbour', keys: ['return'], name: 'AXShowMenu', dx: 2, dy: 3, unit: 'pixel', confirm: true },
-    idle: { path: [[]], button: ['left'], count: [1], mods: [[]], text: [''], keys: [[], ''], name: [''], dx: [0], dy: [0], unit: ['line'], confirm: [false] },
+    value: { target: 'ref:e3', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'right', count: 2, mods: ['shift'], text: 'Harbour', keys: ['return'], name: 'AXShowMenu', dx: 2, dy: 3, unit: 'pixel', confirm: true, borrowFocus: true },
+    idle: { path: [[]], button: ['left'], count: [1], mods: [[]], text: [''], keys: [[], ''], name: [''], dx: [0], dy: [0], unit: ['line'], confirm: [false], borrowFocus: [false] },
     calls: {
-      press: [{ target: 'ref:e3', button: 'right', count: 2, mods: ['shift'] }],
-      click: [{ target: 'point:4,5', button: 'right', count: 2, mods: ['cmd'] }],
+      press: [{ target: 'ref:e3', button: 'right', count: 2, mods: ['shift'] }, { target: 'ref:e3', borrowFocus: true }],
+      click: [{ target: 'point:4,5', button: 'right', count: 2, mods: ['cmd'] }, { target: 'ref:e3', borrowFocus: true }],
       action: [{ target: 'ref:e3', name: 'AXShowMenu' }],
       // A dialog is answered on a page, where settleMs and generation are refused: every other kind here is sent to a window, which takes them.
       dialog: [{ name: 'accept', text: 'Island', window: -1, settleMs: undefined, generation: undefined }],
@@ -6775,7 +7320,8 @@ const KINDS: Record<string, { by: string; always: string[]; base: Record<string,
 }
 
 for (const [tool, { by, always, base, value, idle, calls }] of Object.entries(KINDS)) test(`${tool} takes for each ${by} the keys that one reads, and refuses the tool's other keys instead of dropping them`, async () => {
-  const { helper, rt } = await runtime({ ...noApps, profile: 'unattended' })
+  const helper = new BorrowingHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', ...noApps, profile: 'unattended' })
   const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties)
   // Every key of the tool is placed: one that is in neither list would be taken for every kind without a decision.
   assert.deepEqual(accepted.filter(key => !always.includes(key) && !(key in value)), [], `a new key of ${tool} goes in always or in the calls of the kinds that read it`)
@@ -6953,6 +7499,89 @@ test('settleMs is refused for an act on a page, where no effect is read: it is n
   // Both say which windows the wait is for, so that "a slow page" is not read as a page over DevTools, and what to do there.
   assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.settleMs as { description: string }).description, /such as a browser window, reads no_effect\. Over DevTools \(method cdp, or a headless page\) no effect is read, so a wait is refused there: use expect with waitMs\.$/)
   assert.match((await run('help')).out, /--settle-ms n waits[^\n]*\n +to show a change, such as a browser window\. Over DevTools \(--method cdp, or a headless page\) no effect is\n +read, so a wait is refused there: wait with --expect and its waitMs, or with ax --wait-ms afterwards\n/)
+})
+
+test('borrowFocus goes with a click or press on a window to a helper that reads it, and is refused for a page', async () => {
+  const helper = new BorrowingHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', ...noApps, profile: 'unattended' })
+  const press = { act: 'press', window: 11, target: 'ref:e3' }
+  const last = () => helper.of('act').at(-1)!
+  // The word reaches the helper under its own name, and only when it is true.
+  for (const act of ['press', 'click']) {
+    await callTool(rt, 'desktop_act', { ...press, act, borrowFocus: true })
+    assert.deepEqual([last().act, last().borrow_focus], [act, true])
+  }
+  await callTool(rt, 'desktop_act', { ...press, borrowFocus: false })
+  assert.equal('borrow_focus' in last(), false, 'false is left out')
+  await callTool(rt, 'desktop_act', press)
+  assert.equal('borrow_focus' in last(), false)
+  // As a batch step, over MCP and from the command line.
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { ...press, borrowFocus: true } }] }) as { ok: boolean }
+  assert.deepEqual([batch.ok, last().borrow_focus], [true, true])
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: { ...press, borrowFocus: true } } })
+  assert.deepEqual([(reply!.result as any).isError, last().borrow_focus], [false, true])
+  assert.deepEqual(toolCall(['act', 'press'], { window: '11', target: 'e3', 'borrow-focus': true }).args, { act: 'press', window: 11, target: { ref: 'e3' }, borrowFocus: true })
+  assert.equal('borrowFocus' in toolCall(['act', 'press'], { window: '11', target: 'e3' }).args, false)
+  // On the command line it is a switch: on by being there, and a word after it is not its value.
+  const written = await run(...OFF, 'act', 'press', '--window', '11', '--target', 'e3', '--borrow-focus', 'true')
+  assert.deepEqual([written.code, written.out, written.err.split('\n')[0]], [2, '', 'clara-screen: --borrow-focus is a switch and takes no value: write it alone, or write --borrow-focus=true'])
+  // Only a click and a press read it. Another kind refuses it and is not sent.
+  const sent = helper.of('act').length
+  const typed = await refusal(callTool(rt, 'desktop_act', { act: 'type', window: 11, target: 'ref:e3', text: 'Harbour', borrowFocus: true }))
+  assert.deepEqual([typed.code, typed.message.split('.')[0], helper.of('act').length], ['bad_request', 'act type does not take borrowFocus (press, click take it)', sent])
+  // An intent has no such key: its foreground route is the one that brings the app forward.
+  const routed = await refusal(callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'ref:e3', borrowFocus: true }))
+  assert.deepEqual([routed.code, routed.detail?.unknown], ['bad_request', ['borrowFocus']])
+
+  // A page over DevTools gets no focus write through accessibility, so the word would be dropped there: refused.
+  const said = 'an act on a page over DevTools (method cdp, or a headless page) writes no keyboard focus through accessibility, so it takes no borrowFocus'
+  const pages: unknown[] = [], page = recordingPage(rt, pages)
+  const at = (x: number, y: number) => ({ point: { x, y } })
+  for (const act of ['press', 'click']) {
+    const refused = await refusal(callTool(rt, 'desktop_act', { act, window: page, target: at(4, 5), borrowFocus: true }))
+    assert.deepEqual([refused.code, refused.message, pages], ['bad_request', said, []], act)
+  }
+  assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'click', window: 11, method: 'cdp', target: at(4, 5), borrowFocus: true }))).message, said)
+  // The session says the same to a host that calls it without the tool table, and a batch knows before its first step.
+  const direct = await refusal(rt.session.act(rt.caller, { act: 'click', window: page, target: at(4, 5), borrowFocus: true }))
+  assert.deepEqual([direct.code, direct.message, pages], ['bad_request', said, []])
+  const acts = helper.of('act').length
+  const stopped = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: press }, { tool: 'desktop_act', args: { act: 'click', window: page, target: at(4, 5), borrowFocus: true } }] }))
+  assert.deepEqual([stopped.code, stopped.message, helper.of('act').length], ['bad_request', `steps[1]: ${said}`, acts])
+  // At false it asks for nothing, on a page as anywhere.
+  await callTool(rt, 'desktop_act', { act: 'click', window: page, target: at(4, 5), borrowFocus: false })
+  assert.ok(pages.length > 0)
+  // Where it would allow nothing it is refused before anything is asked of the desktop. A pointer event has no key
+  // to send and the real pointer brings the app forward itself. The helper refuses the same calls, but only once
+  // the window is leased and, for the real pointer, the foreground asked for.
+  const nowhere = 'borrowFocus goes with a click or press on an element, under method auto or ax: it allows keyboard focus and a key behind other apps. A click at a point or by method event is a pointer event alone, and method foreground brings the app forward itself'
+  const asked = helper.calls.length
+  for (const call of [{ method: 'event' }, { method: 'foreground' }, { target: 'point:4,5' }, { act: 'press', method: 'foreground' }]) {
+    const refused = await refusal(callTool(rt, 'desktop_act', { ...press, act: 'click', ...call, borrowFocus: true }))
+    assert.deepEqual([refused.code, refused.message, helper.calls.length], ['bad_request', nowhere, asked], JSON.stringify(call))
+  }
+  const held = await refusal(rt.session.act(rt.caller, { act: 'click', window: 11, target: { ref: 'e3' }, method: 'foreground', borrowFocus: true }))
+  assert.deepEqual([held.code, held.message, helper.calls.length], ['bad_request', nowhere, asked])
+  const early = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: press }, { tool: 'desktop_act', args: { ...press, method: 'foreground', borrowFocus: true } }] }))
+  assert.deepEqual([early.code, early.message, helper.calls.length], ['bad_request', `steps[1]: ${nowhere}`, asked])
+  // The list of what a press takes does not name it: with it the sentence would pass its 200 bytes and lose the
+  // name it says back.
+  assert.match((await refusal(callTool(rt, 'desktop_act', { ...press, name: 'Save' }))).message, /^act press does not take name \(action, dialog take it, to aim by name give target "name:Save"\)\. It takes expect, window, target, method, button, count, mods, sensitive, generation, settleMs$/)
+  await rt.session.close()
+
+  // A helper from before the word would drop it, and its click would pass for the one that was asked for.
+  const { helper: old, rt: rt2 } = await runtime({ ...noApps, profile: 'unattended' })
+  const unread = await refusal(callTool(rt2, 'desktop_act', { ...press, borrowFocus: true }))
+  assert.deepEqual([unread.code, unread.retryable, unread.detail?.reason, unread.detail?.helperVersion, old.of('act').length], ['unavailable', false, 'borrow_focus_unsupported', '1.0.0', 0])
+  assert.match(unread.message, /older than borrowFocus and would drop it, so nothing was sent\. Update the app, or send the click without it$/)
+  await callTool(rt2, 'desktop_act', { ...press, borrowFocus: false })
+  assert.equal(old.of('act').length, 1, 'without the word the same helper is sent the press')
+  await rt2.session.close()
+  // Where an agent reads it: the argument's description and the help.
+  assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.borrowFocus as { description: string }).description, /^For click or press on a ref, method auto or ax\..*not_in_front.*tookFocus and focusRestored/)
+  const help = (await run('help')).out
+  assert.match(help, /press, click --target P \[--button right\] \[--count 2\] \[--mods cmd,shift\] \[--borrow-focus\]/)
+  assert.match(help, /--borrow-focus on a click or press by ref \(method auto or ax\) allows the way that takes the keyboard/)
 })
 
 test('a key that changes what a page is sent is one its kind takes for a page: the table refuses nothing the page route reads', async () => {
@@ -7439,7 +8068,7 @@ test('a batch checks every step in full before step one: a wrong value, kind, ta
 
 test('a command refuses an option it does not take, with the nearest it does, and exits 2', async () => {
   const stray = async (...argv: string[]) => { const result = await runRefused(...argv); assert.deepEqual([result.code, result.out], [2, ''], argv.join(' ')); return result.err }
-  assert.equal(await stray('windows', '--apps', 'Timetable'), 'clara-screen: windows does not take --apps (did you mean --app?). It takes --app, --title-contains, --on-screen-only, --wait-ms, --gone, --lines, --no-system-chrome and the options every command does\nRun clara-screen help for the commands.')
+  assert.equal(await stray('windows', '--apps', 'Timetable'), 'clara-screen: windows does not take --apps (did you mean --app?). It takes --app, --title-contains, --on-screen-only, --wait-ms, --gone, --lines, --no-system-chrome, --orient, --look and the options every command does\nRun clara-screen help for the commands.')
   assert.match(await stray('ax', '--window', '11', '--exact_name', 'Save'), /ax does not take --exact_name \(did you mean --exact-name\?\)\. It takes --window, --query, /)
   assert.match(await stray('ax', '--window', '11', '--exactName', 'Save', '--refresh', '1'), /--exactName \(did you mean --exact-name\?\), --refresh \(did you mean --fresh\?\)/)
   // An aim spelt as its own option is the target.
