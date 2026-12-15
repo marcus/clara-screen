@@ -875,6 +875,14 @@ test('where an act\'s time went is passed on whole or not at all, and a helper f
   const newer = await act({ method_used: 'ax', timing: { ...timing, passes: 2 } })
   assert.deepEqual([newer.timing, newer.raw.timing], [timing, { ...timing, passes: 2 }])
 
+  // The front handed back for an earlier act has a number of its own, after the cursor's travel, where it
+  // happened. It is in the total: 3 + 87 + 150 + 2 + 12 + 200 + 5.
+  const handed = await act({ method_used: 'ax', timing: { ...timing, handback: 150, total: 459 } })
+  assert.deepEqual(handed.timing, { ...timing, handback: 150, total: 459 })
+  assert.deepEqual(Object.keys(handed.timing!), ['checks', 'glide', 'handback', 'baselines', 'input', 'settle', 'evidence', 'total'])
+  // One of 0 says nothing, so it is not passed on. The stages are, since they still add up.
+  assert.deepEqual((await act({ method_used: 'ax', timing: { ...timing, handback: 0 } })).timing, timing)
+
   // A helper from before timing: the result is what it was, key for key.
   assert.deepEqual(await act({ method_used: 'ax', effect: 'changed' }), { methodUsed: 'ax', effect: 'changed', raw: { method_used: 'ax', effect: 'changed' } })
 
@@ -886,6 +894,8 @@ test('where an act\'s time went is passed on whole or not at all, and a helper f
     five, { ...timing, input: '12' }, { ...timing, total: 310 }, { ...timing, total: null }, [3, 87, 2, 12, 200, 5, 309], 'fast', 309, null,
     // These add up, and still are not whole milliseconds that happened: a half, a time below nothing, a number too large to be exact.
     { ...timing, settle: 199.5, evidence: 5.5 }, { ...timing, checks: 91, glide: -1 }, { ...nothing, checks: 2 ** 53, total: 2 ** 53 },
+    // A hand-back that the total does not hold, one that is in the total and not said, and one that is no whole number.
+    { ...timing, handback: 150 }, { ...timing, total: 459 }, { ...timing, handback: '150', total: 459 }, { ...timing, handback: 150.5, total: 459.5 }, { ...timing, handback: null },
   ]) {
     const result = await act({ method_used: 'ax', timing: odd })
     assert.equal('timing' in result, false, JSON.stringify(odd))

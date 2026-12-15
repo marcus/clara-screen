@@ -419,9 +419,11 @@ function choiceOf(reply: HelperReply): Choice | undefined {
 const ACT_STAGES = ['checks', 'glide', 'baselines', 'input', 'settle', 'evidence'] as const
 
 /**
- * Where a reply says the act's time went: the six stages and their sum, each a whole number of milliseconds.
- * Anything else is left out whole, since a part of it would say less than it seems to: a stage that is missing or
- * is no whole number, or stages that do not add up to `total`. A key this library does not know is not passed on.
+ * Where a reply says the act's time went: the six stages and `total`, each a whole number of milliseconds, and
+ * `handback` where the helper said one: the front handed back for an earlier act, which is in `total` and in no
+ * stage. Anything else is left out whole, since a part of it would say less than it seems to: a stage that is
+ * missing or is no whole number, a `handback` that is none, or numbers that do not add up to `total`. A key this
+ * library does not know is not passed on.
  */
 function timingOf(said: unknown): ActTiming | undefined {
   if (said === null || typeof said !== 'object') return undefined
@@ -432,9 +434,11 @@ function timingOf(said: unknown): ActTiming | undefined {
   }
   const [checks, glide, baselines, input, settle, evidence] = ACT_STAGES.map(whole)
   const total = whole('total')
-  if (checks === undefined || glide === undefined || baselines === undefined || input === undefined || settle === undefined || evidence === undefined || total === undefined) return undefined
-  if (checks + glide + baselines + input + settle + evidence !== total) return undefined
-  return { checks, glide, baselines, input, settle, evidence, total }
+  // A helper says `handback` only when it took time. One that says none handed nothing back, or is from before it.
+  const handback = from.handback === undefined ? 0 : whole('handback')
+  if (checks === undefined || glide === undefined || baselines === undefined || input === undefined || settle === undefined || evidence === undefined || total === undefined || handback === undefined) return undefined
+  if (checks + glide + baselines + input + settle + evidence + handback !== total) return undefined
+  return { checks, glide, ...(handback > 0 ? { handback } : {}), baselines, input, settle, evidence, total }
 }
 
 interface Pending { resolve(value: HelperReply): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }

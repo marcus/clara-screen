@@ -345,8 +345,9 @@ export interface ActResult {
 
 /**
  * Where one act's time went, in whole milliseconds. The six stages are the helper's, in the order they happen.
- * All six are always there, one with nothing to do reads 0, and they add up to `total` exactly. The wait for the
- * act's turn in its app, behind another act there, is in no stage and not in `total`.
+ * All six are always there, one with nothing to do reads 0, and with `handback`, where it is there, they add up
+ * to `total` exactly. The wait for the act's turn in its app, behind another act there, is in no stage and not in
+ * `total`.
  */
 export interface ActTiming {
   /**
@@ -356,6 +357,13 @@ export interface ActTiming {
   checks: number
   /** The agent's cursor shown and its travel to the point. Where it does not travel, the showing alone. */
   glide: number
+  /**
+   * The front handed back for an earlier act, before this one reads its baselines: where an app that an act of
+   * this caller or of another brought forward is still in front, the app the person was in is put in front again,
+   * which takes 150 ms, and up to a second where it does not come. It is this act's time and none of its work, so
+   * no stage holds it. There only when it took a millisecond or more.
+   */
+  handback?: number
   /** What is read before input, to compare afterwards: the element's state, the keyboard focus, the app's windows. */
   baselines: number
   /**
@@ -368,10 +376,11 @@ export interface ActTiming {
   settle: number
   /**
    * From the end of that pause to the helper's reply: the effect read, the later looks at a picture that reads the
-   * same, the submit of a `confirm`, and the front handed back where a background act took it.
+   * same, the submit of a `confirm`, the write that puts typed text right where the field changed it on the way,
+   * and the front handed back where a background act took it.
    */
   evidence: number
-  /** The helper's time on the act: the sum of the six stages. */
+  /** The helper's time on the act: the sum of the six stages, and of `handback` where it is there. */
   total: number
   /**
    * The whole call as the session ran it, from its first line to its result: the window's facts, the rules and a
