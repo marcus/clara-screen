@@ -7784,6 +7784,8 @@ test('borrowFocus goes with a click or press on a window to a helper that reads 
   const unread = await refusal(callTool(rt2, 'desktop_act', { ...press, borrowFocus: true }))
   assert.deepEqual([unread.code, unread.retryable, unread.detail?.reason, unread.detail?.helperVersion, old.of('act').length], ['unavailable', false, 'borrow_focus_unsupported', '1.0.0', 0])
   assert.match(unread.message, /older than borrowFocus and would drop it, so nothing was sent\. Update the app, or send the click without it$/)
+  // It is said before the helper is asked for anything on the act's account: no lease of the window, no foreground.
+  assert.deepEqual([old.of('lease_set').length, unread.sent, rt2.session.leases.all()], [0, false, []])
   await callTool(rt2, 'desktop_act', { ...press, borrowFocus: false })
   assert.equal(old.of('act').length, 1, 'without the word the same helper is sent the press')
   await rt2.session.close()

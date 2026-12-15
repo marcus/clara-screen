@@ -1611,13 +1611,20 @@ export class DesktopSession {
     return this.policy.evaluate({ caller, actionClass: 'clipboard' }).effect === 'allow' ? {} : { paste: false }
   }
 
-  /** Reject hard rules before any AX lookup. Prompts wait for the actual resolved target. */
-  private preflight(caller: Caller, info: WindowInfo, foreground: boolean, sensitive = false) {
+  /** The hard rule that denies this act whatever a person says and however idle they are, if there is one. Nothing is looked up for it and nobody is asked. */
+  private deniedOutright(caller: Caller, info: WindowInfo, foreground: boolean, sensitive = false): ReturnType<PolicyEngine['evaluate']> | undefined {
     const classes = new Set<ActionClass>([foreground ? 'act.foreground' : 'act.background', this.actClass(info, foreground, sensitive)])
     for (const actionClass of classes) {
       const decision = this.policy.evaluate({ caller, actionClass, bundle: info.bundle, ...unidentified(info), systemChrome: info.systemChrome, userActive: false })
-      if (decision.effect === 'deny') throw refusalFor(decision)
+      if (decision.effect === 'deny') return decision
     }
+    return undefined
+  }
+
+  /** Reject hard rules before any AX lookup. Prompts wait for the actual resolved target. */
+  private preflight(caller: Caller, info: WindowInfo, foreground: boolean, sensitive = false) {
+    const denied = this.deniedOutright(caller, info, foreground, sensitive)
+    if (denied) throw refusalFor(denied)
   }
 
   private async authorizeTarget(caller: Caller, info: WindowInfo, facts: TargetFacts, foreground: boolean, sensitive = false) {
@@ -3721,6 +3728,19 @@ export class DesktopSession {
     let current = info
     const stillGood = (): void => { for (const aim of aims) this.target(aim, current, caller) }
     let asked = false
+    // A helper from before `borrowFocus` would drop the word, so the act is not sent to it
+    // (`HelperClient.borrowUnsupported`). That is said here, before a person is asked to approve the act or to let
+    // its window be read, and before the helper is asked for the window's lease or for the foreground: each would
+    // be asked on account of an act that cannot go out. A rule that denies the act outright stands whatever the
+    // helper reads, and answers below as it always did. A hello that cannot be had says nothing here: the act's
+    // own way says what is wrong with the helper.
+    if (request.borrowFocus === true && !this.deniedOutright(caller, info, foreground, sensitive)) {
+      const dropped = await this.registry.helper?.borrowUnsupported().catch(() => undefined)
+      if (dropped) {
+        this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, dropped), detail: actAudit(request, guarded, undefined, dropped) })
+        throw dropped
+      }
+    }
     if (guarded) {
       this.preflight(caller, info, foreground, sensitive)
       if (method === 'cdp' || info.window < 0 || request.act === 'dialog') this.unsupportedTarget()

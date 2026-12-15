@@ -365,6 +365,87 @@ test('an act with borrowFocus takes the foreground lease for itself and gives it
   await behind.session.close()
 })
 
+test('an act with borrowFocus that the helper would drop is refused before anyone is asked on its account', async () => {
+  const press = { act: 'press', window: MAIL, target: { ref: 'e3' }, method: 'ax', borrowFocus: true } as const
+  const dropped = (e: unknown): boolean => refusal('unavailable')(e) && (e as ScreenRefusal).detail?.reason === 'borrow_focus_unsupported' && (e as ScreenRefusal).retryable === false && (e as ScreenRefusal).sent === false
+    && /older than borrowFocus and would drop it, so nothing was sent\. Update the app, or send the click without it$/.test((e as ScreenRefusal).message)
+  const reads = <T extends { desktop: Desktop }>(made: T): T => {
+    made.desktop.hello = { ...made.desktop.hello, capabilities: { ...(made.desktop.hello.capabilities as object), borrow_focus: true } }
+    return made
+  }
+  // What the helper is asked on an act's account: a lease, the foreground, a description of its target, the act, a picture.
+  const askedOf = (desktop: Desktop): string[] => desktop.calls.filter(c => ['lease_set', 'lease_clear', 'describe', 'act', 'capture'].includes(c.op)).map(c => c.op === 'lease_set' && c.fields.foreground ? 'lease_set foreground' : c.op)
+  const refusedLines = (audit: AuditEntry[]) => audit.filter(e => e.event === 'screen.act').map(e => [e.effect, e.reason, e.actionClass])
+
+  // Supervised: a person approves an act in front. The stock helper is one from before the word, which drops it.
+  // Asked first, the person would approve an act that is then not sent.
+  const people: string[] = []
+  const approvals = { requestApproval: async (request: ApprovalRequest) => { people.push(request.actionClass); return { approved: true } } }
+  // What a person was asked to approve since the last look.
+  const asked = (): string[] => people.splice(0)
+  const supervised = sessionFor({ config: { defaultProfile: 'supervised' }, approvals })
+  await assert.rejects(supervised.session.act(alice, { ...press, afterShot: true }), dropped)
+  assert.deepEqual([asked(), askedOf(supervised.desktop), supervised.session.leases.all()], [[], [], []])
+  // On a sensitive app the act asks twice, for the foreground and for the app: neither question is put.
+  await assert.rejects(supervised.session.act(alice, { ...press, sensitive: true }), dropped)
+  assert.deepEqual([asked(), askedOf(supervised.desktop)], [[], []])
+  // The trail has each refusal as one line of the act, by its code and reason, and no decision: none was made.
+  assert.deepEqual(refusedLines(supervised.audit), [['refused', 'unavailable: borrow_focus_unsupported', 'act.foreground'], ['refused', 'unavailable: borrow_focus_unsupported', 'act.sensitive']])
+  assert.deepEqual(supervised.audit.filter(e => e.event === 'policy.decision'), [])
+  await supervised.session.close()
+  // A helper that reads the word: the person is asked, and the act goes out under the foreground.
+  const read = reads(sessionFor({ config: { defaultProfile: 'supervised' }, approvals }))
+  await read.session.act(alice, press)
+  assert.deepEqual([asked(), askedOf(read.desktop)], [['act.foreground'], ['lease_set', 'lease_set foreground', 'act', 'lease_clear']])
+  await read.session.close()
+
+  // Concurrent, where the helper decides the handoff and may show the person its pill: it is not asked for the foreground.
+  const concurrent = sessionFor({ userActive: undefined, config: { defaultProfile: 'concurrent' } })
+  await assert.rejects(concurrent.session.act(alice, press), dropped)
+  assert.deepEqual(askedOf(concurrent.desktop), [])
+  await concurrent.session.close()
+  // With the person at the Mac the answer is the same and comes at once. user_active would have the caller wait
+  // for an act that cannot go out when the wait is over.
+  const busy = sessionFor({ config: { defaultProfile: 'concurrent' }, userActive: () => true })
+  await assert.rejects(busy.session.act(alice, press), dropped)
+  assert.deepEqual(askedOf(busy.desktop), [])
+  await busy.session.close()
+
+  // A rule that denies the act outright stands whatever the helper reads, and answers first, with its decision on the trail.
+  const effects = { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'deny', 'act.sensitive': 'deny' } as const
+  const behind = sessionFor({ config: { defaultProfile: 'behind', profiles: { behind: { name: 'behind', effects } } } })
+  await assert.rejects(behind.session.act(alice, press), refusal('policy_denied'))
+  assert.deepEqual([askedOf(behind.desktop), behind.audit.filter(e => e.event === 'policy.decision').map(e => [e.actionClass, e.effect]), refusedLines(behind.audit)], [[], [['act.foreground', 'deny']], []])
+  await behind.session.close()
+
+  // Under a host's target policy the window is read to describe the target to the classifier. So a person may be
+  // asked to let it be read, and the helper is asked for the window's lease. Neither is asked for an act that
+  // cannot go out, and the classifier is shown nothing.
+  let shown = 0
+  const reading = { ...effects, 'observe.ax': 'prompt', 'act.foreground': 'allow' } as const
+  const guarded = sessionFor({ policy: new PolicyEngine({ defaultProfile: 'asks', profiles: { asks: { name: 'asks', effects: reading } } }, { classify: () => { shown += 1; return 'prompt' }, approvals }) })
+  await assert.rejects(guarded.session.act(alice, press), dropped)
+  assert.deepEqual([shown, asked(), askedOf(guarded.desktop), guarded.desktop.of('ax_tree').length], [0, [], [], 0])
+  // There the trail says that an act was refused and not why: a reason can carry what the target is.
+  assert.deepEqual(refusedLines(guarded.audit), [['refused', 'Action refused', 'act.foreground']])
+  await guarded.session.close()
+  // And a hard rule answers first there too, as it did.
+  const guardedBehind = sessionFor({ policy: new PolicyEngine({ defaultProfile: 'behind', profiles: { behind: { name: 'behind', effects } } }, { classify: () => 'allow' }) })
+  await assert.rejects(guardedBehind.session.act(alice, press), refusal('policy_denied'))
+  await guardedBehind.session.close()
+
+  // A helper that cannot be asked what it reads says nothing here. The act goes its way, as it did: the person is
+  // asked, and the act's own question to the helper says what is wrong, before the act is sent.
+  const silent = sessionFor({ config: { defaultProfile: 'supervised' }, approvals })
+  const helloOf = silent.registry.helper!.hello.bind(silent.registry.helper!)
+  let failing = true
+  silent.registry.helper!.hello = async () => { if (failing) throw new ScreenRefusal('unavailable', 'the helper said nothing of itself'); return helloOf() }
+  await assert.rejects(silent.session.act(alice, press), (e: unknown) => refusal('unavailable')(e) && (e as ScreenRefusal).message === 'the helper said nothing of itself')
+  assert.deepEqual([asked(), askedOf(silent.desktop)], [['act.foreground'], ['lease_set', 'lease_set foreground', 'lease_clear']])
+  failing = false
+  await silent.session.close()
+})
+
 test('an act is told the word that sends the key a click left out behind other apps, and an intent, which takes no such word, is not', async () => {
   // Focus plus the control's key is left out while the app is behind others, and `tried` says so. Only an act can
   // allow it (borrowFocus), so the session adds the word to an act's refusal. The helper's sentence has none, and
