@@ -7002,6 +7002,243 @@ test('starting or quitting an app asks a helper it has not connected to yet whet
   }
 })
 
+/**
+ * Sessions that no helper speaks for, over the Mac's own launcher with a way to run commands that runs none: it
+ * writes down what it was asked for and answers as the commands would. Nothing is started, nothing is asked to
+ * quit, and no real screen is asked about. `screen` is what the check of the screen lock writes, and a person is
+ * asked before the Ledger app is started or quit.
+ */
+async function unhelped() {
+  const { createMacLauncher } = await import('../src/router/session.ts')
+  const { OffHelperPort } = await import('../src/capabilities/index.ts')
+  const world = {
+    ran: [] as string[], asked: [] as string[], running: true,
+    screen: (): { ok?: boolean; stdout?: string; stderr?: string; timedOut?: true } => ({ stdout: '{"locked":false}\n' }),
+    onAsk: (): void => {},
+  }
+  const stock = createMacLauncher(async (file, args) => {
+    const wrote = (stdout: string) => ({ ok: true, stdout, stderr: '' })
+    if (file === '/usr/bin/open') { world.ran.push('open'); world.running = true; return wrote('') }
+    if (args[1] !== 'JavaScript') { world.ran.push('quit'); world.running = false; return wrote('') }
+    // The check of the lock is the one script that takes no argument.
+    if (args.length === 4) { world.ran.push('locked?'); return { ...wrote(''), ...world.screen() } }
+    if (args.at(-1) === 'com.example.Ledger') return wrote(JSON.stringify({ running: world.running }))
+    world.ran.push('lookup')
+    return wrote('{"path":"/Applications/Ledger.app","bundle":"com.example.Ledger"}')
+  })
+  const made = (registry: CapabilityRegistry, launcher: SessionOptions['launcher'] = stock) => {
+    const audit: AuditEntry[] = []
+    const session = new DesktopSession({
+      registry, userActive: () => false, audit: { record: e => { audit.push(e) } }, launcher, openSettleMs: 0,
+      policy: { defaultProfile: 'supervised', bundles: { 'com.example.Ledger': 'prompt' } },
+      approvals: { requestApproval: async request => { world.asked.push(request.actionClass); world.onAsk(); return { approved: true } } },
+    })
+    /** What the trail says of the starts or the quits, the newest last. */
+    const lines = (event: 'screen.open' | 'screen.quit') => audit.filter(e => e.event === event).map(e => [e.effect, e.reason])
+    return { session, lines }
+  }
+  /** A helper that is not running: it cannot be connected to, and whatever is asked of it is refused. */
+  const unreachable = (): HelperPort => ({
+    request: () => Promise.reject(new ScreenRefusal('unavailable', 'Clara Screen is not running')),
+    onEvent: () => () => {}, connect: async () => false, state: () => ({ connected: false, socket: 'memory' }),
+  })
+  return {
+    world, stock, made, taken: (): string[] => world.ran.splice(0),
+    // The three ways a session has no helper to hear from: switched off for this process, not running, and none at all.
+    off: () => new CapabilityRegistry({ helper: new OffHelperPort() }), away: () => new CapabilityRegistry({ helper: unreachable() }), none: () => new CapabilityRegistry({}),
+    LOCKED: { stdout: '{"locked":true}\n' }, UNLOCKED: { stdout: '{"locked":false}\n' },
+  }
+}
+/** The refusal of a quit or a start under a screen that could not be seen: nothing was sent, and it ends with the way on. */
+const unseen = (why: string, unsent: string, retryable: boolean) => (error: unknown): true => {
+  assert.ok(error instanceof ScreenRefusal, String(error))
+  assert.deepEqual(error.toJSON(), {
+    code: 'unavailable', retryable, detail: { reason: 'lock_unknown' },
+    message: `could not tell whether the screen is locked: ${why}, so ${unsent}. Start the Clara Screen helper for this host to ask, or run this host in the session of the person at the screen`,
+  })
+  return true
+}
+/** Each way the Mac's own check of the lock cannot tell, as the launcher says it: only one that ran out of time is worth another try. */
+const UNSEEN: [wrote: { ok?: boolean; stdout?: string; stderr?: string; timedOut?: true }, why: string, retryable: boolean][] = [
+  [{ stdout: '{}\n' }, 'macOS has no session at the screen for this process to read', false],
+  [{ ok: false, stderr: 'execution error: Error: pat is not at the screen (-2700)' }, 'the check could not be run', false],
+  [{ ok: false, timedOut: true }, 'the check did not answer in time', true],
+  [{ stdout: 'pat\n' }, 'the check gave no answer', false],
+]
+
+test('a quit that no helper ever answered for asks the launcher whether the screen is locked, at both of its checks: a locked screen is refused as a helper\'s lock is, and so is a screen that cannot be seen', async () => {
+  const { world, stock, made, taken, off, away, none, LOCKED, UNLOCKED } = await unhelped()
+  const quit = (session: DesktopSession) => session.quit(alice, { app: 'Ledger', timeoutMs: 0 })
+  const cancelled = (e: unknown): boolean => refusal('stopped')(e) && (e as ScreenRefusal).retryable === true && (e as ScreenRefusal).detail?.reason === 'cancelled'
+
+  for (const registry of [off, away, none]) {
+    const { session, lines } = made(registry())
+    const fresh = (): void => { world.running = true; world.screen = () => UNLOCKED; world.onAsk = () => {}; taken(); world.asked.length = 0 }
+
+    // Unlocked: asked before the app is looked up or the person is asked, and once more before the app is asked.
+    // Before, a quit asked nobody about the screen here, and went out under a locked one.
+    fresh()
+    assert.equal((await quit(session)).quit, true)
+    assert.deepEqual([taken(), world.asked, lines('screen.quit')], [['locked?', 'lookup', 'locked?', 'quit'], ['act.background'], [['ok', undefined]]])
+
+    // Locked: the refusal a helper's lock gets, before anything is looked up or anyone is asked.
+    fresh()
+    world.screen = () => LOCKED
+    await assert.rejects(quit(session), lockedOut)
+    assert.deepEqual([taken(), world.asked, lines('screen.quit').length], [['locked?'], [], 1])
+    // A lock that comes while the person is asked: their yes quits nothing, and the trail says why.
+    fresh()
+    world.onAsk = () => { world.screen = () => LOCKED }
+    await assert.rejects(quit(session), lockedOut)
+    assert.deepEqual([taken(), world.asked, lines('screen.quit').at(-1)], [['locked?', 'lookup', 'locked?'], ['act.background'], ['refused', 'locked: locked']])
+
+    // A screen that cannot be seen is not taken to be unlocked: refused with nothing sent, whichever way the check
+    // failed, at the first check and at the second.
+    for (const [wrote, why, retryable] of UNSEEN) {
+      fresh()
+      world.screen = () => wrote
+      await assert.rejects(quit(session), unseen(why, 'Ledger was not asked to quit', retryable), why)
+      assert.deepEqual([taken(), world.asked], [['locked?'], []], why)
+      fresh()
+      world.onAsk = () => { world.screen = () => wrote }
+      await assert.rejects(quit(session), unseen(why, 'Ledger was not asked to quit', retryable), why)
+      assert.deepEqual([taken(), world.asked, lines('screen.quit').at(-1)], [['locked?', 'lookup', 'locked?'], ['act.background'], ['refused', 'unavailable: lock_unknown']], why)
+    }
+
+    // A call its client cancels while the launcher is asked is the cancelled call it is, whatever the launcher
+    // went on to say: nothing was sent, so it may be made again.
+    for (const second of [false, true]) {
+      fresh()
+      const cancel = new AbortController()
+      const during = (): void => { world.screen = () => { cancel.abort(); return UNLOCKED } }
+      if (second) world.onAsk = during
+      else during()
+      await assert.rejects(session.during(() => quit(session), cancel.signal), cancelled)
+      assert.deepEqual(taken(), second ? ['locked?', 'lookup', 'locked?'] : ['locked?'])
+    }
+    await session.close()
+  }
+
+  // A helper that answered is the one that says, and the launcher is not asked: also a helper that says nothing of
+  // the lock, and one that has gone since. Here the launcher would say that the screen is locked, and the quit
+  // goes out all the same.
+  for (const [said, gone] of [[{ locked: false }, false], [{}, false], [{ locked: false }, true]] as const) {
+    const heard = sessionFor({ launcher: stock, config: { defaultProfile: 'unattended' } })
+    const hello = { helper_version: '1.0.0', armed: true, ...said }
+    Object.assign(heard.desktop, { state: () => ({ connected: !gone, socket: 'memory', hello }), connect: async () => false })
+    world.running = true
+    world.screen = () => LOCKED
+    taken()
+    assert.equal((await quit(heard.session)).quit, true, JSON.stringify([said, gone]))
+    assert.deepEqual(taken(), ['lookup', 'quit'], JSON.stringify([said, gone]))
+    await heard.session.close()
+  }
+
+  // A host's own launcher is asked the same way. What it throws is why: in its own words when it says that it
+  // cannot tell, in the session's when it says anything else, and worth another try only when its refusal says so.
+  // An answer that is neither yes nor no is no answer.
+  const lidBusy = 'could not tell whether the screen is locked: the lid sensor is busy'
+  const hostSays: [locked: () => unknown, why: string, retryable: boolean][] = [
+    [async () => { throw new Error('the lid sensor did not answer.') }, 'the lid sensor did not answer', false],
+    [() => { throw new Error('the lid sensor did not answer') }, 'the lid sensor did not answer', false],
+    [async () => { throw new ScreenRefusal('unavailable', lidBusy, { retryable: true, detail: { reason: 'lock_unknown' } }) }, 'the lid sensor is busy', true],
+    [async () => { throw new ScreenRefusal('unavailable', lidBusy, { detail: { reason: 'lock_unknown' } }) }, 'the lid sensor is busy', false],
+    [async () => { throw new ScreenRefusal('busy', 'the lid sensor is busy', { retryable: true }) }, 'the lid sensor is busy', true],
+    ...[undefined, null, 'no', 0, 1].map((answer): [() => unknown, string, boolean] => [async () => answer, 'the launcher gave no answer', false]),
+  ]
+  for (const [locked, why, retryable] of hostSays) {
+    const quits: string[] = []
+    const { session } = made(off(), { bundleOf: async () => 'com.example.Ledger', launch: async () => {}, quit: async bundle => { quits.push(bundle) }, isRunning: async () => true, locked: locked as () => Promise<boolean> })
+    await assert.rejects(quit(session), unseen(why, 'Ledger was not asked to quit', retryable), why)
+    assert.deepEqual(quits, [], why)
+    await session.close()
+  }
+  // One that cannot be asked at all leaves the quit as it was before: it goes out, whatever the screen shows.
+  for (const registry of [off, away, none]) {
+    const quits: string[] = []
+    let there = true
+    const { session } = made(registry(), { bundleOf: async () => 'com.example.Ledger', launch: async () => {}, quit: async bundle => { quits.push(bundle); there = false }, isRunning: async () => there })
+    assert.equal((await quit(session)).quit, true)
+    assert.deepEqual(quits, ['com.example.Ledger'])
+    await session.close()
+  }
+})
+
+test('an app start asks the launcher whether the screen is locked only in a session with no helper at all, where no window list stands in its way', async () => {
+  const { world, made, taken, off, away, none, LOCKED, UNLOCKED } = await unhelped()
+  const open = (session: DesktopSession, activate: boolean) => session.open(alice, { app: 'Ledger', timeoutMs: 0, ...(activate ? { activate } : {}) })
+  const cancelled = (e: unknown): boolean => refusal('stopped')(e) && (e as ScreenRefusal).retryable === true && (e as ScreenRefusal).detail?.reason === 'cancelled'
+  const fresh = (): void => { world.running = false; world.screen = () => UNLOCKED; world.onAsk = () => {}; taken(); world.asked.length = 0 }
+
+  // No helper at all: the list of the app's windows is empty there and refuses nothing. Before, such a start asked
+  // nobody about the screen, and went out under a locked one.
+  const { session, lines } = made(none())
+  for (const activate of [false, true]) {
+    const asks = [activate ? 'act.foreground' : 'act.background']
+    // Unlocked: asked before the app is looked up or the person is asked, and once more before the app is started.
+    fresh()
+    const started = await open(session, activate)
+    assert.deepEqual([taken(), world.asked, started.timedOut, started.running, lines('screen.open').at(-1)], [['locked?', 'lookup', 'locked?', 'open'], asks, true, true, ['ok', undefined]])
+
+    // Locked: the refusal a helper's lock gets, before anything is looked up or anyone is asked.
+    fresh()
+    world.screen = () => LOCKED
+    const before = lines('screen.open').length
+    await assert.rejects(open(session, activate), lockedOut)
+    assert.deepEqual([taken(), world.asked, lines('screen.open').length], [['locked?'], [], before])
+    // A lock that comes while the person is asked: their yes starts nothing, and the trail says why.
+    fresh()
+    world.onAsk = () => { world.screen = () => LOCKED }
+    await assert.rejects(open(session, activate), lockedOut)
+    assert.deepEqual([taken(), world.asked, lines('screen.open').at(-1)], [['locked?', 'lookup', 'locked?'], asks, ['refused', 'locked: locked']])
+
+    // A screen that cannot be seen: refused with nothing started, at the first check and at the second.
+    for (const [wrote, why, retryable] of UNSEEN) {
+      fresh()
+      world.screen = () => wrote
+      await assert.rejects(open(session, activate), unseen(why, 'Ledger was not started', retryable), why)
+      assert.deepEqual([taken(), world.asked], [['locked?'], []], why)
+      fresh()
+      world.onAsk = () => { world.screen = () => wrote }
+      await assert.rejects(open(session, activate), unseen(why, 'Ledger was not started', retryable), why)
+      assert.deepEqual([taken(), world.asked, lines('screen.open').at(-1)], [['locked?', 'lookup', 'locked?'], asks, ['refused', 'unavailable: lock_unknown']], why)
+    }
+
+    // Cancelled while the launcher is asked: the cancelled call it is, and nothing was started.
+    for (const second of [false, true]) {
+      fresh()
+      const cancel = new AbortController()
+      const during = (): void => { world.screen = () => { cancel.abort(); return UNLOCKED } }
+      if (second) world.onAsk = during
+      else during()
+      await assert.rejects(session.during(() => open(session, activate), cancel.signal), cancelled)
+      assert.deepEqual(taken(), second ? ['locked?', 'lookup', 'locked?'] : ['locked?'])
+    }
+  }
+  await session.close()
+
+  // A helper that is switched off, or one that is not running: its list of windows is refused, and the start with
+  // it, as before. The launcher is asked nothing there, so no process is started for a call that is refused
+  // anyway. Here it would say that the screen is locked, and nobody hears it.
+  for (const [registry, words] of [[off, 'the Clara Screen helper is switched off for this process'], [away, 'Clara Screen is not running']] as const) {
+    const helped = made(registry())
+    for (const activate of [false, true]) {
+      fresh()
+      world.screen = () => LOCKED
+      await assert.rejects(open(helped.session, activate), (e: unknown) => { assert.deepEqual((e as ScreenRefusal).toJSON(), { code: 'unavailable', message: words }); return true })
+      assert.deepEqual(taken(), ['lookup'])
+    }
+    await helped.session.close()
+  }
+
+  // A launcher that cannot be asked, a host's own without `locked`: the start goes out as it did before.
+  const starts: string[] = []
+  const own = made(none(), { bundleOf: async () => 'com.example.Ledger', launch: async app => { starts.push(app) } })
+  await open(own.session, false)
+  assert.deepEqual(starts, ['Ledger'])
+  await own.session.close()
+})
+
 test('a one-shot call asks a helper it has not connected to yet whether everything is stopped before a person is asked about the clipboard and before it takes a lease', async () => {
   /** askingSession() whose helper has not been spoken to. Connecting to it, or the first thing asked of it, gives its hello. */
   const unconnected = (armed: boolean) => {

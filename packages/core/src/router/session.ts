@@ -748,6 +748,14 @@ export interface AppLauncher {
    */
   isRunning?(bundle: string): Promise<boolean>
   /**
+   * Whether the screen is locked or asleep, or another person has it. It is asked where no helper says, by a quit
+   * that no helper ever answered for and by an app start in a session with no helper at all: before the app is
+   * looked up or anyone is asked, and once more before the app is asked to quit or started. A check that could not
+   * be made is not "not locked": it throws, and says why. A launcher without it cannot be asked, and such a quit
+   * or start then goes out whatever the screen shows.
+   */
+  locked?(): Promise<boolean>
+  /**
    * The names of the apps a person opens that are installed here, without the system's own agents. A name
    * `bundleOf` does not know is refused with the closest of them that policy does not hide.
    */
@@ -996,6 +1004,45 @@ async function appRuns(exec: Run, bundle: string): Promise<boolean> {
   return answer.running
 }
 /**
+ * Whether the screen is locked, for `macLauncher`: `{"locked":true}` or `{"locked":false}`, and `{}` where macOS
+ * has no session for this process to read. Like the lookup it runs in `osascript -l JavaScript`, sends no Apple
+ * event to any app and draws nothing, so there is nothing to consent to. It takes no argument. It asks what the
+ * helper asks when it starts: the session macOS keeps for the person at the screen, for the flag that is set while
+ * the screen is locked and for whether this session is the one at the screen, which it is not while another person
+ * is switched in. It asks whether the main display is asleep as well, which the helper hears of as it happens.
+ *
+ * That session is a dictionary, and it holds more than the two: the person's user id and short name are among the
+ * keys its header lists. All of it stays in that process. The script reads the two by their names, and one line
+ * with the one word leaves. A session that does not say whether it is the one at the screen is no session to read:
+ * a screen that cannot be seen is not taken to be unlocked.
+ */
+const SCREEN_LOCKED = `ObjC.import('CoreGraphics')
+function run() {
+  const found = $.CGSessionCopyCurrentDictionary(), session = found ? ObjC.castRefToObject(found) : undefined
+  if (!session || session.isNil()) return '{}'
+  const says = key => { const value = session.objectForKey(key); return value.isNil() ? undefined : !!ObjC.unwrap(value) }
+  const atScreen = says('kCGSSessionOnConsoleKey')
+  if (atScreen === undefined) return '{}'
+  return JSON.stringify({ locked: !atScreen || says('CGSSessionScreenIsLocked') === true || !!$.CGDisplayIsAsleep($.CGMainDisplayID()) })
+}`
+/** A check of the screen that could not be made. That is not a screen that is unlocked, and it is never said as one. */
+const lockUnknown = (why: string, retryable: boolean): ScreenRefusal =>
+  new ScreenRefusal('unavailable', `could not tell whether the screen is locked: ${why}`, { retryable, detail: { reason: 'lock_unknown' } })
+/**
+ * Whether the screen is locked, or the refusal for a check that failed. The one line the check wrote is compared
+ * with the three it can be, and nothing else it wrote is read or passed on, on either stream: any other output is
+ * a check that gave no answer.
+ */
+async function screenIsLocked(exec: Run): Promise<boolean> {
+  const r = await exec('/usr/bin/osascript', ['-l', 'JavaScript', '-e', SCREEN_LOCKED])
+  if (r.timedOut) throw lockUnknown('the check did not answer in time', true)
+  if (!r.ok) throw lockUnknown('the check could not be run', false)
+  const said = r.stdout.trim()
+  if (said === '{"locked":true}') return true
+  if (said === '{"locked":false}') return false
+  throw lockUnknown(said === '{}' ? 'macOS has no session at the screen for this process to read' : 'the check gave no answer', false)
+}
+/**
  * Where the apps a person opens by name are installed, each read with the folders inside it (Utilities): what
  * `installed` lists, for the names a refusal suggests. CoreServices holds over a hundred agents nobody opens by
  * name, so only its own Applications folder and the Finder are taken from it. Launch Services itself finds an app
@@ -1033,6 +1080,7 @@ export function createMacLauncher(exec: Run = commandRunner()): AppLauncher {
       if (!r.ok) throw new ScreenRefusal('unavailable', `could not quit ${bundle}: ${r.stderr}`, { detail: { reason: 'quit_failed' } })
     },
     isRunning: bundle => appRuns(exec, bundle),
+    locked: () => screenIsLocked(exec),
     async installed() {
       const names = new Set<string>()
       const list = async (folder: string, inside: boolean): Promise<void> => {
@@ -2145,6 +2193,10 @@ export class DesktopSession {
     const launcher = this.options.launcher ?? macLauncher
     const activate = request.activate === true
     await this.launchStop(caller)
+    // With no helper at all no window list stands in the way of a start under a locked screen, so the launcher is
+    // asked whether it is locked, here and once more before the app is started (`lockUnseen`). A helper that is
+    // switched off or cannot be reached refuses the list, and the start with it: nothing more is asked there.
+    if (!this.registry.helper) await this.lockUnseen(caller, launcher, `${app} was not started`)
     await this.authorize(caller, 'observe.metadata')
     this.refuseWhateverApp(caller, activate ? 'act.foreground' : 'act.background', `open ${app}`)
     const bundle = await launcher.bundleOf(app)
@@ -2160,6 +2212,7 @@ export class DesktopSession {
     let leave: LeaveForeground | undefined
     try {
       if (activate) leave = await this.enterForeground(caller, `open ${app}`)
+      if (!this.registry.helper) await this.lockUnseen(caller, launcher, `${app} was not started`)
       await this.launchStop(caller)
       await launcher.launch(app, { activate })
     } catch (error) {
@@ -2386,6 +2439,12 @@ export class DesktopSession {
    * on the audit trail as every quit that was sent does, and its refusal is the stop of a cancelled call that is
    * not one to make again: `retryable: false`, with `detail.quitSent`.
    *
+   * None of this needs a helper, so there may be none that ever said whether the screen is locked. The launcher is
+   * asked then (`AppLauncher.locked`), at the two places a helper's word is read: before the app is looked up or
+   * anyone is asked, and once more before the app is asked to quit. A locked screen is refused as a helper's lock
+   * is. A launcher that cannot tell is refused too, with nothing sent: `unavailable` with `detail.reason:
+   * "lock_unknown"`, and `retryable` only where the check ran out of time.
+   *
    * Quitting an app on the `sensitiveBundles` list is `act.sensitive`, as opening it is: the agent behind a system
    * prompt is one by default, and quitting it would dismiss the prompt.
    */
@@ -2393,7 +2452,7 @@ export class DesktopSession {
     const app = this.appNamed(request.app, 'quit', 'TextEdit')
     if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `apps cannot be quit on the ${this.registry.surface} surface from here`)
     const launcher = this.options.launcher ?? macLauncher
-    await this.launchStop(caller)
+    await this.quitStop(caller, app, launcher)
     await this.authorize(caller, 'observe.metadata')
     this.refuseWhateverApp(caller, 'act.background', `quit ${app}`)
     const bundle = await launcher.bundleOf(app)
@@ -2414,7 +2473,7 @@ export class DesktopSession {
       return { app, bundle, quit: true, running: false, windows: [], waitedMs: this.now() - started }
     }
     if (!launcher.quit) throw new ScreenRefusal('unavailable', 'this launcher cannot quit apps', { detail: { reason: 'no_quit' } })
-    try { await this.launchStop(caller); await launcher.quit(bundle) } catch (error) {
+    try { await this.quitStop(caller, app, launcher); await launcher.quit(bundle) } catch (error) {
       this.record('screen.quit', caller, { actionClass, bundle, effect: 'refused', reason: refusalAudit(error), detail: { app } })
       throw error
     }
@@ -2570,7 +2629,8 @@ export class DesktopSession {
    * Starting and quitting an app go through the host, so no helper refuses them after a stop or while the screen is
    * locked. They are refused here: for a caller the person stopped, for a call its client cancelled, and for
    * everyone while the helper says that everything is stopped or that the screen is locked. No helper, or one that
-   * was never reached, has no stop to keep, and nothing here says whether the screen is locked then.
+   * was never reached, has no stop to keep, and nothing here says whether the screen is locked then: a quit, and a
+   * start in a session with no helper at all, ask the launcher (`lockUnseen`).
    */
   private async launchStop(caller: Caller): Promise<void> {
     const stop = this.stopOf(caller)
@@ -2587,6 +2647,40 @@ export class DesktopSession {
     const hello = port?.state().hello
     if (hello?.armed === false) throw allStopped()
     if (hello?.locked === true) throw screenLocked()
+  }
+  /**
+   * Whether the screen is locked, asked of the launcher where no helper says, for what goes out through the host
+   * with nothing in its way: a quit, and an app start in a session that has no helper at all. A locked screen is
+   * refused as a helper's lock is. A screen that cannot be seen is not taken to be unlocked: when the launcher
+   * cannot tell, the call is refused with nothing sent, in words that end with the way on. A launcher that cannot
+   * be asked, a host's own without `locked`, leaves the call as it was before: it goes out.
+   */
+  private async lockUnseen(caller: Caller, launcher: AppLauncher, unsent: string): Promise<void> {
+    if (!launcher.locked) return
+    let said: { locked?: unknown; failed?: unknown }
+    try { said = { locked: await launcher.locked() } } catch (failed) { said = { failed } }
+    // Stopped or cancelled while the launcher was asked: that is what the caller is told, whatever the launcher said.
+    const stop = this.stopOf(caller)
+    if (stop) throw stop
+    if (said.locked === true) throw screenLocked()
+    if (said.locked === false) return
+    // A launcher that says in its own words that it cannot tell is quoted. Anything else it threw or answered is said here.
+    const { failed } = said
+    const why = failed instanceof ScreenRefusal && failed.detail?.reason === 'lock_unknown' ? failed.message
+      : `could not tell whether the screen is locked: ${failed === undefined ? 'the launcher gave no answer' : failed instanceof Error ? failed.message : String(failed)}`
+    throw new ScreenRefusal('unavailable', `${why.replace(/\.\s*$/, '')}, so ${unsent}. Start the Clara Screen helper for this host to ask, or run this host in the session of the person at the screen`, {
+      retryable: failed instanceof ScreenRefusal && failed.retryable === true, detail: { reason: 'lock_unknown' },
+    })
+  }
+  /**
+   * `launchStop` for a quit, which needs no helper at all: a launcher that says whether the app runs asks the app
+   * and sees it go with none. Where a helper ever answered, what it said of the screen stands, also what it said
+   * last. Where none ever did, the launcher is asked (`lockUnseen`), at both of the session's checks, so that
+   * nobody is asked about a quit under a lock and no app is asked to quit under one.
+   */
+  private async quitStop(caller: Caller, app: string, launcher: AppLauncher): Promise<void> {
+    await this.launchStop(caller)
+    if (!this.registry.helper?.port.state().hello) await this.lockUnseen(caller, launcher, `${app} was not asked to quit`)
   }
   /** Why input under these leases is over, when the person's stop, the client's cancel or the foreground limit ended it. */
   private whyEnded(caller: Caller, leases: (Lease | undefined)[]): ScreenRefusal | undefined {

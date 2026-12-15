@@ -315,6 +315,108 @@ test('what the check of a running app answers is that it runs, that it does not,
   }
 })
 
+const lockUnknown = (why: string, retryable: boolean) => refused({ code: 'unavailable', message: `could not tell whether the screen is locked: ${why}`, retryable, detail: { reason: 'lock_unknown' } })
+
+test('what the check of the screen lock answers is locked, not locked, or a check that failed: any other output is no answer, and none of it is passed on', async () => {
+  assert.equal(await answering({ stdout: '{"locked":true}\n' }).locked!(), true)
+  assert.equal(await answering({ stdout: '{"locked":false}\n' }).locked!(), false)
+  // macOS handed the check no session: a host outside the session of the person at the screen.
+  await assert.rejects(answering({ stdout: '{}\n' }).locked!(), lockUnknown('macOS has no session at the screen for this process to read', false))
+  // The command failed, or was stopped for taking too long, which another try may not be. A lookup that failed
+  // passes on the first line the command wrote. This check runs beside a person's name, so it passes on nothing:
+  // not that line, and not an answer the command wrote before it failed.
+  await assert.rejects(answering({ ok: false, stderr: 'execution error: Error: pat is not at the screen (-2700)\nand more' }).locked!(), lockUnknown('the check could not be run', false))
+  await assert.rejects(answering({ ok: false, stdout: '{"locked":false}\n' }).locked!(), lockUnknown('the check could not be run', false))
+  await assert.rejects(answering({ ok: false, timedOut: true, stdout: '{"locked":false}\n', stderr: 'Command failed' }).locked!(), lockUnknown('the check did not answer in time', true))
+  // It ended well and wrote anything but the one line: no word, the word another way, or more than the word. A
+  // screen that could not be seen is never said to be unlocked, and nothing of the line is in the refusal.
+  for (const stdout of ['', '\n', 'true', 'false', 'null', '[]', '{"locked":"false"}', '{"locked":0}', '{"locked": false}', '{"locked":false,"user":"pat"}', '{"locked":false}\n{"locked":true}', '{"locked":false} pat', 'pat\n{"locked":false}', '{"locked":']) {
+    await assert.rejects(answering({ stdout }).locked!(), lockUnknown('the check gave no answer', false), JSON.stringify(stdout))
+  }
+  // It is asked as the lookup is asked, with no shell, and the script is all there is: it takes no argument.
+  const calls: string[][] = []
+  await createMacLauncher(async (file, args) => { calls.push([file, ...args]); return { ok: true, stdout: '{"locked":false}\n', stderr: '' } }).locked!()
+  assert.deepEqual(calls.map(call => call.slice(0, 4)), [['/usr/bin/osascript', '-l', 'JavaScript', '-e']])
+  assert.equal(calls[0]!.length, 5, 'the script, and nothing after it')
+})
+
+/**
+ * The script the launcher runs for the lock, run here on a stand-in for the bridge it is written for, over a
+ * session as macOS keeps one: `undefined` for a call that hands nothing back, `null` for one that hands back
+ * nothing to read. What the script asked for is written down. Whether the real bridge hands the session back this
+ * way is what the test on a hosted run below is for: this one holds what the script makes of what it reads.
+ */
+async function lockScriptOn(session: Record<string, unknown> | null | undefined, asleep = false): Promise<{ said: string; read: string[] }> {
+  let script = ''
+  await createMacLauncher(async (_file, args) => { script = args[3]!; return { ok: true, stdout: '{"locked":false}\n', stderr: '' } }).locked!()
+  const read: string[] = []
+  const nil = { isNil: () => true }
+  const ObjC = {
+    import: (framework: string) => { read.push(`import ${framework}`) },
+    castRefToObject: (ref: { session: Record<string, unknown> | null }) => ref.session === null ? nil : {
+      isNil: () => false,
+      objectForKey: (key: string) => { read.push(key); return key in ref.session! ? { isNil: () => false, boxed: ref.session![key] } : nil },
+    },
+    unwrap: (value: { boxed: unknown }) => value.boxed,
+  }
+  const $ = {
+    CGSessionCopyCurrentDictionary: () => session === undefined ? undefined : { session },
+    CGMainDisplayID: () => 7,
+    CGDisplayIsAsleep: (display: number) => { read.push(`asleep? ${display}`); return asleep ? 1 : 0 },
+  }
+  return { said: new Function('ObjC', '$', `${script}\nreturn run()`)(ObjC, $) as string, read }
+}
+
+test('the script that checks the screen lock reads two flags of the session by their names and says one word: locked, not locked, or no session to read', async () => {
+  // What a session holds besides the two: who the person is. None of it is asked for, and none of it is said.
+  const person = { kCGSSessionUserNameKey: 'pat', kCGSSessionUserIDKey: 501, kCGSSessionConsoleSetKey: 1, kCGSessionLoginDoneKey: true }
+  const cases: [what: string, session: Record<string, unknown> | null | undefined, asleep: boolean, said: string][] = [
+    ['the person at the screen, unlocked', { ...person, kCGSSessionOnConsoleKey: true }, false, '{"locked":false}'],
+    ['a lock flag that is there and false', { ...person, kCGSSessionOnConsoleKey: true, CGSSessionScreenIsLocked: false }, false, '{"locked":false}'],
+    ['locked', { ...person, kCGSSessionOnConsoleKey: true, CGSSessionScreenIsLocked: true }, false, '{"locked":true}'],
+    ['another person is switched in', { ...person, kCGSSessionOnConsoleKey: false }, false, '{"locked":true}'],
+    ['the display is asleep', { ...person, kCGSSessionOnConsoleKey: true }, true, '{"locked":true}'],
+    // No session, or one that does not say whether it is the one at the screen: no answer, never "not locked".
+    ['the call hands nothing back', undefined, false, '{}'],
+    ['the call hands back nothing to read', null, false, '{}'],
+    ['a session that does not say whether it is at the screen', person, false, '{}'],
+    ['such a session with the lock flag clear and the display awake', { ...person, CGSSessionScreenIsLocked: false }, false, '{}'],
+  ]
+  for (const [what, session, asleep, said] of cases) {
+    const ran = await lockScriptOn(session, asleep)
+    assert.equal(ran.said, said, what)
+    assert.deepEqual(ran.read.filter(asked => !['import CoreGraphics', 'kCGSSessionOnConsoleKey', 'CGSSessionScreenIsLocked', 'asleep? 7'].includes(asked)), [], `${what}: only the two flags and the main display are asked about`)
+  }
+  // What the launcher makes of each of the three is the test above. Here, that the one the script says for an
+  // unlocked screen is the one line the launcher takes for "not locked", to the byte.
+  assert.equal(await answering({ stdout: `${(await lockScriptOn({ kCGSSessionOnConsoleKey: true })).said}\n` }).locked!(), false)
+})
+
+// The one test that asks the real screen. It runs on a hosted run only, where the variable the runner sets is set:
+// there the session is the runner's own and nobody has locked it, so the answer is known. Anywhere else the answer
+// is whatever that Mac's screen is doing, so it is skipped.
+const hosted = { skip: mac.skip || (on(process.env.GITHUB_ACTIONS) ? false : 'it asks the real screen whether it is locked, which is done on a hosted run only (GITHUB_ACTIONS)') }
+/** Asked only when the check's answer on a hosted run is not the expected one: each thing it reads, apart, so that the one run says which. */
+const LOCK_APART = `ObjC.import('CoreGraphics')
+function run() {
+  const apart = {}, step = (name, ask) => { try { apart[name] = ask() } catch (error) { apart[name] = 'failed: ' + error } }
+  let session
+  step('session', () => { const found = $.CGSessionCopyCurrentDictionary(); session = found ? ObjC.castRefToObject(found) : undefined; return !session ? 'none' : session.isNil() ? 'nil' : 'read' })
+  const says = key => { const value = session.objectForKey(key); return value.isNil() ? 'absent' : !!ObjC.unwrap(value) }
+  step('atScreen', () => says('kCGSSessionOnConsoleKey'))
+  step('lockFlag', () => says('CGSSessionScreenIsLocked'))
+  step('asleep', () => !!$.CGDisplayIsAsleep($.CGMainDisplayID()))
+  return JSON.stringify(apart)
+}`
+
+test('the Mac\'s own check of the screen lock, on a hosted run: the runner\'s screen is not locked, and the check says so', hosted, async () => {
+  const run = commandRunner()
+  let wrote: Ran | undefined
+  const answer = await createMacLauncher(async (file, args) => (wrote = await run(file, args))).locked!().catch((error: unknown) => error)
+  const apart = answer === false ? undefined : await run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', LOCK_APART])
+  assert.equal(answer, false, `the check wrote ${JSON.stringify(wrote)}, and asked apart ${JSON.stringify(apart)}`)
+})
+
 test('a launch starts the bundle its lookup found, by path, and looks the app up again only when it has to', async () => {
   const CALC = '{"path":"/System/Applications/Calculator.app","bundle":"com.apple.calculator"}'
   const answers: Record<string, string> = { Calculator: CALC, 'com.apple.calculator': CALC }
