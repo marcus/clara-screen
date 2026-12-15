@@ -359,6 +359,15 @@ public final class ChangeLog: @unchecked Sendable {
     }
   }
 
+  /// A connection asks about a window: it counts as asking from here on, and is not armed until it is answered.
+  /// Nothing happens for a window that has no log.
+  func ask(client: String, window: UInt32) {
+    state.withLock {
+      guard let log = logs[window], log.listeners[client] == nil, log.listeners.count < Self.maxListeners else { return }
+      log.listeners[client] = false
+    }
+  }
+
   // MARK: writing
 
   /// Where a note goes. `placed` is the window its element is in, when that could be told; `leased` are the app's
@@ -562,19 +571,24 @@ public final class ChangeWatch: @unchecked Sendable {
   public func answer(window: UInt32, pid: Int32, after: Int?, timeout: TimeInterval, client: String? = nil,
                      held: () -> Bool) throws -> ChangeLog.Reply {
     guard held() else { throw ChangeLog.notWatched(window) }
-    watch(window: window, pid: pid, held: held)
+    watch(window: window, pid: pid, client: client, held: held)
     return try log.wait(window: window, after: after, timeout: timeout, client: client)
   }
 
-  /// A hidden window loses this connection only, leaving its other listeners in place.
+  /// A hidden window loses this connection only, leaving its other listeners in place. With no other listener
+  /// the window is observed no longer. Under the lock, as `gone(client:)` is.
   public func gone(client: String, window: UInt32) {
-    if log.forget(client: client, window: window) { unwatch(window: window) }
+    lock.withLock { if log.forget(client: client, window: window) { end(window: window, nil) } }
   }
 
   /// A connection ended. It is told nothing more, and a window it was the last to ask about is observed no longer:
   /// its log ends as it began, with the asking. The next call for it begins anew, and a cursor from before is a gap.
+  ///
+  /// Forgetting it and ending the log are one step under the lock a call takes to count as asking (`watch`). So a
+  /// connection that asks while the last other one goes away keeps the log, or begins a new one. It is never
+  /// answered from a log that then ends under it, and never told that a window whose lease holds is not watched.
   public func gone(client: String) {
-    for window in log.forget(client: client) { unwatch(window: window) }
+    lock.withLock { for window in log.forget(client: client) { end(window: window, nil) } }
   }
 
   /// A window under a lease is asked about: it gets a log, and its app an observer. Asked again, nothing happens,
@@ -583,8 +597,14 @@ public final class ChangeWatch: @unchecked Sendable {
   ///
   /// `held` is asked once the log is begun: whether the lease still holds. One that ended meanwhile (a stop, a
   /// locked screen, a client that went away) had its log ended before this one began, and must leave none behind.
-  func watch(window: UInt32, pid: Int32, held: () -> Bool = { true }) {
-    lock.withLock { begin(window: window, pid: pid) }
+  ///
+  /// `client` is the connection that asks. It counts as asking from here, under the lock, and not only once its
+  /// call is answered: see `gone(client:)`.
+  func watch(window: UInt32, pid: Int32, client: String? = nil, held: () -> Bool = { true }) {
+    lock.withLock {
+      begin(window: window, pid: pid)
+      if let client { log.ask(client: client, window: window) }
+    }
     if !held() { unwatch(window: window) }
   }
 
@@ -617,14 +637,17 @@ public final class ChangeWatch: @unchecked Sendable {
 
   /// The lease on a window ended: its log goes, and its app's observer with its last window.
   public func unwatch(window: UInt32, _ why: ScreenError? = nil) {
-    lock.withLock {
-      log.end(window: window, why)
-      if unobserved.removeValue(forKey: window) != nil { return }
-      guard let pid = apps.first(where: { $0.value.contains(window) })?.key else { return }
-      source.ignore(window: window, pid: pid)
-      apps[pid]!.remove(window)
-      if apps[pid]!.isEmpty { apps[pid] = nil; source.detach(pid: pid) }
-    }
+    lock.withLock { end(window: window, why) }
+  }
+
+  /// Under the lock.
+  private func end(window: UInt32, _ why: ScreenError?) {
+    log.end(window: window, why)
+    if unobserved.removeValue(forKey: window) != nil { return }
+    guard let pid = apps.first(where: { $0.value.contains(window) })?.key else { return }
+    source.ignore(window: window, pid: pid)
+    apps[pid]!.remove(window)
+    if apps[pid]!.isEmpty { apps[pid] = nil; source.detach(pid: pid) }
   }
 
   /// Stop, or the screen locked: every log and every observer goes.
