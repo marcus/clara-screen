@@ -128,10 +128,15 @@ final class MacPlatform: Platform {
       return .unsupported("the selection is not settable")
     }
     let whole = FieldRange.whole(of: Self.rangedText(e) ?? "")
+    let count = whole.length
     guard let wrote = Self.writeSelectedRange(e, whole) else { return .unsupported("no range value") }
     let r = AXCode.grade(wrote.rawValue, write: true)
     guard r == .ok else { return r }
-    guard Self.selectedRange(e) == whole else { return .unsupported("the selection did not cover the text") }
+    var back = CFRange(location: -1, length: -1)
+    guard let got = AX.attr(e.e, kAXSelectedTextRangeAttribute), CFGetTypeID(got) == AXValueGetTypeID(),
+          AXValueGetValue(got as! AXValue, .cfRange, &back), back.location == 0, back.length == count else {
+      return .unsupported("the selection did not cover the text")
+    }
     return AXCode.grade(AXUIElementSetAttributeValue(e.e, kAXSelectedTextAttribute as CFString, s as CFString).rawValue, write: true)
   }
 
