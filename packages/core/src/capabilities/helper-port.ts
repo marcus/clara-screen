@@ -945,7 +945,7 @@ export class HelperClient {
     const state = this.port.state()
     const can = state.connected ? state.hello?.capabilities : undefined
     // `watch_front_window`: the helper watches for the process that owns the act's window. One that watches by
-    // bundle id, as 0.3.2 to 0.3.4 do, would also hand the front back from the person's own browser: not asked.
+    // bundle id, as 0.3.2 to 0.4.0 do, would also hand the front back from the person's own browser: not asked.
     if (!can || can.watch_front_window !== true || this.noFrontWatch.has(can)) return undefined
     const watch = randomUUID()
     try {
