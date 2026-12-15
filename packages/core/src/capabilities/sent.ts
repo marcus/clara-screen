@@ -28,6 +28,14 @@ export function countingSent<T>(run: (said: () => boolean) => Promise<T>): Promi
 }
 
 /**
+ * Whether input went out so far in the call that is counting here, or may have: what its `said` answers, for code
+ * that runs inside the call and was not handed that. Outside a counting call nothing is known to have gone.
+ */
+export function sentSoFar(): boolean {
+  return tallies.getStore()?.sent === true
+}
+
+/**
  * Says that input went out, or that a request to send some may have been carried out. For a backend to call as it
  * writes the input, before it knows what came of it. Outside a counting call it does nothing.
  */

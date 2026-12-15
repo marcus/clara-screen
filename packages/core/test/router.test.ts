@@ -7156,22 +7156,25 @@ test('a call that its client cancelled after some of its input went into a windo
   // The helper ends input in flight when the lease of a cancelled call is dropped, and its refusal says how far the
   // input got. `sent` is what that refusal counts or marks.
   const type = (s: DesktopSession): Promise<unknown> => s.act(alice, { act: 'type', window: MAIL, text: 'north pier' })
-  const cancelledAfter = async (sent: Record<string, unknown>, call: (s: DesktopSession) => Promise<unknown> = type) => {
+  // `began`: the helper's flag, which it sets from whether the act had begun. A refusal that says it had, and counts
+  // nothing, does not say how far the act got, and is read as input that may have gone (sentBefore).
+  const cancelledAfter = async (sent: Record<string, unknown>, call: (s: DesktopSession) => Promise<unknown> = type, began = true) => {
     const made = sessionFor({ config: { defaultProfile: 'unattended' } })
     const stop = new AbortController()
     made.desktop.onAct = f => {
       // What an intent sends ahead of its text goes through.
       if (typeof f.text !== 'string') return { method_used: f.method ?? 'auto' }
       stop.abort()
-      throw new ScreenRefusal('not_leased', 'window 11 is not leased to this caller', { retryable: false, detail: { helper: true, helperCode: 'not_leased', ...sent } })
+      throw new ScreenRefusal('not_leased', 'window 11 is not leased to this caller', { retryable: !began, detail: { helper: true, helperCode: 'not_leased', ...sent } })
     }
     const ended: any = await made.session.during(() => call(made.session), stop.signal).then((r: any) => r?.error, (e: unknown) => e instanceof ScreenRefusal ? e.toJSON() : e)
     await made.session.close()
     return [ended?.code, ended?.detail?.reason, ended?.retryable, ended?.detail?.typedChars]
   }
-  // Nothing had gone out: a cancelled call says that it can be made again, as before.
+  // Nothing had gone out, and the helper's flag says that the act had not begun: a cancelled call says that it can
+  // be made again, as before.
   for (const sent of [{}, { typedChars: 0 }, { combosSent: 0 }, { tried: [{ method: 'ax_press', result: 'unsupported', delivered: false }] }] as Record<string, unknown>[]) {
-    assert.deepEqual(await cancelledAfter(sent), ['stopped', 'cancelled', true, sent.typedChars], JSON.stringify(sent))
+    assert.deepEqual(await cancelledAfter(sent, type, false), ['stopped', 'cancelled', true, sent.typedChars], JSON.stringify(sent))
   }
   // Some of it had: characters, key combinations, the click or press that put the keyboard in the field, part of a
   // pointer gesture, or a way of clicking that was delivered. The same call would send that a second time.
@@ -7188,6 +7191,125 @@ test('a call that its client cancelled after some of its input went into a windo
   const click = await passed.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
   assert.deepEqual([click.ok, click.error?.code, click.error?.retryable, click.error?.detail?.reason, click.error?.detail?.focusClick], [false, 'stopped', true, undefined, true])
   await passed.session.close()
+})
+
+test('a call that its client cancelled may be made again only while nothing of it went out, whatever counted the input: the helper\'s word with no count, an intent between two of its inputs, a check that the cancel cut short', async () => {
+  const unattended = () => sessionFor({ config: { defaultProfile: 'unattended' } })
+  // What came of a call: a refusal that was thrown, or the error of an answer. Then ok, the code, the reason, whether
+  // the call may be made again, and whether it says that input went.
+  const came = (call: Promise<unknown>): Promise<unknown[]> => call.then(
+    (r: any) => ['answered', r?.ok, r?.error?.code, r?.error?.detail?.reason, r?.error?.retryable, r?.sent],
+    (e: unknown) => e instanceof ScreenRefusal ? ['threw', false, e.code, e.detail?.reason, e.retryable, e.sent] : ['threw', String(e)])
+  const lines = (audit: AuditEntry[]): string[] => audit.filter(e => e.event === 'screen.act' || e.event === 'intent.result').map(e => `${e.event} ${e.effect}`)
+
+  // The helper ends input in flight when the lease of a cancelled call is dropped. What it says of that input is not
+  // always a count: a paste, a value that was written and a click are input with none (`input_sent`), and a helper
+  // from before that field says only that the act had begun. `sent` says that input went, so the call is not one
+  // to make again. It was `retryable: true` beside `sent: true`.
+  const type = (s: DesktopSession): Promise<unknown> => s.act(alice, { act: 'type', window: MAIL, text: 'north pier' })
+  const value = (s: DesktopSession): Promise<unknown> => s.act(alice, { act: 'set_value', window: MAIL, target: { ref: 'e5' }, text: 'north pier' })
+  const field = (s: DesktopSession): Promise<unknown> => s.intent(alice, { verb: 'set_field', window: MAIL, target: 'Subject', text: 'north pier', strategy: 'event' })
+  const cancelledAt = async (said: Record<string, unknown>, call: (s: DesktopSession) => Promise<unknown>) => {
+    const made = unattended()
+    const stop = new AbortController()
+    made.desktop.onAct = f => {
+      // What an intent sends ahead of its text goes through.
+      if (typeof f.text !== 'string') return { method_used: f.method ?? 'auto' }
+      stop.abort()
+      throw refusalFromHelper({ ok: false, error: 'not_leased', detail: 'window 11 is not leased to this caller', ...said })
+    }
+    const out = await came(made.session.during(() => call(made.session), stop.signal))
+    await made.session.close()
+    return out
+  }
+  for (const [what, call, how] of [['a type', type, 'threw'], ['a value', value, 'threw'], ['an intent', field, 'answered']] as const) {
+    assert.deepEqual(await cancelledAt({ retryable: false, input_sent: true }, call), [how, false, 'stopped', 'cancelled', false, true], `${what}: input went, and the helper counts none`)
+    assert.deepEqual(await cancelledAt({ retryable: false }, call), [how, false, 'stopped', 'cancelled', false, true], `${what}: a helper that does not say, and the act had begun`)
+    // Nothing went: the call says that it can be made again, as before.
+    assert.deepEqual(await cancelledAt({ retryable: true, input_sent: false }, call), [how, false, 'stopped', 'cancelled', true, false], `${what}: nothing went`)
+  }
+
+  // An intent whose route is two acts of the helper: a field named by a point is clicked and then typed into. The
+  // click went, the cancel came, and the text was refused with nothing of it sent. The refusal is the second act's,
+  // which counts nothing, and the intent says that input went: it is not one to make again.
+  for (const when of ['as the reply of the click comes home', 'while the click is in the helper']) {
+    const made = unattended()
+    const stop = new AbortController()
+    const acts: string[] = []
+    made.desktop.onAct = f => {
+      acts.push(String(f.act))
+      if (typeof f.text !== 'string') {
+        if (when.startsWith('as')) queueMicrotask(() => stop.abort())
+        else stop.abort()
+        return { method_used: f.method ?? 'auto' }
+      }
+      throw refusalFromHelper({ ok: false, error: 'not_leased', detail: 'window 11 is not leased to this caller', retryable: true, input_sent: false })
+    }
+    const between = await came(made.session.during(() => made.session.intent(alice, { verb: 'set_field', window: MAIL, target: { point: { x: 10, y: 20 } }, text: 'north pier', strategy: 'event' }), stop.signal))
+    assert.deepEqual(between, ['answered', false, 'stopped', 'cancelled', false, true], when)
+    assert.equal(acts[0], 'click', when)
+    assert.deepEqual(lines(made.audit), ['intent.result failed'], when)
+    await made.session.close()
+  }
+
+  // A cancel while the check after a call's input is waiting. The check cannot pass: "Save" is there and stays, so
+  // the wait goes on to its end, or to the cancel. An act throws the cancel, and said that it could be made again.
+  // An intent threw it too, which an intent never does, and wrote no line for its end. Where the helper says that
+  // it sent nothing (the button was pressed already), nothing went, and the call can be made again as it says.
+  const expect = { ax: { exactName: 'Save', exists: false }, waitMs: 2000 }
+  const press = (s: DesktopSession): Promise<unknown> => s.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' }, expect })
+  const click = (s: DesktopSession): Promise<unknown> => s.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect })
+  for (const went of [true, false]) {
+    for (const [what, call, how, line] of [['an act', press, 'threw', 'screen.act refused'], ['an intent', click, 'answered', 'intent.result failed']] as const) {
+      const said = `${what}, ${went ? 'input went' : 'the helper says that it sent nothing'}`
+      const made = unattended()
+      const stop = new AbortController()
+      const acts: string[] = []
+      // The cancel comes from outside the call, as a client's does: nothing of the call is around the code that
+      // hears of it. So the timer is made here, by a promise that was waited on here, and not where the act is.
+      const acted = Promise.withResolvers<void>()
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const cancel = acted.promise.then(() => { timer = setTimeout(() => stop.abort(), 80) })
+      made.desktop.onAct = f => {
+        acts.push(String(f.act))
+        acted.resolve()
+        return { method_used: f.method ?? 'auto', ...(went ? {} : { already: true, input_sent: false }) }
+      }
+      const began = performance.now()
+      const during = await came(made.session.during(() => call(made.session), stop.signal))
+      await cancel
+      clearTimeout(timer)
+      assert.deepEqual(during, [how, false, 'stopped', 'cancelled', !went, went], said)
+      assert.deepEqual(acts, ['press'], `${said}: one act of the helper, and no other route was tried`)
+      assert.ok(performance.now() - began < 1500, `${said}: the cancel ended the wait`)
+      assert.deepEqual(lines(made.audit), [line], said)
+      await made.session.close()
+    }
+  }
+
+  // The router alone, with a check of its caller's that a refusal cuts short. After a route that answered ok the
+  // intent ends with what cut the check: not as a call to make again once its input went, whatever that refusal
+  // says of itself, and as the refusal says where the helper sent nothing.
+  const cutShort = (): never => { throw new ScreenRefusal('stopped', 'The client cancelled this call. It sends no more input', { retryable: true, detail: { reason: 'cancelled' } }) }
+  for (const went of [true, false]) {
+    const alone = setup()
+    const order: string[] = []
+    alone.desktop.onAct = f => { order.push(`${f.act}:${f.method}`); return { method_used: f.method ?? 'auto', ...(went ? {} : { already: true, input_sent: false }) } }
+    const ended = await alone.router.run({ verb: 'click', window: MAIL, target: { ref: 'e3' } }, { verify: async () => { order.push('check'); return cutShort() } })
+    assert.deepEqual([order, ended.ok, ended.backendUsed, ended.error?.code, ended.error?.detail?.reason, ended.error?.retryable, ended.sent],
+      [['press:ax', 'check'], false, 'ax', 'stopped', 'cancelled', !went, went], went ? 'the route answered ok and its input went' : 'the route answered ok and sent nothing')
+  }
+  // After a route that was refused and may have sent input (the helper names a click for the keyboard), no other
+  // route is asked: the intent ends under that refusal, as it does when the check runs to its end.
+  const refusedFirst = setup()
+  const order: string[] = []
+  refusedFirst.desktop.onAct = f => {
+    order.push(`${f.act}:${f.method}`)
+    throw refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'Mail is not in front, so the click would go to another app', retryable: false, focus_click: true })
+  }
+  const refused = await refusedFirst.router.run({ verb: 'click', window: MAIL, target: { ref: 'e3' } }, { verify: async () => { order.push('check'); return cutShort() } })
+  assert.deepEqual([order, refused.ok, refused.triedBackends, refused.error?.code, refused.error?.retryable, refused.error?.detail?.focusClick, refused.sent],
+    [['press:ax', 'check'], false, ['ax'], 'needs_foreground', false, true, true])
 })
 
 test('the helper\'s own refusal while everything is stopped is said as that stop by a client that has heard of it, with what had been delivered', async () => {
