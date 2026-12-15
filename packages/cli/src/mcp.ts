@@ -122,12 +122,13 @@ const DEFAULT_PLACE = '.config/clara-screen/policy.json'
 /**
  * What stands at the default place, asked once its file could not be read: the file's own name, or nothing where
  * there is none. There is none only where a name on the way is not there: the home folder, `.config` in it,
- * `clara-screen` in that, or the file itself, each asked without following it. Whatever is there has to lead on. A
- * link to nothing or in a circle, a folder that cannot be searched or is no folder: something stands where the
- * policy is kept and cannot be read, which is not the same as no policy. Read as none, the session ran under the
- * default profile with nothing hidden and said nothing. So that stops the session (unreadablePolicy), as a file
- * that is there and cannot be read does. Where every name is there and leads on, it is the file itself that could
- * not be read, and whoever read it says why.
+ * `clara-screen` in that, or the file itself, each asked without following it, and where the home is no folder
+ * at all, since nothing can stand under that. Whatever else is there has to lead on. A link to nothing or in a
+ * circle, a folder that cannot be searched or is no folder: something stands where the policy is kept and cannot
+ * be read, which is not the same as no policy. Read as none, the session ran under the default profile with
+ * nothing hidden and said nothing. So that stops the session (unreadablePolicy), as a file that is there and
+ * cannot be read does. Where every name is there and leads on, it is the file itself that could not be read, and
+ * whoever read it says why.
  */
 function defaultPolicyFile(home: string): string | undefined {
   const file = join(home, DEFAULT_PLACE)
@@ -143,6 +144,9 @@ function defaultPolicyFile(home: string): string | undefined {
     if (at === file) break
     let leadsOn: boolean
     try { leadsOn = statSync(at).isDirectory() } catch (error) { throw unreadablePolicy(file, at, error, true) }
+    // A home that is no folder is no home: a file, a link to one, a device. No rules can stand under it, so none
+    // are left out, and `HOME=/dev/null` is how a process is given no home.
+    if (!leadsOn && at === dirname(config)) return undefined
     if (!leadsOn) throw unreadablePolicy(file, at, 'ENOTDIR', true)
   }
   return file
