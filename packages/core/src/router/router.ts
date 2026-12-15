@@ -14,6 +14,7 @@ import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backen
 import type { EventBackend } from '../capabilities/event-backend.ts'
 import { HelperVlaSurface, neverWritten, replyLost } from '../capabilities/helper-port.ts'
 import { withoutPage } from '../capabilities/helper-port.ts'
+import type { NoPage } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry } from '../capabilities/registry.ts'
 import { countingSent } from '../capabilities/sent.ts'
 import { fieldHolds } from '../capabilities/ax-backend.ts'
@@ -1268,6 +1269,41 @@ export class IntentRouter {
     // replace a field's text by keys (`set_value_keys`), and the target is an element. A point has no element to
     // replace the text of.
     const replaces = () => !t.point && r.helper?.port.state().hello?.capabilities?.set_value_keys === true
+    /**
+     * A route that types at a point clicks the point first, as an act of its own, and what it types then goes to
+     * whatever the click gave the keyboard. The helper sends no such text into a window of a browser whose page is
+     * out of the accessibility tree, where it cannot read what has the keyboard, and it finds that out when the
+     * text comes, which is after the click. So the window is read before the click, fresh and one level deep: such
+     * a read says of the page what the helper would say to the text (`noPage`). A read that fails says nothing, and
+     * the route goes on as it always did: the click answers for a window that is gone or locked.
+     */
+    const pageBeforeClick = async (): Promise<NoPage | undefined> => {
+      try { return (await r.ax?.tree({ window, fresh: true, maxDepth: 1, maxBytes: 4096 }))?.noPage } catch { return undefined }
+    }
+    /**
+     * The read before the click had no page in it, so nothing was clicked and nothing typed. A window that is not
+     * showing gets no page while it stays so, and the route in front brings it forward with its click: that route
+     * goes on from here, starting from nothing sent. Any other reason is no better on another route. A page that
+     * was just asked for may be in the tree the next time, so the intent ends and the same call may go through.
+     */
+    const heldBeforeClick = (noPage: NoPage): Outcome => ({
+      ok: false, code: 'unavailable', unsent: true, retryable: noPage.retryable, ...(noPage.reason === 'page_hidden' ? {} : { terminal: true }),
+      detail: { reason: noPage.reason, noPage },
+      message: `Nothing was clicked or typed. Text typed after a click at a point goes to whatever the click gives the keyboard, and that cannot be read while the window's page is out of the accessibility tree: it may be a password field. A read made before the click had no page in it: ${withoutPage(noPage)}.${noPage.retryable ? ' The same call may go through.' : ''}`,
+    })
+    /**
+     * The helper held the text back for the page after the click at the point had gone: the page left the tree
+     * between the read and the text, or the read could not say what the helper's own look found. The click is input
+     * that went, so the intent ends here and says so, with the mark a click for the keyboard has (`focusClick`):
+     * another route would click the same point again. The helper speaks of its own act, which sends no click, so
+     * its words for the click are left out.
+     */
+    const clickedThenHeld = (thrown: unknown): Outcome | undefined => {
+      if (!(thrown instanceof ScreenRefusal) || thrown.detail?.helper !== true || !thrown.detail.noPage) return undefined
+      const said = thrown.message.replace('nothing was clicked or typed', 'nothing was typed').replace(/[\s.]*$/, '')
+      return { ok: false, code: thrown.code, terminal: true, retryable: false, detail: { ...thrown.detail, focusClick: true },
+        message: `The point was clicked, and the text after it was held back: ${said}. No other route was tried, since it would click the point again: read the window before sending anything more.` }
+    }
     const typeRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
       step,
       skip: () => this.noHelper(window, backend, step)
@@ -1284,6 +1320,10 @@ export class IntentRouter {
         if (!target) return noTarget(describeTarget(t) ?? 'the field')
         // A point has no element to clear, so the field is clicked first and what is typed lands at the caret.
         if ('point' in target) {
+          // Where the text would be held back for the page, the click is not sent either (pageBeforeClick). In
+          // front a window that is not showing comes forward with the click, so there the route goes on.
+          const pageless = await pageBeforeClick()
+          if (pageless && !(step === 'foreground' && pageless.reason === 'page_hidden')) return heldBeforeClick(pageless)
           const click = await backend!.click(window, target, ctx.lease ? { lease: ctx.lease } : {})
           if (click.blockedBy) return this.acted(click)
           // A caret already at this point can leave the pixels unchanged. The helper still checks keyboard focus.
@@ -1331,7 +1371,7 @@ export class IntentRouter {
             return unread(ref, 'The write was refused, and the field could not be read before typing, so it is not known whether it holds the text already. Nothing was typed, and nothing was submitted.')
           }
         }
-        return sent(confirms && ref !== undefined ? backend!.setValue(window, ref, text, options) : backend!.type(window, text, { target, ...options }), async typed => {
+        const went = sent(confirms && ref !== undefined ? backend!.setValue(window, ref, text, options) : backend!.type(window, text, { target, ...options }), async typed => {
           const outcome = this.acted(typed, confirms ? { ref, ...hit?.found } : { ...hit?.found })
           // A submit moves on from the field: its value says nothing then.
           if (!outcome.ok || intent.submit) return outcome
@@ -1349,6 +1389,8 @@ export class IntentRouter {
           if (plain(seen.value) === plain(ignored) && !mirrors(seen.role)) return notShown(outcome)
           return spent(typed.methodUsed, ref, ignored, seen.value, typed.methodUsed === 'ax_menu' || typed.raw.fallback === 'paste')
         })
+        // After a click at a point, text that the helper holds back for the page ends the intent (clickedThenHeld).
+        return 'point' in target ? went.catch(thrown => { const held = clickedThenHeld(thrown); if (held) return held; throw thrown }) : went
       },
     })
     return {

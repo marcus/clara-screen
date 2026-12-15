@@ -10722,6 +10722,111 @@ test('set_field types once at an unchanged caret but stops on an intercepted poi
   }
 })
 
+test('a set_field by a point reads the window before its click: where the text would be held back for the page, the click is not sent either', async () => {
+  const field = { window: MAIL, verb: 'set_field' as const, target: { point: { x: 300, y: 300 } }, text: 'ferry' }
+  // What went to the helper for an intent, in order: its reads of the tree and its acts.
+  const went = (desktop: Desktop) => desktop.calls.filter(c => c.op === 'ax_tree' || c.op === 'act').map(c => c.op === 'act' ? `${c.fields.act}:${c.fields.method}`
+    : c.fields.fresh === true && c.fields.max_depth === 1 && c.fields.ref === undefined && c.fields.query === undefined ? 'read' : 'another read')
+  const fronts = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).length
+
+  // A page that was just asked for and has not come: the text would be held back on every route, so the intent
+  // ends before its click, and the same call may go through. Nobody is asked for the front on the way.
+  for (const strategy of [undefined, 'event', 'foreground'] as const) {
+    const { desktop, session, run } = browserRig()
+    const under = `strategy ${strategy ?? 'auto'}`
+    run([{ noPage: PAGE_ASKED }])
+    const r = await session.intent(alice, { ...field, ...(strategy ? { strategy } : {}) })
+    assert.deepEqual([r.ok, r.sent, r.error?.code, r.error?.retryable, r.error?.detail?.reason, r.error?.detail?.noPage, r.triedBackends],
+      [false, false, 'unavailable', true, 'page_asked', PAGE_ASKED, [strategy === 'foreground' ? 'foreground' : 'window_event']], under)
+    assert.match(r.error!.message, /^Nothing was clicked or typed\. .* A read made before the click had no page in it: .* the page had not come into the tree when the read ended\. The same call may go through\.$/)
+    assert.deepEqual(went(desktop), ['read'], under)
+    if (strategy !== 'foreground') assert.equal(fronts(desktop), 0, under)
+    await session.close()
+  }
+
+  // A window that is not showing gets no page while it stays so. Behind, nothing is sent. The route in front
+  // brings the window forward with its click, so it goes on from there, and the point is clicked once.
+  const covered = browserRig()
+  covered.run([{ noPage: PAGE_HIDDEN_RAW }])
+  const behind = await covered.session.intent(alice, { ...field, strategy: 'event' })
+  assert.deepEqual([behind.ok, behind.sent, behind.error?.code, behind.error?.retryable, behind.error?.detail?.reason, behind.error?.detail?.noPage, behind.triedBackends],
+    [false, false, 'unavailable', false, 'page_hidden', PAGE_HIDDEN, ['window_event']])
+  assert.match(behind.error!.message, /^Nothing was clicked or typed\. .* A read made before the click had no page in it: the window is not showing \(covered by window 12\), .*: show part of the window, or read the page over DevTools\.$/)
+  assert.deepEqual([went(covered.desktop), fronts(covered.desktop)], [['read'], 0])
+  covered.desktop.calls = []
+  const auto = await covered.session.intent(alice, field)
+  assert.deepEqual([auto.ok, auto.sent, auto.backendUsed, auto.triedBackends, auto.attempts[0]!.code], [true, true, 'foreground', ['window_event', 'foreground'], 'unavailable'])
+  assert.deepEqual(went(covered.desktop), ['read', 'read', 'click:foreground', 'type:foreground'], 'the route behind sent nothing, and the one in front started from there')
+  covered.desktop.calls = []
+  const pinned = await covered.session.intent(alice, { ...field, strategy: 'foreground' })
+  assert.deepEqual([pinned.ok, pinned.backendUsed, went(covered.desktop)], [true, 'foreground', ['read', 'click:foreground', 'type:foreground']])
+  await covered.session.close()
+
+  // With the page in the read the point is clicked and typed at as it always was, the read first.
+  const shown = browserRig()
+  shown.run([{ button: true }])
+  const typed = await shown.session.intent(alice, { ...field, strategy: 'event' })
+  assert.deepEqual([typed.ok, typed.sent, went(shown.desktop)], [true, true, ['read', 'click:event', 'type:event']])
+  // A read that fails says nothing of the page: the route goes on, and the click answers for the window.
+  const read = shown.desktop.request.bind(shown.desktop)
+  shown.desktop.request = async (op, fields, timeoutMs) => {
+    if (op === 'ax_tree') throw new ScreenRefusal('no_window', 'Mail exposes no accessibility window for 11')
+    return read(op, fields, timeoutMs)
+  }
+  shown.desktop.calls = []
+  const unread = await shown.session.intent(alice, { ...field, strategy: 'event' })
+  assert.deepEqual([unread.ok, shown.desktop.acts()], [true, ['click:event', 'type:event']])
+  await shown.session.close()
+
+  // The helper holds the text back for the page although the read before the click had the page in it: the page
+  // left the tree in between, or the read could not say what the helper's own look found. The click had gone by
+  // then. The intent ends there and says so, with the mark a click for the keyboard has and without the helper's
+  // words for a click, which are about its own act. No route clicks the point a second time.
+  const heldBack = [
+    ['page_hidden', false, "other windows cover window 11, and Mail does not build a page's accessibility tree while its window is not showing, so the field that has the keyboard cannot be read, and it may be a password field; nothing was clicked or typed. Show part of the window, or act on the page over DevTools"],
+    ['page_asked', true, 'Mail was not giving its pages to accessibility and has been asked for them, and the page of window 11 is not in the tree yet, so the field that has the keyboard cannot be read, and it may be a password field; nothing was clicked or typed. Send it again, when the page may be there, or read the window first'],
+  ] as const
+  const refusesTheText = (reason: string, retryable: boolean, sentence: string) => (f: Record<string, any>): HelperReply => {
+    if (f.act === 'type') throw refusalFromHelper({ ok: false, error: 'failed', detail: sentence, retryable, input_sent: false, reason, no_page: { reason, retryable } })
+    return { method_used: f.method ?? 'auto' }
+  }
+  for (const [reason, retryable, sentence] of heldBack) {
+    for (const strategy of [undefined, 'event'] as const) {
+      const { desktop, session, run } = browserRig()
+      const under = `${reason}, strategy ${strategy ?? 'auto'}`
+      run([{ button: true }])
+      desktop.onAct = refusesTheText(reason, retryable, sentence)
+      const r = await session.intent(alice, { ...field, ...(strategy ? { strategy } : {}) })
+      assert.deepEqual([r.ok, r.sent, r.error?.code, r.error?.retryable, r.error?.detail?.reason, r.error?.detail?.focusClick, r.error?.detail?.noPage, r.triedBackends],
+        [false, true, 'unavailable', false, reason, true, { reason, retryable }, ['window_event']], under)
+      assert.equal(r.error!.message, `The point was clicked, and the text after it was held back: ${reason}: ${sentence.replace('nothing was clicked or typed', 'nothing was typed')}. No other route was tried, since it would click the point again: read the window before sending anything more.`)
+      assert.deepEqual([desktop.acts(), fronts(desktop)], [['click:event', 'type:event'], 0], under)
+      await session.close()
+    }
+  }
+  // The same in front, where the route went on from a window that was not showing.
+  const still = browserRig()
+  still.run([{ noPage: PAGE_HIDDEN_RAW }])
+  still.desktop.onAct = refusesTheText(...heldBack[0])
+  const refused = await still.session.intent(alice, field)
+  assert.deepEqual([refused.ok, refused.sent, refused.error?.retryable, refused.error?.detail?.reason, refused.error?.detail?.focusClick, refused.triedBackends, still.desktop.acts()],
+    [false, true, false, 'page_hidden', true, ['window_event', 'foreground'], ['click:foreground', 'type:foreground']])
+  assert.match(refused.error!.message, /^The point was clicked, and the text after it was held back: page_hidden: .*; nothing was typed\. /)
+  await still.session.close()
+
+  // Under a postcondition the route behind is known to have sent nothing, so the check is not run for it and the
+  // route in front is still tried: the check is made once, after the text went.
+  const checked = setup()
+  const reads = checked.desktop.request.bind(checked.desktop)
+  checked.desktop.request = async (op, fields, timeoutMs) => {
+    const reply = await reads(op, fields, timeoutMs)
+    return op === 'ax_tree' ? { ...reply, no_page: PAGE_HIDDEN_RAW } : reply
+  }
+  let checks = 0
+  const verified = await checked.router.run(field, { verify: async () => { checks++; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } } })
+  assert.deepEqual([verified.ok, verified.backendUsed, checks, checked.desktop.acts()], [true, 'foreground', 1, ['click:foreground', 'type:foreground']])
+})
+
 test('partial typing, a secure field and takeover refusals never fall through to another input route', async () => {
   for (const error of [
     new ScreenRefusal('needs_foreground', 'another key window', { retryable: false, detail: { typedChars: 2 } }),
