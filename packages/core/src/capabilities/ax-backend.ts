@@ -235,8 +235,10 @@ export interface AxFound { ref: string; line?: string; offscreen?: true }
  *   unsure  the app took the scroll and the element is not known to be in view: the frames cannot say where it is,
  *           or it moved and has not arrived, as on a page that scrolls more slowly than the helper waits
  *   stayed  it could not scroll itself there, and nothing moved
+ *   maybe   the scroll failed and may have gone all the same, as when the app answers it with an error once it was
+ *           sent: the view may have moved, and where the element is now is not known
  */
-export type AxReveal = 'shown' | 'away' | 'unsure' | 'stayed'
+export type AxReveal = 'shown' | 'away' | 'unsure' | 'stayed' | 'maybe'
 /**
  * Why an act by name is not sent to an element that stayed out of view when asked to scroll there (AxReveal
  * `away`): a person cannot see it, so a name is not enough to act on it. Nothing was sent to it, the same call
@@ -888,14 +890,19 @@ export class AxBackend implements CapabilityBackend {
    * what became of it (AxReveal). An element that could not scroll itself there (it has no AXScrollToVisible, or the
    * action failed) stays where it is, where an accessibility act still reaches it and a pointer act says that it is
    * outside the window. Any other refusal (a lost lease, a stale ref, a timeout) is the act's own.
+   *
+   * `went` is the caller's reading of such a failure: whether the scroll may have gone all the same, which only a
+   * refusal that says nothing was sent rules out. Where it says so the element is not said to have stayed (`maybe`).
+   * The reading is the caller's because the router holds it, for every scroll it sends (mayHaveScrolled). Without
+   * `went` a failure is read as before.
    */
-  async reveal(window: number, ref: string, lease?: string, generation?: number): Promise<AxReveal> {
+  async reveal(window: number, ref: string, lease?: string, generation?: number, went?: (refusal: ScreenRefusal) => boolean): Promise<AxReveal> {
     try {
       const result = await this.helper.act({ act: 'action', window, target: { ref }, name: 'scroll_to', method: 'ax', ...(lease ? { lease } : {}), ...(generation !== undefined ? { generation } : {}) })
       // Out of view and moved: a scroll does reach it, and it is on its way. Only one that stayed where it was is away.
       return result.raw.visible === true ? 'shown' : result.raw.visible === false && result.raw.effect !== 'changed' ? 'away' : 'unsure'
     } catch (error) {
-      if (error instanceof ScreenRefusal && error.detail?.helperCode === 'failed') return 'stayed'
+      if (error instanceof ScreenRefusal && error.detail?.helperCode === 'failed') return went?.(error) ? 'maybe' : 'stayed'
       throw error
     }
   }

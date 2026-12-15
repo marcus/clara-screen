@@ -22,6 +22,7 @@ import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarg
 import { borrowRefused } from '../src/router/session.ts'
 import type { SessionOptions } from '../src/router/index.ts'
 import type { CheckedRoute } from '../src/router/router.ts'
+import { mayHaveScrolled, revealAndTrack } from '../src/router/router.ts'
 import { ScreenRefusal, nearestKey, refuseUnknownKeys } from '../src/types.ts'
 import type { ApprovalRequest, AuditEntry, Caller, ScreenErrorCode } from '../src/types.ts'
 import type { BrowserIdentity } from '../src/capabilities/cdp-browser.ts'
@@ -3785,6 +3786,245 @@ test('a scroll into view that the app took makes earlier pictures of the window 
     else assert.equal((await aimed).error, undefined, String(visible))
     await rig.session.close()
   }
+})
+
+test('a scroll into view that may have gone makes earlier pictures of the window stale, and the act that asked for it says so', async () => {
+  const below = '  e9 AXButton "Send order" press offscreen @20,860 120×24'
+  // The helper's lines for a scroll into view, as it writes them on the wire. It says of every refusal of an act
+  // whether input went out (`input_sent`). A helper from before that word says the same lines without it.
+  const failed = 'scrolltovisible failed (AXError -25204); it may have happened, so read the element before retrying'
+  const late = 'scrolltovisible did not return within 2 s; read the element before retrying'
+  const cannot = 'button cannot scroll itself into view (no AXScrollToVisible); scroll its container instead'
+  const helper = (reply: Record<string, unknown>) => () => refusalFromHelper({ ok: false, ...reply })
+  // What the port says of a scroll the helper did not answer in time.
+  const unanswered = () => new ScreenRefusal('timeout', 'Clara Screen did not answer the act within 30 s. The act may still be running (releasing its lease stops it) or may have taken effect: read the window again before sending it again', { retryable: false, detail: { reason: 'delivery_unknown', op: 'act' } })
+  const said = /\. That was the scroll into view that goes ahead of an act on an element found out of view: it may have moved what the window shows, and nothing was sent after it/
+  // `then`: what the act that asked for the scroll does. `on`: it goes on to the element where it is. `ends`: it is
+  // refused with the scroll's refusal, which says that the scroll may have gone, and `reason` is what that refusal
+  // then names. `as it came`: the refusal is one that says nothing was sent, and it is passed on with nothing added.
+  const rows: { name: string; refusal: () => ScreenRefusal; then: 'on' | 'ends' | 'as it came'; stale: boolean; reason?: string }[] = [
+    // The app answered the scroll with an error once it was sent.
+    { name: 'failed, and input went', refusal: helper({ error: 'failed', detail: failed, retryable: false, input_sent: true }), then: 'on', stale: true },
+    // The same failure from a helper that does not say what went: not retryable, and no reason.
+    { name: 'failed, and it does not say', refusal: helper({ error: 'failed', detail: failed, retryable: false }), then: 'on', stale: true },
+    // No word on what went, and a reason that no reading of the host takes for nothing sent.
+    { name: 'failed, with a reason nobody knows', refusal: helper({ error: 'failed', detail: 'the scroll area did not take the scroll', retryable: false, reason: 'area_refused' }), then: 'on', stale: true },
+    // The app did not return from the scroll in time, and may still run it.
+    { name: 'not returned, and input went', refusal: helper({ error: 'timeout', detail: late, retryable: false, input_sent: true }), then: 'ends', stale: true, reason: 'delivery_unknown' },
+    { name: 'not returned, and it does not say', refusal: helper({ error: 'timeout', detail: late, retryable: false }), then: 'ends', stale: true, reason: 'delivery_unknown' },
+    // The helper did not answer in time.
+    { name: 'no answer in time', refusal: unanswered, then: 'ends', stale: true, reason: 'delivery_unknown' },
+    // A stop that came once the scroll had gone. It names no reason and is given none: a stop is read by that.
+    { name: 'stopped, and input went', refusal: helper({ error: 'stopped', detail: 'screen control is stopped', retryable: false, input_sent: true }), then: 'ends', stale: true },
+    // Only a refusal that says nothing was sent leaves the pictures as they were. The helper's own word:
+    { name: 'no such action, and nothing went', refusal: helper({ error: 'failed', detail: cannot, retryable: false, reason: 'unsupported_action', input_sent: false }), then: 'on', stale: false },
+    // and a refusal that a helper from before that word marked as one to send again: nothing had left it.
+    { name: 'refused before anything left the helper', refusal: helper({ error: 'stale_ref', detail: 'e9 is stale; read the window again', retryable: true }), then: 'as it came', stale: false },
+  ]
+  const ways = {
+    'an act by its exact name': (session: DesktopSession) => session.act(alice, { window: MAIL, act: 'press', target: { exactName: 'Send order', role: 'AXButton' } }),
+    'an act by its words': (session: DesktopSession) => session.act(alice, { window: MAIL, act: 'press', target: { name: 'Send order' } }),
+  }
+  // What an answer that goes on weighs, in bytes, by its row and its way: for what the word costs, below.
+  const size = new Map<string, number>()
+  for (const row of rows) {
+    const rigged = () => {
+      const rig = sessionFor()
+      rig.desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n${below}` : TREE
+      rig.desktop.outside = 5
+      rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+      rig.desktop.onAct = f => { if (f.name === 'scroll_to') throw row.refusal(); return { method_used: f.method ?? 'ax' } }
+      return rig
+    }
+    const sent = (rig: ReturnType<typeof sessionFor>) => rig.desktop.of('act').map(a => a.name ?? a.act)
+    // A click aimed by a picture from before the scroll: refused once the scroll may have moved what it shows.
+    const aimed = async (rig: ReturnType<typeof sessionFor>, shot: string, how: string) => {
+      const click = rig.session.act(alice, { window: MAIL, act: 'click', target: { shot, x: 100, y: 100 } })
+      if (row.stale) await assert.rejects(click, (e: unknown) => refusal('stale_shot')(e) && (e as ScreenRefusal).detail?.reason === 'scrolled', `${row.name}, ${how}`)
+      else assert.equal((await click).error, undefined, `${row.name}, ${how}`)
+    }
+    for (const [how, act] of Object.entries(ways)) {
+      const rig = rigged()
+      const picture = await rig.session.look(alice, { window: MAIL })
+      if (row.then === 'on') {
+        const pressed = await act(rig.session)
+        assert.deepEqual([pressed.sent, pressed.offscreen, pressed.scrolledIntoView, pressed.mayHaveScrolled, sent(rig)], [true, true, false, row.stale ? true : undefined, ['scroll_to', 'press']], `${row.name}, ${how}`)
+        assert.equal('mayHaveScrolled' in pressed, row.stale, `${row.name}, ${how}`)
+        size.set(`${row.name}, ${how}`, Buffer.byteLength(JSON.stringify(pressed)))
+      } else {
+        const thrown = await act(rig.session).then(() => undefined, (e: unknown) => e as ScreenRefusal)
+        const scroll = row.refusal()
+        assert.deepEqual([thrown?.code, thrown?.sent, thrown?.retryable, thrown?.detail?.reason, sent(rig)],
+          row.then === 'ends' ? [scroll.code, true, false, row.reason, ['scroll_to']] : [scroll.code, false, true, undefined, ['scroll_to']], `${row.name}, ${how}`)
+        // The scroll's own words come first, and after them what is known of it.
+        if (row.reason) assert.ok(thrown!.message.startsWith(scroll.message) && said.test(thrown!.message.slice(scroll.message.length)), `${row.name}, ${how}: ${thrown!.message}`)
+        if (row.then === 'as it came') assert.equal(thrown!.message, scroll.message, `${row.name}, ${how}`)
+      }
+      await aimed(rig, picture.shot, how)
+      await rig.session.close()
+    }
+    // An intent says the same, and where the scroll may still run it ends at the route that sent it: no route after it
+    // asks for the same scroll again, and the front is not asked for.
+    const rig = rigged()
+    const picture = await rig.session.look(alice, { window: MAIL })
+    const clicked = await rig.session.intent(alice, { verb: 'click', window: MAIL, target: { name: 'Send order' } })
+    if (row.then === 'on') {
+      assert.deepEqual([clicked.ok, clicked.sent, clicked.backendUsed, clicked.detail?.offscreen, clicked.detail?.scrolledIntoView, clicked.detail?.mayHaveScrolled, sent(rig)],
+        [true, true, 'ax', true, false, row.stale ? true : undefined, ['scroll_to', 'press']], row.name)
+      size.set(`${row.name}, an intent`, Buffer.byteLength(JSON.stringify(clicked.detail)))
+    } else if (row.then === 'ends') {
+      assert.deepEqual([clicked.ok, clicked.sent, clicked.triedBackends, clicked.error?.code, clicked.error?.retryable, clicked.error?.detail?.reason, sent(rig)],
+        [false, true, ['ax'], row.refusal().code, false, row.reason, ['scroll_to']], row.name)
+      if (row.reason) assert.match(clicked.error!.message, said, row.name)
+      // An intent says its refusal twice, as it says every refusal: as its error, and on the route that was tried.
+      assert.deepEqual(clicked.attempts.map(a => a.message), [clicked.error!.message], row.name)
+    } else {
+      assert.deepEqual([clicked.ok, clicked.sent, clicked.error?.code, clicked.error?.message], [false, false, 'stale_ref', row.refusal().message], row.name)
+    }
+    await aimed(rig, picture.shot, 'an intent')
+    await rig.session.close()
+  }
+  // The word is all that an answer gains: 23 bytes, on an act's result and in an intent's detail, and only where the
+  // scroll may have gone. The same act after a scroll that sent nothing answers without it.
+  for (const how of [...Object.keys(ways), 'an intent']) {
+    assert.equal(size.get(`failed, and input went, ${how}`)! - size.get(`no such action, and nothing went, ${how}`)!, ',"mayHaveScrolled":true'.length, how)
+  }
+  assert.equal(',"mayHaveScrolled":true'.length, 23)
+})
+
+test('a scroll that was refused makes the pictures of its window stale unless the refusal says that nothing was sent', async () => {
+  const stale = (e: unknown) => refusal('stale_shot')(e) && (e as ScreenRefusal).detail?.reason === 'scrolled'
+  const failed = 'scrolltovisible failed (AXError -25204); it may have happened, so read the element before retrying'
+  const late = 'scrolltovisible did not return within 2 s; read the element before retrying'
+  const cannot = 'text cannot scroll itself into view (no AXScrollToVisible); scroll its container instead'
+  const active = 'The user started using the window. Action cancelled. Check again in a few seconds'
+  // The helper's answer to a scroll, as it writes it on the wire, whether a picture from before it is stale then, and
+  // what the call says of input (`sent`) where this test holds it.
+  const scrolls: [string, 'wheel' | 'show', Record<string, unknown>, boolean, boolean?][] = [
+    // A wheel goes out a step at a time, and the person's own input ends it between two of them.
+    ['a wheel ended after some of its steps', 'wheel', { error: 'user_active', detail: active, retryable: false, input_sent: true }, true, true],
+    ['a wheel ended before its first step', 'wheel', { error: 'user_active', detail: active, retryable: true, input_sent: false }, false, false],
+    ['the first of the two from a helper that does not say what went', 'wheel', { error: 'user_active', detail: active, retryable: false }, true, true],
+    ['the second of them', 'wheel', { error: 'user_active', detail: active, retryable: true }, false, false],
+    // The action that shows an element, sent as an act of its own.
+    ['shown, and the app answered with an error', 'show', { error: 'failed', detail: failed, retryable: false, input_sent: true }, true, true],
+    ['shown, and the app did not return in time', 'show', { error: 'timeout', detail: late, retryable: false, input_sent: true }, true, true],
+    ['an element with no such action', 'show', { error: 'failed', detail: cannot, retryable: false, reason: 'unsupported_action', input_sent: false }, false, false],
+    // A helper from before the word says that by its reason alone. The host takes it for certain that nothing was
+    // done, and the pictures go by that. What the call then says of input is the business of the reading that makes
+    // `sent`, and is not held here.
+    ['the same from a helper that does not say what went', 'show', { error: 'failed', detail: cannot, retryable: false, reason: 'unsupported_action' }, false],
+    // A reason that no reading of the host knows is not that.
+    ['no word on what went and a reason nobody knows', 'show', { error: 'failed', detail: 'the scroll area did not take the scroll', retryable: false, reason: 'area_refused' }, true, true],
+  ]
+  for (const [name, kind, reply, moved, sent] of scrolls) {
+    const { desktop, session } = sessionFor()
+    const said = `${name} ${JSON.stringify(reply)}`
+    desktop.onAct = f => { if (f.act === 'scroll' || f.name === 'scroll_to') throw refusalFromHelper({ ok: false, ...reply }); return { method_used: f.method ?? 'auto' } }
+    const click = (shot: string) => session.act(alice, { act: 'click', window: MAIL, target: { shot, x: 400, y: 300 }, method: 'event' })
+    // As an act of its own.
+    const before = await session.look(alice, { window: MAIL })
+    const scroll = kind === 'wheel'
+      ? session.act(alice, { act: 'scroll', window: MAIL, target: { point: { x: 400, y: 300 } }, dy: -5, method: 'event' })
+      : session.act(alice, { act: 'action', window: MAIL, target: { ref: 'e8' }, name: 'scroll_to' })
+    await assert.rejects(scroll, (e: unknown) => e instanceof ScreenRefusal && (sent === undefined || e.sent === sent), said)
+    if (moved) await assert.rejects(click(before.shot), stale, said)
+    else assert.equal((await click(before.shot)).error, undefined, said)
+    // As a step of scroll_until. "Message 1" is in the tree, so the accessibility route asks it to show itself, and
+    // the route after that one finds it in view without a scroll of its own. "Message 40" is not, so the events
+    // route sends the wheel.
+    const again = await session.look(alice, { window: MAIL })
+    const until = await session.intent(alice, { verb: 'scroll_until', window: MAIL, targetText: kind === 'wheel' ? 'Message 40' : 'Message 1' })
+    assert.deepEqual([sent === undefined || until.sent === sent, desktop.of('act').filter(a => a.act !== 'click').length], [true, 2], said)
+    if (moved) await assert.rejects(click(again.shot), stale, said)
+    else assert.equal((await click(again.shot)).error, undefined, said)
+    await session.close()
+  }
+
+  // A page says that input went by the call it wrote, on a refusal that is not retryable. One that was refused
+  // before the write names no call and may be sent again.
+  const closed = 'the DevTools connection closed'
+  for (const [refused, moved] of [
+    [new ScreenRefusal('unavailable', `${closed}. The input may have reached the page: read the page again before sending it again`, { retryable: false, detail: { method: 'Input.dispatchMouseEvent' } }), true],
+    [new ScreenRefusal('unavailable', closed, { retryable: true }), false],
+  ] as const) {
+    const page = fakePage()
+    Object.assign(page.cdp, { wheel: async () => { throw refused } })
+    const { desktop, session } = sessionFor({ page: page.cdp })
+    desktop.tree = `${TREE}\n${WEB_AREA}`
+    const before = await session.look(alice, { window: MAIL })
+    await assert.rejects(session.act(alice, { act: 'scroll', window: MAIL, target: { point: { x: 300, y: 200 } }, dy: 3, method: 'cdp' }), refusal('unavailable'))
+    const click = session.act(alice, { act: 'click', window: MAIL, target: { shot: before.shot, x: 400, y: 300 }, method: 'event' })
+    if (moved) await assert.rejects(click, stale, refused.message)
+    else assert.equal((await click).error, undefined, refused.message)
+    await session.close()
+  }
+})
+
+test('whether a refused scroll may have moved the view is read as the host reads what was sent, and by no reason of its own', () => {
+  const helper = (reply: Record<string, unknown>) => refusalFromHelper({ ok: false, ...reply })
+  const may = (said: string, error: unknown, expected: boolean) => assert.equal(mayHaveScrolled(error), expected, said)
+  // The helper's own word.
+  may('input went', helper({ error: 'failed', detail: 'failed', retryable: false, input_sent: true }), true)
+  may('nothing went', helper({ error: 'failed', detail: 'failed', retryable: false, input_sent: false }), false)
+  // It is taken as it is, whatever stands beside it: a reason that is certain where the word is missing, a mark
+  // that the call may be sent again, the call a page would name.
+  may('input went, with a reason that is certain elsewhere', helper({ error: 'failed', detail: 'failed', retryable: false, reason: 'unsupported_action', input_sent: true }), true)
+  may('input went, and the call may be sent again', helper({ error: 'failed', detail: 'failed', retryable: true, input_sent: true }), true)
+  may('nothing went, on a refusal that names a call', new ScreenRefusal('unavailable', 'failed', { retryable: false, sent: false, detail: { method: 'Input.dispatchMouseEvent' } }), false)
+  // But for whoever names the delivery unknown, which is read first, with or without a mark beside it.
+  may('nothing went, and delivery is named unknown', helper({ error: 'failed', detail: 'failed', retryable: false, reason: 'delivery_unknown', input_sent: false }), true)
+  may('delivery is named unknown, and nothing else is said', new ScreenRefusal('unavailable', 'connection closed after write', { detail: { reason: 'delivery_unknown', op: 'act' } }), true)
+  // A helper from before that word: nothing had left it, or the act had not begun.
+  may('marked as one to send again', helper({ error: 'failed', detail: 'failed', retryable: true }), false)
+  may('no mark at all', helper({ error: 'not_leased', detail: 'window 11 is not held' }), false)
+  // The act had begun, and how far it got is not known, but for an action the element does not have.
+  may('begun, no reason', helper({ error: 'failed', detail: 'failed', retryable: false }), true)
+  may('begun, no such action', helper({ error: 'failed', detail: 'failed', retryable: false, reason: 'unsupported_action' }), false)
+  may('begun, a reason nobody knows', helper({ error: 'failed', detail: 'failed', retryable: false, reason: 'area_refused' }), true)
+  // A request that was never written, and one whose reply was lost.
+  may('never written', new ScreenRefusal('unavailable', 'Clara Screen is not running (ENOENT)', { retryable: true, detail: { reason: 'not_sent' } }), false)
+  may('not answered in time', new ScreenRefusal('timeout', 'the helper did not answer'), true)
+  may('the connection went', new ScreenRefusal('unavailable', 'Clara Screen went away: closed. The act may have taken effect: read the window again before sending it again', { retryable: false, detail: { op: 'act' } }), true)
+  may('the connection was closed on this side', new ScreenRefusal('unavailable', 'the helper connection was closed. The act may have taken effect: read the window again before sending it again', { retryable: false, detail: { op: 'act' } }), true)
+  // A page: the call it wrote, or none.
+  may('a page that was written to', new ScreenRefusal('unavailable', 'the DevTools connection closed', { retryable: false, detail: { method: 'Input.dispatchMouseEvent' } }), true)
+  may('a page that was not', new ScreenRefusal('unavailable', 'the DevTools connection closed', { retryable: true }), false)
+  // What is no refusal at all says nothing of what went.
+  may('an error', new TypeError('no reply'), true)
+})
+
+test('the refusal of a scroll into view that may have gone keeps what it said and adds what is known of the scroll', async () => {
+  const known = 'That was the scroll into view that goes ahead of an act on an element found out of view: it may have moved what the window shows, and nothing was sent after it'
+  let marks = 0
+  const passedOn = (refused: unknown) => revealAndTrack(async () => { throw refused }, () => { marks += 1 }).then(() => undefined, (e: unknown) => e)
+  // The app did not return from the scroll. The helper names no reason for that, and here it is named.
+  const late = refusalFromHelper({ ok: false, error: 'timeout', detail: 'scrolltovisible did not return within 2 s; read the element before retrying', retryable: false, input_sent: true })
+  const unreturned = await passedOn(late) as ScreenRefusal
+  assert.deepEqual([unreturned.code, unreturned.message, unreturned.retryable, unreturned.sent, unreturned.detail, marks],
+    ['timeout', `${late.message}. ${known}`, false, true, { helper: true, helperCode: 'timeout', reason: 'delivery_unknown' }, 1])
+  assert.deepEqual(late.detail, { helper: true, helperCode: 'timeout' }, 'the refusal that came is left as it was')
+  // A refusal that names a reason keeps it, and one with no word on input, no mark and no detail gets none.
+  const stopped = refusalFromHelper({ ok: false, error: 'stopped', detail: 'The user stopped Agent A', retryable: false, reason: 'agent_stopped', input_sent: true })
+  const stop = await passedOn(stopped) as ScreenRefusal
+  assert.deepEqual([stop.code, stop.detail, stop.sent, marks], ['stopped', stopped.detail, true, 2])
+  // What that adds to a refusal as a caller gets it, in bytes: the sentence, and the reason where it is named.
+  const bytes = (refused: ScreenRefusal) => Buffer.byteLength(JSON.stringify(refused.toJSON()))
+  assert.deepEqual([bytes(stop) - bytes(stopped), bytes(unreturned) - bytes(late)], [161, 189])
+  const lost = await passedOn(new ScreenRefusal('timeout', 'the helper did not answer.')) as ScreenRefusal
+  assert.deepEqual([lost.code, lost.message, lost.retryable, lost.sent, lost.detail, marks], ['timeout', `the helper did not answer. ${known}`, undefined, undefined, undefined, 3])
+  // What is no refusal is passed on as it is, and counts as a scroll that may have gone.
+  const broken = new TypeError('no reply')
+  assert.deepEqual([await passedOn(broken) === broken, marks], [true, 4])
+  // A refusal that says nothing was sent is passed on as it came, and nothing is marked.
+  const unsent = refusalFromHelper({ ok: false, error: 'stale_ref', detail: 'e9 is stale; read the window again', retryable: true })
+  assert.deepEqual([await passedOn(unsent) === unsent, marks], [true, 4])
+  // The reveal is handed the reading that decides whether its own failure may have scrolled.
+  let handed: unknown
+  assert.equal(await revealAndTrack(async went => { handed = went; return 'stayed' }, () => { marks += 1 }), 'stayed')
+  assert.deepEqual([handed === mayHaveScrolled, marks], [true, 4])
+  assert.equal(await revealAndTrack(async () => 'maybe', () => { marks += 1 }), 'maybe')
+  assert.equal(marks, 5, 'a scroll that may have gone marks the pictures')
 })
 
 test('scroll_until asks text that is in the tree but out of view to show itself, and believes only what is then in view', async () => {
