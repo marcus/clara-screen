@@ -172,6 +172,9 @@ final class FakeMac: Platform {
   /// What a control names as its own elsewhere in the tree: a combo box's list (aria-controls).
   var linked: [String: [String]] = [:]
   func linkedElements(_ e: String) -> [String] { linked[e] ?? [] }
+  /// The lists that say whether they keep several choices at once, and what they say.
+  var several: [String: Bool] = [:]
+  func keepsSeveralChoices(_ e: String) -> Bool? { several[e] }
   var selectChildResult: AXOutcome = .ok
   func selectChild(_ child: String, in parent: String) -> AXOutcome {
     log.append("select-child \(child) in \(parent)")

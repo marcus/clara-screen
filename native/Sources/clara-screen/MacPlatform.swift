@@ -258,6 +258,9 @@ final class MacPlatform: Platform {
   func box(_ e: El) -> (role: String, frame: CGRect?)? { AX.box(e.e) }
   func children(_ e: El) -> [El] { AX.children(e.e).map(El.init) }
   func linkedElements(_ e: El) -> [El] { AX.linked(e.e).map(El.init) }
+  /// What the list answers for AXIsMultiSelectable. A browser on WebKit answers it for any element of a page that
+  /// is asked, though the element does not list the attribute.
+  func keepsSeveralChoices(_ e: El) -> Bool? { AX.attr(e.e, "AXIsMultiSelectable") as? Bool }
   func glance(_ e: El) -> (role: String, name: String, children: [El])? {
     AX.glance(e.e).map { ($0.role, $0.name, $0.children.map(El.init)) }
   }

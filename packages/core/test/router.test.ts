@@ -2540,6 +2540,22 @@ test('choose hands on what the helper says of the list an option was read from',
   // A reply that names no tie carries none: the option was among the control's own items or rows.
   desktop.onAct = () => chose()
   assert.equal('list' in (await router.choose(MAIL, 'Deck', 'Upper deck')).detail!, false)
+  // What a choice that was not pressed rests on, where that is its row reading selected.
+  for (const rests of ['control_shows', 'list_keeps_several', 'several_selected']) {
+    desktop.onAct = () => chose({ effect: 'no_effect', delivery: 'none', opened: 'ax_press', rests_on: rests })
+    const left = await router.choose(MAIL, 'Deck', 'Upper deck')
+    assert.deepEqual([left.ok, left.detail?.delivery, left.detail?.restsOn], [true, 'none', rests], rests)
+  }
+  desktop.onAct = () => chose()
+  assert.equal('restsOn' in (await router.choose(MAIL, 'Deck', 'Upper deck')).detail!, false)
+  // A step that took the option's selection off was read, and ends the intent as what it is: no route sends it again.
+  const off = 'option "Upper deck" read as selected before the one step this call sent (ax_press), and reads as not selected after it: the step took its selection off, as a press does in a list that keeps several choices. Read the control before choosing again. It was sent once and is not sent again.'
+  desktop.onAct = () => { throw helperSaid('unavailable', off, 'not_chosen') }
+  const before = desktop.of('act').length
+  const taken = await router.run({ verb: 'choose', window: MAIL, target: 'Deck', text: 'Upper deck' })
+  assert.deepEqual([taken.ok, taken.error?.code, taken.error?.retryable, taken.error?.detail?.reason, taken.error?.detail?.ref, taken.triedBackends, desktop.of('act').length - before],
+    [false, 'unavailable', false, 'not_chosen', 'e9', ['ax'], 1])
+  assert.equal(taken.error?.message, off)
 })
 
 test('choose ends where the options were not read and a list was left up for the caller to press in', async () => {

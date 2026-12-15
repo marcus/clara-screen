@@ -1509,9 +1509,9 @@ export class IntentRouter {
    * option was sent and that another route may do better: one of the reasons in CHOOSE_GOES_ON, or `retryable`
    * (nothing at all was sent, and the same call may work). A text that fits no option, several, or only part of
    * one is `not_found`, with what the helper read. Options that were not read while a list was left up
-   * (`options_unread` with `closed: false`) end the intent. Every other refusal of the helper ends the intent, above all one
-   * that follows a step that may have chosen (`reason: delivery_unknown`), and so does a request whose answer never
-   * came.
+   * (`options_unread` with `closed: false`) end the intent. Every other refusal of the helper ends the intent,
+   * above all one that follows a step that may have chosen (`reason: delivery_unknown`) or that took the option's
+   * selection off (`not_chosen`), both with the control's ref, and so does a request whose answer never came.
    */
   private chooseRefused(thrown: unknown, step: RouteStep, ref: string): Outcome {
     if (!(thrown instanceof ScreenRefusal) || replyLost(thrown)) {
@@ -1533,6 +1533,10 @@ export class IntentRouter {
     // forward and look again: the list would be the same one.
     const reason = String(refused.detail.reason ?? '')
     if (CHOOSE_NOT_FOUND.has(reason)) return { ...refused, code: 'not_found', terminal: true, retryable: false }
+    // `not_chosen`: the one step went out and took the option's selection off, which the helper read. It ends the
+    // intent as a step that may have chosen does, and names the control to read. The helper gives the same word to a
+    // refusal that sent no option and has no reason of its own, which ended the intent before and ends it here.
+    if (reason === 'not_chosen') return { ...refused, terminal: true, retryable: false, detail: { ...refused.detail, ref } }
     // The options were not read, and a list was left up for the caller to read and press in (`closed: false`). The
     // window in front would meet the same list, so the intent ends here.
     if (reason === 'options_unread' && refused.detail.closed === false) return { ...refused, terminal: true, retryable: false }

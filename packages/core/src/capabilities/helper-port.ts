@@ -384,6 +384,7 @@ function choiceOf(reply: HelperReply): Choice | undefined {
     ...(reply.closed === false ? { closed: false as const } : {}),
     ...(reply.filtered === true ? { filtered: true as const } : {}),
     ...(typeof reply.list === 'string' ? { list: reply.list } : {}),
+    ...(typeof reply.rests_on === 'string' ? { restsOn: reply.rests_on } : {}),
   }
 }
 

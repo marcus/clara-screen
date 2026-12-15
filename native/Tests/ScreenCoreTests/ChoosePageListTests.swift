@@ -171,6 +171,35 @@ final class ChoosePageListTests: XCTestCase {
     }
   }
 
+  /// A page "page" with a button "btn" that shows "Extras" and names no list of its own. A press draws the list
+  /// "menu" under it and a second press takes it away. The list keeps several choices: the rows in `on` read
+  /// selected as it comes up, it stays up when a row is pressed, and a press on a row turns that row's selection
+  /// over. It says that it keeps several choices only where `says`.
+  func extrasPage(_ items: [String], on: Set<Int>, says: Bool) {
+    mac.nodes["page"] = NodeInfo(role: "AXWebArea", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.nodes["btn"] = NodeInfo(role: "AXPopUpButton", label: "Extras", actions: ["AXPress"], frame: slot)
+    mac.parents["btn"] = "page"
+    mac.webArea = ["btn"]
+    mac.states["btn"] = AXState(expanded: false)
+    mac.listed["btn"] = ["AXBlockQuoteLevel"]
+    if says { mac.several["menu"] = true }
+    mac.onFocus = { [unowned self] e in self.mac.focused = e }
+    mac.onPress = { [unowned self] e in
+      if e == "btn" {
+        if self.mac.parents["menu"] != nil { self.take("menu"); return }
+        var rows: [(Int, String)] = []
+        for (i, item) in items.enumerated() { rows.append((i, item)) }
+        self.draw("menu", rows: rows)
+        for i in items.indices { self.mac.states["menu.\(i)"] = AXState(selected: on.contains(i)) }
+        self.mac.focused = "btn"
+      }
+      if e.hasPrefix("menu."), let i = Int(e.dropFirst(5)), items.indices.contains(i) {
+        let was = self.mac.states[e]?.selected ?? false
+        self.mac.states[e] = AXState(selected: !was)
+      }
+    }
+  }
+
   // MARK: which list is the control's
 
   func testAListThatComesUpAwayFromTheControlIsNotPressedIn() {
@@ -630,5 +659,165 @@ final class ChoosePageListTests: XCTestCase {
                      + "Empty the field first (set_field with no text), then choose again. Nothing was chosen.")
     XCTAssertTrue(mac.posted.isEmpty)
     XCTAssertEqual(mac.values["combo"], "Standard")
+  }
+
+  // MARK: a row that reads selected
+
+  func testARowThatOnlyReadsSelectedUnderAControlThatDoesNotShowItIsPressed() throws {
+    // The button shows a prompt, and its list marks the first row as selected as it comes up: that is where the
+    // list starts, and nothing is chosen. The option is pressed like any other, and the button then shows it.
+    buttonPage(["None", "Breakfast", "Full board"], shows: "Choose a meal", highlights: 0)
+    let r = try choose("btn", "None")
+    XCTAssertEqual(r["delivery"] as? String, "ax_press")
+    XCTAssertEqual(performed("menu.0"), 1)
+    XCTAssertEqual(mac.nodes["btn"]?.label, "None")
+    XCTAssertEqual(r["verified"] as? Bool, true)
+    XCTAssertNil(r["rests_on"])
+
+    // The same under a field that is empty: the row is pressed, and the page writes the option into the field.
+    setUp()
+    comboPage(["Inside cabin", "Outside cabin"], listOnPress: true, highlights: 0)
+    let c = try choose("combo", "Inside cabin")
+    XCTAssertEqual(c["delivery"] as? String, "ax_press")
+    XCTAssertEqual(performed("menu.0"), 1)
+    XCTAssertEqual(mac.values["combo"], "Inside cabin")
+    XCTAssertEqual(c["verified"] as? Bool, true)
+
+    // A page that does nothing with the press: the row is pressed once, the list stays and the button shows its
+    // prompt. That the row reads selected after the press says nothing, since it read so before it: the choice is
+    // not read back, and the answer does not say that anything changed.
+    setUp()
+    buttonPage(["None", "Breakfast", "Full board"], shows: "Choose a meal", highlights: 0)
+    let draws = mac.onPress
+    mac.onPress = { e in if e != "menu.0" { draws?(e) } }
+    let kept = try choose("btn", "None")
+    XCTAssertEqual(kept["delivery"] as? String, "ax_press")
+    XCTAssertEqual(performed("menu.0"), 1)
+    XCTAssertEqual(mac.nodes["btn"]?.label, "Choose a meal")
+    XCTAssertEqual(mac.states["menu.0"]?.selected, true)
+    XCTAssertEqual(kept["verified"] as? Bool, false, "the row read selected before the press as well")
+    XCTAssertNotEqual(kept["effect"] as? String, "changed")
+
+    // Where the button shows the option that its row marks, the option is the choice and is not pressed.
+    setUp()
+    buttonPage(["None", "Breakfast", "Full board"], shows: "Breakfast", highlights: 1)
+    let shown = try choose("btn", "Breakfast")
+    XCTAssertEqual(shown["delivery"] as? String, "none")
+    XCTAssertEqual(shown["rests_on"] as? String, "control_shows")
+    XCTAssertEqual(shown["verified"] as? Bool, true)
+    XCTAssertNil(shown["already"], "the list had to be opened to see")
+    XCTAssertEqual(performed("menu.1"), 0)
+  }
+
+  func testARowThatReadsSelectedInAListThatKeepsSeveralChoicesIsNotPressed() throws {
+    // The list says that it keeps several choices. A row of it that reads selected is a choice, and a press on it
+    // would take that choice out: it is not pressed, and the answer says what it rests on.
+    extrasPage(["Bicycle", "Pet", "Late checkout"], on: [1], says: true)
+    let r = try choose("btn", "Pet")
+    XCTAssertEqual(r["delivery"] as? String, "none")
+    XCTAssertEqual(r["rests_on"] as? String, "list_keeps_several")
+    XCTAssertEqual(r["verified"] as? Bool, true)
+    XCTAssertEqual(performed("menu.1"), 0)
+
+    // The list does not say, and two of its rows read selected with nothing typed: one list has one highlight, so
+    // these are choices. The row is not pressed.
+    setUp()
+    extrasPage(["Bicycle", "Pet", "Late checkout"], on: [0, 1], says: false)
+    let two = try choose("btn", "Pet")
+    XCTAssertEqual(two["delivery"] as? String, "none")
+    XCTAssertEqual(two["rests_on"] as? String, "several_selected")
+    XCTAssertEqual(performed("menu.1"), 0)
+
+    // A row that is not selected is pressed there as anywhere, and reads selected after it.
+    setUp()
+    extrasPage(["Bicycle", "Pet", "Late checkout"], on: [0], says: true)
+    let off = try choose("btn", "Pet")
+    XCTAssertEqual(off["delivery"] as? String, "ax_press")
+    XCTAssertEqual(off["verified"] as? Bool, true)
+    XCTAssertNil(off["rests_on"])
+    XCTAssertEqual(mac.states["menu.1"]?.selected, true)
+
+    // After typed text too, where the list says it: the row that the text brought up reads selected, and is left.
+    setUp()
+    comboPage(["Bicycle", "Pet"], highlights: 1)
+    mac.several["menu"] = true
+    let typed = try choose("combo", "Pet")
+    XCTAssertEqual(typed["delivery"] as? String, "none")
+    XCTAssertEqual(typed["rests_on"] as? String, "list_keeps_several")
+    XCTAssertEqual(typed["filtered"] as? Bool, true)
+    XCTAssertEqual(performed("menu.1"), 0)
+
+    // A grid is not asked. A browser on WebKit answers "several" for every grid whose page does not say otherwise,
+    // so that is no word of the page's: the row that the text highlighted is pressed.
+    setUp()
+    comboPage(["Bicycle", "Pet"], highlights: 1, popupRole: "AXGrid")
+    mac.several["menu"] = true
+    let grid = try choose("combo", "Pet")
+    XCTAssertEqual(grid["delivery"] as? String, "ax_press")
+    XCTAssertEqual(performed("menu.1"), 1)
+  }
+
+  func testWhatAListSaysIsAskedOfTheListThatHoldsTheRow() throws {
+    /// The button names two lists, which both come up on its press: "menu" with the meals, whose first row reads
+    /// selected as it comes up, and "diets" below it. A press on a meal writes it on the button and takes both away.
+    func twoLists(dietsSay: Bool, dietOn: Bool) {
+      buttonPage(["None", "Breakfast", "Full board"], shows: "Choose a meal", highlights: 0)
+      if dietsSay { mac.several["diets"] = true }
+      let draws = mac.onPress
+      mac.onPress = { [unowned self] e in
+        let wasUp = self.mac.parents["menu"] != nil
+        draws?(e)
+        if e == "btn", !wasUp {
+          self.draw("diets", rows: [(0, "Vegetarian"), (1, "Halal")], at: 5)
+          if dietOn { self.mac.states["diets.0"] = AXState(selected: true) }
+          self.mac.linked["btn"] = ["menu", "diets"]
+        }
+        if e.hasPrefix("menu.") { self.take("diets"); self.mac.linked["btn"] = nil }
+      }
+    }
+
+    // Another list of the button's says that it keeps several choices. That says nothing of a row of the meals: the
+    // row that only reads selected is pressed.
+    twoLists(dietsSay: true, dietOn: false)
+    let r = try choose("btn", "None")
+    XCTAssertEqual(r["delivery"] as? String, "ax_press")
+    XCTAssertEqual(performed("menu.0"), 1, "\(mac.log)")
+    XCTAssertEqual(r["list"] as? String, "named")
+    XCTAssertNil(r["rests_on"])
+    XCTAssertEqual(mac.nodes["btn"]?.label, "None")
+
+    // A row reads selected in each of the two lists. One list has one highlight, and these are two lists: the count
+    // is of the rows of the list that holds the option, so the row is pressed.
+    setUp()
+    twoLists(dietsSay: false, dietOn: true)
+    let two = try choose("btn", "None")
+    XCTAssertEqual(two["delivery"] as? String, "ax_press")
+    XCTAssertEqual(performed("menu.0"), 1, "\(mac.log)")
+    XCTAssertNil(two["rests_on"])
+
+    // The list that holds the row says it: the row is a choice and is not pressed.
+    setUp()
+    twoLists(dietsSay: false, dietOn: false)
+    mac.several["menu"] = true
+    let own = try choose("btn", "None")
+    XCTAssertEqual(own["delivery"] as? String, "none")
+    XCTAssertEqual(own["rests_on"] as? String, "list_keeps_several")
+    XCTAssertEqual(performed("menu.0"), 0)
+  }
+
+  func testAPressThatTookTheSelectionOffSaysSoAndIsNotSentAgain() {
+    // A list that keeps several choices and does not say so, with one row selected and nothing else to go by: the
+    // row is pressed like any option, and the press takes its selection off. That was read, so the refusal says
+    // it, with what was sent, and nothing is pressed a second time.
+    extrasPage(["Bicycle", "Pet", "Late checkout"], on: [1], says: false)
+    let e = refused("btn", "Pet")
+    XCTAssertEqual(e?.extra["reason"] as? String, "not_chosen")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(performed("menu.1"), 1, "\(mac.log)")
+    XCTAssertEqual(mac.states["menu.1"]?.selected, false)
+    XCTAssertTrue(e?.detail.hasPrefix("option \"Pet\" read as selected before the one step this call sent (ax_press), and reads as not selected after it: "
+                                        + "the step took its selection off") == true, e?.detail ?? "")
+    XCTAssertTrue(e?.detail.hasSuffix("It was sent once and is not sent again.") == true, e?.detail ?? "")
+    XCTAssertFalse(e?.detail.contains("may have been chosen") == true, e?.detail ?? "")
   }
 }

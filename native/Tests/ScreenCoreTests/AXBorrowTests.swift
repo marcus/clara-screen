@@ -3011,8 +3011,10 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(k["delivery"] as? String, "ax_press")
     XCTAssertEqual(mac.values["combo"], "Suite")
 
-    // A row that read selected when the list was opened by a press, with nothing typed, is the choice: it is not
-    // pressed. The reply does not say "already", which means that nothing was sent: the list had to be opened to see.
+    // A row that read selected when the list was opened by a press, with nothing typed, under a field that shows
+    // nothing of it: that may be only where the list starts. It is pressed like any option, once. This page does
+    // nothing with the press: the field still shows nothing, and the row reads selected as it did before the
+    // press, which says nothing. So the choice is not read back, and the answer does not say that anything changed.
     closed(shows: "")
     mac.nodes["combo"]!.actions = ["AXPress"]
     mac.focused = nil
@@ -3024,10 +3026,10 @@ final class AXBorrowRunnerTests: XCTestCase {
     }
     let a = try choose("combo", "Suite")
     XCTAssertNil(a["already"])
-    XCTAssertEqual(picked, 0)
-    XCTAssertEqual(a["delivery"] as? String, "none")
-    XCTAssertEqual(a["verified"] as? Bool, true)
-    XCTAssertEqual(a["effect"] as? String, "no_effect")
+    XCTAssertEqual(picked, 1)
+    XCTAssertEqual(a["delivery"] as? String, "ax_press")
+    XCTAssertEqual(a["verified"] as? Bool, false, "the row read selected before the press as well")
+    XCTAssertNotEqual(a["effect"] as? String, "changed")
     XCTAssertEqual(a["opened"] as? String, "ax_press")
 
     // Unless the control shows another of its options as its choice: then the row is only where the list starts.

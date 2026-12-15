@@ -239,7 +239,8 @@ public enum OptionFlow {
   ///
   /// What a refusal promises: `retryable` is true only where nothing at all was sent, and either the same call may
   /// work if sent again or the same act works with the window in front (`needs_foreground`); every refusal that
-  /// sent no option carries a reason; and one that follows a step that may have chosen is `delivery_unknown`.
+  /// sent no option carries a reason; and one that follows a step that may have chosen is `delivery_unknown`, or
+  /// `not_chosen` where the step was seen to take the option's selection off.
   public static func run(_ d: any OptionDriver, want: String, exact: Bool = false, waitMs: Int = 1500) throws -> Outcome {
     let was = d.current()      // the option the control reads as chosen
     let showed = d.shown()     // what it shows, the text of a field included
@@ -284,9 +285,14 @@ public enum OptionFlow {
       else if !d.opened.isEmpty { end.append("The list was closed again.") }
       if sent {
         e = ScreenError(e.code == .needsForeground ? .failed : e.code, e.detail, retryable: false, extra: e.extra)
-        e.extra["reason"] = "delivery_unknown"
         if now != showed { e.extra["value_after"] = cut(now, maxText, bytes: maxBytes) }
-        end.append("The option may have been chosen: it was sent once and is not sent again. Read the control before choosing again.")
+        if e.extra["reason"] as? String == "not_chosen" {
+          // What the step did was read, and the refusal has said it: the step took the option's selection off.
+          end.append("It was sent once and is not sent again.")
+        } else {
+          e.extra["reason"] = "delivery_unknown"
+          end.append("The option may have been chosen: it was sent once and is not sent again. Read the control before choosing again.")
+        }
       } else {
         // No option was sent. The refusal says why in a word, and says "send the same call again" only where nothing
         // at all went out and the same call may then work, or the same act works with the window in front. A
@@ -408,9 +414,10 @@ public enum OptionFlow {
         throw leaving(e)
       }
       if OptionMatch.isCurrent(was, label) || d.isChosen(i) {
-        // The control reads the option as chosen, so it is not pressed. `already` says that nothing was sent, and
-        // holds only where nothing was: an option found chosen once a list had to be opened for it comes back
-        // with what was opened, and without it.
+        // The control reads the option as chosen, so it is not pressed: it says so itself, or the option's row reads
+        // selected and the control shows the option, or the row is in a list that keeps several choices, where a
+        // press would take the choice out. `already` says that nothing was sent, and holds only where nothing was:
+        // an option found chosen once a list had to be opened for it comes back with what was opened, and without it.
         let untouched = !d.touched
         let closed = d.dismiss(afterChoice: false)
         return Outcome(effect: .noEffect, delivery: "none", chosen: label, valueAfter: d.shown(), verified: true, already: untouched,
@@ -603,6 +610,8 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   private var stirred = false
   /// The option this call pressed while it did not read as selected.
   private var wasOff: P.Element?
+  /// What an option that was found chosen without a press rests on, where that is its row reading selected.
+  private(set) var restsOn: String?
   private var reopened = false
 
   init(platform: P, window: WindowInfo, element: P.Element, info: NodeInfo, want: String, foreground: Bool, hooks: Hooks) {
@@ -767,20 +776,60 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     return i.label
   }
 
-  /// A list that is the control shows its choice as its selected rows, and a row this call's press turned on is
-  /// chosen. Otherwise, in a list that came up for this call, a selected row may be only the highlight: it does
-  /// not count once this call has typed, nor while the control shows another of its options.
   func isDisabled(_ index: Int) -> Bool { found.indices.contains(index) && !found[index].enabled }
 
+  /// Whether the option's row says that the option is chosen. A list that is the control shows its choice as its
+  /// selected rows, and a row that this call's one step turned on is chosen. Any other row that reads selected, in
+  /// a list that opened for the call, may be only the highlight: where the list starts, or the row that typed text
+  /// moved it to. It is the choice, and is not pressed, only where something else says so, and `restsOn` says what:
+  ///
+  /// - the list says that it keeps several choices (`list_keeps_several`): there a selected row is a choice, and a
+  ///   press on it would take that choice out;
+  /// - nothing was typed and the control shows the option's text (`control_shows`);
+  /// - nothing was typed and more than one row of the list reads selected (`several_selected`): one list has one
+  ///   highlight, so these are choices, in a list that keeps several and does not say so. After typed text a second
+  ///   selected row may be the highlight that the text moved, so the count says nothing then.
+  ///
+  /// The list is the one that holds the row. Where the control names or holds more than one, what another of them
+  /// says, and a row that reads selected in another, say nothing of this row.
+  ///
+  /// Otherwise the row is pressed like any option, and what the control reads after that is the answer. That the
+  /// row reads selected after the step says nothing then: it read so before it.
   func isChosen(_ index: Int) -> Bool {
     guard rowsSelect, found.indices.contains(index) else { return false }
     let (label, option, _) = found[index]
     guard platform.state(option)?.selected == true else { return false }
     if source == .ownList || wasOff == option { return true }
+    let lists = listsHolding(option)
+    if saysSeveral(lists) { restsOn = "list_keeps_several"; return true }
     if stirred { return false }
-    let shown = shownNow()
-    if OptionMatch.isCurrent(shown, label) { return true }
-    return !found.contains { OptionMatch.isCurrent(shown, $0.label) }
+    if OptionMatch.isCurrent(shownNow(), label) { restsOn = "control_shows"; return true }
+    if found.filter({ platform.state($0.element)?.selected == true && holds(lists, $0.element) }).count > 1 { restsOn = "several_selected"; return true }
+    return false
+  }
+
+  /// The list that holds a row, among the lists the options were read from: the first of them above the row. None
+  /// where the row is under none of them.
+  private func listsHolding(_ row: P.Element) -> [P.Element] {
+    let all = source == .linked ? ownedLists() : source == .page ? pageLists.map(\.element) : []
+    var cur: P.Element? = row
+    for _ in 0...8 {
+      guard let c = cur else { break }
+      if all.contains(c) { return [c] }
+      cur = platform.parent(c)
+    }
+    return []
+  }
+
+  private func holds(_ lists: [P.Element], _ row: P.Element) -> Bool {
+    lists.contains { isSameOrInside(row, $0, limit: 8) }
+  }
+
+  /// Whether the list that holds the option says that it keeps several choices at once. A grid is not asked: a
+  /// browser on WebKit answers "several" for every grid whose page does not say otherwise, which is no word of
+  /// the page's.
+  private func saysSeveral(_ lists: [P.Element]) -> Bool {
+    return lists.contains { !["AXTable", "AXGrid"].contains(platform.info($0)?.role ?? "") && platform.keepsSeveralChoices($0) == true }
   }
 
   /// A menu item has no chosen state of its own. A row of a list that came up for this call has none once that
@@ -1476,6 +1525,14 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     guard let how else {
       throw ScreenError(.failed, "option \"\(OptionFlow.short(label))\" takes no press, no selection and no click here. Read the control and act on the option by its ref",
                         retryable: false, extra: ["reason": "unsupported_action"])
+    }
+    // The row read as selected before the step and reads as not selected after it, in a list that is still up,
+    // and the control does not read the option as its choice: the step took the selection off, as a press does
+    // in a list that keeps several choices. That was read, so it is said, and nothing is sent after it.
+    if rows, selectedBefore == true, showing(option), platform.state(option)?.selected == false, !OptionMatch.isCurrent(current(), label) {
+      throw ScreenError(.failed, "option \"\(OptionFlow.short(label))\" read as selected before the one step this call sent (\(how)), and reads as not selected after it: "
+                          + "the step took its selection off, as a press does in a list that keeps several choices. Read the control before choosing again",
+                        retryable: false, extra: ["reason": "not_chosen"])
     }
     return how
   }

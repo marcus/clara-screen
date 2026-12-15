@@ -157,6 +157,9 @@ public protocol Platform: AnyObject {
   func children(_ e: Element) -> [Element]
   /// The elements a control names as its own though they sit elsewhere: a combo box's list (aria-controls, aria-owns).
   func linkedElements(_ e: Element) -> [Element]
+  /// Whether a list says that it keeps several choices at once (AXIsMultiSelectable). In such a list a row that
+  /// reads selected is a choice, and a press on it takes that choice out. Nil where the app does not say.
+  func keepsSeveralChoices(_ e: Element) -> Bool?
   /// Role, name and children in one read, for a wide look through a page; nil when the element is gone. The name is
   /// the title or description, or a static text's string: never the value of a field.
   func glance(_ e: Element) -> (role: String, name: String, children: [Element])?
@@ -351,6 +354,7 @@ public extension Platform {
   }
 
   func linkedElements(_ e: Element) -> [Element] { [] }
+  func keepsSeveralChoices(_ e: Element) -> Bool? { nil }
   func glance(_ e: Element) -> (role: String, name: String, children: [Element])? {
     guard let i = info(e) else { return nil }
     return (i.role, i.label.isEmpty && i.role == "AXStaticText" ? i.value ?? "" : i.label, children(e))
@@ -4110,6 +4114,8 @@ public final class Runner<P: Platform> {
       var said = out.json
       // By which tie the list the option was read from is the control's, in the driver's own word.
       if let tie = driver.tie { said["list"] = tie }
+      // What an option that was not pressed rests on, where that is its row reading selected.
+      if out.delivery == "none", let rests = driver.restsOn { said["rests_on"] = rests }
       return (out.effect, said, driver.sentEvents, driver.menuReleased)
     } catch var refused as ScreenError {
       // A menu this call put up held the keyboard, also when the option was not there.

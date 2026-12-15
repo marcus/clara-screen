@@ -205,6 +205,13 @@ export interface Choice {
    * came to say that it is open) or `position` (the one list that came up, standing at the control).
    */
   list?: string
+  /**
+   * What a choice that was not pressed (`delivery: none`) rests on, where that is the option's row reading selected:
+   * `control_shows` (the control shows the option's text too), `list_keeps_several` (the list says that it keeps
+   * several choices, so a press would have taken this one out) or `several_selected` (more than one row reads
+   * selected). Absent where the control itself read the option as chosen.
+   */
+  restsOn?: string
 }
 
 export interface ActResult {
