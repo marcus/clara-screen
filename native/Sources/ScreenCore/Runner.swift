@@ -2751,8 +2751,11 @@ public final class Runner<P: Platform> {
           // Keys go to the app's key window. Checked before focusing, so a rung that cannot go moves nothing.
           guard (try? checkKeyWindow(w)) != nil else { return .skipped(.notKeyWindow) }
           // A press often leaves keyboard focus on the control already. Focus is written only when it is not there.
-          let held = platform.focusedElement(pid: w.pid)
-          if held != c.control {
+          // An app that does not answer where its keyboard focus is has not said that it is elsewhere, and not that
+          // it is on the control: nothing is written on a look that failed, and the way is passed over.
+          let held = focusAnswer(pid: w.pid)
+          guard held != .unread else { return .skipped(.focusUnknown) }
+          if held != .named(c.control) {
             d.left = true
             guard platform.setFocused(c.control) else { return givenUp(.focusRefused) }
             platform.pause(0.08)
@@ -2761,9 +2764,14 @@ public final class Runner<P: Platform> {
             // The key goes to the control or nowhere: not to what held the focus before, and not to a part of the
             // control that holds it now. Focus that went to a third place is the page answering the write, and ends
             // the click like any other change.
-            let focus = platform.focusedElement(pid: w.pid)
-            guard focus == c.control else {
-              let within = focus.map { isInside($0, c.control, levels: ClickLadder.depth) } == true
+            let focus = focusAnswer(pid: w.pid)
+            guard focus == .named(c.control) else {
+              // A look the app does not answer after the write is no answer of the page's, and it does not show that
+              // the keyboard stayed where it was. The write may have been the click, as where it opens the control
+              // or the page moves the focus on, so the key is not sent and no other way follows.
+              if focus == .unread { d.went(); return .uncertain }
+              var within = false
+              if case .named(let now) = focus { within = isInside(now, c.control, levels: ClickLadder.depth) }
               if focus == held || within { return givenUp(.focusElsewhere) }
               d.went()   // the page answered the focus write: it is what this click did
               return ended(.changed([.focus]))
@@ -2808,6 +2816,16 @@ public final class Runner<P: Platform> {
     switch outcome.end {
     case .delivered(let rung, let seen):
       return (rung, seen, outcome, firstAbove)
+    case .uncertain(.focusKey):
+      // Keyboard focus was written for the key, and the app did not answer where its keyboard focus is after that.
+      // What the write did is not known, so the click ends as a press that may have happened does: nothing more
+      // was sent, and the caller reads the window first. Every way tried is named, this one as `uncertain`.
+      extra["tried"] = outcome.tried.map(\.json)
+      extra["reason"] = "delivery_unknown"
+      let sent = outcome.tried.filter { $0.result.delivered == true }.map(\.rung.words)
+      let before = sent.isEmpty ? "" : "\(sent.joined(separator: " and ")) \(sent.count == 1 ? "was" : "were") delivered to \(name) and nothing in the window changed. Then "
+      throw refusal(.failed, "\(before)keyboard focus was written to \(name) for its key, and \(w.app) did not answer where its keyboard focus is after that, so the key was not sent and no other way was tried. What the focus write did is not known: read the window before sending more",
+                    retryable: false, extra)
     case .uncertain:
       // The press failed or did not return: check() says which, and that it may have happened.
       var failure = ScreenError(.failed, "press may have happened; read the element before retrying", extra: ["reason": "delivery_unknown"])
@@ -2839,6 +2857,11 @@ public final class Runner<P: Platform> {
         throw refusal(.needsForeground, "\(what); \(notTried)", retryable: false, extra)
       }
       if a.method == .ax {
+        // Focus plus the key is a way not tried as well where the app did not answer where its keyboard focus is:
+        // it may answer the next time. `tried` says `focus_unknown` for it.
+        if outcome.tried.contains(where: { $0.rung == .focusKey && $0.result == .skipped(.focusUnknown) }) {
+          throw refusal(.failed, "\(what); the way not tried is focus plus its key, which was left out because \(w.app) did not answer where its keyboard focus is", retryable: false, extra)
+        }
         throw refusal(.failed, "\(what); accessibility has no other way to click it", retryable: false, extra)
       }
       throw refusal(.needsForeground, "\(what); a click with method foreground is the way not tried", retryable: false, extra)
@@ -2873,6 +2896,13 @@ public final class Runner<P: Platform> {
         let ways = outcome.tried.map { "\($0.rung.rawValue) \($0.result.word)" }.joined(separator: ", ")
         throw refusal(.needsForeground, "nothing pressed \(name) through accessibility (\(ways)): focus plus its key was left out because \(w.app) was not in front" + other,
                       retryable: true, extra)
+      case .skipped(.focusUnknown)?:
+        // Only the key was left, and it was left out because the app did not answer where its keyboard focus is.
+        // Nothing was sent or written, and the app may answer the next time.
+        extra["reason"] = "focus_unknown"
+        let ways = outcome.tried.map { "\($0.rung.rawValue) \($0.result.word)" }.joined(separator: ", ")
+        throw refusal(.failed, "nothing pressed \(name) through accessibility (\(ways)): focus plus its key was left out because \(w.app) did not answer where its keyboard focus is. It may be busy, so send the call again" + other,
+                      retryable: true, extra)
       case .skipped(.covered)?:
         let said = covered(cover, name, w, extra)
         throw refusal(.failed, said.text, retryable: false, said.extra)
@@ -2882,6 +2912,17 @@ public final class Runner<P: Platform> {
         throw refusal(.failed, "nothing pressed \(name) through accessibility (\(ways))" + other, retryable: false, extra)
       }
     }
+  }
+
+  /// The app's answer for its keyboard focus, for the way of a click that writes focus and sends a key. An app that
+  /// gave no answer is asked once more and no further, as for a field that is typed into (settledFieldFocus): a
+  /// read that times out takes seconds. What is still not answered then is `unread`, which is neither "nothing has
+  /// the keyboard" nor "another element has it".
+  private func focusAnswer(pid: Int32) -> FocusReading<P.Element> {
+    let first = platform.focusReading(pid: pid)
+    guard first == .unread else { return first }
+    platform.pause(0.05)
+    return platform.focusReading(pid: pid)
   }
 
   /// Gets the keyboard onto the text field a `type` names before any key goes, and notes in the reply how it got

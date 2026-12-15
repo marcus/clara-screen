@@ -65,6 +65,9 @@ public enum ClickLadder {
     case focusRefused = "focus_refused"
     /// Keyboard focus is not on the control itself: it stayed where it was, or a part of the control holds it.
     case focusElsewhere = "focus_elsewhere"
+    /// The app did not answer where its keyboard focus is, so no focus was written and no key was sent: what is not
+    /// known to be elsewhere is not known to be on the control either.
+    case focusUnknown = "focus_unknown"
     /// Keyboard focus is in a password field.
     case secureFocus = "secure_focus"
     /// Keys would go to another window of the app.
@@ -148,7 +151,9 @@ public enum ClickLadder {
     case skipped(Skip)
     /// Sent, and the app certainly did not take it (an AXPress the element does not support).
     case refused
-    /// Sent, and it may have happened: an error after sending, or no answer in time.
+    /// Sent, and it may have happened: an error after sending, or no answer in time. For the way that writes keyboard
+    /// focus it is the write whose result could not be read: the app did not answer where its keyboard focus is after
+    /// it, so the key was not sent, and the write may have been the click.
     case uncertain
     case delivered(Seen)
 

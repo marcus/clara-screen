@@ -46,6 +46,7 @@ public struct ActRequest {
   public static let maxText = 10_000
   static let textTooLong = "text is at most \(maxText) characters in one act, for set_value as for type; send a longer text in parts, each a type of its own"
   static let focusNeedsTarget = "focus needs target, or method foreground to bring the window forward"
+  static let borrowNeedsAPlainClick = "borrow_focus goes with a plain click or press: the left button, once, with no modifier. It allows keyboard focus and the key that stands in for that press, and a right click, a double click or a click with a modifier has no such key"
   public init(op: ActOp, window: UInt32) { self.op = op; self.window = window }
 
   public static func parse(_ r: Request) throws -> ActRequest {
@@ -132,6 +133,9 @@ public struct ActRequest {
       guard op == .click || op == .press, case .ref = target, method == .auto || method == .ax else {
         throw ScreenError(.badRequest, "borrow_focus goes with a click or press on an element ref, under method auto or ax")
       }
+      // The key it allows stands in for a plain press. A click with the right button, a second click or a modifier
+      // held goes as it always has, by no ladder (Runner.webClick), so there the word would allow nothing.
+      guard button == .left, count == 1, mods.isEmpty else { throw ScreenError(.badRequest, Self.borrowNeedsAPlainClick) }
     }
     if op == .scroll, dx == 0, dy == 0 { throw ScreenError(.badRequest, "scroll needs dx or dy") }
   }
