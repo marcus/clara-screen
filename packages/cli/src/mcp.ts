@@ -913,7 +913,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           const rule = beforeKeys.get(call), wrote = asked.get(call)
           let missed = intercepted
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
-            : call.requireEffect ? effectMissed(i, result, call.requireEffect, state, rule, keysAfter.get(call), call.args.button === 'right') : undefined
+            : call.requireEffect ? effectMissed(i, result, call.requireEffect, state, rule, keysAfter.get(call), call.args.button === 'right', contextClick(call.args)) : undefined
           // The keyboard in the element acted on answers for the keys after the step. What the caller wrote on the
           // step itself is still held against it, as on a step with no keys after it.
           if (!missed && wrote && keyboardOf(result) === 'target') missed = effectMissed(i, result, wrote, state)
@@ -932,7 +932,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           }
           // A click or a press that was seen to take the keyboard answers for the keys after it from here on:
           // nothing kept from the steps before it holds them back.
-          if (!missed && !waits && rule && rule !== 'opens' && takesKeysOver(result)) kept.delete(windowKey(call.args.window))
+          if (!missed && !waits && rule && rule !== 'opens' && takesKeysOver(result, call.args.button === 'right')) kept.delete(windowKey(call.args.window))
           if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
           // A click that left its control closed is listed whatever else was seen to change: that does not show
           // that the click did what it was sent for. So is a choice that its control did not read back.
@@ -1283,6 +1283,15 @@ function contextMenuOf(result: unknown): boolean | undefined {
   return typeof menu === 'boolean' ? menu : undefined
 }
 /**
+ * Whether the reply says that the app answered where its keyboard focus is on one side of a pointer click and not
+ * on the other, where the picture read the same: `focusUnread` on an act result, `detail.focusUnread` on an
+ * intent's. The helper calls such a click `unknown` with `focus` as what that rests on, as it does a click whose
+ * watch ended with the keyboard on its control, and this is what tells the two apart.
+ */
+const focusUnread = (result: unknown): boolean => isObject(result) && (result.focusUnread === true || (isObject(result.detail) && result.detail.focusUnread === true))
+/** Whether a click or a press asks for a context menu: the right button, or the left one with Control held. */
+const contextClick = (args: Args): boolean => args.button === 'right' || (Array.isArray(args.mods) && args.mods.some(mod => mod === 'ctrl' || mod === 'control'))
+/**
  * The ways of a click or a press that put the keyboard where it lands, as far as the way alone says: a pointer
  * click (as window events, with the real pointer, in a page over DevTools, by a pointer model, and an intent's
  * routes for those) and keyboard focus written to the control before its key. A press through accessibility
@@ -1299,8 +1308,14 @@ const PLACES: ReadonlySet<string> = new Set(['event', 'foreground', 'cdp', 'ax_f
  * helper, an app that did not answer, an element that is no place to type), a step that found its field with the
  * keyboard (`already` and `focused`) does, and any other goes by its way (PLACES): the helper's own word for an
  * intent too (`detail.methodUsed`), and its route (`backendUsed`) where the helper said none.
+ *
+ * A context click whose menu is up is asked before any of that: the menu has the keys, and the app goes on naming
+ * the element it had focused while its menu is up, so the word on the keyboard says nothing of where they go. The
+ * menu is up where the app names it (contextMenuOf) and, where the reply does not say so, after a click with the
+ * right button (`right`) once a window came up above the app, which is how the click itself is read (effectMissed).
  */
-function takesKeysOver(result: unknown): boolean {
+function takesKeysOver(result: unknown, right = false): boolean {
+  if (contextMenuOf(result) === true || (right && cameUp(result))) return true
   const word = keyboardOf(result)
   if (word !== undefined) return word === 'target'
   if (saidAlready(result) && hasKeyboard(result)) return true
@@ -1415,16 +1430,18 @@ function aimsByPoint(tool: string, args: Args): boolean {
  * focus, if that, unless it named an element and was pressed through accessibility. A step that opens or selects
  * is not held to those: it moves no keyboard, and one that found its control already as it was to leave it has
  * done what it is for. `right`: the step is a click with the right button, whose menu is a window above the app.
+ * `context`: it is that, or a click with Control held, so the keys after it were written for its menu.
  */
-function effectMissed(step: number, result: unknown, required: true | 'changed', state?: StateRead, keysNext?: BeforeKeys, keys: Unaimed = 'bare', right = false): ScreenRefusal | undefined {
+function effectMissed(step: number, result: unknown, required: true | 'changed', state?: StateRead, keysNext?: BeforeKeys, keys: Unaimed = 'bare', right = false, context = right): ScreenRefusal | undefined {
   const effect = effectOf(result) ?? 'unknown'
   const unseen = keysNext ? { reason: 'click_unseen' } : {}
   const click = keysNext === 'point' || keysNext === 'element'
   // The app names the element this click or press acted on, a place to type, as the one with its keyboard: the
   // keys after it go into that element, whatever else was or was not seen to change. That is what the rule asks
   // of the step, so nothing below is held against it, but for a control that still reads closed, which is no
-  // place to type and says so of itself.
-  if (click && keyboardOf(result) === 'target' && !leftClosed(result)) return undefined
+  // place to type and says so of itself. A context click is not passed by it: the keys after it were written for
+  // its menu, and with none up they would be typed into the field. It is held to what shows of its menu, below.
+  if (click && !context && keyboardOf(result) === 'target' && !leftClosed(result)) return undefined
   const incidental = isObject(result) && (result.incidentalChange || (isObject(result.detail) && result.detail.incidentalChange))
   if (incidental) return new ScreenRefusal('no_effect', `steps[${step}] changed the title or chrome. Verify the target before continuing.`,
     { retryable: false, detail: { step, effect, ...unseen, incidentalChange: true } })
@@ -1435,6 +1452,19 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
   const other = state?.reached === false
   const r = (result ?? {}) as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown }
   const how = typeof r.methodUsed === 'string' ? r.methodUsed : typeof r.backendUsed === 'string' ? r.backendUsed : undefined
+  // The app answered where its keyboard is on one side of this click and not on the other (focusUnread). The helper
+  // calls the click unknown, and a click of unknown effect lets such keys follow. Not this one: nothing shows what
+  // it did, its reply does not say that the keyboard is on what was clicked (that passed above), and the app may
+  // still be at work on the click. The keys are held, as they were when such a click was read as focus that came
+  // or went, or as nothing seen. The stop says what the reply has on the keyboard now, and no more than that. The
+  // word is for a click the helper left unsettled: beside a change the reply names, the click is read by that.
+  if (click && effect === 'unknown' && focusUnread(result)) {
+    const word = keyboardOf(result)
+    const now = word === 'elsewhere' ? ', and the app names another element as its keyboard focus now'
+      : word === 'none' ? ', and the app says that nothing has its keyboard now' : ', or where the keyboard is now'
+    return new ScreenRefusal('no_effect', `steps[${step}] was delivered${how ? ` by ${how}` : ''}, and the app answered where its keyboard is on one side of the click and not on the other: nothing shows what the click did${now}. The keys after it ${keys === 'point' ? unaimedSaid(keys) : 'have no target'} and were not sent: they would go wherever the keyboard is. Look at the window, then send them in a call of their own, with the element they belong to as their target.`,
+      { retryable: false, detail: { step, effect, ...unseen, ...(basisOf(result) ? { basis: basisOf(result) } : {}), focusUnread: true, ...(how ? { methodUsed: how } : {}) } })
+  }
   // The click was delivered and its control still reads closed. Whatever else was seen to change meanwhile does not
   // show that it opened, and keys that name no target are sent for what it was to open: a list that did not come
   // up leaves them to whatever has the keyboard. So before such keys the effect beside it does not count.
@@ -1462,16 +1492,16 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
     // for it only a window that came up counts: one that went is no menu.
     //
     // A helper that asks the app for its open menu after a click with the right button or with Control held says
-    // what it found (contextMenuOf), and that is taken before the button: the window is the click's own where the
-    // app names a menu, and where it names none the window is something that came up beside the click (a tooltip,
-    // a banner) and is elsewhere, like any other. A reply with no word on it is read by the button, as before.
+    // what it found (contextMenuOf). Where the app names a menu, that is taken before the button: the window is
+    // the click's own. Where the read found none, nothing is taken from it: the read is one look at a bounded part
+    // of what the app lists, so a menu can be up beside it, and a stop on its word would end a batch whose menu is
+    // open. Such a reply is read by the button, as one with no word on the menu is, and as before.
     const basis = basisOf(result)
-    const menu = contextMenuOf(result)
-    const own = basis !== undefined && basis.includes('chrome') && (menu ?? (right ? cameUp(result) : basis.every(kind => ELSEWHERE.has(kind))))
+    const named = contextMenuOf(result) === true
+    const own = basis !== undefined && basis.includes('chrome') && (named || (right ? cameUp(result) : basis.every(kind => ELSEWHERE.has(kind))))
     const at = basis?.filter(kind => kind === 'chrome' ? own : !ELSEWHERE.has(kind))
     if (click && !closed && effect === 'changed' && (keysNext === 'point' || !PRESSED.has(how ?? '')) && at !== undefined && at.every(kind => kind === 'focus')) {
       const seen = at.length ? 'keyboard focus moved'
-        : menu === false && cameUp(result) ? 'the window that came up above the app is no menu of this window'
         : basis?.includes('chrome') ? 'no window came up for it and what changed is elsewhere' : 'what changed is elsewhere in the window'
       return new ScreenRefusal('no_effect', `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing where it clicked: ${seen}, which does not show that the click arrived. The keys after it ${keys === 'point' ? unaimedSaid(keys) : 'have no target'} and were not sent: they would go wherever the keyboard is. Look at the window, then send them in a call of their own, with the element they belong to as their target.`,
         { retryable: false, detail: { step, effect, ...unseen, basis: basisOf(result), ...(how ? { methodUsed: how } : {}) } })

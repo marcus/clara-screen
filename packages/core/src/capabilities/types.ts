@@ -287,10 +287,11 @@ export interface ActResult {
   /**
    * After a click or a press with the right button, or with Control held: whether the app named a menu of this
    * window as open once the click had gone, where it named none before. `menu` is in `basis` beside a true. A
-   * window above the app that came up beside a false (`chromeOpened`) is no menu of this window: a tooltip, a
-   * banner. Absent where the helper did not ask: a menu was open before the click, the click changed something
-   * where it landed and no window came up, the click was pressed through accessibility on an element, or the
-   * helper is from before this field.
+   * false says only that this read found none. It is one look at a bounded part of what the app lists (its own
+   * children, six elements up from its focused one, and 120 elements of the window under six levels, never inside
+   * a page), so a menu can be up beside a false, and nothing is decided on one. Absent where the helper did not
+   * ask: a menu was open before the click, the click changed something where it landed and no window came up, the
+   * click was pressed through accessibility on an element, or the helper is from before this field.
    */
   contextMenu?: boolean
   /**
@@ -302,6 +303,13 @@ export interface ActResult {
    * chrome or at a point where accessibility names no element, or the helper is from before this field.
    */
   keyboard?: KeyboardAfter
+  /**
+   * Beside `unknown` with `focus` in `basis`, after a pointer click whose picture read the same: the app answered
+   * where its keyboard focus is on one side of the click and not on the other. What the click did to the keyboard
+   * was not seen, and where it is now is not known from this reply, unless `keyboard` says it. A click can start
+   * work that keeps its app from answering. Only ever true.
+   */
+  focusUnread?: boolean
   /** A window in front that took the input instead. */
   blockedBy?: BlockedBy
   /**

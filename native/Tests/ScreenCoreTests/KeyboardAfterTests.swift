@@ -201,6 +201,19 @@ final class KeyboardAfterRunnerTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty, "no key went out")
   }
 
+  func testWhatTheAppNamesInsideAFieldIsNotKnownToBeNoPasswordFieldWhereItDoesNotAnswer() throws {
+    // The app names an element inside the field that was clicked, and that element does not answer when it is
+    // asked what it is. A read that failed has not said that this is no password field: nothing is said.
+    mac.parents["from-editor"] = "from"
+    mac.focused = "to"; mac.probes = [still, painted]
+    onUp { [unowned self] in mac.focused = "from-editor" }
+    XCTAssertNil(try act(.click, ref("from"))["keyboard"])
+    // One that answers, and is none, is the field's own: the keyboard is in the field.
+    mac.nodes["from-editor"] = NodeInfo(role: "AXStaticText")
+    mac.focused = "to"; mac.probes = [still, painted]
+    XCTAssertEqual(keyboard(try act(.click, ref("from"))), "target")
+  }
+
   // MARK: another element, none, and nothing said
 
   func testAnotherElementOrNoneIsSaid() throws {
@@ -284,17 +297,68 @@ final class KeyboardAfterRunnerTests: XCTestCase {
 
   // MARK: the looks that read the focus with its error kept
 
-  func testAFocusReadThatFailedIsNoFocusThatCameOrWent() throws {
-    // The app did not answer before the click and names a field after it: nothing shows that the click put it there.
+  func testAFocusReadThatFailedOnOneSideOfAClickSettlesNothing() throws {
+    // The app did not answer before the click and names a field after it: nothing shows that the click put the
+    // keyboard there, and nothing that it did not. The picture read the same, and still this is no no_effect.
     mac.focused = "from"; mac.focusUnread = true
     mac.probes = [still, still]
     onUp { [unowned self] in mac.focusUnread = false }
-    XCTAssertEqual(verdict(try act(.click, at)), "no_effect pixels")
-    // It named a field before and does not answer after.
+    let came = try act(.click, at)
+    XCTAssertEqual(verdict(came), "unknown focus")
+    XCTAssertEqual(came["focus_unread"] as? Bool, true)
+    // It named a field before and does not answer after. A click can start work that keeps its app from answering,
+    // and no_effect would ask for that click again.
     mac.probes = [still, still]
     onUp { [unowned self] in mac.focusUnread = true }
-    XCTAssertEqual(verdict(try act(.click, at)), "no_effect pixels")
-    // On the app's own word both times, focus that came or went still counts against a picture that read the same.
+    let went = try act(.click, at)
+    XCTAssertEqual(verdict(went), "unknown focus")
+    XCTAssertEqual(went["focus_unread"] as? Bool, true)
+    // The same where what it answered on the one side is that nothing has its keyboard.
+    mac.focusUnread = false; mac.focused = nil
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.focusUnread = true }
+    let silent = try act(.click, at)
+    XCTAssertEqual(verdict(silent), "unknown focus")
+    XCTAssertEqual(silent["focus_unread"] as? Bool, true)
+    mac.probes = [still, still]
+    onUp { [unowned self] in mac.focusUnread = false }
+    let answered = try act(.click, at)
+    XCTAssertEqual(verdict(answered), "unknown focus")
+    XCTAssertEqual(answered["focus_unread"] as? Bool, true)
+    // An app that answers neither time is not set apart from one that never answers that read: the picture decides
+    // as it did, and the reply does not say that a read failed on one side.
+    mac.onPost = nil; mac.focusUnread = true
+    mac.probes = [still, still]
+    let never = try act(.click, at)
+    XCTAssertEqual(verdict(never), "no_effect pixels")
+    XCTAssertNil(never["focus_unread"])
+    // Nothing is made of the read where the picture settled the click, or where no picture could be compared.
+    mac.focused = "from"; mac.focusUnread = false
+    mac.probes = [still, painted]
+    onUp { [unowned self] in mac.focusUnread = true }
+    let shown = try act(.click, at)
+    XCTAssertEqual(verdict(shown), "changed pixels")
+    XCTAssertNil(shown["focus_unread"])
+    mac.focusUnread = false
+    mac.probes = []
+    let unpictured = try act(.click, at)
+    XCTAssertEqual(verdict(unpictured), "unknown")
+    XCTAssertNil(unpictured["focus_unread"])
+    // Another window of the app that came up with the click is a change the reply names: it settles the click,
+    // and the reply does not say beside it that a read failed.
+    mac.focusUnread = false
+    mac.probes = [still, still]
+    onUp { [unowned self] in
+      mac.focusUnread = true
+      mac.windows[8] = WindowInfo(id: 8, pid: 200, bundle: "com.example.ferries", app: "Harbour Ferries", title: "Ticket",
+                                  frame: CGRect(x: 200, y: 160, width: 300, height: 200))
+    }
+    let opened = try act(.click, at)
+    XCTAssertEqual(verdict(opened), "changed windows")
+    XCTAssertNil(opened["focus_unread"])
+    mac.windows[8] = nil
+    // On the app's own word both times, focus that came or went still counts against a picture that read the same,
+    // and focus that the app says is on no element both times is no change.
     mac.focusUnread = false; mac.focused = nil
     mac.probes = [still, still]
     onUp { [unowned self] in mac.focused = "from" }
@@ -302,6 +366,11 @@ final class KeyboardAfterRunnerTests: XCTestCase {
     mac.probes = [still, still]
     onUp { [unowned self] in mac.focused = nil }
     XCTAssertEqual(verdict(try act(.click, at)), "changed focus")
+    mac.onPost = nil
+    mac.probes = [still, still]
+    let none = try act(.click, at)
+    XCTAssertEqual(verdict(none), "no_effect pixels")
+    XCTAssertNil(none["focus_unread"])
   }
 
   func testAFocusActWhoseKeyboardWentToAnotherElementSettlesNothing() throws {
@@ -330,7 +399,8 @@ final class KeyboardAfterRunnerTests: XCTestCase {
     XCTAssertEqual(verdict(menu), "changed chrome menu")
     XCTAssertEqual(menu["context_menu"] as? Bool, true)
     XCTAssertEqual(menu["chrome_opened"] as? [Int], [4242])
-    // A window came up and the app names no menu: a tooltip, a banner.
+    // A window came up and the read found no menu. The reply says what was read, and that is one bounded look:
+    // the window can be a tooltip or a banner, and it can be a menu the look did not reach.
     mac.chrome = []; mac.openMenuElement = nil
     mac.probes = [still, still]
     onUp { [unowned self] in mac.chrome.insert(4343) }
