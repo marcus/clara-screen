@@ -4835,7 +4835,7 @@ test('an exact name is one element in a fresh, whole read, and what is not says 
 test("an exact name in a read of a browser's window without its page is neither none nor one, and the refusal says why the page is not there", async () => {
   const read = { window: 11, generation: 4, truncated: false, cached: false }
   const asked = { reason: 'page_asked', retryable: true }, hidden = { reason: 'page_hidden', retryable: false, occludedBy: [12, 14] }
-  const whyAsked = 'the app had stopped giving its pages to accessibility and was asked for them again, and the page had not come into the tree when the read ended'
+  const whyAsked = 'the app had stopped giving its pages to accessibility and was asked for them again, or the window is showing after an earlier look found it without its page, and the page had not come into the tree when the read ended'
   const whyHidden = 'the window is not showing (covered by windows 12, 14), and the app builds no accessibility tree for a page then: show part of the window, or read the page over DevTools'
   // Nothing in what was read has the name: it may be an element of the page.
   assert.deepEqual(exactAxTarget({ ...read, text: '', refs: 0, noPage: asked }, { window: 11, exactName: 'Send order' }), {

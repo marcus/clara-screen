@@ -659,10 +659,13 @@ final class Helper {
     // read may find one, or the window is not showing, where such an app builds no page. The window's own tree is
     // looked through for a page only when the read came to none. The line is left out where it would take the text
     // past the bytes asked for, and `no_page` says why all the same.
+    //
+    // A window that an earlier read or act found without its page keeps saying so once it is showing, until a page
+    // is in its tree or has had its time to come: the gate remembers that by window (WebContentGate.missing).
     var covers: [UInt32] = []
     let noPage = wantsPage && ref == nil
-      ? WebContent.missing(look: web, metPage: res.webAreas > 0, onscreen: w.onscreen, probe: { AX.webContent.host.page(in: w) },
-                           covered: { covers = Windows.occludedBy(wid, region: w.frame); return !covers.isEmpty })
+      ? AX.webContent.missing(in: w, look: web, metPage: res.webAreas > 0,
+                              covered: { covers = Windows.occludedBy(wid, region: w.frame); return !covers.isEmpty })
       : nil
     // A fresh miss also replaces a previous hit. Exact-name reads have no cache key of their own. A read without its
     // page is not kept: the next one may have it.
@@ -677,7 +680,9 @@ final class Helper {
                        "clipped": res.clipped, "cached": false, "window": Int(wid), "ms": Int(Date().timeIntervalSince(t0) * 1000)]
     if let noPage {
       var why = noPage.json
-      if !covers.isEmpty { why["occluded_by"] = covers.map(Int.init) }
+      // The windows that cover this one are named where they are what keeps the page out. The gate asks what
+      // covers the window of a page that was just asked for as well, and that read names none, as before.
+      if case .hidden = noPage, !covers.isEmpty { why["occluded_by"] = covers.map(Int.init) }
       reply["no_page"] = why
     }
     // What the read cost beside its time: the nodes the walk touched, listed or not. A cached reply took no walk.
