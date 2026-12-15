@@ -334,8 +334,52 @@ export interface ActResult {
    * in place of the one asked for (`methodUsed` says which). Absent for an act that had no need of the pasteboard.
    */
   pasteWithheld?: boolean
+  /**
+   * Where the act's time went. Set when the helper said its stages: not by a helper from before them, not for an
+   * act over DevTools, and never on a refusal or a failure.
+   */
+  timing?: ActTiming
   /** The backend's reply as it came. */
   raw: Record<string, unknown>
+}
+
+/**
+ * Where one act's time went, in whole milliseconds. The six stages are the helper's, in the order they happen.
+ * All six are always there, one with nothing to do reads 0, and they add up to `total` exactly. The wait for the
+ * act's turn in its app, behind another act there, is in no stage and not in `total`.
+ */
+export interface ActTiming {
+  /**
+   * From the helper's first check to the moment the cursor is about to move: the window, the lease, the target, the
+   * method, and the wait for a browser's page where the app had stopped giving it to accessibility.
+   */
+  checks: number
+  /** The agent's cursor shown and its travel to the point. Where it does not travel, the showing alone. */
+  glide: number
+  /** What is read before input, to compare afterwards: the element's state, the keyboard focus, the app's windows. */
+  baselines: number
+  /**
+   * From there to the last input sent: the window brought forward for a foreground act, the keyboard brought to a
+   * field, the picture taken just before a pointer event, and the press, the write or the events themselves. Where
+   * an act tries several ways (a click in a web page, a value written to a field), the looks between them.
+   */
+  input: number
+  /** The pause before the effect is read: `settleMs`, as it was slept. For an act on the menu bar, the front handed back during it where the act took it. */
+  settle: number
+  /**
+   * From the end of that pause to the helper's reply: the effect read, the later looks at a picture that reads the
+   * same, the submit of a `confirm`, and the front handed back where a background act took it.
+   */
+  evidence: number
+  /** The helper's time on the act: the sum of the six stages. */
+  total: number
+  /**
+   * The whole call as the session ran it, from its first line to its result: the window's facts, the rules and a
+   * person's answer where one is asked, the lease, the socket, the wait for the act's turn in its app, `expect`,
+   * the picture after the act, and a foreground this act took handed back. It is what a clock around the call
+   * reads, and does not say which of these the time went to. Set by DesktopSession.act.
+   */
+  call?: number
 }
 
 // Pixels for a pointer model

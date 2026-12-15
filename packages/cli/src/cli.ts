@@ -279,7 +279,7 @@ Commands
                                         window "$new" or "$opened" waits for the one new same-owner window that stays after an act or intent
                                         one that closes again first is passed over; several that stay are refused with numbers and titles
                                         waitMs is bounded to 30000. AX also takes exact_name, wait_ms and max_bytes
-                                        --compact-steps omits raw data from successful acts. Failures keep their evidence
+                                        --compact-steps omits raw data and timing from successful acts. Failures keep their evidence
                                         use desktop_intent with verb and e.g. path "File>Export"
   lease list|hold|release [--window N|foreground]
                                         release with no --window gives back everything the caller holds and answers

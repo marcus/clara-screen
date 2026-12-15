@@ -858,6 +858,40 @@ test('what the helper says of how an act went has a field of its own, and a valu
   assert.equal(odd.raw.raised, 'yes')
 })
 
+test('where an act\'s time went is passed on whole or not at all, and a helper from before it changes nothing', async () => {
+  const act = (reply: HelperReply) => new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {})).act({ act: 'type', window: 11, lease: 'L1', text: 'Harbour 07:40' })
+  // The six stages in the order they happen, and their sum: 3 + 87 + 2 + 12 + 200 + 5.
+  const timing = { checks: 3, glide: 87, baselines: 2, input: 12, settle: 200, evidence: 5, total: 309 }
+  const said = await act({ method_used: 'ax', effect: 'changed', timing })
+  assert.deepEqual(said.timing, timing)
+  assert.deepEqual(Object.keys(said.timing!), ['checks', 'glide', 'baselines', 'input', 'settle', 'evidence', 'total'])
+  assert.deepEqual(said.raw.timing, timing, 'raw is still the whole reply')
+  // A key this library does not know is not passed on as if it were one of the stages. raw has it.
+  const newer = await act({ method_used: 'ax', timing: { ...timing, passes: 2 } })
+  assert.deepEqual([newer.timing, newer.raw.timing], [timing, { ...timing, passes: 2 }])
+
+  // A helper from before timing: the result is what it was, key for key.
+  assert.deepEqual(await act({ method_used: 'ax', effect: 'changed' }), { methodUsed: 'ax', effect: 'changed', raw: { method_used: 'ax', effect: 'changed' } })
+
+  // Anything but the six stages and their sum, in whole milliseconds, is left out whole: a part of it would say
+  // less than it seems to. Stages that do not add up to the total are not the helper's account of the act either.
+  const { evidence, ...five } = timing
+  const nothing = { checks: 0, glide: 0, baselines: 0, input: 0, settle: 0, evidence: 0, total: 0 }
+  for (const odd of [
+    five, { ...timing, input: '12' }, { ...timing, total: 310 }, { ...timing, total: null }, [3, 87, 2, 12, 200, 5, 309], 'fast', 309, null,
+    // These add up, and still are not whole milliseconds that happened: a half, a time below nothing, a number too large to be exact.
+    { ...timing, settle: 199.5, evidence: 5.5 }, { ...timing, checks: 91, glide: -1 }, { ...nothing, checks: 2 ** 53, total: 2 ** 53 },
+  ]) {
+    const result = await act({ method_used: 'ax', timing: odd })
+    assert.equal('timing' in result, false, JSON.stringify(odd))
+    assert.deepEqual(result.raw.timing, odd, 'and raw says what came')
+  }
+
+  // A refusal has no timing, whatever came with it: the helper sends none, and none would be passed on.
+  const refused = refusalFromHelper({ error: 'failed', detail: 'the press was not answered', retryable: false, reason: 'delivery_unknown', timing })
+  assert.equal(JSON.stringify(refused.toJSON()).includes('timing'), false)
+})
+
 test('lease_clear says whether the front is as it was, and the helper\'s reason for leaving it is kept beside the answer', async () => {
   // A helper that left the key window where the app put it says why (focus_note). The answer stays a boolean, as
   // callers know it. The reason is kept by lease and read once by whoever reports the hand-back.

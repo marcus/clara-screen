@@ -14,7 +14,7 @@ import { ScreenRefusal } from '../types.ts'
 import type { Caller, DisplayInfo, Frame, ScreenErrorCode, Size, WindowInfo } from '../types.ts'
 import { noteSent } from './sent.ts'
 import { ACT_EFFECTS, clamp, RoiPressGuard } from './types.ts'
-import type { ActEffect, ActRequest, ActResult, BlockedBy, CaptureRect, Choice, MouseButton, MouseState, VlaSurface, VlaSurfaceView } from './types.ts'
+import type { ActEffect, ActRequest, ActResult, ActTiming, BlockedBy, CaptureRect, Choice, MouseButton, MouseState, VlaSurface, VlaSurfaceView } from './types.ts'
 
 export const HELPER_SOCKET = join(homedir(), 'Library/Application Support/Clara Screen/screen.sock')
 export const HELPER_PROTOCOL_VERSION = 1
@@ -384,6 +384,28 @@ function choiceOf(reply: HelperReply): Choice | undefined {
     ...(reply.closed === false ? { closed: false as const } : {}),
     ...(reply.filtered === true ? { filtered: true as const } : {}),
   }
+}
+
+/** The stages of an act in the order they happen, as the helper names them on its reply (`timing`). */
+const ACT_STAGES = ['checks', 'glide', 'baselines', 'input', 'settle', 'evidence'] as const
+
+/**
+ * Where a reply says the act's time went: the six stages and their sum, each a whole number of milliseconds.
+ * Anything else is left out whole, since a part of it would say less than it seems to: a stage that is missing or
+ * is no whole number, or stages that do not add up to `total`. A key this library does not know is not passed on.
+ */
+function timingOf(said: unknown): ActTiming | undefined {
+  if (said === null || typeof said !== 'object') return undefined
+  const from = said as Record<string, unknown>
+  const whole = (key: string): number | undefined => {
+    const n = from[key]
+    return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined
+  }
+  const [checks, glide, baselines, input, settle, evidence] = ACT_STAGES.map(whole)
+  const total = whole('total')
+  if (checks === undefined || glide === undefined || baselines === undefined || input === undefined || settle === undefined || evidence === undefined || total === undefined) return undefined
+  if (checks + glide + baselines + input + settle + evidence !== total) return undefined
+  return { checks, glide, baselines, input, settle, evidence, total }
 }
 
 interface Pending { resolve(value: HelperReply): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
@@ -1188,6 +1210,7 @@ export class HelperClient {
     const tried = triedOf(reply.tried)
     const basis = Array.isArray(reply.basis) && reply.basis.length && reply.basis.every((b: unknown) => typeof b === 'string') ? reply.basis as string[] : undefined
     const choice = choiceOf(reply)
+    const timing = timingOf(reply.timing)
 
     const items: unknown = reply.menu_items
     const menuItems = Array.isArray(items) && items.length && items.every(m => m === null || typeof m === 'string') ? items as (string | null)[] : undefined
@@ -1238,6 +1261,7 @@ export class HelperClient {
       // The helper says it of text it typed where it would have pasted. A helper from before `paste: false` cannot:
       // there it is the method that was changed to keep the pasteboard out.
       ...(reply.paste_withheld === true || standsIn ? { pasteWithheld: true } : {}),
+      ...(timing ? { timing } : {}),
       raw: reply,
     }
   }

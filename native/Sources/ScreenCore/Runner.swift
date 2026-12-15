@@ -440,6 +440,9 @@ public final class Runner<P: Platform> {
   public let leases: LeaseTable
   public let refs: RefTable<P.Element>
   public var now: () -> Date = Date.init
+  /// A clock that only moves forward, in seconds: where an act's time went is measured on it (ActTiming, `timing`
+  /// on the reply). Never `now`, the wall clock, which can be set while an act runs. Tests step it.
+  public var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
   private let appLocks = NSLock()
   private var busy: [Int32: NSLock] = [:]   // one action per app: keyboard focus and menus belong to the app
 
@@ -716,6 +719,7 @@ public final class Runner<P: Platform> {
 
   private func run(_ a: ActRequest, _ d: Delivery) throws -> JSON {
     let start = now()
+    var timing = ActTiming(clock: clock)
     // Session shortcuts are refused before anything else, however the combination was built.
     if a.op == .keys { for k in a.keys { try Keys.refuseBlocked(k) } }
     if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
@@ -732,7 +736,8 @@ public final class Runner<P: Platform> {
       throw ScreenError(.staleGeneration, "window \(a.window) is at generation \(gen), not \(g); look again")
     }
 
-    let l = lock(for: w.pid); l.lock(); defer { l.unlock() }
+    // The wait for another action in this app is that action's time: it is in no stage of this one's timing.
+    let l = lock(for: w.pid); timing.waiting(l.lock); defer { l.unlock() }
     // Waiting for another action in this app may have taken a while: nothing read before the wait still stands.
     w = try afterWait(a, w, start, foreground)
     // A Chromium or Electron app can have stopped giving its pages to accessibility since the read this act follows.
@@ -792,7 +797,9 @@ public final class Runner<P: Platform> {
     }
 
     try checkCancelled(start, a, foreground)
+    timing.mark(.checks)
     platform.glide(agent: lease.agent, window: w, to: globalPoint, label: describe(a, w, elementInfo))
+    timing.mark(.glide)
     defer {
       let interrupted = !leases.armed || leases.userInputSince(start, window: a.window, foreground: foreground)
       platform.finishCursor(agent: lease.agent, interrupted: interrupted)
@@ -951,6 +958,7 @@ public final class Runner<P: Platform> {
       }
       try checkCancelled(start, a, foreground)
     }
+    timing.mark(.baselines)
     sent = true
     // A set_value that goes by the keyboard alone gets the keyboard onto its field itself (setValue).
     let keysOnly = plan == .axSetValue && elementInfo.map { ValueLadder.ways(method: a.method, role: $0.role, secure: $0.secure, inWeb: false).first == .keys } == true
@@ -1278,6 +1286,7 @@ public final class Runner<P: Platform> {
       }
     }
 
+    timing.mark(.input)
     // A Settings window can accept the user's typing even during the settle delay.
     if menuBar, !foreground {
       restoreFocus()
@@ -1291,6 +1300,7 @@ public final class Runner<P: Platform> {
     } else {
       platform.pause(a.settle)
     }
+    timing.mark(.settle)
 
     // Some responders return attributeUnsupported after dismissing their sheet. Only report the
     // observed dismissal. A stale ref, a failed read or a different window closing alone proves nothing.
@@ -1622,6 +1632,9 @@ public final class Runner<P: Platform> {
       if !frontIsBack, let focusLeft { reply["focus_note"] = focusLeft.note }
     }
     for (k, v) in extra { reply[k] = v }
+    // Where the time went, in whole milliseconds. Only a reply has it: an act that is refused or fails says none.
+    timing.mark(.evidence)
+    reply["timing"] = timing.json
     return reply
   }
 
