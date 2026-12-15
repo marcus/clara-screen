@@ -527,4 +527,8 @@ final class MacPlatform: Platform {
   func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void, before press: () throws -> Void) throws -> String? {
     try AX.pasteText(text, pid: pid, restoration: restoration, before: press)
   }
+  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void, before press: () throws -> Void,
+                 landed: (_ answered: () -> Bool) -> Bool) throws -> String? {
+    try AX.pasteText(text, pid: pid, restoration: restoration, before: press, landed: landed)
+  }
 }

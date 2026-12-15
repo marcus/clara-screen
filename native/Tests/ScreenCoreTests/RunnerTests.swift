@@ -342,6 +342,23 @@ final class FakeMac: Platform {
     defer { if let pasteRestoration { restoration(pasteRestoration) } }
     return try pasteText(text, pid: pid, before: press)
   }
+  /// The text a paste has on the pasteboard, from its staging until the pasteboard is put back: what an app that
+  /// reads the pasteboard in that time pastes. An app that reads it later pastes what was on it before.
+  private(set) var stagedText: String?
+  /// Whether the app has answered the press of a paste, asked whenever the act asks. A busy app has not, and may
+  /// take the press later.
+  var pasteAnswered: () -> Bool = { true }
+  /// The paste as an act makes it: after a press the act looks at its field (`landed`), and only then is the
+  /// pasteboard put back and its restoration reported.
+  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void, before press: () throws -> Void,
+                 landed: (_ answered: () -> Bool) -> Bool) throws -> String? {
+    defer { if let pasteRestoration { restoration(pasteRestoration) } }
+    stagedText = text
+    defer { stagedText = nil }
+    let path = try pasteText(text, pid: pid, before: press)
+    if path != nil { _ = landed(pasteAnswered) }
+    return path
+  }
   /// Whole-text replacement through AXSelectedTextRange and AXSelectedText; refused unless a test allows it.
   var selectionResult: AXOutcome = .unsupported("no selection write")
   /// Fields that store line ends as \n, as many text views do.

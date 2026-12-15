@@ -235,6 +235,13 @@ public protocol Platform: AnyObject {
   /// throws is thrown on once the pasteboard is put back, and nothing was pasted.
   func pasteText(_ text: String, pid: Int32, before press: () throws -> Void) throws -> String?
   func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void, before press: () throws -> Void) throws -> String?
+  /// As above, for an act that reads what its paste did. `landed` is asked once the item was pressed, with the text
+  /// still on the pasteboard, and answers whether the field shows the text. The pasteboard is put back when it
+  /// answers, so an app that reads the pasteboard a moment after the press still finds the text there. `answered`
+  /// says, at the time it is asked, whether the app has answered the press: one that has not may take it later, and
+  /// pastes what the pasteboard holds then.
+  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void, before press: () throws -> Void,
+                 landed: (_ answered: () -> Bool) -> Bool) throws -> String?
   /// Replaces a text field's whole value without a key window: selects all of it through AXSelectedTextRange, reads
   /// the selection back, then writes AXSelectedText. Follows vercel-labs/agent-desktop (Apache-2.0), cell_editor.rs.
   func replaceTextViaSelection(_ e: Element, _ s: String) -> AXOutcome
@@ -377,6 +384,13 @@ public extension Platform {
   func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void, before press: () throws -> Void) throws -> String? {
     try pasteText(text, pid: pid, before: press)
   }
+  /// A platform that keeps no pasteboard staged for the look is asked once its paste is over, and has answered.
+  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void, before press: () throws -> Void,
+                 landed: (_ answered: () -> Bool) -> Bool) throws -> String? {
+    let path = try pasteText(text, pid: pid, restoration: restoration, before: press)
+    if path != nil { _ = landed { true } }
+    return path
+  }
   func isFocusedSecure(pid: Int32) -> Bool { false }
   func isInsideWebArea(_ e: Element) -> Bool { false }
   func askForWebContent(in w: WindowInfo) -> Bool { false }
@@ -432,6 +446,11 @@ final class Delivery {
     if !r.isDenied { went() }
     return r
   }
+  /// The look an act takes at its field once its paste was pressed, with the text still on the pasteboard. It
+  /// answers whether the field shows the text, and the pasteboard is put back when it answers. `answered` says, at
+  /// the time it is asked, whether the app has answered the press. Set by the act right before it pastes, and taken
+  /// by that paste (Runner.paste).
+  var pasteLook: ((_ answered: () -> Bool) -> Bool)?
   var restoration: String?
   /// The act came to a place where it pastes its text, and the request kept the pasteboard out of it (`paste: false`).
   var pasteWithheld = false
@@ -708,10 +727,17 @@ public final class Runner<P: Platform> {
   /// the clipboard) stages nothing: this answers nil, as it does for an app with no Paste to press, so the keys
   /// carry the text, and the act is marked as kept from pasting. The press is held to what the act asks before it
   /// sends (beforeMenuPress): a refusal there is thrown on, with the pasteboard put back and nothing pasted.
+  ///
+  /// Once the item is pressed the act looks at its field (Delivery.pasteLook) with the text still on the
+  /// pasteboard, and the pasteboard is put back after that look: an app that takes the pasteboard a moment after
+  /// the press still finds the text there.
   private func paste(_ text: String, _ a: ActRequest, _ w: WindowInfo, start: Date, foreground: Bool, _ d: Delivery) throws -> String? {
+    let look = d.pasteLook
+    d.pasteLook = nil
     guard a.paste else { d.pasteWithheld = true; return nil }
     return try platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 },
-                                  before: { try self.beforeMenuPress(a, w, start, foreground) })
+                                  before: { try self.beforeMenuPress(a, w, start, foreground) },
+                                  landed: { answered in look?(answered) ?? false })
   }
 
   /// The failure of an act that was kept from pasting says so (`paste_withheld`), whatever went wrong. Where the
@@ -3258,11 +3284,17 @@ public final class Runner<P: Platform> {
 
   /// Reserve proactive paste for likely replacement triggers and non-ASCII input. Ordinary typing should
   /// leave clipboard history alone and avoid bracketed paste in terminals.
-  /// Returns `pasted: true` when paste was pressed (confirmed changed, replaced an identical selection, unreadable,
-  /// or not shown by a text area: events must not double-send), or `pasted: false` when events should run instead:
-  /// no paste was pressed. One that was pressed and does not show in a one-line field throws, and keys never follow
-  /// a pressed paste. `changed` is nil where the field's value does not say what the paste did. A request that keeps
-  /// the pasteboard out of the act (`paste: false`) is `pasted: false` too.
+  /// Returns `pasted: true` when paste was pressed (the field holds the text, an identical selection was replaced,
+  /// the field is unreadable, or a text area does not show it: events must not double-send), or `pasted: false`
+  /// when events should run instead: no paste was pressed. One that was pressed and does not show in a one-line
+  /// field throws, and keys never follow a pressed paste. `changed` is nil where the field's value does not say what
+  /// the paste did. A request that keeps the pasteboard out of the act (`paste: false`) is `pasted: false` too.
+  ///
+  /// A pasted text is read back as a typed one is (pasteRead). `changed` is true only for a field that holds what
+  /// it held with the text in it. One that changed to anything else throws `value_mismatch`: the app pasted
+  /// something other than the text, or the field rewrote it, and either way nothing is repaired and nothing is
+  /// submitted. So does a press the app had not answered when the look was over, with the text not in the field
+  /// (pasteUnanswered): that app may paste yet, from a pasteboard that no longer holds the text.
   private func tryAtomicPasteType(_ a: ActRequest, _ w: WindowInfo, target: TypeTarget?,
                                   focusedNow: Bool, start: Date, foreground: Bool, _ d: Delivery) throws -> (attempted: Bool, pasted: Bool, path: String?, changed: Bool?) {
     guard a.op == .type, a.method != .event, !w.systemChrome, let target,
@@ -3273,17 +3305,29 @@ public final class Runner<P: Platform> {
     if !foreground { try checkKeyWindow(w) }
     try checkCancelled(start, a, foreground)
     if focusedNow, a.paste { platform.pause(0.05) }   // let WebKit re-validate Edit > Paste after taking focus
+    // The look at the field once the paste is pressed, taken with the text still on the pasteboard (Runner.paste):
+    // what the field reads, and whether the app had answered the press when the look ended without the text there.
+    var read = PasteRead.asBefore, pauses = 0, unanswered = false
+    d.pasteLook = { [self] answered in
+      read = pasteRead(target.element, before: target.before, text: text, pauses: &pauses, staged: true)
+      unanswered = read != .holds && !answered()
+      return read == .holds
+    }
     guard let path = try paste(text, a, w, start: start, foreground: foreground, d) else { return (true, false, nil, nil) }
     d.went()
-    if let before = target.before {
-      if waitForChange(target.element, from: before) != nil {
-        return (true, true, path, true)
-      }
-      // If value is unreadable now, avoid double-sending via events.
-      if platform.value(target.element) == nil { return (true, true, path, nil) }
+    if unanswered { throw Self.unsubmitted(Self.pasteUnanswered(app: w.app, restored: d.restoration == "restored"), a) }
+    // The looks that are left, with the pasteboard put back: a field can show a moment late what its app took
+    // in time.
+    if read != .holds { read = pasteRead(target.element, before: target.before, text: text, pauses: &pauses, staged: false) }
+    switch read {
+    case .holds: return (true, true, path, true)
+    case .other(let now, let wrong): throw Self.unsubmitted(Self.pastedMismatch(expected: text, actual: now, wrong), a)
+    // If value is unreadable now, avoid double-sending via events.
+    case .unread: return (true, true, path, nil)
+    case .asBefore:
       // Replacing a selection identical to `text` leaves the field value unchanged; never double-type it. That the
       // text occurs somewhere in the field does not show that: the selection read before the paste does.
-      if TypedReadback.typedOver(before: before, typed: text, selected: target.selected) {
+      if let before = target.before, TypedReadback.typedOver(before: before, typed: text, selected: target.selected) {
         return (true, true, path, false)
       }
       // The paste was pressed and the field does not show it. A one-line field would have: the paste went to
@@ -3292,7 +3336,6 @@ public final class Runner<P: Platform> {
       if mirrorsTyping(target.element, nil) { throw Self.typedNowhere(pasted: true) }
       return (true, true, path, nil)
     }
-    return (true, true, path, nil)
   }
 
   // MARK: set_value
@@ -3695,12 +3738,22 @@ public final class Runner<P: Platform> {
     let pastes = a.method == .auto || (foreground && text.count > 1 && text.contains(where: { $0 == "@" || !$0.isASCII }))
     if pastes, !movesFocus, foreground || (try? checkKeyWindow(w)) != nil {
       try checkCancelled(start, a, foreground)
+      // The read of the field once the paste is pressed, taken with the text still on the pasteboard (Runner.paste),
+      // and whether the app had answered the press when that read ended without the value in the field.
+      var read: ValueVerdict?, pauses = 0, unanswered = false
+      d.pasteLook = { [self] answered in
+        read = pastedValue(e, info, wanted: text, since: held, pauses: &pauses)
+        unanswered = read != .holds && !answered()
+        return read == .holds
+      }
       if let path = try paste(text, a, w, start: start, foreground: foreground, d) {
         d.went()
         extra["fallback"] = "paste"; extra["menu_item"] = path
         // No key follows a paste that was pressed, as for a `type`. One that does not show went to whatever has
         // the keyboard, or nowhere, or shows late, and the caller reads the window before anything more is sent.
-        let verdict = readValue(e, info, wanted: text, since: held, looks: 10)
+        // Nor a repair, where the app had not answered the press: it may paste yet, on top of whatever is written.
+        if unanswered { throw Self.unsubmitted(Self.pasteUnanswered(app: w.app, restored: d.restoration == "restored", selectedFirst: selected), a) }
+        let verdict = read == .holds ? ValueVerdict.holds : readValue(e, info, wanted: text, since: held, looks: Self.pasteReadLooks - pauses)
         if verdict == .ignored { throw unseen(pasted: true) }
         return try settle(verdict, method: foreground ? plain : "ax_menu")
       }

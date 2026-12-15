@@ -210,7 +210,30 @@ struct Clipboard {
     let restoration: Restoration
   }
 
+  /// What an app is given to read the staged text once the press came back, where nobody saw the text arrive.
+  static let readTime: TimeInterval = 0.12
+
+  /// How much longer the staged text stays on the board once `shown` has answered, `sincePress` after the press
+  /// came back: no longer where the text was seen, and otherwise what is left of `readTime`.
+  static func readWait(shown: Bool, sincePress: TimeInterval) -> TimeInterval {
+    shown ? 0 : max(0, readTime - sincePress)
+  }
+
+  /// A paste that nobody reads back: the board is put back `readTime` after a press.
   func paste(_ text: String, pressPaste: () -> String?) -> Result<Paste, Failure> {
+    paste(text, press: { _ in pressPaste() }, shown: { false })
+  }
+
+  /// `press` runs with the text on the board, and answers the path of what it pressed or nil when it pressed
+  /// nothing. It is given `staged`: whether the board is still the one the text was put on, for a last look before
+  /// the press. Somebody who copies between the staging and the press moves the count, and the app would paste
+  /// their copy.
+  ///
+  /// After a press, `shown` is asked with the text still on the board, and answers whether the caller saw the text
+  /// arrive where it was meant to go. The board is put back when it answers: at once where the text was seen, and
+  /// otherwise no sooner than `readTime` after the press came back. An app can read the board a moment after its
+  /// press was answered, and what it reads then must still be the text and not what the board held before.
+  func paste(_ text: String, press: (_ staged: () -> Bool) -> String?, shown: () -> Bool) -> Result<Paste, Failure> {
     guard Self.gate.try() else { return .failure(Failure(.busy)) }
     defer { Self.gate.unlock() }
     guard canRead else { return .failure(Failure(.accessDenied)) }
@@ -228,9 +251,14 @@ struct Clipboard {
         && board.changeCount == count && board.setString(text, forType: .string) && board.changeCount == count)
     }
     guard staged else { return .failure(Failure(.writeFailed, restore(saved, replacing: count))) }
-    let path = pressPaste()
+    let path = press { Self.onBoard { board.changeCount == count } }
     // Preserve the delivery result even if cleanup fails. Retrying could paste twice.
-    if path != nil { Thread.sleep(forTimeInterval: 0.12) }
+    if path != nil {
+      let pressed = ProcessInfo.processInfo.systemUptime
+      let seen = shown()
+      let left = Self.readWait(shown: seen, sincePress: ProcessInfo.processInfo.systemUptime - pressed)
+      if left > 0 { Thread.sleep(forTimeInterval: left) }
+    }
     return .success(Paste(path: path, restoration: restore(saved, replacing: count)))
   }
 

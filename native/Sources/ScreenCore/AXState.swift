@@ -28,6 +28,11 @@ public enum AXCode {
   /// Whether a failed read left its question open: the app did not answer in time (cannotComplete), so what was
   /// asked for may well be there. Any other error is an answer: the element is gone, or has no such attribute.
   public static func unanswered(_ code: Int32) -> Bool { code == cannotComplete }
+
+  /// Whether the app has answered an action that was performed. `code` is what the call came back with, nil while
+  /// it has not come back. A call that came back as cannotComplete was not answered in the time a call is given,
+  /// and the app may act on it yet. Any other error is an answer: the app is not holding the action.
+  public static func answered(_ code: Int32?) -> Bool { code.map { !unanswered($0) } ?? false }
 }
 
 public extension AXOutcome {
