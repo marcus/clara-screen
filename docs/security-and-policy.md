@@ -124,6 +124,7 @@ A profile of your own goes in `profiles` under its name, with an effect for each
 | `version` | `1`, or left out. | Stops the file: a file written for another reader is not read by the rules of this one. |
 | A name in `callers` or `trustTiers` | The whole name of the caller or the tier, in its own case: not empty, no `*`, no space at either end. | Stops the file. A name is matched whole, so `"*"` would bind nobody: the profile for every caller is `defaultProfile`. |
 | What an app is given in `bundles` or `apps` | `drive`, `look`, `prompt` or `hidden`. | The name of a profile stops the file: that is a caller written among the apps, and a caller is bound in `callers`. Anything else hides the app, with a warning. |
+| A name in `bundles` or `apps` | The bundle ID of an app, or the start of one and a `*`, and none of the seven classes. | A class stops the file. Among the apps, `"act.sensitive": "prompt"` would be a rule for an app that nobody has, and would put no act to a person. A class is given `allow`, `prompt` or `deny` in the `effects` of a profile. |
 
 A warning names keys and never what a key holds, each key cut at 40 characters, and a file is read with 20 at most and a count of the rest. `policy show`, `desktop_health` and a `desktop_windows` call with `orient` list them, and the MCP server writes them once to its standard error as it starts, where a person or a client log reads them.
 

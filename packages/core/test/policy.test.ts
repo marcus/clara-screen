@@ -1095,6 +1095,28 @@ test('a note among the profiles is passed over and said, by its key alone: nothi
   assert.deepEqual([bound.callers, bound.trustTiers], [{ _agent: 'readonly' }, { $site: 'supervised' }])
 })
 
+test('a class written as a name among the apps stops the file: read as an app it was one that nobody has, and nothing said so', () => {
+  const said = (input: unknown): string => { try { parsePolicyConfig(input) } catch (error) { assert.ok(badConfig(error), String(error)); assert.equal((error as ScreenRefusal).detail, undefined); return (error as ScreenRefusal).message } return assert.fail(`read: ${JSON.stringify(input).slice(0, 200)}`) }
+  const held = (section: string, actionClass: string): string => `${section} in the policy file holds ${actionClass}, which is a class: a class is given allow, prompt or deny in the effects of a profile, and an app is named by its bundle id`
+
+  // The writer asked that a sensitive act be put to a person. Among the apps the line was a rule for an app called
+  // act.sensitive, with no warning, and the act went by the profile, which allows it here.
+  assert.equal(said({ defaultProfile: 'unattended', bundles: { 'act.sensitive': 'prompt' } }), held('bundles', 'act.sensitive'))
+  // Each class, in `bundles` and in the legacy `apps`, whatever it is given.
+  for (const section of ['bundles', 'apps']) {
+    for (const actionClass of ACTION_CLASSES) {
+      for (const value of ['prompt', 'deny', 'hidden', 'v'.repeat(5000), 7]) assert.equal(said({ [section]: { 'com.example.till': 'look', [actionClass]: value } }), held(section, actionClass), `${section} ${actionClass}`)
+    }
+  }
+  // Where a class goes, it decides.
+  const careful = { ...BUILTIN_PROFILES.unattended.effects, 'act.sensitive': 'prompt' }
+  assert.equal(new PolicyEngine(parsePolicyConfig({ defaultProfile: 'careful', profiles: { careful: { effects: careful } } }).config).evaluate({ caller: agent, actionClass: 'act.sensitive', bundle: MAIL }).effect, 'prompt')
+  // A class is its whole name in its own case. A family that begins like one, an id that ends in one, another case
+  // and a slip of the hand are apps, as before.
+  const apps = parsePolicyConfig({ bundles: { 'act.*': 'look', 'com.example.act.sensitive': 'look', 'Act.Sensitive': 'look', 'observe.axe': 'look' } })
+  assert.deepEqual([apps.config.bundles, apps.warnings], [{ 'act.*': 'look', 'com.example.act.sensitive': 'look', 'Act.Sensitive': 'look', 'observe.axe': 'look' }, []])
+})
+
 // Preferences
 
 test('system chrome is a preference that is on by default, under every profile, and only a plain false switches it off', () => {

@@ -32,6 +32,7 @@
  * - a `version` that is not this reader's, and a file that holds `null`.
  * - a caller or a tier bound by a name that is empty, has a `*` or has a space at an end: it matched nobody.
  * - an app given a profile's name where its access goes: a caller written among the apps.
+ * - a class written as a name among the apps: a rule for a class in the wrong place, and an app that nobody has.
  *
  * A warning names keys alone, each cut as a stop cuts it, and a file is read with twenty at most and a count of
  * the rest: they ride every answer that lists them.
@@ -229,6 +230,9 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   const spelled = { apps: new Map<string, string>(), bundles: new Map<string, string>() }
   // Legacy `apps` first, so a current `bundles` entry for the same app wins.
   for (const section of ['apps', 'bundles'] as const) for (const [bundle, value] of entries(file[section])) {
+    // A class written among the apps is a rule for a class in the wrong place. Read as an app, it is one that nobody
+    // has, and nothing said so: `"act.sensitive": "prompt"` here put no act to a person.
+    if ((ACTION_CLASSES as readonly string[]).includes(bundle)) { unreadable(`${section} in the policy file holds ${bundle}, which is a class: a class is given allow, prompt or deny in the effects of a profile, and an app is named by its bundle id`); continue }
     const pattern = bundlePattern(bundle), problem = bundleKeyProblem(bundle)
     // The engine refuses the same key. Dropped with a warning, a rule meant to hide an app would leave it open.
     if (!pattern || problem) { unreadable(`app rule ${shown(bundle)} cannot be read: ${problem}`); continue }
