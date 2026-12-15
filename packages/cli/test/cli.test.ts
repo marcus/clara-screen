@@ -4395,7 +4395,7 @@ test('windows --lines says each window on a line with what it is picked by, and 
 })
 
 // Orient: one call that starts a task in a window. Its import stands here so that all of it is one block.
-import { MAX_ORIENT_OTHERS, MAX_ORIENT_REPLY_BYTES } from '../src/mcp.ts'
+import { MAX_ORIENT_OTHERS, MAX_ORIENT_REPLY_BYTES, ORIENT_LOOK_BYTES } from '../src/mcp.ts'
 
 const FERRY = { pid: 5300, bundle: 'com.example.ferrydesk', app: 'Ferry Desk', display: 1, front: false, minimized: false, onscreen: true }
 const FERRY_TREE = ['e1 AXWindow "Timetable" @40,38 1440x900', ...Array.from({ length: 40 }, (_, i) => `  e${i + 2} AXButton "Sailing ${i + 1} to Island" @${60 + i * 7},${90 + i * 20} 220x24 press`)].join('\n')
@@ -4432,7 +4432,7 @@ type Oriented = {
   lines: string[]; linesOmitted?: number; waitedMs?: number
   orient: {
     window?: number; rule?: string; own?: boolean; held?: boolean; heldBy?: string; others?: { window: number; own?: boolean; held?: boolean; heldBy?: string }[]; othersMore?: number
-    reason?: string; message?: string; blocker?: OrientPart; down: OrientPart
+    reason?: string; message?: string; dialog?: OrientPart; blocker?: OrientPart; wall?: OrientPart; down: OrientPart
     policy?: { profile: string; may: Record<string, string>; idleOnlyForeground?: boolean }; ax?: OrientPart; look?: OrientPart; warnings?: string[]
   }
 }
@@ -4446,7 +4446,7 @@ async function ferry(options: { profile?: string; effects?: Record<string, strin
     const effects = { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt', clipboard: 'prompt', ...options.effects }
     writeFileSync(policyPath, JSON.stringify({ version: 1, bundles: options.bundles ?? {}, ...(options.effects ? { profiles: { [options.profile!]: { name: options.profile, effects } } } : {}) }))
   }
-  const rt = await createRuntime({ helper, policyPath, caller: 'tester', ...(options.profile ? { profile: options.profile } : {}), ...(options.auditPath ? { auditPath: options.auditPath } : {}) })
+  const rt = await createRuntime({ helper, policyPath, caller: 'tester', ...noApps, ...(options.profile ? { profile: options.profile } : {}), ...(options.auditPath ? { auditPath: options.auditPath } : {}) })
   const orient = (args: Record<string, unknown> = { app: 'Ferry' }) => callTool(rt, 'desktop_windows', { orient: true, ...args }) as Promise<Oriented>
   return { helper, rt, orient }
 }
@@ -4720,6 +4720,202 @@ test('an orient call says a blocker in full, the wall of the page in that window
   for (const made of [rt, again.rt, paged.rt]) await made.session.close()
 })
 
+/** A prompt only a person can clear, among the windows on screen. */
+const ORIENT_PROMPT = { window: 77, bundle: 'com.apple.UserNotificationCenter', app: 'UserNotificationCenter', title: '', frame: { x: 0, y: 0, width: 300, height: 200 }, onscreen: true }
+/** What the helper is asked, with its look at what is on screen told apart from a listing. */
+const orientAsk = (op: string, fields: Record<string, unknown>): string => op === 'windows' && fields.on_screen_only ? 'windows on screen' : op
+const orientAsked = (helper: MemoryHelper, from = 0): string[] => helper.calls.slice(from).map(c => orientAsk(c.op, c.fields))
+/** A page with no socket, attached to one of the windows of a FerryHelper or listed as a window of its own. */
+const ferryPage = (title: string, extra: object = {}, bundle = 'com.example.ferrydesk'): CdpBackend =>
+  Object.assign(new CdpBackend({ wsUrl: `ws://page/${title}`, bundle, title, webSocket: () => { throw new Error('the fake page has no socket') } }), extra)
+/**
+ * A runtime on a FerryHelper that can keep one answer back: `cancelledAt` runs a call, cancels it once the helper
+ * has answered what `part` names (the second such answer with `nth` 2), lets that answer go, and says what the call
+ * came to and what the helper was asked after the cancel.
+ */
+async function ferryHeld() {
+  const made = await ferry()
+  const request = made.helper.request.bind(made.helper)
+  let hold: { part: string; nth: number; reached: () => void; go: Promise<void> } | undefined
+  made.helper.request = async (op, fields = {}) => {
+    const reply = await request(op, fields)
+    const now = hold
+    if (now && orientAsk(op, fields) === now.part && --now.nth === 0) { hold = undefined; now.reached(); await now.go }
+    return reply
+  }
+  const cancelledAt = async <T>(part: string, call: () => Promise<T>, cancel: () => unknown, nth = 1): Promise<{ came: T | ScreenRefusal; after: string[] }> => {
+    let reached!: () => void, go!: () => void
+    const there = new Promise<void>(resolve => { reached = resolve })
+    hold = { part, nth, reached, go: new Promise<void>(resolve => { go = resolve }) }
+    const running = call().then(value => value, (error: unknown) => { assert.ok(error instanceof ScreenRefusal, String(error)); return error })
+    await there
+    const from = made.helper.calls.length
+    await cancel()
+    go()
+    return { came: await running, after: orientAsked(made.helper, from) }
+  }
+  return { ...made, cancelledAt }
+}
+
+test('an orient call its client cancelled starts no part it has left: nothing more is asked of the helper or of the page, whichever part the cancel finds it in, and it gets no reply', async () => {
+  const look = { orient: true, app: 'Ferry', look: true }
+  const parts = (helper: MemoryHelper): string[] => orientAsked(helper).filter(ask => ask !== 'hello' && ask !== 'windows')
+  // The cancel finds the call in each part in turn: the listing, the look at the backends, the look for a wall on
+  // the page in the window (the second look at what is on screen), the picture, the read. After it the helper is
+  // asked nothing and the page is not asked, and the call is refused, read to its end or not.
+  const all = ['windows on screen', 'windows on screen', 'capture', 'ax_tree']
+  for (const [part, nth, done, page] of [['windows', 1, 0, 0], ['windows on screen', 1, 1, 0], ['windows on screen', 2, 2, 1], ['capture', 1, 3, 1], ['ax_tree', 1, 4, 1]] as const) {
+    const { helper, rt, cancelledAt } = await ferryHeld()
+    let pageAsked = 0
+    rt.registry.attachCdp(ferryPage('Timetable', { blocker: async () => { pageAsked += 1; return undefined } }), { window: 4800 })
+    const cancel = new AbortController()
+    helper.calls.length = 0
+    const { came, after } = await cancelledAt(part, () => callTool(rt, 'desktop_windows', look, cancel.signal), () => cancel.abort(), nth)
+    assert.ok(came instanceof ScreenRefusal, `${part} ${nth}`)
+    assert.deepEqual(came.toJSON(), { code: 'stopped', message: 'The client cancelled this call. Nothing more was read for it', retryable: true, detail: { reason: 'cancelled' } }, `${part} ${nth}`)
+    // What had been asked by then, and nothing after.
+    assert.deepEqual([parts(helper), after, pageAsked], [all.slice(0, done), [], page], `${part} ${nth}`)
+    // The same call, not cancelled, asks for all of it.
+    helper.calls.length = 0
+    const whole = await callTool(rt, 'desktop_windows', look) as Oriented
+    assert.deepEqual([parts(helper), whole.orient.window, typeof whole.orient.look?.shot, whole.orient.ax?.refs], [all, 4800, 'string', 41], `${part} ${nth}`)
+    await rt.session.close()
+  }
+
+  // Over MCP the call gets no reply, and the helper is asked for no picture and no tree.
+  const { helper, rt, cancelledAt } = await ferryHeld()
+  const server = new McpServer(rt)
+  const sent = await cancelledAt('windows on screen', () => server.handle({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'desktop_windows', arguments: look } }),
+    () => server.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7 } }))
+  assert.deepEqual([sent.came, sent.after, helper.of('capture').length, helper.of('ax_tree').length], [undefined, [], 0, 0])
+  // As a step of a batch the step is refused as cancelled: no picture and no tree for it, and the step after it is not run.
+  const cancel = new AbortController()
+  const batch = await cancelledAt('windows on screen', () => callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_windows', args: look }, { tool: 'desktop_ax', args: { window: 4800 } }] }, cancel.signal), () => cancel.abort())
+  const ended = batch.came as { completed: number; stopped?: boolean; results: { error?: { code: string; detail?: { reason?: string } } }[] }
+  assert.deepEqual([ended.completed, ended.stopped, ended.results.map(r => [r.error?.code, r.error?.detail?.reason]), helper.of('capture').length, helper.of('ax_tree').length], [0, true, [['stopped', 'cancelled']], 0, 0])
+  await rt.session.close()
+})
+
+test('an orient call tells its caller of a blocker by its answer alone: one that ends with no answer leaves what the caller had been told as it was, so the next result says the blocker in full', async () => {
+  const look = { orient: true, app: 'Ferry', look: true }
+  type Held = Awaited<ReturnType<typeof ferryHeld>>
+  const click = async (rt: Runtime) => (await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' }) as { ok: boolean; blocker?: unknown }).blocker
+  const cancelledIn = async ({ rt, cancelledAt }: Held, part: string) => {
+    const cancel = new AbortController()
+    const { came } = await cancelledAt(part, () => callTool(rt, 'desktop_windows', look, cancel.signal), () => cancel.abort())
+    assert.ok(came instanceof ScreenRefusal && came.detail?.reason === 'cancelled', part)
+  }
+  // Calls that end with no answer after they have read the blocker: one cancelled while it looks at what is in the
+  // way, one cancelled in its picture, on a window with a page (which is looked at for a wall as well), one
+  // cancelled when all of it was read, and one refused for its bytes, whose refusal names no blocker.
+  const unanswered: [string, (made: Held) => void, (made: Held) => Promise<void>][] = [
+    ['cancelled in the look at what is in the way', () => {}, made => cancelledIn(made, 'windows on screen')],
+    ['cancelled in the picture of a window with a page', made => { made.rt.registry.attachCdp(ferryPage('Timetable', { blocker: async () => undefined }), { window: 4800 }) }, made => cancelledIn(made, 'capture')],
+    ['cancelled in the read', () => {}, made => cancelledIn(made, 'ax_tree')],
+    ['refused for its bytes', () => {}, async ({ helper, rt }) => {
+      const windows = helper.extraWindows
+      helper.extraWindows = [{ ...FERRY, window: 5000, title: 'T'.repeat(13_000), frame: { x: 0, y: 0, width: 400, height: 300 }, front: true }, ORIENT_PROMPT]
+      const refused = await refusal(callTool(rt, 'desktop_windows', look))
+      assert.deepEqual([refused.detail?.reason, 'blocker' in (refused.detail ?? {})], ['over_budget', false])
+      helper.extraWindows = windows
+    }],
+  ]
+  for (const [which, setUp, call] of unanswered) {
+    // A prompt is up and the caller has been told of none. The call read it and never answered, so the next intent
+    // says all of it, as it would have with no such call before it.
+    const fresh = await ferryHeld()
+    setUp(fresh)
+    fresh.helper.extraWindows.push(ORIENT_PROMPT)
+    const whole = await fresh.rt.session.blocker()
+    await call(fresh)
+    assert.deepEqual([whole?.kind, await click(fresh.rt)], ['tcc_modal', whole], which)
+    // Told in full now, the caller is told by the kind alone, and a call that never answered does not change that.
+    await call(fresh)
+    assert.deepEqual(await click(fresh.rt), { kind: 'tcc_modal' }, which)
+    // An orient call that answers tells, as it did, and one after it that does not answer takes nothing back.
+    const told = await ferryHeld()
+    setUp(told)
+    told.helper.extraWindows.push(ORIENT_PROMPT)
+    assert.deepEqual((await told.orient()).orient.blocker, whole, which)
+    await call(told)
+    assert.deepEqual(await click(told.rt), { kind: 'tcc_modal' }, which)
+    for (const made of [fresh, told]) await made.rt.session.close()
+  }
+})
+
+test('an orient call names the dialog the page in its window waits on, says when that page was not asked for a wall, and says when the windows could not be listed', async () => {
+  const { rt, orient } = await ferry()
+  // A page that can be reached, and answers what a page answers while it shows a dialog and after.
+  const up = { health: async () => ({ id: 'cdp' as const, available: true, surface: 'local-macos' as const, checkedAt: 0 }) }
+  let open: { type: string; message: string } | undefined = { type: 'confirm', message: 'Leave the timetable?' }
+  let asked = 0
+  const timetable = ferryPage('Timetable', { ...up, blocker: async () => { asked += 1; if (open) throw new ScreenRefusal('dialog_open', 'the page is showing a JavaScript confirm', { retryable: false, detail: { reason: 'not_sent', dialog: open } }); return undefined } })
+  Object.defineProperty(timetable, 'dialog', { get: () => open })
+  rt.registry.attachCdp(timetable, { window: 4800 })
+
+  // The dialog is on the window in a listing of objects, and the lines have no word for it: the block names it,
+  // and says that the page was not asked for a wall.
+  const held = await orient()
+  const objects = await callTool(rt, 'desktop_windows', { app: 'Ferry' }) as { windows: { window: number; dialog?: unknown }[] }
+  assert.deepEqual([held.orient.dialog, objects.windows.find(w => w.window === 4800)?.dialog, held.lines], [open, open, ['4800 Ferry Desk "Timetable" @40,38 1440×900 front', '4802 Ferry Desk "Fares" @300,200 800×500']])
+  assert.deepEqual(held.orient.wall, { error: { code: 'dialog_open', message: 'the page in window 4800 waits on a JavaScript dialog (dialog has it) and answers nothing else until that is answered, so it was not asked whether it shows a wall', retryable: false } })
+  assert.deepEqual(['blocker' in held.orient, 'cdp' in held.orient.down, held.orient.window, asked], [false, false, 4800, 1])
+  // Once it is answered the page is asked, and it shows no wall: neither is said.
+  open = undefined
+  const answered = await orient()
+  assert.deepEqual(['dialog' in answered.orient, 'wall' in answered.orient, 'blocker' in answered.orient, asked], [false, false, false, 2])
+  // The app's other window shows no page: nothing of a page is said for it.
+  open = { type: 'alert', message: 'Sold out' }
+  const fares = await orient({ titleContains: 'Fares' })
+  assert.deepEqual([fares.orient.window, 'dialog' in fares.orient, 'wall' in fares.orient], [4802, false, false])
+  await rt.session.close()
+
+  // A page that cannot be reached answers nothing. Alone, the pages are down and say why. Beside a page of another
+  // window that is up they are not down, and the block still says that this window's page was not asked.
+  const unreached = await ferry()
+  unreached.rt.registry.attachCdp(ferryPage('Timetable'), { window: 4800 })
+  const notAsked = { error: { code: 'unavailable', message: 'the page in window 4800 could not be reached, so it was not asked whether it shows a wall', retryable: true } }
+  const alone = await unreached.orient()
+  assert.deepEqual([alone.orient.wall, alone.orient.down.cdp, 'dialog' in alone.orient], [notAsked, 'the fake page has no socket', false])
+  unreached.rt.registry.attachCdp(ferryPage('Fares', up), { window: 4802 })
+  const beside = await unreached.orient()
+  assert.deepEqual([beside.orient.wall, 'cdp' in beside.orient.down, beside.orient.window], [notAsked, false, 4800])
+  // The window whose page is up has nothing said of it, and a page that answers with a wall was asked.
+  assert.equal('wall' in (await unreached.orient({ titleContains: 'Fares' })).orient, false)
+  const gate = { kind: 'verification_gate', message: 'a human verification page is waiting for a person (Just a moment)', surface: 'local-macos', detectedBy: 'page_text', title: 'Just a moment' }
+  const walled = await ferry()
+  walled.rt.registry.attachCdp(ferryPage('Timetable', { blocker: async () => gate as BlockerInfo }), { window: 4800 })
+  const shown = await walled.orient()
+  assert.deepEqual([shown.orient.blocker, 'wall' in shown.orient], [{ ...gate, window: 4800 }, false])
+
+  // The helper cannot list (the screen is locked) on a host that has a page attached: only the pages answer, and
+  // none fits. Whether a window fits is not known, so the block says that and does not point to an app to start.
+  const locked = await ferry()
+  locked.rt.registry.attachCdp(ferryPage('Pages', { viewport: async () => ({ width: 1280, height: 800, scale: 1 }), pageInfo: async () => ({ title: 'Pages', url: 'http://127.0.0.1:8793/' }) }, 'com.example.browser'))
+  locked.helper.hello = { ...locked.helper.hello, locked: true }
+  locked.helper.refuse.windows = new ScreenRefusal('locked', 'the screen is locked or asleep')
+  const unlisted = await locked.orient() as Oriented & { nativeError?: unknown }
+  assert.deepEqual([unlisted.nativeError, unlisted.lines, unlisted.orient.reason, unlisted.orient.message, unlisted.orient.blocker?.kind],
+    [{ code: 'locked', message: 'the screen is locked or asleep' }, [], 'not_listed', 'the windows of this desktop could not be listed, so none was read. nativeError says why', 'locked'])
+  // Where the helper lists and nothing fits, it is no_window as before.
+  delete locked.helper.refuse.windows
+  locked.helper.hello = { ...locked.helper.hello, locked: false }
+  locked.helper.extraWindows = []
+  const none = await locked.orient()
+  assert.deepEqual([none.orient.reason, none.orient.message, 'nativeError' in none], ['no_window', 'no window fits, so none was read. desktop_open starts an app that is not running', false])
+  for (const made of [unreached, walled, locked]) await made.rt.session.close()
+
+  // The skill and the help say the fields.
+  const skill = skillSource.replace(/\s+/g, ' ')
+  for (const words of [
+    '`dialog` when the page in that window waits on a JavaScript dialog (answer it first: the page takes nothing else until then)',
+    '`wall` with an `error` where that page could not be asked whether it shows a verification wall',
+    '`not_listed` when the windows of the desktop could not be listed (`nativeError` says why, so do not start the app for it)',
+  ]) assert.ok(skill.includes(words), words)
+  const help = (await run('help')).out.replace(/\s+/g, ' ')
+  for (const words of ['(not_listed: the windows could not be listed, and nativeError says why)', 'dialog is the JavaScript dialog the page in that window waits on, and wall has error where that page was not asked for a wall']) assert.ok(help.includes(words), words)
+})
+
 test('a part of an orient reply that could not be read has the refusal in its place, and the listing and the other parts stand', async () => {
   const { helper, rt, orient } = await ferry()
   const whole = await orient()
@@ -4884,12 +5080,44 @@ test('an orient reply stays within its bytes: lines past half of them are counte
   const outcomes = new Set<string>()
   for (let length = 11_000; length <= 12_400; length += 20) {
     helper.extraWindows = fleet(1, 'T'.repeat(length))
+    helper.calls.length = 0
     const made = await orient().then(reply => reply, (error: unknown) => { assert.ok(error instanceof ScreenRefusal && error.detail?.reason === 'over_budget', String(error)); return undefined })
     const bytes = made ? jsonBytes(made) : 0
     assert.ok(bytes <= MAX_ORIENT_REPLY_BYTES, `a title of ${length}: ${bytes} bytes`)
+    // A call that is refused read nothing: the line that says a read is left out is counted before the read is made.
+    assert.equal(helper.of('ax_tree').length, made ? 1 : 0, `a title of ${length}`)
     outcomes.add(!made ? 'refused' : made.orient.ax!.error ? 'read left out' : 'read')
   }
   assert.deepEqual([...outcomes].sort(), ['read', 'read left out', 'refused'])
+  // With a picture asked for, a call that is refused took no picture either: room for the picture's part is held
+  // before one is taken, ORIENT_LOOK_BYTES of it, and the part takes no more than that.
+  assert.equal(ORIENT_LOOK_BYTES, 512)
+  const pictured = new Set<string>()
+  for (let length = 10_200; length <= 12_400; length += 20) {
+    helper.extraWindows = fleet(1, 'T'.repeat(length))
+    helper.calls.length = 0
+    const made = await orient({ app: 'Ferry', look: true }).then(reply => reply, (error: unknown) => { assert.ok(error instanceof ScreenRefusal && error.detail?.reason === 'over_budget', String(error)); return undefined })
+    assert.ok((made ? jsonBytes(made) : 0) <= MAX_ORIENT_REPLY_BYTES, `a picture and a title of ${length}`)
+    assert.deepEqual([helper.of('capture').length, helper.of('ax_tree').length], made ? [1, 1] : [0, 0], `a picture and a title of ${length}`)
+    // What was held for the picture's part is no less than the part took.
+    if (made) assert.ok(jsonBytes({ look: made.orient.look }) <= ORIENT_LOOK_BYTES, `a picture's part of ${jsonBytes({ look: made.orient.look })} bytes`)
+    pictured.add(!made ? 'refused' : made.orient.ax!.error ? 'read left out' : 'read')
+  }
+  assert.ok(pictured.has('read') && pictured.has('refused'), [...pictured].join())
+  // A picture's part that takes more than was held for it (here a path of 600 characters) can still put the reply
+  // over once the picture is taken. The call is refused for its bytes then: no reply goes out over them.
+  const request = helper.request.bind(helper)
+  helper.request = async (op, fields) => { const reply = await request(op, fields); return op === 'capture' ? { ...reply, path: `/${'p'.repeat(600)}.jpg` } : reply }
+  const late = new Set<string>()
+  for (let length = 10_200; length <= 11_400; length += 20) {
+    helper.extraWindows = fleet(1, 'T'.repeat(length))
+    helper.calls.length = 0
+    const made = await orient({ app: 'Ferry', look: true }).then(reply => reply, (error: unknown) => { assert.ok(error instanceof ScreenRefusal && error.detail?.reason === 'over_budget', String(error)); return undefined })
+    assert.ok((made ? jsonBytes(made) : 0) <= MAX_ORIENT_REPLY_BYTES, `a long path and a title of ${length}: ${made ? jsonBytes(made) : 0} bytes`)
+    late.add(made ? 'answered' : helper.of('capture').length ? 'refused with its picture taken' : 'refused before it')
+  }
+  assert.deepEqual([...late].sort(), ['answered', 'refused before it', 'refused with its picture taken'])
+  helper.request = request
   await rt.session.close()
 })
 
@@ -4945,10 +5173,27 @@ test('over MCP an orient call with look attaches its picture, and the server and
   assert.deepEqual(helper.of('capture').map(f => [f.target.window, f.annotate]), [[4800, true]])
   assert.deepEqual([pictured.isError, pictured.structuredContent.orient.ax.text], [false, FERRY_TREE])
 
-  // Without look the text goes alone. So it does when the orient call is a step of a batch: its picture is the file the step names.
+  // Without look the text goes alone. An orient call that is a step of a batch has its picture attached as a look
+  // step has: after the text, under a line that names its step and its shot.
   assert.deepEqual((await call({ orient: true, app: 'Ferry' })).content.map(c => c.type), ['text'])
-  const batch = await call({ steps: [{ tool: 'desktop_windows', args: { orient: true, app: 'Ferry', look: true } }] }, 'desktop_batch')
-  assert.deepEqual([batch.content.map(c => c.type), batch.structuredContent.ok, batch.structuredContent.results[0].result.orient.look.path], [['text'], true, SHOT])
+  const pictures = async (...steps: object[]) => {
+    const batch = await call({ steps }, 'desktop_batch')
+    return { batch, blocks: batch.content.slice(1).map(c => c.type === 'image' ? [c.type, c.mimeType, c.data] : [c.type, c.text]), omitted: batch.structuredContent.imagesOmitted }
+  }
+  const oriented = { tool: 'desktop_windows', args: { orient: true, app: 'Ferry', look: true } }
+  const jpeg = ['image', 'image/jpeg', readFileSync(SHOT).toString('base64')]
+  const step = await pictures(oriented)
+  const stepLook = step.batch.structuredContent.results[0].result.orient.look
+  assert.deepEqual([step.batch.structuredContent.ok, stepLook.path, step.blocks, step.omitted], [true, SHOT, [['text', `steps[0] ${stepLook.shot}`], jpeg], undefined])
+  // It is one of the batch's pictures: a look after it that wrote the same file is the one attached, and the step is in imagesOmitted.
+  const two = await pictures(oriented, { tool: 'desktop_look', args: { window: 4800 } })
+  assert.deepEqual([two.blocks, two.omitted], [[['text', `steps[1] ${two.batch.structuredContent.results[1].result.shot}`], jpeg], [0]])
+  // A step that asked for no picture, one that only lists and one whose picture was refused attach none.
+  helper.refuse.capture = new ScreenRefusal('no_grant', 'Clara Screen has no Screen Recording grant', { detail: { grant: 'screen_recording' } })
+  const none = await pictures({ tool: 'desktop_windows', args: { orient: true, app: 'Ferry' } }, { tool: 'desktop_windows', args: { app: 'Ferry', lines: true } }, oriented)
+  assert.deepEqual([none.batch.structuredContent.ok, none.batch.structuredContent.results[2].result.orient.look.error.code, none.blocks, none.omitted], [true, 'no_grant', [], undefined])
+  delete helper.refuse.capture
+  assert.ok(skillSource.includes('`look: true` (CLI `--look`) adds an annotated picture, attached over MCP, also when the orient call is a step of a batch.'))
 
   const init = await server.handle({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: MCP_PROTOCOL_VERSIONS[0] } })
   const { instructions } = init!.result as { instructions: string }

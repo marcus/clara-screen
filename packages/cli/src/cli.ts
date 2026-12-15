@@ -53,7 +53,10 @@ Commands
                                         the person idle; idleOnlyForeground when the foreground is given only then) and
                                         ax, the first read. --look adds look, an annotated picture. A part that could
                                         not be read has error in its place. No window on screen: reason says no_window
-                                        or none_on_screen and nothing is read. The reply is at most ${MAX_ORIENT_REPLY_BYTES} bytes: lines
+                                        or none_on_screen and nothing is read (not_listed: the windows could not be
+                                        listed, and nativeError says why). dialog is the JavaScript dialog the page in
+                                        that window waits on, and wall has error where that page was not asked for a
+                                        wall. The reply is at most ${MAX_ORIENT_REPLY_BYTES} bytes: lines
                                         past half of that are counted in linesOmitted, and the read gets what is left
   window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]
                                         move or resize in the background with global points (negative x allowed)
