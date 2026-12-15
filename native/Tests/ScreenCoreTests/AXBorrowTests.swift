@@ -3288,6 +3288,28 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(typed(), "Suite")
   }
 
+  func testADialogThatTakesTheKeyboardBeforeAChooseTypesIsNamedInFront() {
+    // An app that says which window has its keyboard. As the combo box takes the focus, a dialog comes up and takes
+    // the keyboard: the look before the keys finds another key window, and the refusal names the dialog in front
+    // of the window, as the look behind does.
+    let dialog = WindowInfo(id: 9, pid: 200, bundle: "com.example.target", app: "Target", title: "Save changes?", frame: CGRect(x: 200, y: 200, width: 300, height: 120))
+    mac.nodes["combo"] = NodeInfo(role: "AXComboBox", label: "Cabin", value: "", frame: slot)
+    mac.values["combo"] = ""
+    chromium("combo")
+    try! runner.leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    mac.front = 200
+    mac.onFocus = { [unowned self] e in
+      mac.focused = e
+      mac.windows[9] = dialog; mac.keyWindow = 9; mac.blockerList = [Blocker(window: dialog, modal: true)]
+    }
+    let e = error { try self.choose("combo", "Suite") { $0.method = .foreground } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "focus_changed")
+    XCTAssertEqual((e?.extra["blocked_by"] as? JSON)?["window"] as? Int, 9)
+    XCTAssertTrue(e?.detail.contains("keyboard focus left window 7 during input, so no more keys were sent") == true, e?.detail ?? "")
+    XCTAssertEqual(typed(), "")
+  }
+
   func testAnOptionIsNeverClickedWhereAPasswordFieldIsUnderThePoint() throws {
     // The rows of this list take no press and no selection: a click is what is left. It goes out only where the
     // option is what it lands on, and never with a password field under the point.

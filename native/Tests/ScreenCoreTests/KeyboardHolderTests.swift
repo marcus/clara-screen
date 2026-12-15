@@ -208,4 +208,63 @@ final class KeyboardHolderTests: XCTestCase {
       XCTAssertTrue(mac.posted.isEmpty, c.name)
     }
   }
+
+  // MARK: 3. between keys
+
+  /// The keyboard goes to another window of the app between two keys: a dialog comes up, or a key opens a second
+  /// document. The rest is not sent, and the refusal names the window that has the keyboard where it stands in
+  /// front of window 7, so that the caller knows which window to read. Behind it did. With method foreground it
+  /// named nothing for an app that says which window has its keyboard.
+  func testTheWindowThatTookTheKeyboardBetweenKeysIsNamedInFrontAsBehind() {
+    let text = "all aboard at nine sharp"   // 24 characters: the keyboard is looked at before the 9th
+    // As the `n`th key goes down `w` takes the keyboard, and stands in front of window 7 when `stands` says so.
+    func takes(_ w: WindowInfo, modal: Bool, stands: Bool = true, atKey n: Int) {
+      var downs = 0
+      mac.onPost = { [unowned self] e in
+        guard case .key(let k) = e, k.down else { return }
+        downs += 1
+        guard downs == n else { return }
+        self.mac.windows[w.id] = w; self.mac.keyWindow = w.id
+        if stands { self.mac.blockerList.insert(Blocker(window: w, modal: modal), at: 0) }
+      }
+    }
+    for foreground in [false, true] {
+      let method: InputMethod = foreground ? .foreground : .auto
+      let name = foreground ? "in front" : "behind"
+      func begin() { setUp(); if foreground { mac.front = 200 } }
+      let twoKeys: () throws -> Any = { try self.act(.keys, nil) { $0.keys = self.keys("down return"); $0.method = method } }
+      // A dialog comes up between two key combinations.
+      begin(); takes(dialog, modal: true, atKey: 1)
+      var e = refusal(twoKeys)
+      XCTAssertEqual(e?.code, .failed, name)
+      XCTAssertEqual(e?.extra["reason"] as? String, "focus_changed", name)
+      XCTAssertEqual(e?.retryable, false, name)
+      XCTAssertEqual(blockedBy(e), 9, "\(name): the refusal names the dialog")
+      XCTAssertEqual(e?.extra["combos_sent"] as? Int, 1, name)
+      XCTAssertEqual(e?.detail, left, name)
+      XCTAssertEqual(keysDown, 1, "\(name): the Return did not go to the dialog")
+      // In a text.
+      begin(); takes(dialog, modal: true, atKey: 3)
+      e = refusal { try self.act(.type, nil) { $0.text = text; $0.method = method } }
+      XCTAssertEqual(e?.code, .failed, name)
+      XCTAssertEqual(e?.extra["reason"] as? String, "focus_changed", name)
+      XCTAssertEqual(blockedBy(e), 9, name)
+      XCTAssertEqual(e?.extra["typed_chars"] as? Int, 8, name)
+      XCTAssertEqual(e?.detail, left, name)
+      XCTAssertEqual(keysDown, 8, name)
+      // A second document that a key opened in front of window 7 is named too: it is where the rest would go.
+      begin(); takes(notes, modal: false, atKey: 1)
+      e = refusal(twoKeys)
+      XCTAssertEqual(e?.extra["reason"] as? String, "focus_changed", name)
+      XCTAssertEqual(blockedBy(e), 8, name)
+      XCTAssertEqual(keysDown, 1, name)
+      // A window that took the keyboard and does not stand in front of window 7 is not named. Neither is a panel
+      // marked modal that stands there and does not have the keyboard.
+      begin(); inFront((levels, modal: true)); takes(notes, modal: false, stands: false, atKey: 1)
+      e = refusal(twoKeys)
+      XCTAssertEqual(e?.extra["reason"] as? String, "focus_changed", name)
+      XCTAssertNil(e?.extra["blocked_by"], name)
+      XCTAssertEqual(keysDown, 1, name)
+    }
+  }
 }
