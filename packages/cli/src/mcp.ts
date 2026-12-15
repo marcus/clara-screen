@@ -2434,8 +2434,9 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       // The browser may come forward for what the call did (a dialog, a window): the helper hands the front back and says so.
       let front: { tookFocus: true; focusRestored: boolean; focusNote?: string } | undefined
       const result = await session.cdp(caller, { window, method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) }, taken => { front = taken })
-      // A call whose reply a JavaScript dialog took has none to give: the dialog is what there is to say.
-      const dialog = registry.cdpFor(window)?.dialog
+      // A call whose reply a JavaScript dialog took has none to give: the dialog is what there is to say, as this
+      // caller is told of it (its words only where the caller is given the page's text).
+      const dialog = await session.dialogOn(caller, window)
       return { ...(result !== undefined ? { result } : {}), ...(dialog ? { dialog } : {}), ...front }
     }
     case 'desktop_lease': {

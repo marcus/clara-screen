@@ -1154,6 +1154,19 @@ test('a stop or lock during navigation prevents the final browser activation', a
   }
 })
 
+test('a caller that gives the foreground back during navigation gets no browser in front after that, and is told that its release ended the open', async () => {
+  for (const how of ['the foreground by name', 'everything'] as const) {
+    const { helper, session, launched, audit } = browsing()
+    helper.during = () => { void (how === 'everything' ? session.end(alice, 'released') : session.release(alice, 'foreground')) }
+    const error = await refusalOf(session.open(alice, { url: 'https://example.com/', activate: true }))
+    assert.deepEqual([error.code, error.retryable, error.detail?.reason, error.detail?.window, error.detail?.pageSent], ['not_held', false, 'released', 100, true], how)
+    assert.match(error.message, /^This caller gave back the foreground while this call was using it, which ended the call there\..* The page was sent to window 100 before the interruption/, how)
+    const record = audit.find(e => e.event === 'screen.open')
+    assert.deepEqual([record?.effect, record?.detail?.pageSent, launched, helper.of('open_url').length], ['partial', true, [], 1], how)
+    await session.close()
+  }
+})
+
 test('with activate the browser comes forward with the page, under the foreground lease', async () => {
   const { helper, session, launched } = browsing()
   const opened = await session.open(alice, { url: 'https://example.com/', activate: true })

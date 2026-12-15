@@ -161,6 +161,24 @@ test('endCaller ends what a caller holds and withdraws what it waits for', async
   assert.deepEqual(leases.waiting(2), [])
 })
 
+test('a wait that endCaller withdraws says why, and that it can be asked for again: its caller gave everything back, or its caller ended', async () => {
+  const { leases } = setup()
+  await leases.acquire(1, ana)
+  await leases.acquire('foreground', ana)
+  const said = (waiting: Promise<unknown>): Promise<unknown> => waiting.then(() => 'granted', (e: unknown) => e instanceof ScreenRefusal ? [e.code, e.retryable, e.detail, e.message] : String(e))
+  const released = said(leases.acquire(1, ben, 5_000))
+  const behind = leases.acquire(1, cy, 5_000)
+  leases.endCaller('b', 'released')
+  assert.deepEqual(await released, ['not_held', true, { reason: 'released' }, 'this caller gave back everything it holds while this call waited for window 1, which ended the wait. Nothing was sent'])
+  const ended = said(leases.acquire('foreground', ben, 5_000))
+  leases.endCaller('b')
+  assert.deepEqual(await ended, ['busy', true, { reason: 'caller_ended' }, 'the caller ended while waiting for the foreground. Nothing was sent'])
+  // The line goes on without it, and the holder is where it was.
+  assert.deepEqual([leases.waiting(1).map(c => c.id), leases.holds(1, 'a'), leases.waiting('foreground')], [['c'], true, []])
+  leases.release(1, 'a')
+  assert.equal((await behind).caller.id, 'c')
+})
+
 test('endCaller with stopped refuses its waits as stopped', async () => {
   const { leases } = setup()
   await leases.acquire(1, ana)

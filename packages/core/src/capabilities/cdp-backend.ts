@@ -375,7 +375,7 @@ const unwritten = new WeakSet<ScreenRefusal>()
  * With `every` it asks before whatever it writes, input by its name or not.
  */
 const stops = new AsyncLocalStorage<{ stop: () => ScreenRefusal | undefined; every: boolean }>()
-/** Refusals of input that was not written to a page because of a stop. */
+/** Refusals of input that was not written to a page because the call's `stop` said that the call is over. */
 const stopped = new WeakSet<ScreenRefusal>()
 
 /**
@@ -387,7 +387,7 @@ const stopped = new WeakSet<ScreenRefusal>()
  * before the stop comes up.
  *
  * Input to a page goes past the helper, which is what ends input in flight in a window when its lease ends. This is
- * how a person's stop, or a client's cancel, ends it on a page.
+ * how a person's stop, a client's cancel or the end of the lease the input runs under ends it on a page.
  *
  * `every` is for a method that a caller sends by its name (DesktopSession.cdp): a navigation or a script is not
  * input by its name and does as much as a click, so the stop is asked before any method is written. What only lets
