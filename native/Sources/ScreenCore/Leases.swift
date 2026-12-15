@@ -87,14 +87,39 @@ public final class LeaseTable {
   public var foregroundLease: Lease? { lock.withLock { leases.values.first(where: \.foreground) } }
 
   /// A borrowed key returns focus immediately, even under its own foreground hold. Two clients can
-  /// use the same agent name, so the window and hold must belong to the same connection too.
+  /// use the same agent name, so the window and hold must belong to the same connection too (`heldTogether`).
   func canReturnFocus(for lease: Lease, borrowingUnder holdID: String?, now: Date) -> Bool {
     lock.withLock {
       guard _armed else { return false }
       guard let front = leases.values.first(where: \.foreground) else { return true }
-      return front.id == holdID && front.agent.id == lease.agent.id && front.expires > now
-        && leases[lease.id]?.agent.id == lease.agent.id && clients[front.id]?.id == clients[lease.id]?.id
+      return front.id == holdID && front.expires > now && leases[lease.id]?.agent.id == lease.agent.id
+        && heldTogether(lease.id, front, agent: lease.agent.id)
     }
+  }
+
+  /// Under the lock. Whether `client` holds the foreground lease `front` for `agent`: the lease is that agent's,
+  /// and the connection set or renewed it and is still there. A lease that another connection renewed stays the
+  /// first one's too while that one is there (`set`), so either of the two holds it. A lease that nobody named a
+  /// connection for is held by a caller that names none, and by no connection. Every request over the socket
+  /// carries its connection, which the helper names and not the client, so such a caller is one inside this
+  /// process: no client gets under another's hold by naming nothing.
+  ///
+  /// It asks for no lease of the caller's, so it serves what has a connection and names no lease (an opener, a
+  /// guard on a launch) as it serves input (`heldTogether`).
+  private func sameConnection(holds front: Lease, agent: String, client: String?) -> Bool {
+    guard front.agent.id == agent else { return false }
+    guard let holder = clients[front.id] else { return client == nil }
+    guard let client else { return false }
+    return holder.id == client || holder.also.contains(client)
+  }
+
+  /// Under the lock. Whether the lease `id` and the foreground lease `front` are held through the same connection.
+  /// An act names its lease and not its connection, and a lease id is its holder's proof (`set`): the connections
+  /// that set or renewed the lease are the ones the act can have come from.
+  private func heldTogether(_ id: String, _ front: Lease, agent: String) -> Bool {
+    guard let mine = clients[id] else { return sameConnection(holds: front, agent: agent, client: nil) }
+    return sameConnection(holds: front, agent: agent, client: mine.id)
+      || mine.also.contains { sameConnection(holds: front, agent: agent, client: $0) }
   }
 
   public func lease(forWindow w: UInt32) -> Lease? { lock.withLock { leases.values.first { $0.window == w } } }
@@ -267,28 +292,46 @@ public final class LeaseTable {
     }
   }
 
-  /// May `leaseID` send input to `window` now? Foreground input also needs the foreground lease, held by the same agent.
+  /// May `leaseID` send input to `window` now? Foreground input also needs the foreground lease, held by the same
+  /// agent through the same connection (`heldTogether`). Two connections can use one agent id, and the front is
+  /// its holder's to arrange: an act in front of the other connection would bring its window forward over that,
+  /// and keys go wherever the keyboard is.
+  ///
+  /// Input in front that passes is the holder at work, so the foreground lease it goes under keeps other clients
+  /// out for `longestHold` from now, within its own term. A text typed by keys is checked here before every key,
+  /// and its client says nothing to the helper while it waits for the reply: without this the hold of a text that
+  /// takes longer than `longestHold` would give way to another client in the middle of the text.
   public func check(lease leaseID: String?, window: UInt32, foreground: Bool, now: Date) throws -> Lease {
     try lock.withLock {
       guard _armed else { throw ScreenError(.stopped, "Screen control is stopped. The user can re-arm it") }
       guard let id = leaseID, let l = leases[id], l.expires > now else {
         throw ScreenError(.notLeased, "window \(window) is not leased to this caller")
       }
+      var hold: Lease?
       if l.foreground {
         // The foreground lease covers any window, except one another agent holds.
         if let other = leases.values.first(where: { $0.window == window && $0.agent.id != l.agent.id && $0.expires > now }) {
           throw ScreenError(.notLeased, "window \(window) is held by \"\(other.agent.shownName)\"")
         }
+        hold = l
       } else if l.window != window {
         throw ScreenError(.notLeased, "lease \(id) holds window \(l.window ?? 0), not \(window)")
-      } else if foreground, !leases.values.contains(where: { $0.foreground && $0.agent.id == l.agent.id && $0.expires > now }) {
-        throw ScreenError(.notLeased, "foreground input needs the foreground lease")
+      } else if foreground {
+        let front = leases.values.first { $0.foreground && $0.agent.id == l.agent.id && $0.expires > now }
+        guard let front else { throw ScreenError(.notLeased, "foreground input needs the foreground lease") }
+        guard heldTogether(id, front, agent: l.agent.id) else {
+          throw ScreenError(.notLeased, "foreground input needs the foreground lease, and \"\(front.agent.shownName)\" holds it through another client")
+        }
+        hold = front
       }
       if let t = lastUserInput[window], now.timeIntervalSince(t) < Self.userIdleInterval {
         throw ScreenError(.userActive, "The user is using this window. Try again after \(Int(Self.userIdleInterval)) seconds without user input")
       }
       if foreground, let t = lastForegroundInput, now.timeIntervalSince(t) < Self.userIdleInterval {
         throw ScreenError(.userActive, "The user is using the Mac. The foreground lease is paused")
+      }
+      if foreground, let hold, let holder = clients[hold.id] {
+        clients[hold.id]?.until = max(holder.until, min(hold.expires, now.addingTimeInterval(Self.longestHold)))
       }
       return l
     }

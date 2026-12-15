@@ -1980,6 +1980,66 @@ final class SafetyTests: XCTestCase {
     XCTAssertEqual(mac.posted.count, 4, "the first key went up but the second never went down")
   }
 
+  /// Two clients can be given one agent id, and each holds its own windows. Under the foreground hold of one, an
+  /// act in front of the other is not the holder's: it would bring its window forward over what the holder
+  /// arranged there. So it needs the hold of its own connection, and without it nothing is sent or brought forward.
+  func testAnActInFrontUnderTheHoldOfAnotherConnectionSendsNothing() throws {
+    let clara = Agent(name: "clara", colour: "#0a0")
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t0.addingTimeInterval(600)), client: "c2", now: t0)
+    try leases.set(Lease(id: "F", agent: clara, window: nil, expires: t0.addingTimeInterval(60)), client: "c1", now: t0)
+    let typed = error { try self.act(.type, nil) { $0.method = .foreground; $0.text = "ab" } }
+    let clicked = error { try self.act(.click, .point(CGPoint(x: 100, y: 110))) { $0.method = .foreground } }
+    for e in [typed, clicked] {
+      XCTAssertEqual(e?.code, .notLeased)
+      XCTAssertEqual(e?.detail, "foreground input needs the foreground lease, and \"clara\" holds it through another client")
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, false)
+      XCTAssertNil(e?.extra["reason"], "as the refusal for no hold at all")
+    }
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.front, 100, "its window is not brought forward either")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") || $0.hasPrefix("raise") })
+    // With the hold of its own connection the same keys go, whatever the act then reads of them.
+    try leases.set(Lease(id: "F", agent: clara, window: nil, expires: t0.addingTimeInterval(60)), client: "c2", now: t0)
+    _ = try? act(.type, nil) { $0.method = .foreground; $0.text = "ab" }
+    XCTAssertEqual(mac.posted.count, 4)
+    XCTAssertEqual(mac.front, 200)
+  }
+
+  /// A text typed in front is checked before every key. When the foreground goes to another client in the middle
+  /// of it, the next key is not sent: the new holder has arranged the front by then. That held between two agent
+  /// ids, and it holds for a second connection of the same id now.
+  func testATextTypedInFrontStopsAtTheNextKeyWhenTheForegroundGoesToAnotherConnection() throws {
+    let clara = Agent(name: "clara", colour: "#0a0")
+    let through = "foreground input needs the foreground lease, and \"clara\" holds it through another client"
+    for (taker, says) in [(clara, through), (Agent(name: "doc", colour: "#00a"), "foreground input needs the foreground lease")] {
+      setUp()
+      var t = t0
+      runner.now = { t }
+      try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t0.addingTimeInterval(600)), client: "c1", now: t0)
+      try leases.set(Lease(id: "F", agent: clara, window: nil, expires: t0.addingTimeInterval(600)), client: "c1", now: t0)
+      // The app takes a minute over the first key, by the fake's clock: a minute with no input in front and no
+      // renewal. Another connection takes the foreground then, and brings its own app forward.
+      var downs = 0
+      var displaced: [String]?
+      mac.onPost = { [unowned self] e in
+        guard case let .key(k) = e, k.down else { return }
+        downs += 1
+        guard downs == 1 else { return }
+        t = t0.addingTimeInterval(61)
+        displaced = (try? leases.set(Lease(id: "G", agent: taker, window: nil, expires: t.addingTimeInterval(600)), client: "c2", now: t))?.map(\.id)
+        mac.front = 300
+      }
+      let e = error { try self.act(.type, nil) { $0.method = .foreground; $0.text = "abcdefghi" } }
+      XCTAssertEqual(displaced, ["F"], taker.name)
+      XCTAssertEqual(e?.code, .notLeased, taker.name)
+      XCTAssertEqual(e?.detail, says)
+      XCTAssertEqual(e?.extra["typed_chars"] as? Int, 1, taker.name)
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, true, taker.name)
+      XCTAssertEqual(e?.retryable, false, taker.name)
+      XCTAssertEqual(mac.posted.count, 2, "\(taker.name): the first key went up and no other went down")
+    }
+  }
+
   func testAPointClickOnAPasswordFieldIsRefused() throws {
     let pw = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", frame: CGRect(x: 150, y: 200, width: 200, height: 24))
     mac.candidates = [("pw", pw, false, true, 7)]

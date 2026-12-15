@@ -1108,7 +1108,27 @@ final class ClickLadderRunnerTests: XCTestCase {
         mac.stealFocusOnFocus = true
         mac.onFocus = { [unowned self] e in mac.focused = e }
         openPort(onKey: 125)
-        let r = try click("port") { $0.method = method; $0.borrowFocus = true }
+        // Under a hold that another connection took, the case holds in one of two ways, by two rules that are
+        // each their own. One is how an act that may borrow the front is asked for its lease: as input behind, or
+        // as input in front. The other is that input in front needs the foreground lease of its own connection.
+        // Asked as input behind, the act goes once and its front is left: a borrowed front is not handed back under
+        // another connection's hold. Asked as input in front, the act is refused before anything is pressed,
+        // written or posted, and nothing comes forward. Nothing else passes.
+        let r: JSON
+        do {
+          r = try click("port") { $0.method = method; $0.borrowFocus = true }
+        } catch let refused as ScreenError where !sameClient && refused.code == .notLeased {
+          XCTAssertTrue(refused.detail.hasSuffix("holds it through another client"), "\(method): \(refused.detail)")
+          XCTAssertEqual(refused.extra["input_sent"] as? Bool, false, "\(method)")
+          XCTAssertTrue(presses.isEmpty, "\(method): nothing was pressed")
+          XCTAssertFalse(mac.log.contains("focus port"), "\(method): nothing was written")
+          XCTAssertTrue(mac.posted.isEmpty, "\(method): nothing was posted")
+          XCTAssertEqual(mac.front, 100, "\(method): the front is as it was")
+          XCTAssertEqual(leases.foregroundLease, hold)
+          continue
+        }
+        XCTAssertEqual(presses, ["perform port AXPress"], "\(method): pressed once")
+        XCTAssertEqual(keysDown, [125], "\(method): and its key once")
         XCTAssertEqual(r["took_focus"] as? Bool, true)
         XCTAssertEqual(r["focus_restored"] as? Bool, sameClient)
         XCTAssertEqual(mac.front, sameClient ? 100 : 200)

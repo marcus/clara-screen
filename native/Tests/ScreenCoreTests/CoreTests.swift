@@ -312,6 +312,161 @@ final class LeaseTests: XCTestCase {
     XCTAssertThrowsError(try t.set(lease("F2", "doc", window: nil)), "one foreground lease for the whole Mac")
   }
 
+  // Two connections can use one agent id. Input in front goes wherever the keyboard and the pointer are, and that
+  // is what the holder of the foreground arranged: so the hold has to be one the act's own connection holds.
+  func testForegroundInputNeedsTheForegroundLeaseOfTheSameConnection() throws {
+    let t = LeaseTable()
+    try t.set(lease("F", "clara", window: nil), client: "c1", now: t0)
+    try t.set(lease("L1", "clara", window: 7), client: "c1", now: t0)
+    try t.set(lease("L2", "clara", window: 8), client: "c2", now: t0)
+    XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: true, now: t0))
+    XCTAssertThrowsError(try t.check(lease: "L2", window: 8, foreground: true, now: t0)) { e in
+      let e = e as? ScreenError
+      XCTAssertEqual(e?.code, .notLeased)
+      XCTAssertEqual(e?.detail, "foreground input needs the foreground lease, and \"clara\" holds it through another client")
+      // As the refusal without a hold: it names no reason, and says nothing of whether the same call may work.
+      XCTAssertNil(e?.retryable)
+      XCTAssertEqual(e?.extra.count, 0)
+    }
+    XCTAssertNoThrow(try t.check(lease: "L2", window: 8, foreground: false, now: t0), "behind, its window lease is all it needs")
+    // The hand-back of a borrowed front goes by the same rule, as it did.
+    let mine = try XCTUnwrap(t.lease(forWindow: 7)), other = try XCTUnwrap(t.lease(forWindow: 8))
+    XCTAssertTrue(t.canReturnFocus(for: mine, borrowingUnder: "F", now: t0))
+    XCTAssertFalse(t.canReturnFocus(for: other, borrowingUnder: "F", now: t0))
+    // Another agent's hold is no hold of this caller's, on the same connection or on another: as before.
+    try t.set(lease("L3", "doc", window: 9), client: "c1", now: t0)
+    XCTAssertThrowsError(try t.check(lease: "L3", window: 9, foreground: true, now: t0)) {
+      XCTAssertEqual(($0 as? ScreenError)?.detail, "foreground input needs the foreground lease")
+    }
+    let another = try XCTUnwrap(t.lease(forWindow: 9))
+    XCTAssertFalse(t.canReturnFocus(for: another, borrowingUnder: "F", now: t0))
+    // The hold's own id is its holder's proof, as any lease id is: an act or a pointer step that names it goes.
+    XCTAssertNoThrow(try t.check(lease: "F", window: 99, foreground: true, now: t0))
+  }
+
+  // A lease id is its holder's proof: a connection that sends it holds the lease from then on, beside the one that
+  // set it before while that one is there (`set`). A core that connected again is this case. The foreground counts
+  // its holders the same way, for input in front and for the hand-back of a borrowed front alike.
+  func testAConnectionThatRenewedALeaseHoldsItToo() throws {
+    let t = LeaseTable()
+    try t.set(lease("F", "clara", window: nil), client: "c1", now: t0)
+    try t.set(lease("L1", "clara", window: 7), client: "c1", now: t0)
+    try t.set(lease("F", "clara", window: nil), client: "c2", now: t0)       // renewed from a second connection
+    let first = try XCTUnwrap(t.lease(forWindow: 7))
+    XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: true, now: t0), "c1 set the hold and is still there")
+    XCTAssertTrue(t.canReturnFocus(for: first, borrowingUnder: "F", now: t0))
+    try t.set(lease("L2", "clara", window: 8), client: "c2", now: t0)
+    XCTAssertNoThrow(try t.check(lease: "L2", window: 8, foreground: true, now: t0), "c2 renewed it")
+    let second = try XCTUnwrap(t.lease(forWindow: 8))
+    XCTAssertTrue(t.canReturnFocus(for: second, borrowingUnder: "F", now: t0))
+    try t.set(lease("L3", "clara", window: 9), client: "c3", now: t0)
+    XCTAssertThrowsError(try t.check(lease: "L3", window: 9, foreground: true, now: t0), "c3 never sent the hold's id")
+    let third = try XCTUnwrap(t.lease(forWindow: 9))
+    XCTAssertFalse(t.canReturnFocus(for: third, borrowingUnder: "F", now: t0))
+    // A window lease counts its holders the same way: c3 sends L1's id, and c1 still holds both.
+    try t.set(lease("L1", "clara", window: 7), client: "c3", now: t0)
+    XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: true, now: t0))
+    // The first connection goes. What the others renewed is theirs: L1 is c3's now, and the hold is c2's.
+    XCTAssertEqual(t.clear(client: "c1").count, 0)
+    XCTAssertThrowsError(try t.check(lease: "L1", window: 7, foreground: true, now: t0))
+    XCTAssertFalse(t.canReturnFocus(for: first, borrowingUnder: "F", now: t0))
+    XCTAssertNoThrow(try t.check(lease: "L2", window: 8, foreground: true, now: t0))
+  }
+
+  // Every request over the socket carries its connection, and the helper names it, not the client. A lease that
+  // names none was set by a caller inside this process, and it is never held through a connection, nor the other
+  // way round: no client gets under another's hold by naming nothing.
+  func testALeaseThatNamesNoConnectionIsNotHeldThroughOne() throws {
+    let t = LeaseTable()
+    try t.set(lease("F", "clara", window: nil), now: t0)
+    try t.set(lease("L1", "clara", window: 7), now: t0)
+    try t.set(lease("L2", "clara", window: 8), client: "c1", now: t0)
+    XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: true, now: t0), "neither names a connection")
+    XCTAssertThrowsError(try t.check(lease: "L2", window: 8, foreground: true, now: t0))
+    let bare = try XCTUnwrap(t.lease(forWindow: 7)), named = try XCTUnwrap(t.lease(forWindow: 8))
+    XCTAssertTrue(t.canReturnFocus(for: bare, borrowingUnder: "F", now: t0))
+    XCTAssertFalse(t.canReturnFocus(for: named, borrowingUnder: "F", now: t0))
+    let u = LeaseTable()
+    try u.set(lease("F", "clara", window: nil), client: "c1", now: t0)
+    try u.set(lease("L1", "clara", window: 7), now: t0)
+    XCTAssertThrowsError(try u.check(lease: "L1", window: 7, foreground: true, now: t0))
+    let unnamed = try XCTUnwrap(u.lease(forWindow: 7))
+    XCTAssertFalse(u.canReturnFocus(for: unnamed, borrowingUnder: "F", now: t0))
+  }
+
+  // The first form of keys that reach another app: a hold that went a minute without input in front or a renewal
+  // gives way to another client, and that client can have the caller's own agent id.
+  func testInputInFrontEndsWhenItsHoldWentToAnotherConnectionOfTheSameAgent() throws {
+    let t = LeaseTable()
+    try t.set(lease("F", "clara", window: nil, ttl: 600), client: "c1", now: t0)
+    try t.set(lease("L1", "clara", window: 7, ttl: 600), client: "c1", now: t0)
+    XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: true, now: t0))
+    XCTAssertEqual(try t.set(lease("F2", "clara", window: nil, ttl: 600), client: "c2", now: t0.addingTimeInterval(61)).map(\.id), ["F"])
+    XCTAssertThrowsError(try t.check(lease: "L1", window: 7, foreground: true, now: t0.addingTimeInterval(61))) {
+      XCTAssertEqual(($0 as? ScreenError)?.detail, "foreground input needs the foreground lease, and \"clara\" holds it through another client")
+    }
+    XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: false, now: t0.addingTimeInterval(61)), "its window is still its own")
+    // The hold of another agent ends it too, as before.
+    XCTAssertEqual(try t.set(lease("F3", "doc", window: nil, ttl: 600), client: "c3", now: t0.addingTimeInterval(122)).map(\.id), ["F2"])
+    XCTAssertThrowsError(try t.check(lease: "L1", window: 7, foreground: true, now: t0.addingTimeInterval(122))) {
+      XCTAssertEqual(($0 as? ScreenError)?.detail, "foreground input needs the foreground lease")
+    }
+  }
+
+  // What opened that form: a text typed by keys in front can take longer than a minute, and its client says nothing
+  // to the helper while it waits for the reply. Input in front that passes is the holder at work, so it keeps the
+  // hold from other clients for a minute from then on, and never past the term the holder asked for.
+  func testInputInFrontKeepsItsHoldFromOtherClients() throws {
+    let t = LeaseTable()
+    try t.set(lease("F", "clara", window: nil, ttl: 150), client: "c1", now: t0)
+    try t.set(lease("L1", "clara", window: 7, ttl: 150), client: "c1", now: t0)
+    // A key every second for a minute and a half. Another client asks in the middle of the text and after it: the
+    // hold stands for a minute from its last key, and the refusal says so.
+    func asked(at: TimeInterval, left: Int, line: UInt = #line) {
+      XCTAssertThrowsError(try t.set(lease("F2", "doc", window: nil, ttl: 600), client: "c2", now: t0.addingTimeInterval(at)), line: line) { e in
+        let e = e as? ScreenError
+        XCTAssertEqual(e?.retryable, true, line: line)
+        XCTAssertEqual(e?.extra["expires_in_ms"] as? Int, left, line: line)
+      }
+    }
+    for s in stride(from: 1.0, through: 61, by: 1) {
+      XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: true, now: t0.addingTimeInterval(s)))
+    }
+    asked(at: 61, left: 60_000)
+    for s in stride(from: 62.0, through: 90, by: 1) {
+      XCTAssertNoThrow(try t.check(lease: "L1", window: 7, foreground: true, now: t0.addingTimeInterval(s)))
+    }
+    asked(at: 91, left: 59_000)
+    asked(at: 149, left: 1_000)
+    XCTAssertEqual(try t.set(lease("F2", "doc", window: nil, ttl: 600), client: "c2", now: t0.addingTimeInterval(150)).map(\.id), ["F"])
+
+    // Never past the hold's own term, and a key under the hold's own id counts as one under a window lease does.
+    let u = LeaseTable()
+    try u.set(lease("F", "clara", window: nil, ttl: 100), client: "c1", now: t0)
+    XCTAssertNoThrow(try u.check(lease: "F", window: 7, foreground: true, now: t0.addingTimeInterval(90)))
+    XCTAssertThrowsError(try u.set(lease("F2", "doc", window: nil, ttl: 600), client: "c2", now: t0.addingTimeInterval(99)))
+    XCTAssertNoThrow(try u.set(lease("F2", "doc", window: nil, ttl: 600), client: "c2", now: t0.addingTimeInterval(100)))
+
+    // Input behind renews nothing, and neither does input in front that is refused: the hold gives way a minute
+    // after it was set, as before.
+    let v = LeaseTable()
+    try v.set(lease("F", "clara", window: nil, ttl: 600), client: "c1", now: t0)
+    try v.set(lease("L1", "clara", window: 7, ttl: 600), client: "c1", now: t0)
+    try v.set(lease("L2", "clara", window: 8, ttl: 600), client: "c2", now: t0)
+    XCTAssertNoThrow(try v.check(lease: "L1", window: 7, foreground: false, now: t0.addingTimeInterval(59)))
+    XCTAssertNoThrow(try v.check(lease: "F", window: 7, foreground: false, now: t0.addingTimeInterval(59)), "behind, under the hold's own id")
+    XCTAssertThrowsError(try v.check(lease: "L2", window: 8, foreground: true, now: t0.addingTimeInterval(59)), "another connection's")
+    _ = v.noteUserInput(window: 7, now: t0.addingTimeInterval(58), kind: "key")
+    XCTAssertThrowsError(try v.check(lease: "L1", window: 7, foreground: true, now: t0.addingTimeInterval(59)), "the person is using the window")
+    XCTAssertNoThrow(try v.set(lease("F2", "doc", window: nil, ttl: 600), client: "c3", now: t0.addingTimeInterval(60)))
+
+    // A key never shortens a hold: one that is checked by a clock that stepped back leaves it as it was set.
+    let w = LeaseTable()
+    try w.set(lease("F", "clara", window: nil, ttl: 600), client: "c1", now: t0)
+    XCTAssertNoThrow(try w.check(lease: "F", window: 7, foreground: true, now: t0.addingTimeInterval(-30)))
+    XCTAssertThrowsError(try w.set(lease("F2", "doc", window: nil, ttl: 600), client: "c2", now: t0.addingTimeInterval(59)))
+  }
+
   func testStopEndsEveryLeaseUntilRearmed() throws {
     let t = LeaseTable()
     try t.set(lease("L1", "clara", window: 7))
