@@ -905,12 +905,15 @@ const naming = (error: Failure, blocker: BlockerInfo | undefined): Failure => bl
  * What is in the way right now, for a failure that does not say. The caller is being told all of it, or that there is
  * none. The look is at the window the failed call named, read as that call read it (a number, or its digits as a
  * string), since a page's wall is found only through its window. A call that named none is looked at on the desktop.
+ * A page is read for this caller, and only where policy lets it read the page (DesktopSession.blocker). Where it is
+ * not, none is named, which says nothing of that page: the last blocker told is forgotten all the same, so the
+ * next one is said in full.
  */
 async function lookForBlocker(runtime: Runtime, window: unknown): Promise<BlockerInfo | undefined> {
   let blocker: BlockerInfo | undefined
   let where: number | undefined
   try { where = windowOf({ window }) } catch { /* no window, or none that can be read: the desktop */ }
-  try { blocker = await runtime.session.blocker(where) } catch { /* nothing to add */ }
+  try { blocker = await runtime.session.blocker(where, runtime.caller) } catch { /* nothing to add */ }
   tellBlocker(runtime, blocker)
   return blocker
 }

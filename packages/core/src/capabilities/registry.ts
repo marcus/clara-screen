@@ -283,7 +283,12 @@ export class CapabilityRegistry {
     return health.available
   }
 
-  /** What the OS has put in the way, if anything: a lock screen, a consent prompt, an auth sheet, a gate. */
+  /**
+   * What the OS has put in the way, if anything: a lock screen, a consent prompt, an auth sheet, a gate. With a
+   * window that has a page, the page is read first for a verification wall: its title and its text, in the page.
+   * Nothing here knows of policy. Whoever names a window has made sure that its page may be read for whom it asks
+   * (DesktopSession.unhidden), and names none where it may not.
+   */
   async detectBlocker(window?: number): Promise<BlockerInfo | undefined> {
     const page = window !== undefined ? this.pages.get(window) : undefined
     if (page) { try { const found = await page.blocker(); if (found) return { ...found, window } } catch { /* the page cannot say */ } }

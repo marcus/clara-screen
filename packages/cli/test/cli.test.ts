@@ -4675,6 +4675,45 @@ test('an orient call shows a caller nothing that the calls it stands for refuse 
   for (const made of [hidden, blind, treeless, listless, asking]) await made.rt.session.close()
 })
 
+test('the page in a window is read for a wall only for a caller that policy lets read that window: a failed step and an orient call name none on the page of an app policy hides, or to a caller whose reads are denied or would go to a person', async () => {
+  type Failure = { code: string; detail?: { blocker?: unknown } }
+  type Batch = { results: { ok: boolean; result?: { blocker?: unknown; error?: Failure }; error?: Failure }[] }
+  const wall = { kind: 'verification_gate', message: 'a human verification page is waiting for a person (Just a moment)', surface: 'local-macos', detectedBy: 'page_text', title: 'Just a moment' }
+  /** A runtime whose window 4800 shows a page that is a wall. `looks` is how often the page was asked whether it is one. */
+  const walled = async (options: Parameters<typeof ferry>[0] = {}) => {
+    const made = await ferry(options)
+    let looks = 0
+    made.rt.registry.attachCdp(Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.ferrydesk', title: 'Timetable', webSocket: () => { throw new Error('the fake page has no socket') } }), { blocker: async () => { looks += 1; return wall as BlockerInfo } }), { window: 4800 })
+    return { ...made, looks: () => looks }
+  }
+  // A press that the helper takes and that shows no change: the batch fails the step, and looks for what is in the way.
+  const press = { tool: 'desktop_act', args: { act: 'press', window: 4800, target: 'ref:e3' }, requireEffect: 'changed' }
+  /** What the one step of that batch says: whether it passed, its code, and the blocker it names. */
+  const step = async (rt: Runtime) => {
+    const { results } = await callTool(rt, 'desktop_batch', { steps: [press] }) as Batch
+    const said = results[0]!
+    return [said.ok, said.error?.code ?? said.result?.error?.code, said.error?.detail?.blocker ?? said.result?.error?.detail?.blocker ?? said.result?.blocker]
+  }
+
+  // A caller that may read the window: the failed step names the wall of its page, and so does an orient call.
+  const open = await walled()
+  assert.deepEqual([await step(open.rt), (await open.orient()).orient.blocker], [[false, 'no_effect', { ...wall, window: 4800 }], { ...wall, window: 4800 }])
+
+  // An app that policy hides: the step is refused, and the page in its window is asked nothing.
+  const hidden = await walled({ bundles: { 'com.example.ferrydesk': 'hidden' } })
+  assert.deepEqual([await step(hidden.rt), hidden.looks()], [[false, 'hidden_app', undefined], 0])
+
+  // A profile that denies the read of a window, or puts it to a person with nobody set up to ask: the press goes and
+  // the step fails as it did, and neither it nor an orient call reads the page for a wall. The replies have no blocker.
+  for (const [profile, reads] of [['unread', 'deny'], ['unasked', 'prompt']] as const) {
+    const blind = await walled({ profile, effects: { 'observe.ax': reads } })
+    const oriented = await blind.orient()
+    assert.deepEqual([await step(blind.rt), 'blocker' in oriented.orient, blind.looks()], [[false, 'no_effect', undefined], false, 0], reads)
+    await blind.rt.session.close()
+  }
+  for (const made of [open, hidden]) await made.rt.session.close()
+})
+
 test('an orient call is recorded as the calls it stands for are: the same lines on the audit trail, in the order it makes them', async () => {
   const trail = async (calls: (made: Awaited<ReturnType<typeof ferry>>) => Promise<unknown>) => {
     const auditPath = join(scratch, `orient-audit-${++ferryPolicies}.jsonl`)

@@ -4763,7 +4763,7 @@ test('a page with no native window answers to the rule on the browser that serve
     assert.deepEqual(await pageTools(hidden.session, hidden.window, dir), all('hidden_app'))
     const refused = await hidden.session.intent(alice, { verb: 'click', window: hidden.window, target: { selector: '#save' } })
     assert.deepEqual([refused.error?.code, refused.blocker], ['hidden_app', undefined])
-    assert.equal(await hidden.session.blocker(hidden.window), undefined)
+    assert.equal(await hidden.session.blocker(hidden.window, alice), undefined)
     assert.deepEqual([hidden.reads, hidden.log], [[], []])
 
     // prompt: seen freely, driven only with a yes. With nobody to ask, that is a no.
@@ -4883,7 +4883,7 @@ test('a page whose browser lookup has not told is listed unread and refused ever
       assert.deepEqual([routed.error?.code, routed.error?.retryable, routed.error?.message, routed.error?.detail, routed.blocker, routed.attempts], ['unavailable', true, floor, waiting('undecided:default:hidden'), undefined, []])
       await assert.rejects(open.session.hold(alice, open.window), (error: unknown) =>
         error instanceof ScreenRefusal && error.code === 'unavailable' && error.detail?.reason === 'browser_undecided')
-      assert.equal(await open.session.blocker(open.window), undefined)
+      assert.equal(await open.session.blocker(open.window, alice), undefined)
       assert.deepEqual([open.reads, open.log], [[], []])
       assert.ok(trail.some(entry => entry.event === 'policy.decision' && entry.effect === 'deny' && entry.detail?.code === 'unavailable' && entry.detail?.undecided === true), 'the audit trail says what was waited for')
     }
@@ -4959,6 +4959,37 @@ test('a page bound to a native window keeps that window\'s rules, whichever brow
   const open = sessionFor({ page: served() })
   assert.deepEqual(await open.session.cdp(alice, { window: MAIL, method: 'Page.reload' }), { ok: true })
   assert.deepEqual((await open.session.windows(alice)).filter(w => w.window === MAIL).map(w => w.bundle), ['com.apple.Mail'])
+})
+
+test('a page with no native window is read for a wall only for a caller that policy lets read its text', async () => {
+  const wall = { kind: 'verification_gate' as const, message: 'a verification gate is waiting for a person (Board)', surface: 'headless-cdp' as const, detectedBy: 'page_text' as const, title: 'Board' }
+  /** A page that is a wall. `looks` is how often it was asked whether it is one. */
+  const walled = (config: PolicyConfig, options: Partial<SessionOptions> = {}) => {
+    const made = unboundPage(config, { bundle: HARBOR }, options)
+    let looks = 0
+    Object.assign(made.cdp, { blocker: async () => { looks += 1; return wall } })
+    return { ...made, looks: () => looks }
+  }
+  const click = (made: ReturnType<typeof walled>) => made.session.intent(alice, { verb: 'click', window: made.window, target: { selector: '#save' } })
+
+  // A caller that may read the page: an intent that went through names the wall, and so does the look a tool asks for.
+  const open = walled({})
+  const named = { ...wall, window: open.window }
+  assert.deepEqual([(await click(open)).blocker, await open.session.blocker(open.window, alice)], [named, named])
+  // Asked by nobody, the page is not read: there is no caller to ask the rules about.
+  const before = open.looks()
+  assert.deepEqual([await open.session.blocker(open.window), open.looks() - before], [undefined, 0])
+
+  // A profile that lets a caller act and denies it the text of what it acts on, or puts that read to a person: the
+  // click goes, the page is not read for a wall, the result has no blocker, and nobody is asked.
+  for (const reads of ['deny', 'prompt'] as const) {
+    const asked: ApprovalRequest[] = []
+    const hands = walled(
+      { defaultProfile: 'hands', profiles: { hands: { name: 'hands', effects: { 'observe.metadata': 'allow', 'observe.ax': reads, 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'allow' } } } },
+      { approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } } })
+    const went = await click(hands)
+    assert.deepEqual([went.ok, 'blocker' in went, await hands.session.blocker(hands.window, alice), hands.looks(), asked], [true, false, undefined, 0, []], reads)
+  }
 })
 
 test('a page is not one of the windows its browser shows, so open and quit still go by native windows', async () => {
