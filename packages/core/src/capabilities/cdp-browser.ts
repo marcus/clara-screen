@@ -60,12 +60,74 @@ const run = (file: string, args: string[], timeout: number, stop?: AbortSignal):
   })
 })
 
+/** How long a caller waits for the addresses of a name, its time in line included. */
+const NAME_WAIT_MS = 2_000
+/** How many of the system's lookups this process runs at once. */
+const LOOKUPS_AT_ONCE = 2
+
+/** A name's turn at the system's lookup. */
+export interface NameLookup {
+  /** The addresses the name leads to, or the error its lookup ended with, as it was thrown. */
+  found: Promise<string[]>
+  /** Takes the name out of the line when its lookup has not begun. One that has begun runs to its end. */
+  leave(): void
+}
+
+/**
+ * Looks names up through `find`, `atOnce` at a time. The system's lookup cannot be cancelled. One whose caller has
+ * stopped waiting runs on to its own end, which can be half a minute, on one of the few threads a process has for
+ * lookups, files and hashing together (four, unless its host set another number). Left unbounded, a handful of
+ * names that do not answer hold every one of them. So:
+ *
+ * - No more than `atOnce` lookups run. A lookup keeps its place until it ends, not until its caller stops waiting.
+ * - A name that is asked for while its lookup runs joins that lookup: asking again starts no second one.
+ * - A name that finds every place taken waits in line, and `leave` takes it out, so that no lookup begins for a
+ *   caller that has stopped waiting.
+ *
+ * Nothing is kept of a lookup that has ended. The next call for its name looks it up afresh.
+ */
+export function nameLookups(find: (name: string) => Promise<string[]>, atOnce = LOOKUPS_AT_ONCE): (name: string) => NameLookup {
+  const running = new Map<string, Promise<string[]>>()
+  const line: { name: string; join(found: Promise<string[]>): void }[] = []
+  const begin = (name: string): Promise<string[]> => {
+    // Whatever `find` does, a throw of its own included, is the lookup's end.
+    const found = (async () => find(name))()
+    running.set(name, found)
+    const ended = (): void => {
+      running.delete(name)
+      const next = line[0]
+      if (!next) return
+      // The first in line begins, and every caller in line for that name goes with it.
+      const begun = begin(next.name)
+      for (const waiter of line.filter(waiter => waiter.name === next.name)) {
+        line.splice(line.indexOf(waiter), 1)
+        waiter.join(begun)
+      }
+    }
+    found.then(ended, ended)
+    return found
+  }
+  return name => {
+    const going = running.get(name)
+    if (going) return { found: going, leave: () => {} }
+    if (running.size < atOnce) return { found: begin(name), leave: () => {} }
+    let waiter!: (typeof line)[number]
+    const found = new Promise<string[]>(join => { waiter = { name, join }; line.push(waiter) })
+    return { found, leave: () => { const at = line.indexOf(waiter); if (at >= 0) line.splice(at, 1) } }
+  }
+}
+
+/** The one line for the system's lookups of this process: its threads are shared by every probe it makes. */
+const SYSTEM_LOOKUPS = nameLookups(async name => (await lookup(name, { all: true })).map(entry => entry.address))
+
 /**
  * What this machine says of its processes, ports and apps. The tools are named by full path, so a shell alias or
- * a PATH entry never answers. `tools` and `timeoutMs` are there for a test, to put a stand-in in a tool's place.
+ * a PATH entry never answers. `tools` and `timeoutMs` are there for a test, to put a stand-in in a tool's place,
+ * and so is `names`: the line names are looked up in, and how long a caller waits for one.
  * `stop` ends whatever is still running when it fires: a tool is killed, and a name is no longer waited for.
  */
-export function machineProbe(tools: { lsof: string; ps: string; plutil: string } = { lsof: '/usr/sbin/lsof', ps: '/bin/ps', plutil: '/usr/bin/plutil' }, timeoutMs = 3_000, stop?: AbortSignal): BrowserProbe {
+export function machineProbe(tools: { lsof: string; ps: string; plutil: string } = { lsof: '/usr/sbin/lsof', ps: '/bin/ps', plutil: '/usr/bin/plutil' }, timeoutMs = 3_000, stop?: AbortSignal, names: { lookups?: (name: string) => NameLookup; waitMs?: number } = {}): BrowserProbe {
+  const lookups = names.lookups ?? SYSTEM_LOOKUPS, nameWaitMs = names.waitMs ?? NAME_WAIT_MS
   return {
     listeners: async (port, pid) => {
       const found = await run(tools.lsof, ['-nP', ...(pid === undefined ? [] : ['-a', '-p', String(pid)]), `-iTCP:${port}`, '-sTCP:LISTEN', '-Fp'], timeoutMs, stop)
@@ -75,11 +137,16 @@ export function machineProbe(tools: { lsof: string; ps: string; plutil: string }
     bundleId: async app => (await run(tools.plutil, ['-extract', 'CFBundleIdentifier', 'raw', '-o', '-', `${app}/Contents/Info.plist`], timeoutMs, stop)).trim() || undefined,
     addresses: () => Object.values(networkInterfaces()).flatMap(entries => (entries ?? []).map(entry => entry.address)),
     resolve: name => new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`${name} did not resolve in time`)), 2_000)
-      const stopped = (): void => { clearTimeout(timer); reject(new Error(`resolving ${name} was stopped`)) }
-      if (stop?.aborted) stopped()
-      else stop?.addEventListener('abort', stopped, { once: true })
-      lookup(name, { all: true }).then(found => resolve(found.map(entry => entry.address)), reject).finally(() => { clearTimeout(timer); stop?.removeEventListener('abort', stopped) })
+      // A probe that is stopped already looks nothing up.
+      if (stop?.aborted) { reject(new Error(`resolving ${name} was stopped`)); return }
+      const asked = lookups(name)
+      // However the wait ends, it leaves nothing behind: no timer, no listener, and no place in line.
+      const over = (settle: () => void): void => { clearTimeout(timer); stop?.removeEventListener('abort', stopped); asked.leave(); settle() }
+      const timer = setTimeout(() => over(() => reject(new Error(`${name} did not resolve in time`))), nameWaitMs)
+      const stopped = (): void => over(() => reject(new Error(`resolving ${name} was stopped`)))
+      stop?.addEventListener('abort', stopped, { once: true })
+      // Each caller has a list of its own: several can share one lookup.
+      asked.found.then(found => over(() => resolve([...found])), error => over(() => reject(error)))
     }),
   }
 }
