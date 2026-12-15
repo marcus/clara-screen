@@ -3174,7 +3174,9 @@ public final class Runner<P: Platform> {
   }
 
   /// Selects what the app's keyboard focus holds: its Select All menu item, or with the window in front, where no
-  /// menu lists one, the key itself. False when there is neither.
+  /// menu lists one, the key itself. False when there is neither. Either way it is counted as a key that went
+  /// (`combos_sent`), as a shortcut of a `keys` act is when its menu item is pressed: a refusal after it names it,
+  /// since what it selected is selected wherever the keyboard was, and the next key would replace that.
   private func selectAll(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, at point: CGPoint?, start: Date, _ d: Delivery) throws -> Bool {
     let foreground = a.method == .foreground
     guard let combo = (try? Keys.parseSequence("cmd+a"))?.first else { return false }
@@ -3182,6 +3184,7 @@ public final class Runner<P: Platform> {
     try checkCancelled(start, a, foreground)
     if platform.triggerMenuShortcut(pid: w.pid, combo: combo) != nil {
       d.went()
+      d.combosSent += 1
       return true
     }
     guard foreground else { return false }

@@ -1502,6 +1502,63 @@ test('a compact batch step keeps what a type did for its focus, and a batch stop
   rt.session.close()
 })
 
+test('a batch told to go on ends at a step that names the keys it sent before it was refused, and at a password stop', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  type Batch = { ok: boolean; completed: number; failedAt?: number; stopped?: boolean; results: { ok: boolean; result?: any; error?: { code: string; retryable?: boolean; detail?: any } }[] }
+  const set = { tool: 'desktop_act', args: { act: 'set_value', window: 11, text: 'Pier 9', target: { ref: 'e3' } } }
+  const after = { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'after' } }
+  const sent = (): string[] => helper.of('act').map(a => a.text)
+  const go = async (first: object, refused: Record<string, unknown>, continueOnError = true) => {
+    helper.calls = []
+    helper.act = f => { if (f.target) throw refusalFromHelper(refused); return { method_used: 'event', effect: 'changed' } }
+    return await callTool(rt, 'desktop_batch', { steps: [first, after], ...(continueOnError ? { continueOnError } : {}) }) as Batch
+  }
+
+  // continueOnError is for a step that did nothing. Each of these sent keys that did something else than the step
+  // was for, or stopped at a password field, and the step after it would type into a window the steps were not
+  // planned for.
+  const ends: Record<string, unknown>[] = [
+    // Select All went and selected what another element holds: the next key would replace it.
+    { error: 'failed', retryable: false, reason: 'selection_unconfirmed', combos_sent: 1, detail: 'after Select All Mail has its keyboard focus on textArea "Logbook", not on textField "Cabin note", so nothing was typed; read the window before sending anything more' },
+    // The keyboard left the window while the keys went.
+    { error: 'failed', retryable: false, reason: 'focus_changed', detail: 'keyboard focus left window 11 during input, so the remaining keys were not sent' },
+    // Part of a text went, whatever the reason reads: the field holds something else than was sent.
+    { error: 'failed', retryable: false, reason: 'value_mismatch', typed_chars: 3, expected_length: 6, actual_length: 2, detail: 'the field value did not match expected text (2 chars vs 6 expected)' },
+    // A password field has the page's focus, where the value would go.
+    { error: 'failed', retryable: false, reason: 'secure_field', detail: 'Mail has its keyboard focus in a password field, where a value written to textField "Cabin note" in a web page would go; nothing was written' },
+  ]
+  for (const refused of ends) {
+    const batch = await go(set, refused)
+    assert.deepEqual([batch.ok, batch.completed, batch.failedAt, batch.stopped, batch.results.length], [false, 0, 0, true, 1], String(refused.reason))
+    assert.equal(batch.results[0]!.error!.detail.reason, refused.reason)
+    assert.deepEqual(sent(), ['Pier 9'], `${refused.reason}: the step after it was not sent`)
+  }
+  // An intent returns its refusal in its result: the batch ends there as well.
+  const intent = { tool: 'desktop_intent', args: { verb: 'set_field', window: 11, target: { ref: 'e3' }, text: 'Pier 9', strategy: 'ax' } }
+  const within = await go(intent, ends[0]!)
+  assert.deepEqual([within.ok, within.failedAt, within.stopped, within.results.length, within.results[0]!.result.error.detail.reason, within.results[0]!.result.error.detail.combosSent],
+    [false, 0, true, 1, 'selection_unconfirmed', 1])
+  assert.deepEqual(sent(), ['Pier 9'], 'the step after it was not sent')
+
+  // A step that sent nothing lets the batch go on, as before: the field ignored the write, no Select All went, or
+  // there was none to press.
+  const nothing: Record<string, unknown>[] = [
+    { error: 'failed', retryable: false, reason: 'write_ignored', detail: 'textField "Cabin note" did not take the value: it reads as it did before, and nothing else was sent' },
+    { error: 'failed', retryable: false, reason: 'selection_unconfirmed', detail: 'textField "Cabin note" reports no text selection that would show it, so no Select All was pressed and nothing was typed' },
+    { error: 'needs_foreground', retryable: true, detail: 'Mail has no Select All to press in the background, so the text in textField "Cabin note" could not be replaced; nothing was typed' },
+  ]
+  for (const refused of nothing) {
+    const batch = await go(set, refused)
+    assert.deepEqual([batch.ok, batch.failedAt, batch.stopped, batch.results.map(r => r.ok)], [false, 0, undefined, [false, true]], String(refused.detail))
+    assert.deepEqual(sent(), ['Pier 9', 'after'], String(refused.detail))
+  }
+  // A batch that was not told to go on ends at any of them.
+  const halted = await go(set, nothing[0]!, false)
+  assert.deepEqual([halted.ok, halted.failedAt, halted.stopped, sent()], [false, 0, true, ['Pier 9']])
+  rt.session.close()
+})
+
 test('a crop is also given in the pixels of an earlier look: look at the whole window, zoom in twice, click what the last picture shows', async () => {
   // Both spellings, as a shot point has them.
   assert.deepEqual(toolCall(['look'], { window: '11', crop: 'shot:shot_ab12:10,20,300,40' }).args.crop, { shot: 'shot_ab12', x: 10, y: 20, width: 300, height: 40 })

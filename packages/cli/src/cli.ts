@@ -243,7 +243,8 @@ Commands
                                         a state verb goes by the state it read back instead: the one it names passes both (already: true,
                                         or visible: true after scroll_to, which always asks), the other (checked: false after check) fails both
                                         --continue-on-error runs the steps after a failed one, except after input that went out and is not
-                                        known to have done what was asked: delivery_unknown, wrong_field, or error inconclusive
+                                        known to have done what was asked: delivery_unknown, wrong_field, focus_changed, a count in typedChars
+                                        or combosSent, or error inconclusive. A step that a password field stopped (secure_field) ends it too
                                         ok covers delivery and checks. unverified lists steps without observed changes,
                                         and clicks that said stillClosed
                                         a gone wait that never saw what it waited for is listed there too
