@@ -883,10 +883,10 @@ function aimsByPoint(tool: string, args: Args): boolean {
  * (BeforeKeys), and `keys` how those keys are written. Every miss of such a step names `reason: "click_unseen"`,
  * since those keys are held back for it. For a click or a press three things are a miss there that are none
  * elsewhere, since it was to put the keyboard where the keys go: a step that only found its target selected, a
- * click that left its control closed, and a click of which all that was seen at its target is keyboard focus that
- * moved, unless it named an element and was pressed through accessibility. A step that opens or selects is not
- * held to those: it moves no keyboard, and one that found its control already as it was to leave it has done what
- * it is for.
+ * click that left its control closed, and a click of which nothing was seen to change at its target but keyboard
+ * focus, if that, unless it named an element and was pressed through accessibility. A step that opens or selects
+ * is not held to those: it moves no keyboard, and one that found its control already as it was to leave it has
+ * done what it is for.
  */
 function effectMissed(step: number, result: unknown, required: true | 'changed', state?: StateRead, keysNext?: BeforeKeys, keys: Unaimed = 'bare'): ScreenRefusal | undefined {
   const effect = effectOf(result) ?? 'unknown'
@@ -914,12 +914,15 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
     // Those keys go wherever the keyboard is. A click at a point can be dropped by the app and still move the
     // keyboard: a grid can take it and keep the cell it had selected. So focus that moved, with nothing else
     // changed where the click landed, does not show that the keys would go where it was aimed, and what changed
-    // elsewhere in the window does not either. That holds for a click aimed by a point however it was sent, and for
-    // one that named an element and went to it as a pointer event. An element pressed through accessibility is
-    // answered by the app, and the helper names focus for it only when focus went somewhere else than that element.
+    // elsewhere in the window does not either, beside that focus or alone: a caret that appears away from the
+    // point, a panel that repaints. A reply that names nothing its verdict rests on is not held to this. That holds
+    // for a click aimed by a point however it was sent, and for one that named an element and went to it as a
+    // pointer event. An element pressed through accessibility is answered by the app, and the helper names focus
+    // for it only when focus went somewhere else than that element.
     const at = basisOf(result)?.filter(kind => !ELSEWHERE.has(kind))
-    if (click && !closed && effect === 'changed' && (keysNext === 'point' || !PRESSED.has(how ?? '')) && at?.length === 1 && at[0] === 'focus') {
-      return new ScreenRefusal('no_effect', `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing where it clicked: keyboard focus moved, which does not show that the click arrived. The keys after it ${keys === 'point' ? unaimedSaid(keys) : 'have no target'} and go wherever the keyboard is: look at the window first, or set requireEffect false on the click to let them follow.`,
+    if (click && !closed && effect === 'changed' && (keysNext === 'point' || !PRESSED.has(how ?? '')) && at !== undefined && at.every(kind => kind === 'focus')) {
+      const seen = at.length ? 'keyboard focus moved' : 'what changed is elsewhere in the window'
+      return new ScreenRefusal('no_effect', `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing where it clicked: ${seen}, which does not show that the click arrived. The keys after it ${keys === 'point' ? unaimedSaid(keys) : 'have no target'} and go wherever the keyboard is: look at the window first, or set requireEffect false on the click to let them follow.`,
         { retryable: false, detail: { step, effect, ...unseen, basis: basisOf(result), ...(how ? { methodUsed: how } : {}) } })
     }
     if (!closed && (effect === 'changed' || (effect !== 'no_effect' && required !== 'changed'))) return undefined

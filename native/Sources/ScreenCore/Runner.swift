@@ -1578,10 +1578,16 @@ public final class Runner<P: Platform> {
       let now = platform.appWindows(pid: w.pid)
       if now.contains(w.id), now.subtracting([w.id]) != othersBefore { evidence.changed(.windows) }
     }
-    // The window's own title, for a click that went as pointer events. The reply carries a new one (window_title),
-    // so a picture that stayed the same does not stand beside it as no effect: a page that counts its clicks in the
-    // title and paints nothing answered the click all the same.
-    if pointerClick, evidence.effect == .noEffect, let now = platform.window(w.id), now.title != w.title { evidence.changed(.title) }
+    // The window's own title, for a click that went as pointer events: only such a click has a picture that can
+    // read the same. A new title beside that picture is not no effect, which asks for the click again: a page that
+    // counts its clicks in the title and paints nothing answered the click all the same. It is no change either.
+    // The title is compared with the one read before the cursor set out, and a window can change its title with no
+    // click arriving, as a page does that is still loading or that counts by itself. So the click is not settled,
+    // the title is what that rests on, and the reply carries it (window_title), also when it is new only by now.
+    if pointerClick, evidence.effect == .noEffect, let now = platform.window(w.id), now.title != w.title {
+      evidence.unsettled(.title)
+      reply["window_title"] = now.title
+    }
     // An accessibility press or action says it was delivered, not what it did. Where the state of what it pressed
     // says nothing, that element and its window are read once more: an element that is gone or renamed, a window
     // that closed, was minimized, moved or retitled, and keyboard focus that went to something else each show it did

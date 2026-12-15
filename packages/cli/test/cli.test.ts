@@ -5146,6 +5146,117 @@ test('keys with no target do not follow a click of which only keyboard focus was
   await rt.session.close()
 })
 
+test('keys with no target do not follow a click at a point that was seen only elsewhere in the window, nor one of which only the title is new', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const keys = { tool: 'desktop_act', args: { window: 11, act: 'keys', keys: ['tab'] } }
+  const type = { tool: 'desktop_act', args: { window: 11, act: 'type', text: 'Rye' } }
+  const click = { tool: 'desktop_act', args: { window: 11, act: 'click', target: 'point:10,20' } }
+  const byRef = { tool: 'desktop_act', args: { window: 11, act: 'click', target: 'ref:e3' } }
+  const count = (...acts: string[]): number => helper.of('act').filter(f => acts.includes(String(f.act))).length
+  // What the helper says of the click: how it was sent, and what its verdict rests on.
+  let said: Record<string, unknown> = {}
+  helper.act = f => f.act === 'click' ? { method_used: 'event', effect: 'changed', ...said } : { method_used: 'event', effect: 'changed' }
+  const run = async (steps: unknown[], reply: Record<string, unknown>, options: Record<string, unknown> = {}) => {
+    said = reply
+    const sent = count('keys', 'type'), clicked = count('click')
+    const batch = await callTool(rt, 'desktop_batch', { steps, ...options }) as any
+    return { batch, followed: count('keys', 'type') - sent, clicks: count('click') - clicked, error: batch.results[0].error }
+  }
+  const elsewhere = /^steps\[0\] was delivered by (event|ax|window_event) and changed nothing where it clicked: what changed is elsewhere in the window, which does not show that the click arrived\. The keys after it have no target and go wherever the keyboard is: look at the window first, or set requireEffect false on the click to let them follow\.$/
+
+  // A caret that appears away from the point, a panel that repaints: the picture of the window changed and the
+  // picture around the point did not. That is less than the same with keyboard focus beside it, which holds the
+  // keys back already, so it holds them back too.
+  for (const next of [keys, type]) {
+    for (const requireEffect of [undefined, true, 'changed']) {
+      const label = `${next.args.act} ${requireEffect}`
+      const { batch, followed, clicks, error } = await run([{ ...click, ...(requireEffect === undefined ? {} : { requireEffect }) }, next], { basis: ['window_pixels'] })
+      assert.deepEqual([batch.ok, batch.failedAt, batch.stopped, batch.results.length, followed, clicks, error.code, error.retryable, error.detail],
+        [false, 0, true, 1, 0, 1, 'no_effect', false, { step: 0, effect: 'changed', reason: 'click_unseen', basis: ['window_pixels'], methodUsed: 'event' }], label)
+      assert.match(error.message, elsewhere, label)
+    }
+  }
+  // The click went out, once. The keys take one more call, and nothing is clicked again for them.
+  const second = await run([keys], {})
+  assert.deepEqual([second.batch.ok, second.batch.completed, second.followed, second.clicks], [true, 1, 1, 0])
+  // The same through an intent, which names its route, and with continueOnError: the keys are held in either mode.
+  const routed = await run([{ tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'point:10,20', strategy: 'event' } }, keys], { basis: ['window_pixels'] })
+  assert.deepEqual([routed.batch.failedAt, routed.followed, routed.error.code, routed.error.detail],
+    [0, 0, 'no_effect', { step: 0, effect: 'changed', reason: 'click_unseen', basis: ['window_pixels'], methodUsed: 'window_event' }])
+  assert.match(routed.error.message, elsewhere)
+  const onward = await run([click, keys], { basis: ['window_pixels'] }, { continueOnError: true })
+  assert.deepEqual([onward.batch.ok, onward.batch.failedAt, onward.batch.stopped, onward.batch.results.map((r: { ok: boolean }) => r.ok), onward.followed], [false, 0, true, [false], 0])
+  // A ref reached by a pointer event at its middle is a click at a point, and a click aimed by a point is held to
+  // it however the helper sent it: pressing what it found under the point included.
+  const pointer = await run([byRef, keys], { basis: ['window_pixels'] })
+  assert.deepEqual([pointer.batch.failedAt, pointer.followed, pointer.error.detail], [0, 0, { step: 0, effect: 'changed', reason: 'click_unseen', basis: ['window_pixels'], methodUsed: 'event' }])
+  const picked = await run([click, keys], { method_used: 'ax', picked: 'row "Rye"', basis: ['window_pixels'] })
+  assert.deepEqual([picked.batch.failedAt, picked.followed, picked.error.detail], [0, 0, { step: 0, effect: 'changed', reason: 'click_unseen', basis: ['window_pixels'], methodUsed: 'ax' }])
+  assert.match(picked.error.message, elsewhere)
+  // Keyboard focus beside it reads as it did: the stop names the focus.
+  const moved = await run([click, keys], { basis: ['window_pixels', 'focus'] })
+  assert.match(moved.error.message, /changed nothing where it clicked: keyboard focus moved, which does not show that the click arrived/)
+
+  // An element pressed through accessibility was answered by the app: what else changed in its window lets the
+  // keys follow, as it did.
+  for (const how of ['ax', 'ax_focus_key']) {
+    const pressed = await run([byRef, keys], { method_used: how, basis: ['window_pixels'] })
+    assert.deepEqual([pressed.batch.ok, pressed.batch.completed, pressed.followed], [true, 2, 1], how)
+  }
+  // Anything at the target beside it carries the keys, and so does a reply that names nothing its verdict rests on.
+  for (const basis of [['window_pixels', 'menu'], ['window_pixels', 'windows'], undefined]) {
+    const seen = await run([click, keys], basis ? { basis } : {})
+    assert.deepEqual([seen.batch.ok, seen.batch.completed, seen.followed], [true, 2, 1], String(basis))
+  }
+  // The caller's own word, keys that name their target, and a click that no keys follow: with or without an effect
+  // asked for, that click changed something and passes.
+  const optedOut = await run([{ ...click, requireEffect: false }, keys], { basis: ['window_pixels'] })
+  assert.deepEqual([optedOut.batch.ok, optedOut.batch.completed, optedOut.followed, optedOut.clicks], [true, 2, 1, 1])
+  const aimed = await run([click, { tool: 'desktop_act', args: { window: 11, act: 'type', text: 'Rye', target: 'ref:e3' } }], { basis: ['window_pixels'] })
+  assert.deepEqual([aimed.batch.ok, aimed.batch.completed, aimed.followed], [true, 2, 1])
+  for (const required of [{}, { requireEffect: true }, { requireEffect: 'changed' }]) {
+    const alone = await run([{ ...click, ...required }], { basis: ['window_pixels'] })
+    assert.deepEqual([alone.batch.ok, alone.batch.completed, alone.batch.unverified], [true, 1, undefined], JSON.stringify(required))
+  }
+
+  // A new title and nothing else. A window can change its title with no click arriving, so the host does not call
+  // that a change after a click that went as pointer events, whether its helper says changed (up to 0.5.0) or
+  // unknown (later), with the title in the reply or not. The batch stops there as it does for any change that is
+  // only in the title or in a window above the app.
+  const titles = [{ basis: ['title'], window_title: '* Budget' }, { basis: ['title'] }, { effect: 'unknown', basis: ['title'], window_title: '* Budget' }]
+  for (const reply of titles) {
+    const label = JSON.stringify(reply)
+    for (const first of [click, byRef, { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'point:10,20', strategy: 'event' } }]) {
+      for (const after of [keys, type]) {
+        const { batch, followed, error } = await run([first, after], reply)
+        assert.deepEqual([batch.ok, batch.failedAt, batch.results.length, followed, error.code, error.retryable, error.detail],
+          [false, 0, 1, 0, 'no_effect', false, { step: 0, effect: 'unknown', reason: 'click_unseen', incidentalChange: true }], `${label} ${first.tool} ${after.args.act}`)
+        assert.match(error.message, /^steps\[0\] changed the title or chrome\. Verify the target before continuing\.$/, label)
+      }
+    }
+    // With no keys after it such a click passes as one that is not known to have done anything: it says so, and
+    // the batch lists it. Under the caller's own word the keys follow it, and it is listed still.
+    const alone = await run([click], reply)
+    assert.deepEqual([alone.batch.ok, alone.batch.completed, alone.batch.unverified, alone.batch.results[0].result.effect, alone.batch.results[0].result.incidentalChange], [true, 1, [0], 'unknown', true], label)
+    const waived = await run([{ ...click, requireEffect: false }, keys], reply)
+    assert.deepEqual([waived.batch.ok, waived.batch.completed, waived.followed, waived.batch.unverified], [true, 2, 1, [0]], label)
+    // An effect that is asked for is not met by it.
+    const asked = await run([{ ...click, requireEffect: 'changed' }], reply)
+    assert.deepEqual([asked.batch.ok, asked.batch.failedAt, asked.error.code, asked.error.detail.incidentalChange], [false, 0, 'no_effect', true], label)
+  }
+  // An element pressed through accessibility was answered by the app: a title that is new after the press is what
+  // it did, and the keys follow.
+  for (const how of ['ax', 'ax_focus_key']) {
+    const pressed = await run([byRef, keys], { method_used: how, basis: ['title'], window_title: '* Budget' })
+    assert.deepEqual([pressed.batch.ok, pressed.batch.completed, pressed.followed, pressed.batch.unverified], [true, 2, 1, undefined], how)
+  }
+  // And where a batch is written: the skill names both.
+  assert.match(skillSource, /`basis: \["window_pixels"\]`/)
+  assert.match(skillSource, /`detail\.incidentalChange`/)
+  await rt.session.close()
+})
+
 test('keys with no target stay the click\'s to answer for past a step that leaves the keyboard where it is, and a step that places it takes them over', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })
