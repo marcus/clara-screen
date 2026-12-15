@@ -168,6 +168,17 @@ function dialogOpen(dialog: PageDialog, raised = false): ScreenRefusal {
 }
 
 /**
+ * What an answer gets when the dialog it was decided for is not the one the page shows any more. A person answered
+ * that one in the window, or another call did, and the page may have opened its next: an answer that went out now
+ * would land on a dialog nobody decided it for. Nothing was answered, so the caller reads and decides again.
+ * `checked` is the dialog the answer was for, or nothing where the page showed none then. `open` is what it shows now.
+ */
+export function dialogChanged(checked: PageDialog | null | undefined, open: PageDialog | undefined): ScreenRefusal {
+  const was = checked ? 'the dialog this answer was for is no longer the one the page shows' : 'the page showed no dialog when this answer was asked for'
+  return new ScreenRefusal('bad_request', `${was}${open ? `: it shows a JavaScript ${open.type} now` : ''}. Nothing was answered. Read what the page shows (windows lists a dialog), then answer that`, { retryable: false, detail: { reason: 'dialog_changed', ...(open ? { dialog: open } : {}) } })
+}
+
+/**
  * The most characters of a dialog's message, and of what a prompt came filled with, that a reply, a window list or
  * a refusal carries. They are the page's words, and a page writes as many as it likes.
  */
@@ -196,6 +207,8 @@ const pause = (ms: number): Promise<void> => new Promise(resolve => { const time
 
 /** How long a browser lookup that could not tell, or could not ask the browser, stands before a call makes it again. */
 const ASK_AGAIN_MS = 3_000
+/** How long input that goes to a page's window by another way waits for the page's events to come on (listen). */
+const LISTEN_MS = 250
 /**
  * How long a call that policy has to decide waits for a browser lookup that is still running. A call that goes on
  * without the answer is refused, which costs its caller a turn, so it waits for as long as a lookup can well take.
@@ -656,12 +669,16 @@ export class CdpBackend implements CapabilityBackend {
   private goingOn = false
   /** The dialog that an answer was last written for (see dialogAnswerUnseen). */
   private answerOut?: PageDialog
+  /** The dialog that answerDialog is answering, from before the answer is written until the page has gone on from it. */
+  private answerGoing?: PageDialog
   /** What the open prompt came filled with, whole: an accept that gives no text returns it, however much of it is reported. */
   private promptDefault?: string
   private dialogClosed: (() => void)[] = []
   /** Settles when the page has answered Page.enable: until then nothing says its own thread is running. */
   private answering?: Promise<void>
   private answers = false
+  /** Until when listen() does not wait again for a page that could not be reached, or did not answer, last time. */
+  private listenAgainAt = 0
   private askedAt = 0
   private stalled = false
   private lastView?: { width: number; height: number; scale: number }
@@ -705,7 +722,7 @@ export class CdpBackend implements CapabilityBackend {
       socket.addEventListener('open', () => {
         clearTimeout(timer); this.socket = socket; this.opening = undefined; this.lastError = undefined
         // The browser's own target has no page to watch, and nothing holds it.
-        this.answers = BROWSER_TARGET.test(this.wsUrl); this.answering = undefined; this.stalled = false
+        this.answers = BROWSER_TARGET.test(this.wsUrl); this.answering = undefined; this.stalled = false; this.listenAgainAt = 0
         resolve()
       })
       socket.addEventListener('error', event => { if (this.socket !== socket) failed(String(event?.message ?? 'socket error')) })
@@ -748,6 +765,28 @@ export class CdpBackend implements CapabilityBackend {
       this.pending.set(id, { resolve: done, reject: done, own: true })
     })
     socket.send(JSON.stringify({ id, method: 'Page.enable', params: {} }))
+  }
+
+  /**
+   * Turns the page's events on for input that is about to go to the page's window by another way: window events,
+   * accessibility. A dialog that such input raises is heard, and can be answered, only by a connection that was
+   * watching when it opened, and a connection that has sent the page nothing is not watching. This connects where
+   * there is no connection and asks for the events as the first call on a connection does. Nothing else is
+   * written. It waits for the page's answer only briefly and never refuses: the input does not go through the
+   * page, so a page that cannot be reached, or is held and does not answer, does not hold the input back, and is
+   * not waited for again for a few seconds.
+   */
+  async listen(): Promise<void> {
+    if (this.answers || this.openDialog || Date.now() < this.listenAgainAt) return
+    const patience = pause(Math.min(this.stallMs, LISTEN_MS))
+    try {
+      await Promise.race([this.connect(), patience])
+      if (this.socket && !this.answers) {
+        if (!this.answering) this.watch(this.socket)
+        await Promise.race([this.answering, patience])
+      }
+    } catch { /* not reachable now: a call that goes to the page says so */ }
+    if (!this.answers) this.listenAgainAt = Date.now() + ASK_AGAIN_MS
   }
 
   /** The JavaScript dialog the page is waiting on, if this connection saw one open. */
@@ -1251,13 +1290,27 @@ export class CdpBackend implements CapabilityBackend {
    * leaving a page: leave, or stay). `text` is what a prompt returns when accepted; without it the prompt returns
    * what it held, as when a person presses OK. Resolves with the dialog once the page has gone on from it, and
    * `dialog` then says whether the page opened another.
+   *
+   * `checked` is the dialog the answer was decided for: the one its caller read as open (`dialog`), or null where
+   * it read none. Whatever the caller waited for since, the answer is written only while that is still the dialog
+   * the page shows, and one that has taken its place is not answered (dialogChanged). Without `checked` the answer
+   * is for the dialog that is open now. Either way a dialog gets one answer at a time: while an answer to it is out
+   * and has not come back, a second one is refused with nothing written, because it would land on whatever the page
+   * shows once the first has landed.
    */
-  async answerDialog(accept: boolean, text?: string): Promise<PageDialog> {
+  async answerDialog(accept: boolean, text?: string, checked?: PageDialog | null): Promise<PageDialog> {
     await this.connect()
     const dialog = this.openDialog
+    // Compared after everything this answer waited for: from here to the write no reply and no event of the page
+    // is read.
+    if (checked !== undefined && dialog !== (checked ?? undefined)) throw dialogChanged(checked, dialog)
+    if (dialog && (this.answerGoing === dialog || (this.answerOut === dialog && [...this.pending.values()].some(p => p.input?.answer)))) {
+      throw new ScreenRefusal('bad_request', 'an answer to this dialog is already on its way to the page from another call and has not come back: a second one would go to whatever the page shows once the first has landed. Nothing was answered by this one. Read what the page shows (windows lists a dialog) once that call has ended, then answer that', { retryable: false, detail: { reason: 'dialog_changed' } })
+    }
     if (!dialog) throw new ScreenRefusal('bad_request', 'this page is not showing a JavaScript dialog that this connection saw open. A dialog can be answered only over the connection that was attached when it opened: one that was open before this connection is answered in the browser window, or cleared by reloading the page (cdp Page.reload). A single command ends with its connection, and dismisses the dialog it leaves open where it may: to accept one, act and answer in one batch', { retryable: false, detail: { reason: 'no_dialog' } })
     const closed = new Promise<void>(resolve => { this.dialogClosed.push(resolve) })
     const promptText = dialog.type === 'prompt' && accept ? text ?? this.promptDefault ?? dialog.defaultPrompt : undefined
+    this.answerGoing = dialog
     this.goingOn = true
     try {
       await this.send('Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) }).catch((error: unknown) => {
@@ -1271,7 +1324,10 @@ export class CdpBackend implements CapabilityBackend {
       if (this.openDialog === dialog) this.openDialog = undefined
       // The page goes on from where it stopped. It answers again once it has, or opens its next dialog first.
       if (!this.openDialog) await Promise.race([this.send('Runtime.evaluate', { expression: '0' }).catch(() => undefined), pause(1_000)])
-    } finally { this.goingOn = false }
+    } finally {
+      this.goingOn = false
+      if (this.answerGoing === dialog) this.answerGoing = undefined
+    }
     return dialog
   }
 
