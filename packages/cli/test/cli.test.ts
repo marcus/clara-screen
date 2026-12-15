@@ -8558,13 +8558,15 @@ test('a default policy file that cannot be reached stops the command and the ser
   const elsewhere = join(scratch, 'kept-elsewhere')
   mkdirSync(elsewhere)
   writeFileSync(join(elsewhere, 'kept.json'), strict)
-  const wayOut = '. To run by another file, name it with --policy'
+  // How the stop ends for the default place: with whose it is to settle, and with no word on how to run by another
+  // file. Whoever ran the command reads it, and an agent that named a file of its own would run by none of these rules.
+  const whose = ". That is the user's to settle: tell them, and name no other file in its place"
 
   // The default place is a link to a file that is not there. Asked whether a file exists, that is a no, and the
   // session ran under the default profile with nothing hidden, exit 0, with no word of it.
   const dangling = home()
   symlinkSync(join(elsewhere, 'gone.json'), join(folder(dangling), 'policy.json'))
-  const message = `the policy file ${place(dangling)} cannot be read: it is a link to something that is not there${wayOut}`
+  const message = `the policy file ${place(dangling)} cannot be read: it is a link to something that is not there${whose}`
   const shown = await at(dangling, CLI, ['policy', 'show', '--compact'])
   assert.deepEqual([shown.code, JSON.parse(shown.stdout), shown.stderr], [1, { error: { code: 'bad_config', message, detail: { reason: 'policy_unreadable', file: place(dangling), cause: 'ENOENT' } } }, ''])
   const bare = home(), plain = home()
@@ -8575,7 +8577,7 @@ test('a default policy file that cannot be reached stops the command and the ser
     try { policyFile(named, of) } catch (error) { assert.ok(refusedAs('bad_config')(error), String(error)); return { message: (error as ScreenRefusal).message, detail: (error as ScreenRefusal).detail } }
     return assert.fail(`${named ?? of} was read`)
   }
-  const unread = (of: string, why: string, cause: string) => ({ message: `the policy file ${place(of)} cannot be read: ${why}${wayOut}`, detail: { reason: 'policy_unreadable', file: place(of), cause } })
+  const unread = (of: string, why: string, cause: string) => ({ message: `the policy file ${place(of)} cannot be read: ${why}${whose}`, detail: { reason: 'policy_unreadable', file: place(of), cause } })
   // No file: a name on the way is not there. A home with nothing in it, one with `.config` alone, one with the
   // folder and no file in it, and a home that is not there itself.
   const half = home(), empty = home()
@@ -8645,7 +8647,7 @@ test('a default policy file that cannot be reached stops the command and the ser
   }
 
   // A file that was named is the policy whatever stands at the default place. One that cannot be read stops in
-  // the same sentence, with no way out to add: its name is what the person wrote.
+  // the same sentence, with nothing to add: its name is what the person wrote.
   assert.deepEqual(policyFile(join(elsewhere, 'kept.json'), dangling), { path: join(elsewhere, 'kept.json'), text: strict })
   const named = (path: string, why: string, cause: string) => ({ message: `the policy file ${path} cannot be read: ${why}`, detail: { reason: 'policy_unreadable', file: path, cause } })
   assert.deepEqual(stop(plain, join(elsewhere, 'gone.json')), named(join(elsewhere, 'gone.json'), 'there is no such file', 'ENOENT'))

@@ -99,10 +99,11 @@ const isLink = (path: string): boolean => { try { return lstatSync(path).isSymbo
  * The refusal for a policy file that cannot be read: `file` is the policy file as it was looked up or named, `at`
  * is the name on its way that the error is about (the file itself, or a folder above it), and `error` is what the
  * system said, or its code. One sentence names the file and says why in words. It names paths as they were looked
- * up and nothing a link leads to: no link is read here. `wayOut` is for the default place, which nobody named: the
- * sentence then ends with how to run by another file.
+ * up and nothing a link leads to: no link is read here. `unnamed` is for the default place, which nobody named: the
+ * sentence then ends with whose it is to settle. Whoever ran the command reads it, and that may be an agent. Told
+ * how to run by another file, an agent could name one of its own, which holds none of the user's rules.
  */
-function unreadablePolicy(file: string, at: string, error: unknown, wayOut = false): ScreenRefusal {
+function unreadablePolicy(file: string, at: string, error: unknown, unnamed = false): ScreenRefusal {
   const code = typeof error === 'string' ? error : errno(error)
   const what = at === file ? 'it' : at
   const why = code === 'ENOENT' ? (isLink(at) ? `${what} is a link to something that is not there` : at === file ? 'there is no such file' : `${at} is not there`)
@@ -111,7 +112,7 @@ function unreadablePolicy(file: string, at: string, error: unknown, wayOut = fal
     : code === 'EISDIR' ? 'it is a folder'
     : code === 'ENOTDIR' ? (at === file ? 'a name on its way is not a folder' : `${at} is not a folder`)
     : `the system refused it${code ? ` (${code})` : ''}`
-  return new ScreenRefusal('bad_config', `the policy file ${file} cannot be read: ${why}${wayOut ? '. To run by another file, name it with --policy' : ''}`, {
+  return new ScreenRefusal('bad_config', `the policy file ${file} cannot be read: ${why}${unnamed ? ". That is the user's to settle: tell them, and name no other file in its place" : ''}`, {
     detail: { reason: 'policy_unreadable', file, ...(code ? { cause: code } : {}) },
   })
 }
