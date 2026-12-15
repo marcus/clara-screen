@@ -256,6 +256,16 @@ final class StackingTests: XCTestCase {
     XCTAssertNil(Blocker.holdingKeys([sibling], keyWindow: 1))
   }
 
+  func testAPanelThatKeptTheKeyboardThroughARaiseCountsAsADialog() {
+    let panel = Blocker(window: WindowInfo(id: 57773, pid: 30442, bundle: Stacking.openSavePanelBundle, app: "Open and Save Panel Service", title: "Open",
+                                           frame: CGRect(x: 300, y: 150, width: 600, height: 400)), modal: false)
+    XCTAssertEqual(panel.keptThroughRaise, Blocker(window: panel.window, modal: true))
+    // A window of the app is what its mark says: a second window may give the keyboard up the next time.
+    let sibling = blocker(57700, "Preferences", modal: false), alert = blocker(57729, "Alert", modal: true)
+    XCTAssertEqual(sibling.keptThroughRaise, sibling)
+    XCTAssertEqual(alert.keptThroughRaise, alert)
+  }
+
   func testTheDialogOfTheAppThatStandsInFrontOfAWindow() {
     let sibling = blocker(57700, "Preferences", modal: false), alert = blocker(57729, "Alert", modal: true), earlier = blocker(57730, "Save?", modal: true)
     let dock = Blocker(window: WindowInfo(id: 2, pid: 91, bundle: "com.apple.dock", app: "Dock", title: "Dock", frame: display, systemChrome: true), modal: true)

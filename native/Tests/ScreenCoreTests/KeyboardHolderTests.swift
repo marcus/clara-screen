@@ -156,4 +156,56 @@ final class KeyboardHolderTests: XCTestCase {
       XCTAssertTrue(mac.posted.isEmpty, c.name)
     }
   }
+
+  // MARK: 2. an Open or Save panel that kept the keyboard through the raise
+
+  /// An Open panel has the app's keyboard and stands in front of window 7. A panel is never marked modal (Blocker),
+  /// and it can be a sheet on another window, which is modal for that window alone. So from behind the refusal
+  /// names the panel alone and is one that sent nothing. With method foreground the window is raised, and a panel
+  /// that still has the keyboard and still stands in front of it has kept it as a dialog does: the answer is the
+  /// dialog's, and not one to send again. It was one to send again, and each time it was, the window was raised
+  /// twice for the same answer.
+  func testAPanelThatKeptTheKeyboardThroughTheRaiseIsAnsweredAsADialog() {
+    let open = WindowInfo(id: 57773, pid: 30442, bundle: Stacking.openSavePanelBundle, app: "Open and Save Panel Service", title: "Open",
+                          frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    let panel = "window 57773 \"Open\" (Open and Save Panel Service)"
+    for c in keyActs(.foreground) {
+      setUp(); inFront((open, modal: false)); mac.keyWindow = 57773; mac.raiseTakesKey = false
+      let e = refusal(c.run)
+      XCTAssertEqual(e?.code, .failed, c.name)
+      XCTAssertEqual(e?.extra["reason"] as? String, "blocked", c.name)
+      XCTAssertEqual(e?.retryable, false, c.name)
+      XCTAssertEqual(blockedBy(e), 57773, c.name)
+      XCTAssertEqual(e?.detail, "\(panel) is a dialog and still has the keyboard instead of window 7; nothing was sent. Act in window 57773 instead", c.name)
+      XCTAssertEqual(sent(e), false, c.name)
+      XCTAssertTrue(mac.posted.isEmpty, c.name)
+      XCTAssertTrue(raised(), "\(c.name): the window was raised before the panel was seen to keep the keyboard: \(mac.log)")
+      // A panel that window 7 came in front of, as a Save sheet on another document is: it no longer stands in
+      // front, and the answer is the one for a window that kept the keyboard this time.
+      setUp(); inFront((open, modal: false)); mac.keyWindow = 57773; mac.raiseTakesKey = false
+      mac.onPause = { [unowned self] in if self.raised() { self.mac.blockerList = [] } }
+      let passed = refusal(c.run)
+      XCTAssertEqual(passed?.code, .failed, c.name)
+      XCTAssertNil(passed?.extra["reason"], c.name)
+      XCTAssertEqual(passed?.retryable, true, c.name)
+      XCTAssertNil(passed?.extra["blocked_by"], c.name)
+      XCTAssertEqual(passed?.detail, "window 57773 of Target stayed the key window after raising window 7; nothing was sent", c.name)
+      // One that gives the keyboard up when the window is raised is no dialog at all: the keys go.
+      setUp(); inFront((open, modal: false)); mac.keyWindow = 57773
+      XCTAssertNil(refusal(c.run), c.name)
+      XCTAssertEqual(keysDown, c.name == "keys" ? 1 : 2, c.name)
+    }
+    // Behind, nothing was raised and nothing tells whether the panel would keep the keyboard: the refusal sent
+    // nothing and names the panel alone, as it did.
+    for c in keyActs(.auto) {
+      setUp(); inFront((open, modal: false)); mac.keyWindow = 57773
+      let e = refusal(c.run)
+      XCTAssertEqual(e?.code, .needsForeground, c.name)
+      XCTAssertNil(e?.extra["reason"], c.name)
+      XCTAssertEqual(e?.retryable, true, c.name)
+      XCTAssertEqual(blockedBy(e), 57773, c.name)
+      XCTAssertEqual(e?.detail, "\(panel) has the keyboard, not window 7; act in window 57773 instead", c.name)
+      XCTAssertTrue(mac.posted.isEmpty, c.name)
+    }
+  }
 }

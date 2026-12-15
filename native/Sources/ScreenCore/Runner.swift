@@ -1727,7 +1727,7 @@ public final class Runner<P: Platform> {
     if before != w.pid { noteForegroundTook(agent: agent, brought: w.pid, over: before, since: start) }
     if let keyBefore { noteKeyWindowTaken(agent: agent, pid: w.pid, raised: w.id, over: keyBefore, front: before, since: start) }
     if keyboard, let k = otherKeyWindow(w) {
-      if let b = Blocker.holdingKeys(platform.blockers(w), keyWindow: k) {
+      if let b = Blocker.holdingKeys(platform.blockers(w), keyWindow: k)?.keptThroughRaise {
         // A modal window keeps the keyboard however often the window behind it is raised: the same call would end
         // the same way, so it is not one to send again, and it names the reason a caller acts on (checkKeyWindow).
         // Any other window that kept it may give it up the next time.
@@ -4369,7 +4369,11 @@ public final class Runner<P: Platform> {
   ///   try but the modal window, and nobody brings the app forward for keys that would be refused there again.
   /// - A second window of the app gives the keyboard up when this one comes forward. The refusal keeps the flag of
   ///   one that sent nothing and names method foreground, with the other window as the second place to act.
-  /// - An Open or Save panel does not give it up, and is not marked modal (Blocker): the way on is in it.
+  /// - An Open or Save panel is not marked modal (Blocker), and from behind nothing tells whether it keeps the
+  ///   keyboard: one that is run for the whole app does, and one that is a sheet on another window is modal for
+  ///   that window alone. The way on that is sure is in it, so the refusal names it alone. Once this window was
+  ///   raised and the panel still has the keyboard in front of it, it is answered as a dialog (bringForward,
+  ///   Blocker.keptThroughRaise).
   ///
   /// An app that names no focused window is asked first whether a dialog of it stands in front of this window
   /// (dialogInFront). One that does has the keys, whatever else the app says of its focus, and the answer is the

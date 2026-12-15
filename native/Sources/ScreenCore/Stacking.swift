@@ -204,6 +204,13 @@ public struct Blocker: Equatable {
     return blockers.first { $0.window.id == keyWindow }
   }
 
+  /// What this window is once the target was raised and it still has the keyboard, in front of the target. A window
+  /// of the app is what its mark says. An Open or Save panel is never marked: it may be a sheet on another window,
+  /// which is modal for that window alone. One that kept the keyboard through the raise and still stands in front
+  /// has shown what the mark would say, so it is answered as a dialog: not one to send again, with the reason a
+  /// caller acts on.
+  public var keptThroughRaise: Blocker { panel ? Blocker(window: window, modal: true) : self }
+
   /// The dialog of the app that stands in front of a window, among the windows in front of it, front to back: the
   /// frontmost modal one. It takes all the app's input, so a command of the app's menu bar meant for the window
   /// behind it is the dialog's until it is answered, with the app in front or not. A window that merely has the
