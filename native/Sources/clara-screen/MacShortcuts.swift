@@ -6,12 +6,14 @@ import ScreenCore
 
 enum MacShortcuts {
   /// The Mac's list of its own shortcuts as its call gives it (CopySymbolicHotKeys): one entry for each, switched on
-  /// or off. Nil when the call failed, or gave something else than a list of dictionaries. The call is not thread
-  /// safe, so it is made on the main thread.
+  /// or off. Nil when the call failed, which the next call may not. Empty when it answered and gave something else
+  /// than a list of dictionaries, which it would give again. The call is not thread safe, so it is made on the main
+  /// thread.
   static func list() -> [SystemShortcuts.Entry]? {
     onMain {
       var out: Unmanaged<CFArray>?
-      guard CopySymbolicHotKeys(&out) == noErr, let dictionaries = out?.takeRetainedValue() as? [[String: Any]] else { return nil }
+      guard CopySymbolicHotKeys(&out) == noErr else { return nil }
+      guard let dictionaries = out?.takeRetainedValue() as? [[String: Any]] else { return [] }
       return entries(dictionaries)
     }
   }

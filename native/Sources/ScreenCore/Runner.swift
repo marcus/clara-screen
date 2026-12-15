@@ -304,10 +304,10 @@ public protocol Platform: AnyObject {
   /// AppKit's service rather than the app in front; nil when it cannot be read.
   func keyboardFocusPid() -> Int32?
 
-  /// The Mac's own shortcuts as its list gives them, an entry for each, switched on or off; nil when the list could
-  /// not be read (SystemShortcuts.reading). Asked once for an act, before its first key in front. It has no default,
-  /// and neither have the three below: a platform that left one out would let keys and pointer events in front
-  /// reach the Mac's shortcuts and the Apple menu unasked.
+  /// The Mac's own shortcuts as its list gives them, an entry for each, switched on or off; nil when the call that
+  /// lists them failed, and empty when it answered with no list (SystemShortcuts.reading). Asked once for an act,
+  /// before its first key in front. It has no default, and neither have the three below: a platform that left one
+  /// out would let keys and pointer events in front reach the Mac's shortcuts and the Apple menu unasked.
   func systemShortcuts() -> [SystemShortcuts.Entry]?
   /// The process whose menu bar is on screen: the app in front, or the one that had the bar before an app with no
   /// menu bar of its own came forward. Nil when it cannot be read.
