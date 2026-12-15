@@ -359,8 +359,9 @@ final class RefusedSubmitTests: XCTestCase {
   }
 
   /// The refusal of the act's own check before a submit says `write_ignored` and "nothing else was sent" for the
-  /// write alone. Whatever else reaches it after a click, a key combination or a written selection gets neither:
-  /// each is named, and the window is read first.
+  /// write alone. Key combinations are keys, as typed characters and a paste are: what they did is not known.
+  /// A click or a written selection that no key followed gets neither reason: each is named, and the window is
+  /// read first.
   func testTheCheckBeforeASubmitNamesWhatWentBesidesTheWrite() {
     let info = mac.nodes["field"]!
     func refused(keys: Bool = false, clicked: Bool = false, combos: Int = 0, selected: Bool = false) -> ScreenError {
@@ -373,22 +374,90 @@ final class RefusedSubmitTests: XCTestCase {
     XCTAssertEqual(alone.retryable, false)
     XCTAssertEqual(alone.detail, first + "textField \"Cabin note\" reads as it did before the write, and nothing else was sent")
 
+    // Keys of any kind: typed characters or a paste, a Select All, a Delete, whatever went before them.
+    for e in [refused(keys: true), refused(combos: 1), refused(combos: 2), refused(clicked: true, combos: 1, selected: true), refused(keys: true, clicked: true, combos: 1, selected: true)] {
+      XCTAssertEqual(e.extra["reason"] as? String, "delivery_unknown", e.detail)
+      XCTAssertEqual(e.retryable, false)
+      XCTAssertEqual(e.detail, first + "keys or a paste were sent for it and do not show, so read the window before sending anything more")
+    }
     let besides: [(ScreenError, String)] = [
       (refused(clicked: true), "the field was clicked for the keyboard"),
-      (refused(combos: 1), "a key combination was sent"),
-      (refused(combos: 2), "2 key combinations were sent"),
       (refused(selected: true), "the field's text was selected through the field itself"),
-      (refused(clicked: true, combos: 1, selected: true), "the field was clicked for the keyboard, the field's text was selected through the field itself, a key combination was sent"),
+      (refused(clicked: true, selected: true), "the field was clicked for the keyboard, the field's text was selected through the field itself"),
     ]
     for (e, went) in besides {
       XCTAssertNil(e.extra["reason"], e.detail)
       XCTAssertNil(e.retryable, "left to the act, which says no once input has left: \(e.detail)")
-      XCTAssertEqual(e.detail, first + "besides the write \(went), and no text followed, so read the window before sending anything more")
+      XCTAssertEqual(e.detail, first + "\(went), and no key followed, so read the window before sending anything more")
     }
     XCTAssertEqual(refused(clicked: true).extra["focus_click"] as? Bool, true)
-    // Keys or a paste that went are still what the refusal is about, whatever went before them.
-    let keys = refused(keys: true, clicked: true, combos: 1, selected: true)
-    XCTAssertEqual(keys.extra["reason"] as? String, "delivery_unknown")
-    XCTAssertTrue(keys.detail.hasPrefix(first + "keys or a paste were sent for it"), keys.detail)
+    XCTAssertEqual(refused(clicked: true, combos: 2).extra["focus_click"] as? Bool, true)
+  }
+
+  /// That check is told of everything the act sent, by the act. Each row reaches it through an act whose keys went
+  /// and showed, and whose field holds what it held before by the time of the check: a field that the app fills
+  /// again. The Select All and the Delete that carry an empty text are keys, and so is the text that was typed.
+  /// It was `write_ignored`, "reads as it did before the write, and nothing else was sent", beside
+  /// `combos_sent: 2`, under method event too, where no write went at all.
+  func testAFieldThatReadsAsBeforeAfterItsKeysWentIsNotAnIgnoredWrite() throws {
+    struct Row {
+      let name: String
+      var op = ActOp.setValue
+      let text: String
+      let method: InputMethod
+      /// What the field holds before the act, and again by the time of the check.
+      var holds = "Ferry ticket"
+      var ignoresWrite = false
+      var clicks = false
+      let combos: Int?
+      let typed: Int?
+      /// Whether an accessibility write of the value went; nil where the row does not say.
+      let wrote: Bool?
+    }
+    let rows = [
+      Row(name: "an empty text under auto, after a write the field ignored", text: "", method: .auto, ignoresWrite: true, combos: 2, typed: nil, wrote: true),
+      Row(name: "an empty text under event, where no write goes", text: "", method: .event, combos: 2, typed: nil, wrote: false),
+      Row(name: "a text typed into an empty field under event, with no key combination", text: "Pier 9", method: .event, holds: "", combos: nil, typed: 6, wrote: false),
+      Row(name: "an empty text under auto, after a click for the keyboard", text: "", method: .auto, ignoresWrite: true, clicks: true, combos: 2, typed: nil, wrote: true),
+      Row(name: "a type over the same text, which the field keeps", op: .type, text: "Pier 9", method: .auto, holds: "Pier 9", combos: nil, typed: 6, wrote: nil),
+    ]
+    for row in rows {
+      setUp()
+      selectAllInTheMenu()
+      mac.values["field"] = row.holds
+      mac.ignoreSetValue = row.ignoresWrite
+      mac.focused = row.clicks ? "other" : "field"
+      if row.clicks { mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)] }
+      // The keys arrive: a Delete empties the field, and a character goes in. Two settles of the act later the
+      // field holds what it held before, which is the time of the act's check and not of the keys' own look.
+      var keysShowed = false, settles = 0
+      mac.onPost = { [unowned self] event in
+        if case .mouse(.up, _, _, _, _, _) = event { self.mac.focused = "field" }
+        guard row.op == .setValue, case .key(let key) = event, key.down, !key.flags.contains(.maskCommand) else { return }
+        if key.keyCode == 51 { self.mac.values["field"] = "" } else if let s = key.unicode { self.mac.values["field", default: ""] += s } else { return }
+        keysShowed = true
+      }
+      mac.onPause = { [unowned self] in
+        guard keysShowed, self.mac.paused.last == 0.321 else { return }
+        settles += 1
+        if settles == 2 { self.mac.values["field"] = row.holds }
+      }
+      runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+      var a = ActRequest(op: row.op, window: 7)
+      a.lease = "L"; a.target = .ref(runner.refs.ref(for: "field", window: 7)); a.text = row.text; a.method = row.method; a.confirm = true; a.settle = 0.321
+      let e = try XCTUnwrap(refusal { try sentChecked(self.runner, self.mac, a) }, row.name)
+      XCTAssertEqual(e.code, .failed, row.name)
+      XCTAssertEqual(e.extra["reason"] as? String, "delivery_unknown", "\(row.name): \(e.detail)")
+      XCTAssertEqual(e.retryable, false, row.name)
+      XCTAssertEqual(e.detail, "the field did not accept the text; nothing was submitted: keys or a paste were sent for it and do not show, so read the window before sending anything more", row.name)
+      XCTAssertEqual(e.extra["combos_sent"] as? Int, row.combos, row.name)
+      XCTAssertEqual(e.extra["typed_chars"] as? Int, row.typed, row.name)
+      XCTAssertEqual(e.extra["focus_click"] as? Bool, row.clicks ? true : nil, row.name)
+      XCTAssertEqual(e.extra["input_sent"] as? Bool, true, row.name)
+      if let wrote = row.wrote { XCTAssertEqual(mac.inputs.contains(.write), wrote, "\(row.name): \(mac.log)") }
+      if row.op == .setValue { XCTAssertEqual(settles, 2, "\(row.name): the keys showed, and the field held its text again at the check") }
+      XCTAssertEqual(mac.values["field"], row.holds, row.name)
+      XCTAssertFalse(submitted, "\(row.name): \(mac.log)")
+    }
   }
 }

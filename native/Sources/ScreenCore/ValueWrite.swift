@@ -324,23 +324,26 @@ extension Runner {
   /// some form, or shows late, and the window is read first. A press for the page's focus or a click for the
   /// keyboard that went on the way is named too. The first words are the ones an older host reads.
   ///
-  /// `write_ignored` and its sentence are for the write alone. Where something went besides it and no text
-  /// followed (the click, `combos` key combinations, the field's own selection written: `selected`), each is named
-  /// in the sentence, no reason is given, and the window is read first. The keys that repair a write answer for
-  /// themselves where they were refused after such input (Runner.setValue), so this is for whatever else gets here.
+  /// `write_ignored` and its sentence are for the write alone, so they are decided from all that the act sent, and
+  /// the act passes all of it in. Key combinations are keys (`combos`: the Select All and the Delete that carry an
+  /// empty text, as keys or by their menu items), and with them the reason is `delivery_unknown`, as after typed
+  /// keys or a paste: a field can read empty for a moment after the Delete and hold its text again by the time of
+  /// this check, with no write sent at all under method event. A click for the keyboard, or the field's own
+  /// selection written (`selected`), with no key after it is named in the sentence, with no reason, and the window
+  /// is read first. The keys that repair a write answer for themselves where they were refused after input of
+  /// their own (Runner.setValue), so that refusal does not get here.
   static func notSubmitted(_ info: NodeInfo, before: String?, now: String?, wanted: String, keysWent: Bool, pressed: Bool, clicked: Bool,
                            combos: Int = 0, selected: Bool = false) -> ScreenError {
     var extra: JSON = [:]
     var known = ""
-    if keysWent {
+    if keysWent || combos > 0 {
       extra["reason"] = "delivery_unknown"
       known = ": keys or a paste were sent for it and do not show, so read the window before sending anything more"
-    } else if clicked || combos > 0 || selected {
+    } else if clicked || selected {
       var went: [String] = []
       if clicked { went.append("the field was clicked for the keyboard") }
       if selected { went.append("the field's text was selected through the field itself") }
-      if combos > 0 { went.append(combos == 1 ? "a key combination was sent" : "\(combos) key combinations were sent") }
-      known = ": besides the write \(went.joined(separator: ", ")), and no text followed, so read the window before sending anything more"
+      known = ": \(went.joined(separator: ", ")), and no key followed, so read the window before sending anything more"
     } else if ValueVerdict.judge(before: before, after: now, wanted: wanted, role: info.role, subrole: info.subrole) == .ignored {
       extra["reason"] = "write_ignored"
       known = ": \(called(info)) reads as it did before the write, and nothing else was sent"
