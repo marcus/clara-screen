@@ -105,10 +105,12 @@ public protocol OptionDriver: AnyObject {
   /// The refusal for a text that went into the control's field in this call, in a way the field's app hears as
   /// typing, and for which the control listed nothing. nil where the text did not go in or is no longer there.
   /// It ends the choice before `heldBack` is looked at: with the window in front the same text would go into the
-  /// same field.
+  /// same field. "Nothing was listed" is said only where a list would have been seen: where one of the control's
+  /// may be up unseen, this is the refusal that says so.
   var listedNothing: ScreenError? { get }
-  /// A list was left up on purpose, and the refusal says so itself: one that came up in the page was not taken for
-  /// the control's, and the caller is sent to read the window and press the option there.
+  /// What is up was left as it is on purpose, and the refusal says so itself: a list that came up in the page was
+  /// not taken for the control's, or one of the control's may be up unseen. The caller is sent to read the window
+  /// and press the option there.
   var leftUp: Bool { get }
   /// Types into the control's own text field, as a combo box's filter: by a write the field's app enters as typing
   /// where there is one, else by keys. Never into a closed list: keys there move through its options. How it was
@@ -545,7 +547,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   private var typedInto: (field: P.Element, old: String)?
   /// Why nothing was listed for the text: the field held it before this call wrote it there. Not where a list came
   /// up that was not taken for the control's: then the options were not read, and that is the answer.
-  var unlisted: ScreenError? { unread() ?? heldAlready }
+  var unlisted: ScreenError? { unread() ?? heldAlready.map { unseen() ?? $0 } }
   private var heldAlready: ScreenError?
   /// The field this call put its text into in a way the field's app hears as typing, and that text.
   private var heard: (field: P.Element, text: String)?
@@ -554,6 +556,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   var listedNothing: ScreenError? {
     if let unread = unread() { return unread }
     guard let heard, Runner<P>.sameText(platform.value(heard.field) ?? "", heard.text) else { return nil }
+    if let unseen = unseen() { return unseen }
     let lists = "the \(AXTree.shortRole(role)) listed nothing for it"
     let why = foreground
       ? "the text was typed into the field with the window in front, and \(lists). Open the control with a press or a click, read the window, and press the option by its ref"
@@ -564,6 +567,14 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   /// The lists that were showing in the page before this call opened the control, and what each read as (its role,
   /// its name and where it starts). nil until the page was looked over to its end.
   private var listsAtStart: (elements: Set<P.Element>, reads: Set<String>)?
+  /// The lists that the last look over the whole page saw.
+  private var lastLook: [(element: P.Element, reads: String)]?
+  /// The page was looked over to its end since this call last did something that can bring a list up.
+  private var lookedSince = true
+  /// The control read as open before this call sent anything.
+  private var openAtStart = false
+  /// Options were read in this call from the control's own items or rows, or from a list it names or holds.
+  private var readOwn = false
   /// The lists that came up in the page since this call opened the control, each with what it reads as.
   private var pageLists: [(element: P.Element, reads: String)] = []
   /// By which tie the list the options were last read from is the control's: "named" or "held" where the control
@@ -918,6 +929,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     }
     guard let seen = lookOverPage() else { return }
     listsAtStart = (Set(seen.map(\.element)), Set(seen.map(\.reads)))
+    lastLook = seen
   }
 
   func options() -> [String] {
@@ -948,6 +960,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     }
     found = list
     source = list.isEmpty ? .none : from
+    if source != .none, source != .page { readOwn = true }
     // The tie of the list that was last read stays once that list is gone, as it is after a choice.
     if source == .linked { tie = ownedBy } else if source != .page, source != .none { tie = nil }
     listUp = up && !list.isEmpty
@@ -991,6 +1004,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       guard looks < 6, pauses >= nextLook else { return [] }
       looks += 1; nextLook = pauses + looks
       guard let now = lookOverPage() else { return [] }
+      lastLook = now; lookedSince = true
       // Not a list the control is inside of: a list around the control is not one the control put up.
       pageLists = now.filter {
         !atStart.elements.contains($0.element) && !atStart.reads.contains($0.reads) && !isSameOrInside($0.element, element)
@@ -1077,9 +1091,75 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
                          + "Read the window and press the option by its ref", retryable: false, extra: extra)
   }
 
+  /// The list that was taken for the control's is in the page now, with rows or without.
+  private var tiedListShows: Bool {
+    guard let tied else { return false }
+    return pageLists.contains { $0.element == tied.list || $0.reads == tied.reads }
+  }
+
+  /// A row that the text fits, in a list that was showing in the page before this call sent anything and is showing
+  /// still. Such a list is never read as the control's: it did not come up for this call. It may be the control's
+  /// all the same, left open by a call before. The lists at the control are asked first, twenty lists and forty
+  /// rows of each at most. No look is taken for it: the lists are those of the last look over the page.
+  private func standingRow() -> String? {
+    guard let listsAtStart, let lastLook else { return nil }
+    let flags = (cut, stopped)
+    defer { (cut, stopped) = flags }
+    let standing = lastLook.filter {
+      (listsAtStart.elements.contains($0.element) || listsAtStart.reads.contains($0.reads))
+        && !isSameOrInside($0.element, element) && !isSameOrInside(element, $0.element, limit: 60) && showing($0.element)
+    }
+    let near = standing.filter { standsAtControl($0.element) }, far = standing.filter { !standsAtControl($0.element) }
+    for list in (near + far).prefix(20) {
+      let labels = listOptions(under: list.element, limit: 40).filter { width($0.element) > 1 }.map(\.label)
+      switch OptionMatch.pick(want, among: labels) {
+      case .one(let i): return labels[i]
+      case .ambiguous(let hits): return labels[hits[0]]
+      case .none: continue
+      }
+    }
+    return nil
+  }
+
+  /// Why "nothing was listed" cannot be said of a control in a page: one of its lists may be up without having been
+  /// seen as a list that came up for this call. A list is the control's only where it came up during the call, so
+  /// "nothing came up" says "nothing is listed" only where a list would have been seen:
+  ///
+  /// - the control did not read as open when the call began: a list that was up then is not told from the page;
+  /// - the page was looked over to its end before anything was sent, and again after the last thing this call sent;
+  /// - the control does not say now that it is open while no list of its own is seen;
+  /// - and no list that was showing all along holds a row the text fits.
+  ///
+  /// Not where the control names or holds its list: that list is read as it is, whenever it came up. Otherwise the
+  /// options were not read, and that is the answer. Nothing is pressed and nothing is closed or taken out of the
+  /// field: with the window in front the same would be met, so the caller is sent to read the window and press the
+  /// option there.
+  private func unseen() -> ScreenError? {
+    guard inWeb, !readOwn, !ownedLists().contains(where: { showing($0) }) else { return nil }
+    let what = AXTree.shortRole(role)
+    let why: String
+    if openAtStart {
+      why = "this \(what) read as open when the call began, so its list was up before anything was sent, and a list that was showing all along is not told from the rest of the page"
+    } else if listsAtStart == nil {
+      why = "the page could not be looked over to its end before this \(what) was opened, so a list that came up could not be told from one that was showing before"
+    } else if !lookedSince, !tiedListShows {
+      why = "the page was not looked over to its end after the last thing this call sent, so a list that came up for it was not seen"
+    } else if platform.state(element)?.expanded == true, !tiedListShows {
+      why = "this \(what) says that it is open, and no list was found that came up for it: what it put up is not a list, or was showing before the call"
+    } else if let row = standingRow() {
+      why = "a list that was showing in the page before the call holds \"\(OptionFlow.short(row))\". It may be this \(what)'s own, left open before the call, "
+        + "and a list that was showing all along is not read as one that came up"
+    } else {
+      return nil
+    }
+    leftUp = true
+    return ScreenError(.failed, "the options of this \(what) were not read for \"\(OptionFlow.short(want))\": \(why). No option was pressed, and nothing was closed or taken out of the field. "
+                         + "Read the window and press the option by its ref", retryable: false, extra: ["reason": "options_unread", "options": [String](), "read": 0])
+  }
+
   /// This call did something that can bring a list up: the page is looked over for one at once, and then again as
   /// the flow waits.
-  private func stirredPage() { looks = 0; nextLook = pauses }
+  private func stirredPage() { looks = 0; nextLook = pauses; lookedSince = false }
 
   /// Whether an element that was read before is still in the page. A browser goes on answering for an element the
   /// page has taken out (a list it closed), and with a frame it borrows from what is around it: so in a page the
@@ -1130,7 +1210,10 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     // A list is the control and shows what it has: there is nothing to open, and a press on it would be a command.
     if listRoles.contains(role) { return false }
     if tried { return true }
-    if isOpen() { return sawMenu }
+    if isOpen() {
+      if !touched { openAtStart = true }
+      return sawMenu
+    }
     guard let info = platform.info(element) else { return false }
     if !foreground, opensNativeMenu() {
       heldFor = needsFront("the options of this \(AXTree.shortRole(role)) cannot be read while it is closed")
@@ -1267,8 +1350,8 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     // never added to, and nothing here selects it all: an app's Select All shortcut may be another command.
     guard (platform.value(field) ?? "").isEmpty else {
       let what = held ? "the field already holds this text and lists no options for it" : "the field holds text that could not be replaced"
-      throw ScreenError(.failed, "\(what), so nothing was typed into it. Empty the field first (set_field with no text), then choose again",
-                        retryable: false, extra: ["reason": "unsupported_action"])
+      throw unseen() ?? ScreenError(.failed, "\(what), so nothing was typed into it. Empty the field first (set_field with no text), then choose again",
+                                    retryable: false, extra: ["reason": "unsupported_action"])
     }
     try hooks.keysReach()
     // Keys go to whatever holds the keyboard: only once that is this field. A field that holds it already is not
@@ -1419,8 +1502,8 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
         _ = settle(200, { self.ownMenu() == nil })
       }
     }
-    // A list that was left for the caller to read and press in stays as it is, with the text that brought it up:
-    // nothing more is sent, and the reply says that it is up.
+    // What was left for the caller to read and press in stays as it is, with the text in the field: nothing more
+    // is sent, and the reply says that a list is up.
     if leftUp, !afterChoice { typedInto = nil; return false }
     if !afterChoice {
       let typedField = typedInto?.field

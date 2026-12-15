@@ -2542,6 +2542,28 @@ test('choose hands on what the helper says of the list an option was read from',
   assert.equal('list' in (await router.choose(MAIL, 'Deck', 'Upper deck')).detail!, false)
 })
 
+test('choose ends where the options were not read and a list was left up for the caller to press in', async () => {
+  const run = async (onAct: (f: Record<string, any>) => HelperReply) => {
+    const { desktop, router } = setup()
+    desktop.tree = DECK
+    desktop.onAct = onAct
+    const result = await router.run({ verb: 'choose', window: MAIL, target: 'Deck', text: 'Upper deck' })
+    return { result, acts: desktop.of('act').length }
+  }
+  const leftUp = 'the options of this comboBox were not read for "Upper deck": a list came up in the page during the call, away from this comboBox, which neither names it as its own nor says that it opened. Nothing in it was pressed, and it was left as it is. Read the window and press the option by its ref. The control now shows "Upper deck".'
+  // The window in front would meet the same list: the foreground route is not tried, and the refusal is the helper's.
+  const ended = await run(() => { throw helperSaid('unavailable', leftUp, 'options_unread', { options: [], read: 0, closed: false, valueAfter: 'Upper deck' }) })
+  assert.deepEqual([ended.result.ok, ended.result.error?.code, ended.result.error?.retryable, ended.result.error?.detail?.reason, ended.result.error?.detail?.closed, ended.result.triedBackends, ended.acts],
+    [false, 'unavailable', false, 'options_unread', false, ['ax'], 1])
+  assert.equal(ended.result.error?.message, leftUp)
+  // Options that were not read with nothing left up go on to the foreground route, as before.
+  const on = await run(f => { if (f.method !== 'foreground') throw helperSaid('unavailable', 'no option matches "Upper deck": the control listed no options, so what it offers could not be read. Nothing was chosen.', 'options_unread', { options: [], read: 0 }); return chose({ method_used: 'foreground' }) })
+  assert.deepEqual([on.result.ok, on.result.triedBackends, on.acts], [true, ['ax', 'foreground'], 2])
+  // A text that fits several options is still the text's trouble where its list stayed open.
+  const two = await run(() => { throw helperSaid('unavailable', '"Upper deck" matches 2 options.', 'option_ambiguous', { candidates: ['Upper deck', 'Upper deck aft'], matches: 2, closed: false }) })
+  assert.deepEqual([two.result.error?.code, two.result.triedBackends], ['not_found', ['ax']])
+})
+
 test('a session carries choose to the helper once, under the window lease, and asks for the foreground only on the route that needs it', async () => {
   const foreground = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).map(l => l.reason)
   const quiet = sessionFor()

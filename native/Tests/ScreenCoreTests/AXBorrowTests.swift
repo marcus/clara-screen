@@ -2872,6 +2872,10 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.states["combo"] = AXState(expanded: false)
     mac.values["combo"] = ""
     chromium("combo")
+    // Its page is above it, as it is above every control that is taken for a page's: that page is what is looked
+    // over for a list, before the press and after the text, and "nothing was listed" is said only after both looks.
+    mac.nodes["page"] = NodeInfo(role: "AXWebArea", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.parents["combo"] = "page"
     mac.keyWindow = 9
     mac.selectionResult = .ok
     mac.onPause = { [unowned self] in

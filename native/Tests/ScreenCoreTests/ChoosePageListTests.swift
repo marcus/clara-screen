@@ -437,4 +437,155 @@ final class ChoosePageListTests: XCTestCase {
     XCTAssertEqual(e?.extra["reason"] as? String, "nothing_listed")
     XCTAssertEqual(performed("wrap.0"), 0, "\(mac.log)")
   }
+
+  // MARK: where "nothing was listed" may be said
+
+  func testAListLeftUpByACallBeforeIsNotCalledNothingListed() {
+    // A text that fits two rows left the field's list up, and the next call names one of them in full. The list was
+    // showing before that call sent anything, so it is not read as one that came up for it, and it holds the
+    // option. "The field listed nothing for the text" would send the caller away from an option on the screen.
+    comboPage(["Inside cabin", "Inside suite", "Suite"])
+    let first = refused("combo", "Inside")
+    XCTAssertEqual(first?.extra["candidates"] as? [String], ["Inside cabin", "Inside suite"])
+    XCTAssertNotNil(mac.nodes["menu"], "the list is left up")
+    mac.log = []
+    let e = refused("combo", "Inside cabin")
+    XCTAssertEqual(e?.extra["reason"] as? String, "options_unread")
+    XCTAssertEqual(e?.extra["closed"] as? Bool, false)
+    XCTAssertEqual(e?.extra["read"] as? Int, 0)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertTrue(e?.detail.contains("a list that was showing in the page before the call holds \"Inside cabin\"") == true, e?.detail ?? "")
+    XCTAssertTrue(e?.detail.hasSuffix("No option was pressed, and nothing was closed or taken out of the field. Read the window and press the option by its ref. "
+                                        + "The control now shows \"Inside cabin\".") == true, e?.detail ?? "")
+    XCTAssertEqual(mac.values["combo"], "Inside cabin")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform menu") || $0.hasPrefix("replace-selection") || $0.hasPrefix("attr combo") }, "\(mac.log)")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testAPageTooLongToLookOverIsNotCalledNothingListed() {
+    // The page holds more elements than one look reaches, so the look before the field is opened does not end and
+    // a list that comes up cannot be told from one that was there. The field's list does come up for the text.
+    comboPage(["Inside cabin", "Suite"])
+    for i in 0..<5100 {
+      mac.nodes["z\(i)"] = NodeInfo(role: "AXGroup")
+      mac.parents["z\(i)"] = "page"
+    }
+    let e = refused("combo", "Suite")
+    XCTAssertNotNil(mac.nodes["menu"], "the list came up")
+    XCTAssertEqual(e?.extra["reason"] as? String, "options_unread")
+    XCTAssertEqual(e?.extra["closed"] as? Bool, false)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertTrue(e?.detail.contains("could not be looked over to its end before this comboBox was opened") == true, e?.detail ?? "")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform menu") }, "\(mac.log)")
+
+    // The page was looked over before the field was opened, and it grows past what one look reaches as it hears
+    // the text. No look after the text ends, so a list that came up for it would not have been seen.
+    setUp()
+    comboPage(["Inside cabin", "Suite"], listAfter: nil)
+    let heard = mac.writesLandIn
+    mac.writesLandIn = { [unowned self] e in
+      let field = heard?(e)
+      for i in 0..<5100 where self.mac.nodes["z\(i)"] == nil {
+        self.mac.nodes["z\(i)"] = NodeInfo(role: "AXGroup")
+        self.mac.parents["z\(i)"] = "page"
+      }
+      return field
+    }
+    let late = refused("combo", "Suite")
+    XCTAssertEqual(mac.values["combo"], "Suite")
+    XCTAssertEqual(late?.extra["reason"] as? String, "options_unread")
+    XCTAssertEqual(late?.extra["closed"] as? Bool, false)
+    XCTAssertTrue(late?.detail.contains("was not looked over to its end after the last thing this call sent") == true, late?.detail ?? "")
+  }
+
+  func testAControlThatReadsAsOpenWithNoListToShowIsNotCalledNothingListed() {
+    // The field says that it is expanded while its list is up, and takes no collapse. A text that fits two rows
+    // leaves the list up, so the next call finds a field that reads as open before anything is sent: its list is
+    // not told from the rest of the page, and no look is taken for one that comes up.
+    comboPage(["Inside cabin", "Inside suite", "Suite"], says: true)
+    mac.attrResults["AXExpanded"] = .unsupported("not settable")
+    XCTAssertEqual(refused("combo", "Inside")?.extra["reason"] as? String, "option_ambiguous")
+    XCTAssertEqual(mac.states["combo"]?.expanded, true)
+    mac.log = []
+    let e = refused("combo", "Inside cabin")
+    XCTAssertEqual(e?.extra["reason"] as? String, "options_unread")
+    XCTAssertEqual(e?.extra["closed"] as? Bool, false)
+    XCTAssertTrue(e?.detail.contains("read as open when the call began") == true, e?.detail ?? "")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasPrefix("attr combo") }, "\(mac.log)")
+
+    // What the page draws for the text is a group of texts and no list, and the field says that it is open: it
+    // put something up that could not be read as a list.
+    setUp()
+    comboPage(["Inside cabin", "Suite"], says: true, popupRole: "AXGroup")
+    let group = refused("combo", "Suite")
+    XCTAssertEqual(group?.extra["reason"] as? String, "options_unread")
+    XCTAssertEqual(group?.extra["closed"] as? Bool, false)
+    XCTAssertTrue(group?.detail.contains("says that it is open, and no list was found that came up for it") == true, group?.detail ?? "")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform menu") }, "\(mac.log)")
+
+    // The same page where the field never says that it is open: the page was looked over before and after, no list
+    // came up and none was there, and the field does not read as open. Nothing was listed, and that is the answer.
+    setUp()
+    comboPage(["Inside cabin", "Suite"], popupRole: "AXGroup")
+    let none = refused("combo", "Suite")
+    XCTAssertEqual(none?.extra["reason"] as? String, "nothing_listed")
+    XCTAssertNil(none?.extra["closed"])
+  }
+
+  func testAControlWithAListOfItsOwnIsToldThatNothingWasListedAsBefore() {
+    // The field names its list, and that list is up when the call begins, with the two rows that the text of a
+    // call before fits. It is read as it stands: the field is not opened, and its page is not looked over. The new
+    // text fits no cabin, the page takes the list away, and "nothing was listed" is the answer. What the field
+    // offers was read in this call, so no list of its own can have gone unseen.
+    comboPage(["Inside cabin", "Inside suite", "Suite"], holds: "Inside", named: true)
+    draw("menu", rows: [(0, "Inside cabin"), (1, "Inside suite")])
+    mac.linked["combo"] = ["menu"]; drawnFor = "Inside"
+    pageFocus = "combo"; mac.states["combo", default: AXState()].focused = true
+    let tick = mac.onPause
+    mac.onPause = { [unowned self] in
+      tick?()
+      if self.mac.nodes["menu"] != nil, self.mac.children("menu").isEmpty { self.take("menu"); self.mac.linked["combo"] = nil }
+    }
+    let e = refused("combo", "Hammock")
+    XCTAssertNil(mac.nodes["menu"], "the page took the list away")
+    XCTAssertEqual(performed("combo"), 0, "the field was not opened: its list was read as it stood")
+    XCTAssertEqual(mac.values["combo"], "Hammock")
+    XCTAssertEqual(e?.extra["reason"] as? String, "nothing_listed")
+    XCTAssertTrue(e?.detail.contains("the text went into the field, and the comboBox listed nothing for it") == true, e?.detail ?? "")
+
+    // The field names its list, and for a text that fits no cabin its page leaves that list up without a row. The
+    // page is too long to look over, which counts for a list that the field does not name. This one is named and
+    // is showing, with nothing in it, and that is the answer.
+    setUp()
+    comboPage(["Inside cabin", "Suite"], named: true)
+    for i in 0..<5100 {
+      mac.nodes["z\(i)"] = NodeInfo(role: "AXGroup")
+      mac.parents["z\(i)"] = "page"
+    }
+    let named = refused("combo", "Hammock")
+    XCTAssertEqual(mac.linked["combo"], ["menu"], "the list is up, and the field names it")
+    XCTAssertEqual(mac.values["combo"], "Hammock")
+    XCTAssertEqual(named?.extra["reason"] as? String, "nothing_listed")
+  }
+
+  func testAFieldThatHoldsTheTextUnderAListThatWasLeftUpIsNotToldToBeEmptied() {
+    // A page of a browser on Chromium. The field holds "Suite" from a call before, and the list that call brought
+    // up is still showing with the option in it. The text cannot be typed again into a field that holds it. "The
+    // field lists no options for it, empty it first" is not so while that list is up: the answer is the list.
+    // First where the field takes no write through its selection, then where it takes one and nothing comes of it.
+    for writes in [false, true] {
+      setUp()
+      comboPage(["Inside cabin", "Suite"], holds: "Suite", listAfter: nil)
+      mac.listed["combo"] = ["ChromeAXNodeId"]; mac.stealFocusOnFocus = false
+      mac.selectionResult = writes ? .ok : .unsupported("no selection write"); mac.ignoresSelectionWrite = false
+      draw("menu", rows: [(1, "Suite")])
+      let e = refused("combo", "Suite")
+      XCTAssertEqual(e?.extra["reason"] as? String, "options_unread", "\(writes)")
+      XCTAssertEqual(e?.extra["closed"] as? Bool, false, "\(writes)")
+      XCTAssertTrue(e?.detail.contains("a list that was showing in the page before the call holds \"Suite\"") == true, e?.detail ?? "")
+      XCTAssertEqual(performed("menu.1"), 0, "\(mac.log)")
+      XCTAssertTrue(mac.posted.isEmpty, "no key is typed")
+      XCTAssertEqual(mac.values["combo"], "Suite")
+    }
+  }
 }
