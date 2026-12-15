@@ -2100,6 +2100,29 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(mac.values["field"], "Window seat")
   }
 
+  /// The repair goes only on the app's word that the keyboard is on the field, at a look taken just before it. A
+  /// look that the app does not answer is no such word: nothing is written on top of the keys, and the mismatch
+  /// is reported as it is.
+  func testALookThatFailsJustBeforeTheRepairOfAValueIsNotTheFieldHavingTheKeyboard() {
+    mac.ignoreSetValue = true
+    mac.values = ["field": "", "other": "Ada"]
+    mac.focused = "field"
+    var downs = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      downs += 1
+      self.mac.selectionResult = .ok
+      if downs != 2 { self.mac.values["field", default: ""] += s }   // one key is dropped
+    }
+    mac.onPause = { [unowned self] in if downs == 11 { self.mac.focusUnread = true } }   // the app stops answering after the last key
+    let e = error { try self.set("field", "Window seat") }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("replace-selection ") }.count, 1, "the try before the keys, and none after them")
+    XCTAssertEqual(mac.values, ["field": "Wndow seat", "other": "Ada"])
+  }
+
   /// A focus write puts the keyboard on a field, after looks at what the app names as its focus, and those wait on
   /// an app that is slow to answer. What comes in that time holds the focus write: the keyboard stays where it
   /// was, and no key goes.

@@ -1540,6 +1540,28 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(mac.values["field"], "Aft cabin!", "what the person typed is still there")
   }
 
+  /// The repair goes only on the app's word that the keyboard is on the field, at a look taken just before it. A
+  /// look that the app does not answer is no such word: nothing is written on top of the keys, and the mismatch
+  /// is reported as it is.
+  func testALookThatFailsJustBeforeTheRepairIsNotTheFieldHavingTheKeyboard() {
+    mac.values["field"] = ""
+    mac.focused = "field"
+    mac.selectionResult = .ok
+    var downs = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      downs += 1
+      if downs != 2 { self.mac.values["field", default: ""] += s }   // one key is dropped
+    }
+    mac.onPause = { [unowned self] in if downs == 9 { self.mac.focusUnread = true } }   // the app stops answering after the last key
+    let e = error { try self.act(.type, self.ref("field")) { $0.text = "Aft cabin" } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") }, "the text is not written a second time")
+    XCTAssertEqual(mac.values["field"], "At cabin")
+  }
+
   func testUnseenPasteNeverConfirmsATextArea() throws {
     mac.values["area"] = "$ "
     mac.focused = "area"
