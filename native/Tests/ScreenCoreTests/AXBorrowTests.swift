@@ -3312,6 +3312,67 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
+  func testNoKeyIsTypedBehindADialogOfAnAppThatNamesNoFocusedWindow() {
+    // The same combo box, in an app that does not say which window has its keyboard, with a dialog of the app in
+    // front of the window. The dialog has the keys, behind and in front, so none is typed: the refusal is the
+    // dialog's, and the window is not brought forward for it.
+    let dialog = WindowInfo(id: 9, pid: 200, bundle: "com.example.target", app: "Target", title: "Save changes?", frame: CGRect(x: 200, y: 200, width: 300, height: 120))
+    let stands = "window 9 \"Save changes?\" (Target) is a dialog in front of window 7, so keys would not reach window 7"
+    func combo(dialogUp: Bool) {
+      setUp()
+      mac.nodes["combo"] = NodeInfo(role: "AXComboBox", label: "Cabin", value: "", frame: slot)
+      mac.values["combo"] = ""
+      chromium("combo")
+      mac.onFocus = { [unowned self] e in mac.focused = e }
+      mac.keyWindow = nil; mac.raiseTakesKey = false
+      mac.frontToBack = [7]
+      if dialogUp { mac.windows[9] = dialog; mac.frontToBack = [9, 7]; mac.blockerList = [Blocker(window: dialog, modal: true)] }
+      try! runner.leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    }
+    func blockedBy(_ e: ScreenError?) -> Int? { (e?.extra["blocked_by"] as? JSON)?["window"] as? Int }
+
+    combo(dialogUp: true)
+    var e = error { try self.choose("combo", "Suite") }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.extra["reason"] as? String, "blocked")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(blockedBy(e), 9)
+    XCTAssertTrue(e?.detail.contains("\(stands) in front either; act in window 9 instead") == true, e?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+
+    // With method foreground it is refused before the window is raised and before the field is given the focus.
+    combo(dialogUp: true)
+    e = error { try self.choose("combo", "Suite") { $0.method = .foreground } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "blocked")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(blockedBy(e), 9)
+    XCTAssertTrue(e?.detail.contains("\(stands); act in window 9 instead") == true, e?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") || $0.hasPrefix("raise") || $0.hasPrefix("focus") }, "\(mac.log)")
+
+    // In front with no dialog, until the field takes the focus and the dialog comes up with it: the look before
+    // the keys finds it, and the text is not typed into the dialog.
+    combo(dialogUp: false)
+    mac.front = 200
+    mac.onFocus = { [unowned self] e in
+      mac.focused = e
+      mac.windows[9] = dialog; mac.frontToBack = [9, 7]; mac.blockerList = [Blocker(window: dialog, modal: true)]
+    }
+    e = error { try self.choose("combo", "Suite") { $0.method = .foreground } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "focus_changed")
+    XCTAssertEqual(blockedBy(e), 9)
+    XCTAssertTrue(e?.detail.contains("keyboard focus left window 7 during input, so no more keys were sent") == true, e?.detail ?? "")
+    XCTAssertEqual(typed(), "")
+
+    // The same call with no dialog types the text.
+    combo(dialogUp: false)
+    mac.front = 200
+    _ = error { try self.choose("combo", "Suite") { $0.method = .foreground } }
+    XCTAssertEqual(typed(), "Suite")
+  }
+
   func testAnOptionIsNeverClickedWhereAPasswordFieldIsUnderThePoint() throws {
     // The rows of this list take no press and no selection: a click is what is left. It goes out only where the
     // option is what it lands on, and never with a password field under the point.
