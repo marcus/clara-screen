@@ -706,6 +706,9 @@ public final class Runner<P: Platform> {
       return reply
     } catch var e as ScreenError {
       if let status = d.restoration { e.extra["restoration"] = status }
+      // Text that was typed because the pasteboard held its paste back, in a field that does not hold it: the
+      // refusal says why it was typed (heldFromPasting).
+      if Self.pasteHeldBack(d) { e = Self.heldFromPasting(e) }
       // Even a final confirm can lose focus after typing. A foreground retry would replay the prefix.
       if e.code == .needsForeground && (d.typed > 0 || d.combosSent > 0) {
         var extra = e.extra
@@ -1383,11 +1386,19 @@ public final class Runner<P: Platform> {
     // (every few characters and after the last): the repair writes the whole text, and keys that went to another
     // element have left part of it there, also when the keyboard is back on the field by now. Anything else fails
     // honestly with value_mismatch.
+    // A text whose paste the pasteboard itself held back (pasteHeldBack) is held as one kept from pasting is, in a
+    // text area and where it was sent with no target: the same text is pasted whole while the pasteboard can be
+    // used, and an answer of ok must not mean less while it cannot.
     // A Tab or Return can commit and clear the initial field. Its value cannot justify replaying a sequence.
     var unshown: P.Element?   // the text area the keys went to, when it reads as it did before
     if a.op == .type, !pastedType, let text = a.text, !text.isEmpty,
        !text.contains(where: Self.movesFocus), let target = typeTarget, let before = target.before {
-      let stillSameTarget = element != nil || platform.focusedElement(pid: w.pid) == target.element
+      // Text with no target is read where the app still names the element it named before the keys. A text whose
+      // paste the pasteboard held back is read there all the same, as its paste would have been (pasteRead): where
+      // the app names another element by now, the refusal says which (refuseKeysPastField, and movedTo below).
+      let named = element != nil || platform.focusedElement(pid: w.pid) == target.element
+      let stillSameTarget = named || Self.pasteHeldBack(d)
+      if !named, stillSameTarget { try refuseKeysPastField(target.element, before: before, text: text, selected: target.selected, in: w, d) }
       if stillSameTarget {
         var after = platform.value(target.element)
         func unchanged() -> Bool { after.map { Self.sameText($0, before) } ?? false }
@@ -1400,7 +1411,8 @@ public final class Runner<P: Platform> {
         }
         if (methodUsed == "event" || methodUsed == "foreground"),
            let current = after, !unchanged(),
-           let wrong = TypedReadback.mismatch(before: before, typed: text, after: current, role: elementInfo?.role ?? "", whole: d.pasteWithheld) {
+           let wrong = TypedReadback.mismatch(before: before, typed: text, after: current, role: elementInfo?.role ?? "",
+                                              whole: d.pasteWithheld || Self.pasteHeldBack(d)) {
           var watch = FieldWatch<P.Element>()
           let focus = fieldFocus(target.element, pid: w.pid, &watch)
           if before.isEmpty, a.method != .event, focus == .onField, d.strayed == nil,
@@ -1430,6 +1442,9 @@ public final class Runner<P: Platform> {
         let unseen = Self.keysUnseen(info, pasted: pastedType)
         throw ScreenError(unseen.code, "nothing was submitted: \(unseen.detail)", retryable: unseen.retryable, extra: unseen.extra)
       }
+      // Nor is a text whose paste the pasteboard held back, where its field could not be read before the keys or
+      // after them: the paste it would have been is not submitted there (above), and of the keys as little is known.
+      if a.op == .type, !pastedType, axEffect == nil, Self.pasteHeldBack(d) { throw Self.typedUnread(info) }
       if axEffect == .noEffect || (a.op == .setValue && !info.secure && !Self.sameValue(platform.value(element) ?? "", a.text ?? "", role: info.role)) {
         throw Self.notSubmitted(info, before: stateBefore?.value, now: info.secure ? nil : platform.value(element), wanted: a.text ?? "",
                                 keysWent: d.typed > 0 || pastedType || extra["fallback"] as? String == "paste",
