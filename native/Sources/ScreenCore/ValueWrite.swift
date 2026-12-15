@@ -382,13 +382,20 @@ extension Runner {
   /// the same password field before anything is sent (focusOnPassword), with the window in front too. So it is
   /// that stop's refusal, by its reason and its click. `clicked`: a click went for the keyboard and changed
   /// nothing, which is input, so the window is read before anything else.
-  static func keysBesidePassword(_ w: WindowInfo, _ info: NodeInfo, clicked: Bool) -> ScreenError {
+  ///
+  /// The same holds in a page of a WebKit browser that is not in front, where the field's focus is not written at
+  /// all because that write brings the browser forward. The refusal for that names method foreground too, and a
+  /// click on the field. With a password field holding the keyboard the click is the way to name: the foreground
+  /// writes the value first, and that write is stopped for the same password field where it keeps the keyboard
+  /// past the field's press. So this refusal stands in its place. `focusAsked` is false there: the app was not
+  /// asked to move its focus, so it is said to have it in the password field, not to have kept it there.
+  static func keysBesidePassword(_ w: WindowInfo, _ info: NodeInfo, clicked: Bool, focusAsked: Bool = true) -> ScreenError {
     var extra: JSON = ["reason": "secure_field"]
     if clicked { extra["focus_click"] = true }
     let field = called(info)
     let next = clicked ? "\(field) was clicked once for the keyboard, so read the window before sending anything more"
                        : "Click \(field) first, then send the value again"
-    return ScreenError(.failed, "\(w.app) kept its keyboard focus in a password field, where the keys of a value for \(field) would go; nothing was typed. \(next)",
+    return ScreenError(.failed, "\(w.app) \(focusAsked ? "kept" : "has") its keyboard focus in a password field, where the keys of a value for \(field) would go; nothing was typed. \(next)",
                        retryable: false, extra: extra)
   }
 
