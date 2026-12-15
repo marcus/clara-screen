@@ -281,6 +281,90 @@ test('borrowFocus requires foreground permission even when the key goes through 
   for (const s of [busy, supervised]) assert.equal(s.desktop.of('act').length, 0)
 })
 
+test('an act with borrowFocus takes the foreground lease for itself and gives it back, under a target policy too, and its reply says what became of the front', async () => {
+  const borrows = <T extends { desktop: Desktop }>(made: T): T => {
+    made.desktop.hello = { ...made.desktop.hello, capabilities: { ...(made.desktop.hello.capabilities as object), borrow_focus: true } }
+    return made
+  }
+  const plain = { act: 'click', window: MAIL, target: { ref: 'e3' } } as const
+  const click = { ...plain, borrowFocus: true } as const
+  // What the helper was told about the foreground and the act, in order: the window's own lease is left out.
+  const told = (desktop: Desktop): string[] => {
+    const front = desktop.of('lease_set').find(l => l.foreground)?.lease
+    return desktop.calls.filter(c => c.op === 'act' || (c.op === 'lease_set' && c.fields.foreground) || (c.op === 'lease_clear' && c.fields.lease === front))
+      .map(c => c.op === 'act' ? `act${c.fields.borrow_focus === true ? ' borrow_focus' : ''}` : `${c.op} foreground`)
+  }
+  const { desktop, session } = borrows(sessionFor())
+
+  // The focus write can bring the app forward, so the act holds the foreground while it runs, whichever method it
+  // names: the lease is taken before the act goes out and given back after it. The act itself goes under the
+  // window's lease, as it does without the word.
+  for (const method of [undefined, 'ax'] as const) {
+    desktop.calls = []
+    await session.act(alice, { ...click, ...(method ? { method } : {}) })
+    assert.deepEqual(told(desktop), ['lease_set foreground', 'act borrow_focus', 'lease_clear foreground'], method ?? 'auto')
+    assert.equal(desktop.of('act')[0]!.lease, session.leases.get(MAIL)!.id, method ?? 'auto')
+    assert.equal(session.leases.get('foreground'), undefined, method ?? 'auto')
+  }
+  // Without the word the same click asks for nothing in front.
+  desktop.calls = []
+  await session.act(alice, plain)
+  assert.deepEqual(told(desktop), ['act'])
+
+  // What became of the front. The act says what it took and handed back itself, and the hold that was taken for it
+  // took nothing: the helper says nothing of the front as that hold ends, and the act's own word stands.
+  let cleared: HelperReply = {}
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields = {}, timeoutMs) => {
+    const reply = await request(op, fields, timeoutMs)
+    return op === 'lease_clear' ? { ...reply, ...cleared } : reply
+  }
+  const front = async (act: HelperReply, clear: HelperReply = {}) => {
+    desktop.onAct = () => ({ method_used: 'ax_focus_key', ...act })
+    cleared = clear
+    const done = await session.act(alice, click)
+    return [done.tookFocus, done.focusRestored, done.focusNote, done.raw.focus_restored]
+  }
+  assert.deepEqual(await front({ took_focus: true, focus_restored: true }), [true, true, undefined, true])
+  assert.deepEqual(await front({ took_focus: true, focus_restored: false }), [true, false, undefined, false])
+  // A front the act left where it was is the hold's to hand back as it ends: the reply says what the hold did.
+  assert.deepEqual(await front({ took_focus: true, focus_restored: false }, { focus_restored: true }), [true, true, undefined, true])
+  const note = 'another app is in front now, so it was left there'
+  assert.deepEqual(await front({ took_focus: true, focus_restored: false }, { focus_restored: false, focus_note: note }), [true, false, note, false])
+  // Under a hold its caller took before, the act takes none and gives none back: the hold stays, nothing is asked
+  // of the helper for the front, and the act's own word stands.
+  await session.hold(alice, 'foreground')
+  desktop.calls = []
+  assert.deepEqual(await front({ took_focus: true, focus_restored: false }, { focus_restored: true }), [true, false, undefined, false])
+  assert.deepEqual([desktop.calls.filter(c => c.op === 'lease_set' || c.op === 'lease_clear').length, desktop.of('act').length, session.leases.get('foreground')?.caller.id], [0, 1, alice.id])
+  await session.close()
+
+  // Under a host's target policy the act is decided as one in front, with the target's facts, and the foreground
+  // is taken once that is approved: before the act goes out, and given back after it.
+  const asked: ApprovalRequest[] = []
+  const guarded = borrows(sessionFor({ policy: new PolicyEngine({}, { classify: () => 'prompt', approvals: { requestApproval: async approval => { asked.push(approval); return { approved: true } } } }) }))
+  const answer = guarded.desktop.request.bind(guarded.desktop)
+  guarded.desktop.request = async (op, fields) => op === 'describe'
+    ? { window: MAIL, pid: 1, bundle: 'com.apple.Mail', generation: 1, title: 'Inbox', role: 'AXButton', label: 'Save', secure: false, ref: 'e3' }
+    : answer(op, fields)
+  await guarded.session.act(alice, click)
+  assert.deepEqual(asked.map(a => [a.actionClass, a.facts?.act]), [['act.foreground', 'click']])
+  assert.deepEqual(told(guarded.desktop), ['lease_set foreground', 'act borrow_focus', 'lease_clear foreground'])
+  assert.equal(guarded.session.leases.get('foreground'), undefined)
+  // Without the word it is decided as a background act there too.
+  guarded.desktop.calls = []
+  await guarded.session.act(alice, plain)
+  assert.deepEqual([asked.map(a => a.actionClass), told(guarded.desktop)], [['act.foreground', 'act.background'], ['act']])
+  await guarded.session.close()
+  // A rule that denies the foreground answers there first, as for an act by method foreground: before the target
+  // is described, and before the window is asked for.
+  const effects = { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'deny', 'act.sensitive': 'deny' } as const
+  const behind = borrows(sessionFor({ policy: new PolicyEngine({ defaultProfile: 'behind', profiles: { behind: { name: 'behind', effects } } }, { classify: () => 'allow' }) }))
+  await assert.rejects(behind.session.act(alice, click), refusal('policy_denied'))
+  assert.deepEqual(behind.desktop.calls.filter(c => c.op === 'describe' || c.op === 'act' || c.op === 'lease_set').map(c => c.op), [])
+  await behind.session.close()
+})
+
 test('an act is told the word that sends the key a click left out behind other apps, and an intent, which takes no such word, is not', async () => {
   // Focus plus the control's key is left out while the app is behind others, and `tried` says so. Only an act can
   // allow it (borrowFocus), so the session adds the word to an act's refusal. The helper's sentence has none, and
