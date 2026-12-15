@@ -1367,6 +1367,7 @@ public final class Runner<P: Platform> {
           var watch = FieldWatch<P.Element>()
           let focus = fieldFocus(target.element, pid: w.pid, &watch)
           if before.isEmpty, a.method != .event, focus == .onField, d.strayed == nil,
+             try theRepairMayGo(start, a, foreground),
              d.went(platform.replaceTextViaSelection(target.element, text)) == .ok, waitForText(target.element, text) {
             if !foreground { methodUsed = "ax"; extra["fallback"] = "selected_text" }
             extra["repaired"] = true
@@ -3645,11 +3646,12 @@ public final class Runner<P: Platform> {
     /// The field holds other text: one more replacement through its selection where accessibility may be used,
     /// else the mismatch, in lengths. Not once the app named another element while the keys went: that write
     /// puts the whole text in the field, and part of it may be in the other element already.
-    func settle(_ verdict: ValueVerdict, method: String) throws -> (method: String, verdict: ValueVerdict) {
+    func settle(_ verdict: ValueVerdict, method: String, pasted: Bool = false) throws -> (method: String, verdict: ValueVerdict) {
       guard verdict == .other else { return (method, verdict) }
       let now = platform.value(e) ?? ""
       var watch = FieldWatch<P.Element>()
       if a.method != .event, d.strayed == nil, fieldFocus(e, pid: w.pid, &watch) == .onField,
+         try theRepairMayGo(start, a, foreground, pasted: pasted),
          d.went(platform.replaceTextViaSelection(e, text)) == .ok,
          readValue(e, info, wanted: text, since: now, looks: 10) == .holds {
         extra["fallback"] = "selected_text"; extra["menu_item"] = nil; extra["repaired"] = true
@@ -3691,7 +3693,7 @@ public final class Runner<P: Platform> {
         // the keyboard, or nowhere, or shows late, and the caller reads the window before anything more is sent.
         let verdict = readValue(e, info, wanted: text, since: held, looks: 10)
         if verdict == .ignored { throw unseen(pasted: true) }
-        return try settle(verdict, method: foreground ? plain : "ax_menu")
+        return try settle(verdict, method: foreground ? plain : "ax_menu", pasted: true)
       }
     }
     // No paste was pressed: the keys carry the text.
@@ -4161,6 +4163,11 @@ public final class Runner<P: Platform> {
   static var pressedNotWritten: String { "The field was pressed for the page's focus before that, so that focus may now be on it, and nothing was written to it" }
   /// And one between two ways of writing a value: the way before it went, and the field did not show the value.
   static var writtenNotShown: String { "A write of the value went before that and the field did not show it, so read the field before sending the value again" }
+  /// And one before the write that repairs what keys or a paste left in a field: they went, and the field holds
+  /// other text than the one sent. It stays as it reads.
+  static func sentNotRepaired(pasted: Bool) -> String {
+    "\(pasted ? "A paste" : "Keys") of this act went before that and the field holds other text than the one sent; it was left as it is, so read the field before sending anything again"
+  }
 
   /// Asked before a write that follows a wait inside one act. A press that moves a page's focus and the looks at
   /// what took it can take seconds, and so can the looks between two ways of writing a value: time in which the
@@ -4176,6 +4183,20 @@ public final class Runner<P: Platform> {
       guard let behind else { throw held }
       throw ScreenError(held.code, held.detail + ". " + behind, retryable: false, extra: held.extra)
     }
+  }
+
+  /// Asked before the one write that repairs what keys or a paste left in a field: the whole text, through the
+  /// field's selection (the read-back of a `type`, and the keyboard way of a set_value). That write follows the
+  /// settle time and the looks at the field, so `holdTheWrite` is asked before it as before any other write that
+  /// follows a wait. The person's own key in the field is one of the things it asks for, and the one that matters
+  /// most here: such a key makes the field read as other text, just as a key that was dropped does, and the repair
+  /// would write over it. The two are told apart by the input tap: the keys an act sends carry the helper's mark
+  /// and are not counted there, so a key it saw in this window since the act began is the person's. The repair is
+  /// refused then, and the field stays as the person left it. Where no tap runs, nothing tells them apart.
+  /// Always true, so that it can stand in a list of conditions after the ones that decide whether a repair goes.
+  private func theRepairMayGo(_ start: Date, _ a: ActRequest, _ foreground: Bool, pasted: Bool = false) throws -> Bool {
+    try holdTheWrite(start, a, foreground, behind: Self.sentNotRepaired(pasted: pasted))
+    return true
   }
 
   private func post(_ e: InputEvent, _ w: WindowInfo, _ start: Date, _ a: ActRequest, foreground: Bool, _ d: Delivery) throws {
