@@ -1589,6 +1589,42 @@ test('set_field empties a field, and types over one that kept its text, on the t
   const left = await old.router.setField(MAIL, 'Subject', 'Ferry Borealis', { submit: true })
   assert.deepEqual([left.ok, left.triedBackends, old.desktop.acts(), old.state.value], [false, ['ax'], ['set_value:ax'], 'Ferry Aurora'])
   assert.deepEqual(left.skipped.slice(-2).map(s => s.backend), ['window_event', 'foreground'])
+
+  // A stepper's field is one the router never reads, so there the helper's refusal stands as it is. An older helper
+  // names no reason for it, which with a check reads as input that may have arrived: the intent ends. One
+  // that says nothing but the write went, and that the field reads as before, lets the next route type it.
+  const stepper = (act: (method: string) => HelperReply) => {
+    const made = able()
+    const request = made.desktop.request.bind(made.desktop)
+    made.desktop.request = async (op, fields) => {
+      const reply = await request(op, fields)
+      return op === 'ax_tree' && fields?.ref === 'e5' ? { ...reply, element: { ref: 'e5', role: 'AXIncrementor', value: '3', valueTruncated: false } } : reply
+    }
+    made.desktop.onAct = f => act(f.method)
+    return { ...made, router: new IntentRouter(made.registry, { scrollSettleMs: 0, focusSettleMs: 0, sleep: async () => {} }) }
+  }
+  const checked = async (made: ReturnType<typeof stepper>) => {
+    let checks = 0
+    const result = await made.router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: '12', submit: true }, { verify: async () => { checks++; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } } })
+    return { result, checks }
+  }
+  const refusedSubmit = 'the field did not accept the text; nothing was submitted'
+  const byKeys = { method_used: 'event', effect: 'unknown', confirmed: 'return' }
+  const writeIgnored = () => new ScreenRefusal('unavailable', `write_ignored: ${refusedSubmit}: incrementor "Seats" reads as it did before the write, and nothing else was sent`,
+    { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'write_ignored' } })
+  const bare = stepper(method => { if (method !== 'event') throw new ScreenRefusal('unavailable', refusedSubmit, { retryable: false, detail: { helper: true, helperCode: 'failed' } }); return byKeys })
+  const ended = await checked(bare)
+  assert.deepEqual([ended.result.ok, ended.result.error?.detail?.reason, ended.result.triedBackends, bare.desktop.acts(), ended.checks], [false, undefined, ['ax'], ['set_value:ax'], 1])
+  const named = stepper(method => { if (method !== 'event') throw writeIgnored(); return byKeys })
+  const went = await checked(named)
+  assert.deepEqual([went.result.ok, went.result.backendUsed, went.result.triedBackends, named.desktop.acts(), went.checks], [true, 'window_event', ['ax', 'window_event'], ['set_value:ax', 'set_value:event'], 1])
+  // Keys that went and do not show end the intent by their reason, where an older helper was read by its words.
+  const typed = stepper(method => {
+    throw method !== 'event' ? writeIgnored() : new ScreenRefusal('unavailable', `delivery_unknown: ${refusedSubmit}: keys or a paste were sent for it and do not show, so read the window before sending anything more`,
+      { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'delivery_unknown', typedChars: 2 } })
+  })
+  const unseen = await checked(typed)
+  assert.deepEqual([unseen.result.ok, unseen.result.error?.retryable, unseen.result.error?.detail?.reason, unseen.result.triedBackends, typed.desktop.acts()], [false, false, 'delivery_unknown', ['ax', 'window_event'], ['set_value:ax', 'set_value:event']])
 })
 
 test('set_field does not type after a write that may have happened: the text would be in the field twice', async () => {

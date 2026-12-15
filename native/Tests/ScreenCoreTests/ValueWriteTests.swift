@@ -1538,6 +1538,61 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertFalse(mac.log.contains("perform field AXConfirm"))
   }
 
+  /// A field that does not hold the text when it is to be submitted is refused with what went before it, so that a
+  /// caller knows what it may do next without reading the words.
+  func testARefusedSubmitNamesWhatWentBeforeIt() {
+    mac.nodes["field"]!.actions = ["AXPress", "AXConfirm"]
+    // Nothing but the accessibility write went, and the field reads as it did before: another way may put the
+    // text there. Under ax, as an intent's first route sends it, and under auto, where the keys could not start.
+    for method in [InputMethod.ax, .auto] {
+      mac.ignoreSetValue = true
+      mac.values["field"] = "Ferry ticket"
+      let e = error { try self.set("field", "Pier 9", method, confirm: true) }
+      XCTAssertEqual(e?.code, .failed, "\(method)")
+      XCTAssertEqual(e?.extra["reason"] as? String, "write_ignored", "\(method): \(e?.detail ?? "nothing was refused")")
+      XCTAssertEqual(e?.retryable, false, "the same call would be ignored again")
+      XCTAssertTrue(e?.detail.hasPrefix("the field did not accept the text; nothing was submitted") == true, "the words an older host reads: \(e?.detail ?? "")")
+      XCTAssertNil(e?.extra["typed_chars"])
+      XCTAssertFalse(e?.detail.contains("Pier 9") ?? true)
+    }
+    XCTAssertFalse(mac.log.contains("perform field AXConfirm"))
+    XCTAssertTrue(mac.posted.isEmpty)
+    // A field that took the write in another form changed: the write arrived, so no reason says that it did not,
+    // and the refusal is as it was.
+    mac.ignoreSetValue = false
+    mac.firstKindLeaves["field"] = "Pier 9 (east)"
+    let other = error { try self.set("field", "Pier 9", .ax, confirm: true) }
+    XCTAssertEqual(other?.code, .failed)
+    XCTAssertNil(other?.extra["reason"], other?.detail ?? "nothing was refused")
+    XCTAssertEqual(other?.retryable, false)
+    XCTAssertEqual(other?.detail, "the field did not accept the text; nothing was submitted")
+    XCTAssertEqual(mac.values["field"], "Pier 9 (east)")
+    mac.firstKindLeaves = [:]
+    // In a web page the field is pressed for the page's focus before the write. The refusal still says so.
+    mac.values["field"] = "Ferry ticket"
+    page(focus: nil)
+    mac.writesLandIn = { _ in nil }   // the page takes the write and puts it nowhere
+    let pressed = error { try self.set("field", "Pier 9", .ax, confirm: true) }
+    XCTAssertEqual(pressed?.extra["reason"] as? String, "write_ignored", pressed?.detail ?? "nothing was refused")
+    XCTAssertEqual(pressed?.extra["focus_press"] as? Bool, true)
+    XCTAssertTrue(mac.log.contains("perform field AXPress"))
+    XCTAssertFalse(mac.log.contains("perform field AXConfirm"))
+    // Keys or a paste that went and do not show: the text may be somewhere, and nothing sends it again. The
+    // refusal is built from what went, whatever the field reads.
+    let info = mac.nodes["field"]!
+    let keys = Runner<FakeMac>.notSubmitted(info, before: "Ferry ticket", now: "Ferry ticket", wanted: "Pier 9", keysWent: true, pressed: false, clicked: true)
+    XCTAssertEqual(keys.code, .failed)
+    XCTAssertEqual(keys.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(keys.retryable, false)
+    XCTAssertEqual(keys.extra["focus_click"] as? Bool, true)
+    XCTAssertNil(keys.extra["focus_press"])
+    XCTAssertTrue(keys.detail.hasPrefix("the field did not accept the text; nothing was submitted: keys or a paste were sent for it"), keys.detail)
+    // What the field held before is not known: nothing shows that the write left it alone.
+    let unknown = Runner<FakeMac>.notSubmitted(info, before: nil, now: "Ferry ticket", wanted: "Pier 9", keysWent: false, pressed: false, clicked: false)
+    XCTAssertNil(unknown.extra["reason"])
+    XCTAssertNil(unknown.retryable)
+  }
+
   func testMethodEventWithConfirmTypesThenSubmits() throws {
     mac.values["field"] = "Ferry ticket"
     mac.nodes["field"]!.actions = ["AXConfirm"]
