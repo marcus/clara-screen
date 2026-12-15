@@ -1577,6 +1577,101 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(mouseDowns, 1)
   }
 
+  // MARK: the clicks the ladder does not take
+
+  /// The clicks on a ref that go to its middle as pointer events with no way before them: a right, a double and a
+  /// modified click, under auto and under event, and a press that is sent as events.
+  private var pointerOnly: [(kind: String, downs: Int, edit: (inout ActRequest) -> Void)] {
+    [("right, auto", 1, { $0.button = .right }), ("right, event", 1, { $0.button = .right; $0.method = .event }),
+     ("double, auto", 2, { $0.count = 2 }), ("double, event", 2, { $0.count = 2; $0.method = .event }),
+     ("shift, auto", 1, { $0.mods = [.shift] }), ("cmd, event", 1, { $0.mods = [.cmd]; $0.method = .event }),
+     ("a double press, event", 2, { $0.op = .press; $0.count = 2; $0.method = .event })]
+  }
+
+  func testARightDoubleOrModifiedClickOnARefIsLookedAtBeforeItsPointerEvents() throws {
+    for (kind, downs, edit) in pointerOnly {
+      // A link stretched over the picker: the events would go to the link.
+      setUp(); coverThePort()
+      let e = error { try self.click("port", edit) }
+      XCTAssertEqual(e?.code, .failed, kind)
+      XCTAssertEqual(e?.extra["reason"] as? String, "covered", kind)
+      XCTAssertEqual(e?.retryable, false, "\(kind): nothing was sent, and the same call would be refused again")
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, kind)
+      let cover = e?.extra["cover"] as? JSON
+      XCTAssertEqual(cover?["role"] as? String, "link", kind)
+      XCTAssertEqual(cover?["label"] as? String, "Island route", kind)
+      let ref = try XCTUnwrap(cover?["ref"] as? String, kind)
+      XCTAssertEqual(try runner.refs.resolve(ref, window: 7), "more", "\(kind): a ref to click it on purpose")
+      let said = e?.detail ?? ""
+      XCTAssertTrue(said.hasPrefix("link \"Island route\" (\(ref)) is over the middle of comboBox \"Port\""), "\(kind): \(said)")
+      XCTAssertTrue(said.contains("nothing was clicked"), "\(kind): \(said)")
+      XCTAssertTrue(mac.posted.isEmpty, "\(kind): \(mac.posted)")
+      XCTAssertEqual(mac.front, 100, "\(kind): nothing came forward")
+
+      // With the picker itself under its middle, or a part of it, the events go as they did.
+      for own in ["port", "arrow"] {
+        setUp()
+        mac.nodes["arrow"] = NodeInfo(role: "AXButton", label: "Show ports", frame: CGRect(x: 330, y: 280, width: 20, height: 24))
+        mac.parents["arrow"] = "port"
+        mac.candidates = [(own, mac.nodes[own]!, false, false, 7)]
+        let r = try click("port", edit)
+        XCTAssertEqual(r["method_used"] as? String, "event", "\(kind), \(own)")
+        XCTAssertEqual(mouseDowns, downs, "\(kind), \(own)")
+      }
+    }
+    // A right click under method ax is a pointer event in a page as well, where AXShowMenu would open the browser's
+    // own menu: it is looked at like the others.
+    setUp(); coverThePort()
+    mac.nodes["port"] = NodeInfo(role: "AXComboBox", label: "Port", actions: ["AXPress", "AXShowMenu"], frame: CGRect(x: 150, y: 280, width: 200, height: 24))
+    let menu = error { try self.click("port") { $0.button = .right; $0.method = .ax } }
+    XCTAssertEqual(menu?.extra["reason"] as? String, "covered")
+    XCTAssertTrue(mac.posted.isEmpty)
+    // Outside web content a ref is not looked at this way: the click goes to it as it did.
+    setUp(); coverThePort()
+    mac.webArea.remove("port")
+    _ = try click("port") { $0.button = .right }
+    XCTAssertEqual(mouseDowns, 1)
+  }
+
+  func testARightDoubleOrModifiedClickOnARefNeverLandsOnAPasswordField() throws {
+    let pw = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", label: "Passphrase", frame: CGRect(x: 150, y: 270, width: 300, height: 60))
+    let box = NodeInfo(role: "AXGroup", label: "Sign in", frame: CGRect(x: 140, y: 260, width: 320, height: 80))
+    // The field is what is under the middle of the picker: alone, or behind the group it stands in.
+    let found: [(what: String, under: [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)])] = [
+      ("the field", [("pw", pw, false, true, 7)]),
+      ("the field behind its group", [("box", box, false, false, 7), ("pw", pw, false, true, 7)]),
+    ]
+    for (kind, _, edit) in pointerOnly {
+      for (what, under) in found {
+        setUp()
+        mac.nodes["pw"] = pw; mac.nodes["box"] = box
+        mac.parents["pw"] = "box"; mac.parents["box"] = "page"
+        mac.webArea.formUnion(["pw", "box"])
+        mac.candidates = under
+        let e = error { try self.click("port", edit) }
+        XCTAssertEqual(e?.code, .failed, "\(kind), \(what)")
+        XCTAssertEqual(e?.extra["reason"] as? String, "secure_field", "\(kind), \(what)")
+        XCTAssertEqual(e?.retryable, false, "\(kind), \(what)")
+        XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, "\(kind), \(what)")
+        XCTAssertNil(e?.extra["cover"], "\(kind), \(what): nothing about it is named")
+        XCTAssertFalse(e?.detail.contains("Passphrase") == true, "\(kind), \(what): \(e?.detail ?? "")")
+        XCTAssertTrue(e?.detail.contains("nothing was clicked") == true, "\(kind), \(what): \(e?.detail ?? "")")
+        XCTAssertTrue(mac.posted.isEmpty, "\(kind), \(what): \(mac.posted)")
+      }
+      // The field named by its own ref gets none of these either, as it gets no pointer event from a plain click: in
+      // a page no pointer event goes into a password field. Focus, text and a value written by its ref are the ways.
+      setUp()
+      mac.nodes["pw"] = pw
+      mac.parents["pw"] = "page"
+      mac.webArea.insert("pw")
+      mac.candidates = [("pw", pw, false, true, 7)]
+      let own = error { try self.click("pw", edit) }
+      XCTAssertEqual(own?.extra["reason"] as? String, "secure_field", "\(kind), the field by its own ref")
+      XCTAssertEqual(own?.extra["input_sent"] as? Bool, false, "\(kind), the field by its own ref")
+      XCTAssertTrue(mac.posted.isEmpty, "\(kind), the field by its own ref: \(mac.posted)")
+    }
+  }
+
   func testARunOutWithSomethingOverTheRefNamesItAndNotTheForeground() throws {
     // In the background the press changes nothing and no key is sent. The pointer event is not sent either: a link
     // is over the picker's middle, and the real pointer would click that link too.

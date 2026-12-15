@@ -922,6 +922,10 @@ public final class Runner<P: Platform> {
       if plan == .events { try refuseSecure(under.filter { $0.window == nil || $0.window == w.id }.map(\.info)) }
       acted = Self.underPoint(under, w)
     }
+    // A click by ref that goes to the middle of the ref as pointer events lands on whatever is under that point as
+    // well. Inside web content these are the clicks the ladder does not take: a right, double or modified one. They
+    // are looked at first, as the ladder's own pointer event is.
+    if !isPointTarget, plan == .events { try lookFirst(a, w, element, elementInfo, at: globalPoint) }
 
     // A click on system chrome shows in other windows, not its own: the menu bar looks the same with Control Center open.
     // A click sent as pointer events in an app window can too: a context menu is a window of its own above the app
@@ -2635,6 +2639,22 @@ public final class Runner<P: Platform> {
       let said = covered(over, Self.named(control.info), w)
       throw ScreenError(.failed, said.text, retryable: false, extra: said.extra)
     }
+  }
+
+  /// The look before pointer events are sent to the middle of a ref inside web content, where no other way was tried
+  /// before them: never onto a password field, and never onto something else that covers the ref, which is refused
+  /// and named as the ladder's pointer event and a click with the real pointer are. Nothing is sent before it, so
+  /// nothing was clicked. It does nothing for an act that is no click or press, for a ref outside web content, and
+  /// for a point outside the window, which the send refuses itself.
+  private func lookFirst(_ a: ActRequest, _ w: WindowInfo, _ element: P.Element?, _ info: NodeInfo?, at point: CGPoint?) throws {
+    guard a.op == .click || a.op == .press, let element, let info, let point, inWindow(point, w),
+          platform.isInsideWebArea(element) else { return }
+    let there = under(point, w)
+    try refuseSecure(there.map(\.info))
+    let control = clickControl(a, element, info)
+    guard let over = whatCovers(element, control: control.control, among: there) else { return }
+    let said = covered(over, Self.named(control.info), w)
+    throw ScreenError(.failed, said.text, retryable: false, extra: said.extra)
   }
 
   /// Whether `e` is `container` or sits inside it, at most `levels` up.
