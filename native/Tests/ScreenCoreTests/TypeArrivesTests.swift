@@ -234,6 +234,8 @@ final class TypeArrivesTests: XCTestCase {
     // no look between the characters stops the text, however long it is.
     mac.candidates = [("pw", mac.nodes["pw"]!, false, true, 7)]
     mac.focusedSecure = { true }
+    // The app names the field once its focus is written, as an app does that took the write.
+    mac.onFocus = { [unowned self] e in self.mac.focused = e }
     let phrase = "a synthetic phrase of some length"
     XCTAssertGreaterThan(phrase.count, 4 * TypingWatch.every, "several looks fall inside it")
     let r = try act(.type, ref("pw")) { $0.text = phrase; $0.method = .event }

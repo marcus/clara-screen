@@ -1441,7 +1441,15 @@ final class ValueWriteTests: XCTestCase {
       XCTAssertNil(stopped?.extra["combos_sent"], c.what)
       XCTAssertTrue(mac.posted.isEmpty, c.what)
       XCTAssertEqual(mac.wholeSelected, ["field"], "\(c.what): what the field holds is still selected")
-      XCTAssertEqual(stopped?.detail, "Screen control is stopped. The user can re-arm it" + selectedFirst, c.what)
+      // Where the stop is asked decides the words, and each of the two is a whole sentence. In this tree the first
+      // key of the keyboard way asks it, and the refusal that ends the keys names the selection. A tree with #182
+      // asks it right after the selection, before the keyboard way begins, and says what the act leaves behind in
+      // the words of that check. The second goes from here once both are in main.
+      let said = stopped?.detail
+      let endedTheKeys = "Screen control is stopped. The user can re-arm it" + selectedFirst
+      let heldAfterTheSelection = "Screen control is stopped. The user can re-arm it. What the field holds was selected through the field itself before that "
+        + "and no text followed, so it may still be selected: read the field before typing into it"
+      XCTAssertTrue(said == endedTheKeys || said == heldAfterTheSelection, "\(c.what): \(said ?? "nothing was refused")")
     }
 
     // Another window of the app takes the keyboard at the fourth key: the keys before it replaced what the field
