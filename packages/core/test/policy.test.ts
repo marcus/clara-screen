@@ -1117,6 +1117,68 @@ test('a class written as a name among the apps stops the file: read as an app it
   assert.deepEqual([apps.config.bundles, apps.warnings], [{ 'act.*': 'look', 'com.example.act.sensitive': 'look', 'Act.Sensitive': 'look', 'observe.axe': 'look' }, []])
 })
 
+test('text that is no JSON and a protected host that cannot be read are named by their place, and nothing that stands there is repeated', () => {
+  const said = (input: unknown): string => { try { parsePolicyConfig(input) } catch (error) { assert.ok(badConfig(error), String(error)); assert.equal((error as ScreenRefusal).detail, undefined); return (error as ScreenRefusal).message } return assert.fail(`read: ${JSON.stringify(input).slice(0, 200)}`) }
+  // A token of the test's own making, written where each of the two stops repeated what stood there.
+  const token = 'tok-7f3a9c41-made-up'
+
+  // The parser's own sentence quoted the text around the place, and a short text whole. The stop says where the text
+  // goes wrong when the parser gives a position, and nothing of the text.
+  const broken: [text: string, where: string][] = [
+    // A comma that is missing, a comment, a quote of the wrong kind, a comma too many.
+    [`{\n  "version": 1,\n  "bundles": { "com.example.till": "hidden" "com.example.safe": "${token}" }\n}`, 'it goes wrong at line 3 column 45'],
+    [`{\n  "version": 1, // ${token}\n  "defaultProfile": "readonly"\n}`, 'it goes wrong at line 2 column 17'],
+    [`{ "callers": { '${token}': "readonly" } }`, 'it goes wrong at line 1 column 16'],
+    [`{ "callers": { "${token}": "readonly", } }`, 'it goes wrong at line 1 column 52'],
+    // More after the one object of the file, a number that JSON has none of, a tab inside a text.
+    [`{}\n${token}`, 'it goes wrong at line 2 column 1'],
+    ['{ "version": 01 }', 'it goes wrong at line 1 column 15'],
+    [`{ "a": "${token}\tx" }`, 'it goes wrong at line 1 column 29'],
+    // A text that ends too soon goes wrong at its end.
+    ['{ "version": 1, ', 'it goes wrong at line 1 column 17, where the text ends'],
+    [`{ "defaultProfile": "${token}`, 'it goes wrong at line 1 column 42, where the text ends'],
+    ['', 'it goes wrong at line 1 column 1, where the text ends'],
+    ['  \n', 'it goes wrong at line 2 column 1, where the text ends'],
+    // For a word where a value goes the parser gives no position, and its sentence is not passed on.
+    [`{ "callers": { "night-desk": ${token} } }`, 'the parser names no place for it'],
+    ['{ "systemChrome": True }', 'the parser names no place for it'],
+    [token, 'the parser names no place for it'],
+    // What the text itself says of a position is not taken for the parser's word.
+    ['x JSON at position 3', 'the parser names no place for it'],
+  ]
+  for (const [text, where] of broken) {
+    const message = said(text)
+    assert.equal(message, `the policy file is not valid JSON: ${where}`, JSON.stringify(text))
+    assert.ok(!/tok|7f3a|made/.test(message), JSON.stringify(text))
+  }
+  // A megabyte of it makes the sentence no longer.
+  assert.equal(said(`{ "bundles": ${'v'.repeat(1_000_000)}`), 'the policy file is not valid JSON: the parser names no place for it')
+  assert.equal(said(`{ "bundles": "${'v'.repeat(1_000_000)}`), 'the policy file is not valid JSON: it goes wrong at line 1 column 1000015, where the text ends')
+
+  // A protected host that cannot be read was named by what it held, up to 60 characters of it. It is named by its
+  // place in the list and by what is wrong with it.
+  const unread: [entry: unknown, why: string][] = [
+    [`*.${token}.example`, 'a name already covers the names under it: write example.com for *.example.com'],
+    [`https://${token}.example/`, 'only an address takes a /: a block is written 192.0.2.0/24, and a name has no path'],
+    [`${token}@intranet.example`, 'it is a host name alone, with no scheme, port, user name or path'],
+    [`${token} ${token}`, 'it is a host name alone, with no scheme, port, user name or path'],
+    ['10.0.0.0/999', 'a block ends in / and the number of leading bits, 0 to 32'],
+    [`-${token}-.example`, 'it is not a host name'],
+    [{ host: token }, 'it is a host name, an address or a block of addresses such as 192.0.2.0/24'],
+    [7, 'it is a host name, an address or a block of addresses such as 192.0.2.0/24'],
+  ]
+  for (const [entry, why] of unread) {
+    const message = said({ protectedHosts: ['intranet.example', '10.0.0.0/8', entry] })
+    assert.equal(message, `entry 3 of protectedHosts in the policy file cannot be read: ${why}`, JSON.stringify(entry))
+    assert.ok(!/tok|7f3a|made/.test(message), JSON.stringify(entry))
+  }
+  // The first that cannot be read is the one that is named, in the text of a file as in an object.
+  assert.equal(said(JSON.stringify({ protectedHosts: ['intranet.example', `${token}:8080`, `*.${token}`] })), 'entry 2 of protectedHosts in the policy file cannot be read: it is a host name alone, with no scheme, port, user name or path')
+  assert.equal(said({ protectedHosts: [`*.${token}`] }), 'entry 1 of protectedHosts in the policy file cannot be read: a name already covers the names under it: write example.com for *.example.com')
+  // The engine names an entry of a config that is handed to it by what it holds, as it did.
+  assert.throws(() => new PolicyEngine({ protectedHosts: ['intranet.example', '*.example.com'] }), (error: unknown) => badConfig(error) && (error as ScreenRefusal).message === 'protected host "*.example.com" cannot be read: a name already covers the names under it: write example.com for *.example.com')
+})
+
 // Preferences
 
 test('system chrome is a preference that is on by default, under every profile, and only a plain false switches it off', () => {

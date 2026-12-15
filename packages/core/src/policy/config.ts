@@ -40,6 +40,9 @@
  * Among the profiles a key of the writer's own that holds no object is a note: it is passed over, with a warning.
  * It is looked at, so it is not one of the places above where such a key may be written twice.
  *
+ * A stop names keys and places, and nothing that stands there: text that is no JSON is named by its line and
+ * column, and a protected host by its place in the list.
+ *
  * Every one of those stops goes through one function (`unreadable` in parsePolicyConfig), so whether such a file
  * stops or loads without the part and with a warning is decided in one place.
  *
@@ -133,7 +136,15 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   let raw = input
   if (typeof input === 'string') {
     try { raw = JSON.parse(input) } catch (error) {
-      throw new ScreenRefusal('bad_config', `the policy file is not valid JSON: ${error instanceof Error ? error.message : String(error)}`)
+      // The parser's own sentence can quote the text around the place, and a short text whole, so none of it is
+      // passed on. Where the text goes wrong is said when the parser gives a position, as it does for most slips
+      // and not for a word where a value goes. A text that ends too soon goes wrong at its end. The position is
+      // read at the end of the sentence alone, where nothing of the text stands.
+      const told = error instanceof Error ? error.message : ''
+      const offset = told === 'Unexpected end of JSON input' ? input.length : Number(/ JSON at position (\d+)(?: \(line \d+ column \d+\))?$/.exec(told)?.[1] ?? NaN)
+      const before = Number.isInteger(offset) && offset <= input.length ? input.slice(0, offset).split('\n') : undefined
+      const where = before ? `it goes wrong at line ${before.length} column ${before.at(-1)!.length + 1}${offset === input.length ? ', where the text ends' : ''}` : 'the parser names no place for it'
+      throw new ScreenRefusal('bad_config', `the policy file is not valid JSON: ${where}`)
     }
   }
   const warnings: string[] = []
@@ -280,9 +291,10 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   // A list of hosts, each one readable: one that is not names no host to keep an agent from.
   if (file.protectedHosts !== undefined && file.protectedHosts !== null && !Array.isArray(file.protectedHosts)) unreadable(`protectedHosts in the policy file is a list, not ${kind(file.protectedHosts)}`)
   const protectedHosts: string[] = []
-  for (const entry of Array.isArray(file.protectedHosts) ? file.protectedHosts : []) {
+  for (const [index, entry] of (Array.isArray(file.protectedHosts) ? file.protectedHosts : []).entries()) {
     let read
-    try { read = protectedHost(entry) } catch (error) { unreadable(error instanceof Error ? error.message : String(error)); continue }
+    // Named by its place in the list, and by what is wrong with it: what the entry holds is not repeated.
+    try { read = protectedHost(entry, `entry ${index + 1} of protectedHosts in the policy file`) } catch (error) { unreadable(error instanceof Error ? error.message : String(error)); continue }
     if (!protectedHosts.includes(read.entry)) protectedHosts.push(read.entry)
   }
 

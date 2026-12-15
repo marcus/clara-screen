@@ -59,14 +59,16 @@ const shown = (value: unknown): string => { const text = typeof value === 'strin
 
 /**
  * Reads one entry of `protectedHosts`. Throws an Error that says why an entry cannot be read: such an entry
- * protects nothing, and nothing would say so.
+ * protects nothing, and nothing would say so. `called` is how that Error names the entry. Left out, it is named by
+ * what it holds, cut. The policy file names it by its place in the list, so that nothing it holds is repeated: no
+ * reason below repeats any of it.
  * - a host name (`intranet.example`) covers itself and every name under it (`wiki.intranet.example`)
  * - an address (`192.0.2.7`, `2001:db8::7`) covers that address
  * - a block (`192.0.2.0/24`, `2001:db8::/32`) covers the addresses in it
  * An address or a block also covers a name that leads to it when the name is resolved.
  */
-export function protectedHost(entry: unknown): ProtectedHost {
-  const unread = (why: string): Error => new Error(`protected host ${shown(entry)} cannot be read: ${why}`)
+export function protectedHost(entry: unknown, called?: string): ProtectedHost {
+  const unread = (why: string): Error => new Error(`${called ?? `protected host ${shown(entry)}`} cannot be read: ${why}`)
   if (typeof entry !== 'string' || !entry.trim()) throw unread('it is a host name, an address or a block of addresses such as 192.0.2.0/24')
   const text = entry.trim()
   const slash = text.indexOf('/')

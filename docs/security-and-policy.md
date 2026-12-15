@@ -88,6 +88,8 @@ With no file named, the default place is looked at, and there is no policy file 
 
 What the file would be read looser than it was written stops the CLI and the MCP server the same way. The table says what each place takes. The error names the key and what its place takes, and never what the key holds. To try a file, as after an update, run `policy show` on it with `--policy`: it prints the stop, or the rules as they were read with any warnings.
 
+No error repeats what a key holds, or an entry of a list. Text that is no JSON is named by the line and column where it goes wrong, when the parser says where. A protected host that cannot be read is named by its place in the list, as `entry 2 of protectedHosts`, and by what is wrong with it.
+
 A profile of your own goes in `profiles` under its name, with an effect for each class, and is bound like a built-in one.
 
 ```json

@@ -8607,6 +8607,28 @@ test('a server that starts on a policy file with warnings says each once on its 
   }
 })
 
+test('a policy file that is no JSON, or that protects a host it cannot read, stops the command and the server by the place alone', async () => {
+  // A token of the test's own making, written where each stop repeated what stood there: a word where a value goes,
+  // which the parser's own sentence quoted, a text beside a missing comma, and an entry of protectedHosts.
+  const token = 'tok-7f3a9c41-made-up'
+  const stops: [name: string, text: string, message: string][] = [
+    ['bare-word-policy.json', `{ "version": 1, "callers": { "night-desk": ${token} } }`, 'the policy file is not valid JSON: the parser names no place for it'],
+    ['no-comma-policy.json', `{\n  "version": 1,\n  "callers": { "night-desk": "${token}" "day-desk": "readonly" }\n}`, 'the policy file is not valid JSON: it goes wrong at line 3 column 53'],
+    ['unread-host-policy.json', JSON.stringify({ version: 1, protectedHosts: ['intranet.example', `https://${token}.example/`] }), 'entry 2 of protectedHosts in the policy file cannot be read: only an address takes a /: a block is written 192.0.2.0/24, and a name has no path'],
+  ]
+  for (const [name, text, message] of stops) {
+    const path = join(scratch, name)
+    writeFileSync(path, text)
+    const answer = await run('--socket', 'off', '--policy', path, 'policy', 'show', '--compact')
+    assert.deepEqual([answer.code, answer.json.error, answer.err], [1, { code: 'bad_config', message }, ''], name)
+    const server = await shell(MCP, ['--policy', path])
+    assert.deepEqual([server.code, server.stdout, server.stderr.trim()], [1, '', `clara-screen-mcp: ${message}`], name)
+    const viaCli = await shell(CLI, ['mcp', '--policy', path])
+    assert.deepEqual([viaCli.code, viaCli.stdout, viaCli.stderr.trim().split('\n')], [1, '', [`clara-screen: ${message}`, 'The MCP server did not start.']], name)
+    for (const told of [answer.out, server.stderr, viaCli.stderr]) assert.ok(!/tok-|7f3a|made-up/.test(told), name)
+  }
+})
+
 test('a default policy file that cannot be reached stops the command and the server: only a name that is not there is no file', async () => {
   const { chmodSync } = await import('node:fs')
   const { policyFile } = await import('../src/mcp.ts')
