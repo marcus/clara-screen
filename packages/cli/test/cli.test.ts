@@ -8663,14 +8663,27 @@ test('desktop_cdp, the reply on the wire and a runtime that ends tell of a page\
   }
   const { exitDialogs } = await import('../src/mcp.ts')
   const call = (rt: Runtime, method: string, expression: string) => callTool(rt, 'desktop_cdp', { window: -1, method, params: { expression } })
+  /**
+   * The word a look says the text of a window's tree is withheld with, for the caller of this runtime, and none
+   * where that caller may read it. The session decides the word, and a dialog is told with the same one. No rule
+   * of these policies names an app, so what a look says of a window of the helper's holds for the page.
+   */
+  const lookSays = async (rt: Runtime) => (await callTool(rt, 'desktop_look', { window: 4800, annotate: true }) as { axWithheld?: string }).axWithheld
+  /** The dialog as a caller is told of it: whole, or its kind with the word. */
+  const toldWith = (word: string | undefined) => word ? { type: 'prompt', axWithheld: word } : asks
 
-  for (const [ax, word] of [['allow', undefined], ['deny', 'policy_denied'], ['prompt', 'needs_approval']] as const) {
-    const dialog = word ? { type: 'prompt', axWithheld: word } : asks
+  for (const ax of ['allow', 'deny', 'prompt'] as const) {
     // Two profiles that read a window's text as `ax` says: one that may send input, and one that may not. No app is started.
     const auditPath = join(scratch, `dialog-words-${ax}.jsonl`), policyPath = join(scratch, `dialog-words-${ax}.json`)
     const effects = { 'observe.metadata': 'allow', 'observe.ax': ax, 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt', clipboard: 'prompt' }
     writeFileSync(policyPath, JSON.stringify({ version: 1, bundles: {}, profiles: { crew: { name: 'crew', effects }, idle: { name: 'idle', effects: { ...effects, 'act.background': 'deny', 'act.foreground': 'deny' } } } }))
-    const { rt } = await runtime({ ...noApps, policyPath, profile: 'crew', auditPath })
+    const { rt } = await runtime({ ...noApps, helper: new FerryHelper(), policyPath, profile: 'crew', auditPath })
+    // A rule that allows the read has no word, and one that denies it has the denial's. Where the rule puts the
+    // read to a person the session decides the word, by whether this runtime has anybody to ask. So it is taken
+    // from what a look says here, and all that is held of it is that there is one and that it is not the denial's.
+    const word = await lookSays(rt)
+    assert.deepEqual([word === undefined, word === 'policy_denied'], [ax === 'allow', ax === 'deny'], `${ax}: a look says ${word}`)
+    const dialog = toldWith(word)
     const made = askingPage()
     rt.registry.attachCdp(made.page)
     // A method that raises a dialog has no reply to give: the tool says the dialog beside it, as this caller is told of it.
@@ -8695,13 +8708,16 @@ test('desktop_cdp, the reply on the wire and a runtime that ends tell of a page\
     assert.deepEqual(left, { dismissedOnExit: [{ window: -1, ...dialog }] }, ax)
 
     // A caller that may not act leaves the dialog a page raised by itself, and says so by its kind.
-    const idle = await runtime({ ...noApps, policyPath, profile: 'idle' })
+    const idle = await runtime({ ...noApps, helper: new FerryHelper(), policyPath, profile: 'idle' })
+    // The word is this runtime's own as well: what a look says in it.
+    const idleWord = await lookSays(idle.rt)
+    assert.deepEqual([idleWord === undefined, idleWord === 'policy_denied'], [ax === 'allow', ax === 'deny'], `${ax}: a look says ${idleWord}`)
     const other = askingPage()
     idle.rt.registry.attachCdp(other.page)
     await other.page.viewport()
     other.raise()
     const stays = await exitDialogs(idle.rt)
-    assert.deepEqual(stays, { leftOpenOnExit: [{ window: -1, ...dialog, reason: 'policy_denied' }] }, ax)
+    assert.deepEqual(stays, { leftOpenOnExit: [{ window: -1, ...toldWith(idleWord), reason: 'policy_denied' }] }, ax)
 
     await rt.session.close()
     await idle.rt.session.close()
