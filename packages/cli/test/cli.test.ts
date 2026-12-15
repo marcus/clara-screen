@@ -8589,6 +8589,9 @@ test('a default policy file that cannot be reached stops the command and the ser
   // The names asked about are those of the path that is read. A home written by way of a folder that is not there
   // still names its file, which was found before and is found now.
   assert.deepEqual(policyFile(undefined, plain.replace(scratch, `${scratch}/not-here/..`)), { path: place(plain), text: strict })
+  // Where the file cannot be read, the names asked about are those of that path too. Asked by the home as it was
+  // written, the folder that is not there would make this place no file at all.
+  assert.deepEqual(stop(dangling.replace(scratch, `${scratch}/not-here/..`)), unread(dangling, 'it is a link to something that is not there', 'ENOENT'))
   // A link at the place that leads to nothing, to itself, or round by another link.
   const circle = home(), pair = home()
   symlinkSync(place(circle), join(folder(circle), 'policy.json'))
@@ -8672,6 +8675,46 @@ test('a default policy file that cannot be reached stops the command and the ser
   assert.deepEqual([over.profile.name, over.file], ['readonly', place(plain)])
   // No link is read, so nothing that a link leads to is in a message.
   for (const each of [dangling, circle, pair, lost, round]) assert.doesNotMatch(JSON.stringify(stop(each)), /kept-elsewhere|gone\.json|no-such-folder|other\.json/, each)
+})
+
+test('the default policy file is read first, and its place is asked about only where that failed', async t => {
+  const { createRequire, syncBuiltinESMExports } = await import('node:module')
+  const { policyFile } = await import('../src/mcp.ts')
+  // Homes of the test's own making, each with the folder its policy file goes in.
+  let homes = 0
+  const home = (): string => { const made = join(scratch, `first-${++homes}`); mkdirSync(join(made, '.config/clara-screen'), { recursive: true }); return made }
+  const place = (of: string): string => join(of, '.config/clara-screen/policy.json')
+  const strict = JSON.stringify({ version: 1, defaultProfile: 'readonly', bundles: { 'com.example.till': 'hidden' } })
+  const kept = home(), empty = home()
+  writeFileSync(place(kept), strict)
+  // The system lets a file be read and will not say what the folder above it is, as a sandbox may. Asked about
+  // first, that place stopped a session whose policy file could be read, and was read before the place was asked
+  // about at all. The `fs` that is changed here is the one every module's own imports are kept in step with.
+  const unsaid = [join(kept, '.config'), join(empty, '.config')]
+  const fs = createRequire(import.meta.url)('node:fs') as { lstatSync: (...args: unknown[]) => unknown }
+  const real = fs.lstatSync
+  t.mock.method(fs, 'lstatSync', (path: unknown, ...rest: unknown[]) => {
+    if (unsaid.includes(String(path))) throw Object.assign(new Error('EPERM: operation not permitted, lstat'), { code: 'EPERM' })
+    return real(path, ...rest)
+  })
+  syncBuiltinESMExports()
+  try {
+    assert.deepEqual(policyFile(undefined, kept), { path: place(kept), text: strict })
+    // With no file to read, the place is asked about, and a folder that cannot be asked about stops the session.
+    assert.throws(() => policyFile(undefined, empty), (e: unknown) => refusedAs('bad_config')(e)
+      && (e as ScreenRefusal).message.startsWith(`the policy file ${place(empty)} cannot be read: ${empty} cannot be searched (permission denied)`)
+      && (e as ScreenRefusal).detail?.cause === 'EPERM')
+  } finally {
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+  }
+  // Only the default place is asked about. A file that was named and is not there stops the session, also beside
+  // a default place that holds nothing: read as no file there, it would be a session with none of its rules.
+  assert.throws(() => policyFile(join(empty, 'kept.json'), empty), (e: unknown) => refusedAs('bad_config')(e) && (e as ScreenRefusal).message === `the policy file ${join(empty, 'kept.json')} cannot be read: there is no such file`)
+  // Asked as the system answers again, the home with nothing at the place has no policy file.
+  assert.equal(policyFile(undefined, empty), undefined)
+  // An empty name is no file, as it was, and the default place is then not read either.
+  assert.equal(policyFile('', kept), undefined)
 })
 
 test('the help names every option a command takes, and none that no command does', async () => {
