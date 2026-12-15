@@ -487,6 +487,7 @@ final class ValueWriteTests: XCTestCase {
   func testTheKeysOfAValueStopForAPasswordFieldThatKeepsTheKeyboardAndNameTheClick() throws {
     let field = "\(AXTree.shortRole("AXTextField")) \"Cabin note\""
     page(focus: "pw", pressMoves: false)
+    mac.front = 200   // Exercise the keyboard check after the background WebKit gate.
     mac.values = ["field": "Ferry ticket"]
     selectAllInTheMenu()
     keysLand { [unowned self] in self.mac.focused }
@@ -509,6 +510,7 @@ final class ValueWriteTests: XCTestCase {
     // A click that went for the keyboard and left it in the password field is said, and the window is read first.
     setUp()
     page(focus: "pw", pressMoves: false)
+    mac.front = 200   // Exercise the keyboard check after the background WebKit gate.
     mac.values = ["field": "Ferry ticket"]
     selectAllInTheMenu()
     keysLand { [unowned self] in self.mac.focused }
@@ -529,6 +531,7 @@ final class ValueWriteTests: XCTestCase {
   /// says that a write went before the keys were tried.
   func testWhatKeepsTheKeyboardFromTheKeysOfAValueIsAPasswordStopOnlyInThatPage() throws {
     func refused(_ what: String, _ method: InputMethod = .event) -> ScreenError? {
+      mac.front = 200   // Let the focus attempt reach the field that kept the keyboard.
       mac.values = ["field": "Ferry ticket", "other": "Ada"]
       selectAllInTheMenu()
       let e = error { try self.set("field", "Window seat", method) }
