@@ -41,8 +41,29 @@ struct Clipboard {
   static let transientMark = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
   static let concealedMark = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
 
+  /// The mark this type puts on the text it stages, beside the transient one: its own, and in it the time of the
+  /// staging (`uptime`, in seconds, as text). A helper that ends between staging its text and putting the
+  /// board back leaves that text there, marked transient. Without a mark of its own the next helper could not
+  /// tell it from another tool's staged text, and would stand off from it for as long as it stayed.
+  static let stagedMark = NSPasteboard.PasteboardType("com.opentangle.clara-screen.staged")
+  /// How old a staged text is at the least when no paste owns it any more. A paste has its text on the board for
+  /// seconds: the press of the menu item, the look at the field and the wait for an app that reads late
+  /// (docs/clipboard.md). In this process the gate says whether a paste is in flight. For a second helper only the
+  /// age can, so one minute is taken to be past every paste.
+  static let stageLife: TimeInterval = 60
+
   /// Whether anything on the board carries `mark`. A look at type names only: no data is asked for.
   private func marked(_ mark: NSPasteboard.PasteboardType) -> Bool { board.types?.contains(mark) == true }
+
+  /// Whether the board holds a text this type staged that no paste owns any more: it carries the type's own mark,
+  /// and the time in it is more than `stageLife` ago, or ahead of the clock, which no staging of a moment ago is.
+  /// Its helper ended before it put the board back. Only the mark's own data is read, never what was staged.
+  private func leftBehind() -> Bool {
+    guard marked(Self.stagedMark), let data = board.data(forType: Self.stagedMark),
+          let staged = String(data: data, encoding: .utf8).flatMap({ TimeInterval($0) }) else { return false }
+    let age = uptime() - staged
+    return age < 0 || age > Self.stageLife
+  }
 
   // A Copy callback can enter Runner while another Runner operation tries to paste.
   // Never wait for this lock, including on reentry from the same thread.
@@ -86,23 +107,28 @@ struct Clipboard {
   private let afterPut: () -> Void
   private let whileEmpty: () -> Void
   private let theirCopy: () -> TimeInterval?
+  private let uptime: () -> TimeInterval
 
   /// `afterPut` runs after each representation a restore puts back, and once more when all of them are back and
   /// the wait for AppKit begins. Tests use the board there, as another request's thread or another process can.
   /// `whileEmpty` is the wait between two looks at a board with nothing on it (`save`). A test puts there what
   /// another process was still copying.
   /// `theirCopy` is when the person last pressed a copy or cut key of their own (`lastCopyKey`). A test says it.
+  /// `uptime` is the clock the time of a staging is written from and its age is read off (`stagedMark`): the
+  /// system's uptime. A test sets it, so that it says how old a staged text is and waits for nothing.
   init(on board: NSPasteboard = .general, maxBytes: Int = 8 * 1024 * 1024,
        pause: @escaping () -> Void = { Thread.sleep(forTimeInterval: 0.01) },
        afterPut: @escaping () -> Void = {},
        whileEmpty: @escaping () -> Void = { Thread.sleep(forTimeInterval: 0.001) },
-       theirCopy: @escaping () -> TimeInterval? = { Clipboard.lastCopyKey }) {
+       theirCopy: @escaping () -> TimeInterval? = { Clipboard.lastCopyKey },
+       uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
     self.board = board
     self.maxBytes = min(max(maxBytes, 0), 8 * 1024 * 1024)
     self.pause = pause
     self.afterPut = afterPut
     self.whileEmpty = whileEmpty
     self.theirCopy = theirCopy
+    self.uptime = uptime
   }
 
   static func onBoard<T>(_ body: () throws -> T) rethrows -> T {
@@ -319,11 +345,12 @@ struct Clipboard {
     case .failure(let failure): return .failure(failure)
     case .success(let was): saved = was.items
     }
-    let transient = Self.transientMark
+    let transient = Self.transientMark, own = Self.stagedMark
     let (count, staged) = Self.onBoard {
       Self.ownWrites += 1
-      let count = board.declareTypes([.string, transient], owner: nil)
+      let count = board.declareTypes([.string, transient, own], owner: nil)
       return (count, board.changeCount == count && board.setData(Data(), forType: transient)
+        && board.changeCount == count && board.setData(Data(String(uptime()).utf8), forType: own)
         && board.changeCount == count && board.setString(text, forType: .string) && board.changeCount == count)
     }
     guard staged else { return .failure(Failure(.writeFailed, restore(saved, replacing: count))) }
@@ -377,12 +404,17 @@ struct Clipboard {
   /// their own, over what that tool was about to put back, and a secret would be read and written again under a new
   /// count and owner. So a paste stages and presses nothing there, and a copy sends nothing. The text this type
   /// stages carries the transient mark itself, so a second helper stands off from it the same way.
+  ///
+  /// One marked board is saved all the same: a text this type staged itself that no paste owns any more
+  /// (`leftBehind`), with no concealed item beside it. What the person had before it is gone, and standing off
+  /// would last until somebody wrote the board. It is saved and put back as any content is, which is what was
+  /// done with it before marked boards were stood off from.
   private func save() -> Result<(count: Int, items: [NSPasteboardItem]), Failure> {
     var deadline: ContinuousClock.Instant?
     while true {
       let (look, cleared): (Result<(count: Int, items: [NSPasteboardItem]), Failure>, Bool) = Self.onBoard {
         let count = board.changeCount
-        if marked(Self.transientMark) || marked(Self.concealedMark) { return (.failure(Failure(.marked)), false) }
+        if marked(Self.concealedMark) || (marked(Self.transientMark) && !leftBehind()) { return (.failure(Failure(.marked)), false) }
         switch snapshot() {
         case .failure(let code): return (.failure(Failure(code)), false)
         case .success(let items):
