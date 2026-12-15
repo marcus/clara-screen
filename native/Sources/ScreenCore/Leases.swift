@@ -70,7 +70,8 @@ public final class LeaseTable {
   private var lastForegroundInput: Date?
   private var lastUserActivity: Date?
   private var foregroundGraceUntil: Date?
-  private struct SwitchInput { let at: Date; let click: Bool; var placed: Bool; var pid: Int32? }
+  /// `opens`: a plain Return, Enter or Space. It cannot switch apps, as a shortcut can, but it opens what is selected.
+  private struct SwitchInput { let at: Date; let click: Bool; var placed: Bool; var pid: Int32?; var opens = false }
   private var switchInputs: [SwitchInput] = []
   private var _armed = true
   /// When everything was stopped last, and each agent. What began before a stop and waited (for a person, for
@@ -335,6 +336,15 @@ public final class LeaseTable {
   public func placeSwitchInput(at: Date, pid: Int32?) {
     lock.withLock { if let i = switchInputs.lastIndex(where: { $0.at == at }) { switchInputs[i].pid = pid; switchInputs[i].placed = true } }
   }
+  /// A plain Return, Enter or Space of the person's (`TapClassifier.couldOpen`). It switches no app by itself, so
+  /// `switchInput` does not count it. It opens what is selected where they are, a link, a file or a launcher's
+  /// result, and the app that shows it comes forward a moment later (`openedSince`).
+  public func noteOpenInput(now: Date) {
+    lock.withLock {
+      switchInputs.append(SwitchInput(at: now, click: false, placed: true, pid: nil, opens: true))
+      switchInputs.removeAll { now.timeIntervalSince($0.at) > 10 }
+    }
+  }
 
   public enum SwitchSince: Equatable {
     case none          // no input could have switched apps
@@ -346,12 +356,20 @@ public final class LeaseTable {
   /// bring another app forward.
   public func switchInput(since start: Date, front: Int32, target: Int32) -> SwitchSince {
     lock.withLock {
-      let recent = switchInputs.filter { $0.at > start }
+      let recent = switchInputs.filter { $0.at > start && !$0.opens }
       if recent.contains(where: { !$0.placed }) { return .pending }
       if recent.contains(where: { $0.click && $0.pid == target }) { return .intoTarget }
       if recent.contains(where: { !$0.click || $0.pid == nil || $0.pid != front }) { return .could }
       return .none
     }
+  }
+
+  /// Whether the person may have opened something from where they were since `start`: a click in `front`, which
+  /// `switchInput` reads as unable to switch apps, or a Return, Enter or Space. A link, a button that opens a page,
+  /// a file or a launcher's result opened that way brings its app forward a moment later, and that is the person's
+  /// choice: the helper cannot tell it from an app that an agent's act brought forward at the same time.
+  public func openedSince(_ start: Date, front: Int32) -> Bool {
+    lock.withLock { switchInputs.contains { $0.at > start && ($0.opens || ($0.click && $0.placed && $0.pid == front)) } }
   }
 
   /// A user click in the window explains why it came forward.

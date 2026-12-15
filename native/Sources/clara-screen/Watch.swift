@@ -50,6 +50,8 @@ final class InputTap {
   /// User input that could bring an app forward, leased window or not (TapClassifier.couldSwitchApps), for telling
   /// whether an app coming forward was a user choice.
   var onSwitchInput: (_ at: Date, _ click: Bool) -> Void = { _, _ in }
+  /// A plain Return, Enter or Space of the user's (TapClassifier.couldOpen): it may open what is selected.
+  var onOpenInput: (_ at: Date) -> Void = { _ in }
   /// The app a noted click landed in, once the window lookup is done.
   var onSwitchPlaced: (_ at: Date, _ pid: pid_t?) -> Void = { _, _ in }
   var onUser: (_ window: UInt32?, _ pid: pid_t?, _ kind: String) -> Void = { _, _, _ in }
@@ -105,6 +107,8 @@ final class InputTap {
         if Date().timeIntervalSince(t) > 0.3 { log("tap: hit test took \(Int(Date().timeIntervalSince(t) * 1000)) ms") }
         onSwitchPlaced(now, pid)
       } }
+    } else if TapClassifier.couldOpen(type, keyCode: e.getIntegerValueField(.keyboardEventKeycode), flags: e.flags) {
+      onOpenInput(Date())
     }
     // With nothing leased, the user's input concerns nobody: skip the window lookups (and their main-thread AX calls).
     guard anyLease() else { return }

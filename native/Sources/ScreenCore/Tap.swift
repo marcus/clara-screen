@@ -43,4 +43,13 @@ public enum TapClassifier {
     default: return false
     }
   }
+
+  /// Return, the keypad's Enter and Space, by key code: the keys that open or press what is selected.
+  public static let openKeys: Set<Int64> = [36, 76, 49]
+
+  /// Whether a key of the user's could open what is selected where they are, and so bring another app forward a
+  /// moment later: Return, Enter or Space. With Command or Control it is a shortcut (`couldSwitchApps`).
+  public static func couldOpen(_ t: CGEventType, keyCode: Int64, flags: CGEventFlags) -> Bool {
+    t == .keyDown && openKeys.contains(keyCode) && flags.intersection([.maskCommand, .maskControl]).isEmpty
+  }
 }

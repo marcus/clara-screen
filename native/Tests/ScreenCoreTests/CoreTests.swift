@@ -534,6 +534,15 @@ final class TapTests: XCTestCase {
     XCTAssertFalse(TapClassifier.couldSwitchApps(.keyDown, flags: .maskShift), "typing")
     XCTAssertFalse(TapClassifier.couldSwitchApps(.scrollWheel, flags: []))
   }
+
+  func testWhichKeysCouldOpenWhatIsSelected() {
+    for key: Int64 in [36, 76, 49] { XCTAssertTrue(TapClassifier.couldOpen(.keyDown, keyCode: key, flags: []), "Return, Enter and Space: \(key)") }
+    XCTAssertTrue(TapClassifier.couldOpen(.keyDown, keyCode: 36, flags: .maskShift))
+    XCTAssertFalse(TapClassifier.couldOpen(.keyDown, keyCode: 0, flags: []), "typing a letter opens nothing")
+    XCTAssertFalse(TapClassifier.couldOpen(.keyDown, keyCode: 36, flags: .maskCommand), "with Command it is a shortcut, and counted as one")
+    XCTAssertFalse(TapClassifier.couldOpen(.keyDown, keyCode: 49, flags: .maskControl))
+    XCTAssertFalse(TapClassifier.couldOpen(.leftMouseDown, keyCode: 36, flags: []), "a click is noted with the app it lands in")
+  }
 }
 
 final class ProtocolTests: XCTestCase {
