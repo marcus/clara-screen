@@ -8807,6 +8807,34 @@ test('an act\'s answer holds the label of the element it acted on to 512 bytes a
   assert.deepEqual(secure.acted, { role: 'staticText', label: '', secure: true })
 })
 
+test('an act\'s answer holds the role of the element it acted on to 40 bytes, in the helper\'s own reply too, and so does an intent\'s', async () => {
+  const { desktop, session } = sessionFor()
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' } } as const
+  const answer = async (role: string, label = 'Harbour') => {
+    desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', acted: { role, label } })
+    return session.act(alice, press)
+  }
+  // A role is the app's word for what an element is, and the helper sends it whole. A megabyte of role was a
+  // megabyte of answer, twice: in the field and in the helper's own reply beside it.
+  const long = 'staticText'.repeat(104_858), held = 'staticText'.repeat(4)
+  const odd = await answer(long)
+  assert.deepEqual([odd.acted, odd.raw.acted], [{ role: held, label: 'Harbour' }, { role: held, label: 'Harbour' }])
+  assert.ok(JSON.stringify(odd).length < 4_096, `${JSON.stringify(odd).length} bytes`)
+  // The label beside it is held by its own rule, with its count. A role has none: what is left of one is no role's name.
+  const both = await answer(long, 'x'.repeat(513))
+  assert.deepEqual(both.acted, { role: held, label: 'x'.repeat(512), labelLeft: 1 })
+  // The cut is between characters, and a role that fits is as it came, the helper's reply with it.
+  assert.equal((await answer(`x${'é'.repeat(30)}`)).acted?.role, `x${'é'.repeat(19)}`)
+  for (const role of ['button', 'r'.repeat(40)]) {
+    const fits = await answer(role)
+    assert.deepEqual([fits.acted, fits.raw.acted], [{ role, label: 'Harbour' }, { role, label: 'Harbour' }], role)
+  }
+  // An intent's answer says what it acted on in its detail, held the same way.
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', acted: { role: long, label: 'Save' } })
+  const clicked = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([clicked.ok, clicked.detail?.acted], [true, { role: held, label: 'Save' }])
+})
+
 test('an intent\'s answer holds that label the same way, in its detail and in the error of a choice that was sent and changed nothing', async () => {
   const long = 'Timetable '.repeat(100)
   const held = { label: long.slice(0, 512), labelLeft: 488 }

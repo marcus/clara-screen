@@ -273,7 +273,8 @@ export interface ActResult {
    * The element the act was aimed at: the ref, the element a click by point was pressed on, or the element under
    * the point when the click went there as a pointer event. `secure` marks a password field, which the helper
    * leaves unnamed. In what a session answers, the label is held to 512 bytes, and `labelLeft` has the bytes that
-   * leaves out, as an element read says it (DesktopSession.act, ACTED_LABEL_BYTES).
+   * leaves out, as an element read says it (DesktopSession.act, ACTED_LABEL_BYTES). The role is held to 40 bytes
+   * there, with no count: no role is that long.
    */
   acted?: { role?: string; label?: string; secure?: boolean; labelLeft?: number }
   /**

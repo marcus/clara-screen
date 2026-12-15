@@ -784,6 +784,27 @@ test('a refused click names what is over its target, with a ref to click it on p
   assert.deepEqual(cover(`x${'\u00e9'.repeat(300)}`), { ref: 'e9', role: 'staticText', label: `x${'\u00e9'.repeat(255)}`, labelLeft: 601 - 511 })
 })
 
+test('a refusal holds a role to 40 bytes wherever the helper names one, and a role that fits is as it came', () => {
+  // A role is the app's word for what an element is, and the helper sends it whole. An app may say anything
+  // there, at any length. A megabyte of role is not a megabyte of refusal.
+  const long = 'staticText'.repeat(104_858), held = 'staticText'.repeat(4)
+  assert.deepEqual([Buffer.byteLength(long) > 1_048_576, Buffer.byteLength(held)], [true, 40])
+  // What is over the target of a refused click, the field a value landed in, and what a choose was aimed at.
+  const covered = refusalFromHelper({ error: 'failed', reason: 'covered', cover: { ref: 'e9', role: long, label: 'Island route' } })
+  const landed = refusalFromHelper({ error: 'failed', reason: 'wrong_field', landed_in: { role: long, label: 'Port' } })
+  const aimed = refusalFromHelper({ error: 'bad_request', reason: 'not_a_dropdown', role: long })
+  assert.deepEqual([covered.detail?.cover, landed.detail?.landedIn, aimed.detail?.role], [{ ref: 'e9', role: held, label: 'Island route' }, { role: held, label: 'Port' }, held])
+  for (const refusal of [covered, landed, aimed]) assert.ok(JSON.stringify(refusal.detail).length < 512, `${JSON.stringify(refusal.detail).length} bytes`)
+  // No role is that long, so what is left of one is no role's name and nothing counts what was cut.
+  assert.deepEqual(Object.keys(covered.detail?.cover as object), ['ref', 'role', 'label'])
+  // The cut is between characters: one of two bytes that would straddle the limit is left out whole.
+  const role = (said: string): unknown => refusalFromHelper({ error: 'bad_request', reason: 'not_a_dropdown', role: said }).detail?.role
+  assert.equal(role(`x${'\u00e9'.repeat(30)}`), `x${'\u00e9'.repeat(19)}`)
+  // One that fits is as it came: the helper's own words, one of exactly 40 bytes, and the empty one.
+  for (const said of ['button', 'AXStaticText', 'disclosureTriangle', 'r'.repeat(40), '']) assert.equal(role(said), said, said)
+  assert.equal(role('r'.repeat(41)), 'r'.repeat(40))
+})
+
 test('an act says what its effect verdict rests on, when the helper names it', async () => {
   const replies: HelperReply[] = [
     { method_used: 'event', effect: 'changed', basis: ['pixels', 'focus'] },

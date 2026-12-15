@@ -149,10 +149,20 @@ export function bounded(text: string, limit: number): { text: string; left: numb
 const COVER_LABEL_BYTES = 512
 
 /**
+ * The most bytes of a role. A role is the accessibility API's word for what an element is (`button`, `staticText`).
+ * It comes from the app, which may say anything of any length, and the helper sends it whole. No role is as long as
+ * this, so what is cut is no role's name, and nothing counts the bytes that were left out.
+ */
+export const ROLE_BYTES = 40
+/** A role as a caller is sent it, in a refusal and in an act's answer: held to ROLE_BYTES, cut between characters. */
+export const heldRole = (role: string): string => bounded(role, ROLE_BYTES).text
+
+/**
  * What a refused click found over its target: a role, a name, and a ref to click it on purpose. The name is the
  * label of an element on the screen, which can be of any length and which the helper sends whole. It is held to
  * COVER_LABEL_BYTES here, cut between characters, with `labelLeft` for the bytes that leaves out, as the label of
- * what an act acted on is. Nothing in core reads the label, so it is held where the refusal is read.
+ * what an act acted on is. Nothing in core reads the label, so it is held where the refusal is read. The role is
+ * held there too (heldRole).
  */
 const coverOf = (raw: unknown): { ref?: string; role?: string; label?: string; labelLeft?: number } | undefined => {
   if (!raw || typeof raw !== 'object') return undefined
@@ -160,7 +170,7 @@ const coverOf = (raw: unknown): { ref?: string; role?: string; label?: string; l
   const label = typeof c.label === 'string' ? bounded(c.label, COVER_LABEL_BYTES) : undefined
   const out = {
     ...(typeof c.ref === 'string' ? { ref: c.ref } : {}),
-    ...(typeof c.role === 'string' ? { role: c.role } : {}),
+    ...(typeof c.role === 'string' ? { role: heldRole(c.role) } : {}),
     ...(label ? { label: label.text, ...(label.left ? { labelLeft: label.left } : {}) } : {}),
   }
   return Object.keys(out).length ? out : undefined
@@ -196,7 +206,7 @@ const noPageOf = (raw: unknown): NoPage | undefined => {
 function landedInOf(raw: unknown): { role: string; label: string } | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const { role, label } = raw as Record<string, unknown>
-  return typeof role === 'string' && typeof label === 'string' ? { role, label } : undefined
+  return typeof role === 'string' && typeof label === 'string' ? { role: heldRole(role), label } : undefined
 }
 
 const CONNECTION_CLOSED = 'the helper connection was closed'
@@ -369,7 +379,7 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.took_focus === 'boolean' ? { tookFocus: message.took_focus } : {}),
       ...(typeof message.focus_restored === 'boolean' ? { focusRestored: message.focus_restored } : {}),
       // A choose aimed at what holds no options: the role that was found.
-      ...(typeof message.role === 'string' ? { role: message.role } : {}),
+      ...(typeof message.role === 'string' ? { role: heldRole(message.role) } : {}),
     },
   })
 }
