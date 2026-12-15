@@ -1385,7 +1385,10 @@ public final class Runner<P: Platform> {
     }
 
     if a.confirm, let element, let info = elementInfo {
-      try checkCancelled(start, a, foreground)
+      // The settle time and the looks at the field lie between what the act sent and its confirm. What comes in
+      // that time holds the confirm, and the refusal says what the act has left behind: the value or the text
+      // went, and nothing was submitted.
+      try holdTheWrite(start, a, foreground, behind: d.sent ? Self.sentNotSubmitted(a.op) : nil)
       // Keys that a text area does not show may be in it or not. Nothing is submitted on that, and the refusal
       // says what is known: the keys went.
       // Pasting skips key readback. Without a visible change, neither AXConfirm nor Return is safe.
@@ -1406,7 +1409,8 @@ public final class Runner<P: Platform> {
       // AXConfirm targets this exact field, even in a non-key window. Only a definite refusal can fall back to Return.
       let result = hasConfirm ? d.went(platform.perform(element, action: "AXConfirm", timeout: 2)) : .unsupported("no AXConfirm")
       if case .unsupported = result {
-        try checkCancelled(start, a, foreground)
+        // The confirm action can take two seconds to be refused. The Return that stands in for it is held as it is.
+        try holdTheWrite(start, a, foreground, behind: d.sent ? Self.sentNotSubmitted(a.op) : nil)
         if foreground {
           if try bringForward(w, keyboard: true, d, agent: lease.agent.id, since: start) { focusReport.took = true }
           guard platform.focusedWindow(pid: w.pid) == w.id || platform.ownsFocusedWindow(w) else {
@@ -4133,7 +4137,6 @@ public final class Runner<P: Platform> {
   /// looked at again. Answers the window as it is now.
   private func afterWait(_ a: ActRequest, _ w: WindowInfo, _ start: Date, _ foreground: Bool) throws -> WindowInfo {
     try checkCancelled(start, a, foreground)
-    if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
     guard let fresh = platform.window(a.window), fresh.pid == w.pid else { throw ScreenError(.noWindow, "window \(a.window) is gone") }
     if fresh.minimized { throw ScreenError(.minimized, "window \(a.window) is minimized; restore it first") }
     if platform.isHidden(bundle: fresh.bundle) { throw ScreenError(.hiddenApp, "\(fresh.app) is hidden from agents") }
@@ -4149,12 +4152,21 @@ public final class Runner<P: Platform> {
     return fresh
   }
 
+  /// Asked before the keys, the pointer events, the pastes and the menu commands of an act, before its confirm and
+  /// by a `choose` before each thing it sends, and again after a wait inside the act (afterWait, holdTheWrite): the
+  /// stop and the lease, the person's own input, and the lock. The lock is asked here with the others, and not only
+  /// as the act begins. An act can last seconds after that (the settle time before a confirm, the looks before a
+  /// paste, a text of many keys), and a screen that locks in that time gets nothing more: with method foreground
+  /// the keys of an act go where the keys of the keyboard go, and not to a window. The refusal says what went
+  /// before it as a stop there does (`input_sent`, the counts of keys). The look costs a read of a flag the helper
+  /// keeps (Platform.isLocked): nothing is asked of the app or of the system.
   private func checkCancelled(_ start: Date, _ a: ActRequest, _ foreground: Bool) throws {
     // Foreground acts normally carry the window lease. Its survival alone says nothing about the pointer lease.
     _ = try leases.check(lease: a.lease, window: a.window, foreground: foreground, now: now())
     if leases.userInputSince(start, window: a.window, foreground: foreground) {
       throw ScreenError(.userActive, "The user started using the window. Action cancelled. Check again in a few seconds")
     }
+    if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
   }
 
   /// What a refusal between a press for a page's focus and the first write says the act has left behind.
@@ -4171,7 +4183,6 @@ public final class Runner<P: Platform> {
   private func holdTheWrite(_ start: Date, _ a: ActRequest, _ foreground: Bool, behind: String?) throws {
     do {
       try checkCancelled(start, a, foreground)
-      if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
     } catch let held as ScreenError {
       guard let behind else { throw held }
       throw ScreenError(held.code, held.detail + ". " + behind, retryable: false, extra: held.extra)

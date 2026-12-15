@@ -308,6 +308,13 @@ extension Runner {
     return ScreenError(.failed, "the field did not accept the text; nothing was submitted\(known)", retryable: extra["reason"] == nil ? nil : false, extra: extra)
   }
 
+  /// What a refusal between the input of an act and its confirm says the act has left behind: a stop, the lock, the
+  /// person's own input or a lease that ran out came after the value or the text went and before it was submitted.
+  /// It does not say that the field holds it, which was not looked at yet.
+  static func sentNotSubmitted(_ op: ActOp) -> String {
+    "The \(op == .setValue ? "value" : "text") was sent before that and nothing was submitted, so read the field before sending it again"
+  }
+
   /// The refusal for a write that would reach a password field: the app names one as its focus, and a web page
   /// sends a written value to the field with the focus. Nothing was written. The same call would be stopped again,
   /// with the window in front too, so it is not one to send again, and it names the click that moves the focus.
