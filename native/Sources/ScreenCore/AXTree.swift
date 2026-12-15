@@ -51,9 +51,12 @@ public struct AXRowPage<Element: Hashable> {
   public let elements: [Element]
   let total: Int
   let incomplete: Bool
+  /// Whether `elements` begins with the header, which is no row.
+  let headed: Bool
 
   public init(rows: [Element], header: Element?, firstIndex: Int, total: Int?, headerKnown: Bool = true) {
     elements = (header.map { [$0] } ?? []) + rows
+    headed = header != nil
     // AX indices and counts come from another process. Reject impossible values before arithmetic.
     let start = (0...Int(Int32.max)).contains(firstIndex) ? firstIndex : 0
     let end = start + rows.count
@@ -1324,20 +1327,21 @@ public enum AXTree {
     }
     /// A collection's children as its visible rows, or as a count to read in pages; nil reads them all at once.
     /// An offscreen read wants every row, so it pages through them from the first.
-    /// `counted`: its total can be held to, which that of rows an app gave out of step cannot.
-    func pagedSource(_ e: S.Element) -> (rows: [S.Element]?, total: Int, counted: Bool)? {
+    /// `counted`: its total can be held to, which that of rows an app gave out of step cannot. `headed`: the first
+    /// of its rows on screen is its header.
+    func pagedSource(_ e: S.Element) -> (rows: [S.Element]?, total: Int, counted: Bool, headed: Bool)? {
       if !options.offscreen, let page = source.visibleRowPage(e) {
         if page.incomplete { incompleteRows = true; unreadRows = true }
-        return (page.elements, page.total, !page.incomplete)
+        return (page.elements, page.total, !page.incomplete, page.headed)
       }
-      if let n = source.childCount(e) { return (nil, n, true) }
+      if let n = source.childCount(e) { return (nil, n, true, false) }
       return nil
     }
     /// Walks a big collection without reading all of it: its visible rows, or pages of children read only while the
     /// node and byte budgets last, stopping at the first row below the clip (an offscreen read goes on past it).
     /// Children never read are added to `omitted` as a floor, so a 5,000-row table costs a page of reads rather
     /// than 5,000.
-    func walkPaged(_ e: S.Element, _ paged: (rows: [S.Element]?, total: Int, counted: Bool), info: NodeInfo, depth: Int, raw: Int, indent: Int,
+    func walkPaged(_ e: S.Element, _ paged: (rows: [S.Element]?, total: Int, counted: Bool, headed: Bool), info: NodeInfo, depth: Int, raw: Int, indent: Int,
                    limit: Int, childLimit: Int, cap: Bool, listed: String?, parentLabel: String?, context: String?) {
       var page = paged.rows ?? [], at = 0, read = page.count, walked = 0
       var failed = false
@@ -1376,14 +1380,15 @@ public enum AXTree {
         walk(c, ci, depth: depth, raw: raw + 1, indent: indent, limit: childLimit, parentLabel: parentLabel, context: context)
         if capped != nil {
           // As where a collection is read at once: this one notes its own rows, whichever collection's share ended.
-          // The child the cap stopped in is left out too when nothing of it is listed. Rows an app gave with no
-          // total it can be held to are not counted.
+          // The child the cap stopped in is left out too when nothing of it is listed, unless it is no row: the
+          // header that leads the rows on screen, or what a table read through its children holds beside its rows.
+          // Rows an app gave with no total it can be held to are not counted.
           let unlisted = out.utf8.count <= listedFrom(before)
           if unlisted { cutNotes.removeAll() }
           var rows: Int?, withChild = false
           if paged.counted {
             let rest = left()
-            withChild = unlisted && !(rest.rows && ci.role != "AXRow")
+            withChild = unlisted && !(rest.rows && ci.role != "AXRow") && !(paged.headed && at == 1)
             rows = rest.count + (withChild ? 1 : 0)
           }
           cutNotes.append((indent, rows, withChild))

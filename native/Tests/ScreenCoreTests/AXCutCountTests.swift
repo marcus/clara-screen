@@ -502,6 +502,21 @@ final class AXCutCountTests: XCTestCase {
     }
   }
 
+  /// The rows of a table on screen come with its header first, which is no row. Where the share ends in the header
+  /// and nothing of it is listed, the line counts the table's nine rows: read as its rows on screen, the table
+  /// counted the header with them and said ten.
+  func testAHeaderLeftOutIsNotCountedAsARow() {
+    let sorts = group("head", "", [button("h1", "Sort by pier"), button("h2", "Sort by time")])
+    let sailings = (1...9).map { row("r\($0)", holds: [cell("c\($0)", "Sailing \($0)")]) }
+    for reading in NestedAX.Reading.allCases {
+      let res = read(NestedAX(notices(then: table("grid", "Sailings", [sorts] + sailings)), reading), max: 320)
+      XCTAssertTrue(res.text.hasSuffix(listing(["  n6 AXStaticText \"Notice 6\"", "  grid AXTable \"Sailings\"", "    … 9 more rows omitted; use query or maxBytes",
+                                                "done AXButton \"Done\" press"])), "\(reading)\n\(res.text)")
+      // The nine rows, and the button of the header that is known to be missing.
+      XCTAssertEqual(res.omitted, 10, "\(reading)")
+    }
+  }
+
   // MARK: every limit
 
   private var trees: [Tree] {
@@ -531,6 +546,11 @@ final class AXCutCountTests: XCTestCase {
       Tree(name: "a table whose rows are all selected in a list", top: "boards", levels: 1) {
         let crew = (1...10).map { row("r\($0)", selected: true, holds: [cell("c\($0)", "Deckhand \($0)")]) }
         return window([list("boards", "Boards", [text("watch", "On watch today"), table("crew", "Crew", crew)]), button("done", "Done")])
+      },
+      Tree(name: "a table with a header in a list", top: "boards", levels: 1) {
+        let sorts = group("head", "", [button("h1", "Sort by pier"), button("h2", "Sort by time")])
+        let sailings = (1...9).map { row("r\($0)", holds: [cell("c\($0)", "Sailing \($0)")]) }
+        return window([list("boards", "Boards", [text("watch", "On watch today"), table("grid", "Sailings", [sorts] + sailings)]), button("done", "Done")])
       },
     ]
   }
