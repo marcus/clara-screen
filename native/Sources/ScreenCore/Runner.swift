@@ -1666,6 +1666,16 @@ public final class Runner<P: Platform> {
     return k
   }
 
+  /// What stands between `w` and keys sent to its app, by one read of the app's focused window. Where the app names
+  /// one, it is that window when it is neither `w` nor a sheet of it (otherKeyWindow). Where it names none, it is a
+  /// dialog of the app in front of `w` (dialogInFront), which is looked for only when `dialogs` says so: keys are
+  /// asked this, a pointer is not. `named` says which of the two it was, so that an app that names its focused
+  /// window is asked nothing more than it was.
+  private func keysElsewhere(_ w: WindowInfo, dialogs: Bool = true) -> (named: Bool, keyWindow: UInt32?, dialog: Blocker?) {
+    guard let k = platform.focusedWindow(pid: w.pid) else { return (false, nil, dialogs ? dialogInFront(w) : nil) }
+    return (true, k != w.id && !platform.ownsFocusedWindow(w) ? k : nil, nil)
+  }
+
   /// Activates the target's process and raises its window, then waits up to a second for it to come forward: focus on
   /// its pid and, for keyboard input, the window key (a sibling left key would take the keys); for an Open or Save
   /// panel, nothing covering it and, for keyboard input, its process owning the keyboard. True when focus moved to the
@@ -1678,7 +1688,12 @@ public final class Runner<P: Platform> {
     if isFront(w, keyboard: keyboard) { return false }
     let panel = w.bundle == Stacking.openSavePanelBundle
     let before = platform.focusedPid()
-    let keyBefore = otherKeyWindow(w)   // the window of this app that has the keyboard now, when it is another one
+    // Where the app does not say which window has its keyboard, a dialog of the app in front of the window keeps the
+    // keys when the window comes forward, and no look after the raise tells that it did: such an app is taken at
+    // its pid. So keys are refused for it here, before anything is raised (dialogInFront).
+    let elsewhere = keysElsewhere(w, dialogs: keyboard)
+    if let dialog = elsewhere.dialog { throw Self.keysBehindDialog(dialog, w, inFront: true) }
+    let keyBefore = elsewhere.keyWindow   // the window of this app that has the keyboard now, when it is another one
     func arrived() -> Bool {
       if panel { return isFront(w, keyboard: keyboard) }
       return platform.focusedPid() == w.pid && (!keyboard || otherKeyWindow(w) == nil)
@@ -1725,6 +1740,9 @@ public final class Runner<P: Platform> {
       }
       throw ScreenError(.failed, "window \(k) of \(w.app) stayed the key window after raising window \(w.id); nothing was sent", retryable: true)
     }
+    // A dialog that came up with the raise (an app can ask about its document as it becomes active) has the keys
+    // of an app that named no focused window, as one that stood there before does: asked once more before any key.
+    if keyboard, !elsewhere.named, let dialog = keysElsewhere(w).dialog { throw Self.keysBehindDialog(dialog, w, inFront: true) }
     return before != w.pid
   }
 
@@ -4080,8 +4098,11 @@ public final class Runner<P: Platform> {
         }
         if w.systemChrome { return }
         let owner = w.bundle == Stacking.openSavePanelBundle ? self.platform.keyboardFocusPid() : self.platform.focusedPid()
-        guard owner == w.pid, self.otherKeyWindow(w) == nil else {
-          throw ScreenError(.failed, "keyboard focus left window \(w.id) during input, so no more keys were sent", extra: ["reason": "focus_changed"])
+        // Another window of the app that the app names as its key window, or, where it names none, a dialog of the
+        // app in front of this one (keysElsewhere): the refusal names the dialog.
+        let elsewhere = owner == w.pid ? self.keysElsewhere(w) : nil
+        guard owner == w.pid, elsewhere?.keyWindow == nil, elsewhere?.dialog == nil else {
+          throw ScreenError(.failed, "keyboard focus left window \(w.id) during input, so no more keys were sent", extra: Self.focusChanged(by: elsewhere?.dialog))
         }
       },
       type: { text, went in try send({ $0.op = .type; $0.text = text }, went: went) },
@@ -4206,17 +4227,20 @@ public final class Runner<P: Platform> {
     func checkContinuation() throws {
       if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
       if !foreground {
-        // A look the app does not answer is not a keyboard that moved. It is told apart here, before the check
-        // that would report both as the window having lost the keyboard.
-        if platform.focusedWindow(pid: w.pid) == nil, keyWindowByLadder(w) == nil { throw Self.lookUnanswered(w, d) }
-        try checkKeyWindow(w); return
+        // A look the app does not answer is not a keyboard that moved. It is told apart in the check, which gives
+        // this answer in place of the one that would report both as the window having lost the keyboard. A dialog
+        // of the app in front of the window is asked for before either: it has the keys whatever the app answers.
+        try checkKeyWindow(w, unanswered: { Self.lookUnanswered(w, d) }); return
       }
       if w.systemChrome { return }
       let owner = w.bundle == Stacking.openSavePanelBundle ? platform.keyboardFocusPid() : platform.focusedPid()
       guard let owner else { throw Self.lookUnanswered(w, d) }
-      guard owner == w.pid, otherKeyWindow(w) == nil else {
+      // Another window of the app that the app names as its key window, or, where it names none, a dialog of the
+      // app that has come in front of this one since the keys began (keysElsewhere): the refusal names the dialog.
+      let elsewhere = owner == w.pid ? keysElsewhere(w) : nil
+      guard owner == w.pid, elsewhere?.keyWindow == nil, elsewhere?.dialog == nil else {
         throw ScreenError(.failed, "keyboard focus left window \(w.id) during input, so the remaining keys were not sent",
-                          extra: ["reason": "focus_changed"])
+                          extra: Self.focusChanged(by: elsewhere?.dialog))
       }
     }
     switch a.op {
@@ -4346,9 +4370,17 @@ public final class Runner<P: Platform> {
   /// - A second window of the app gives the keyboard up when this one comes forward. The refusal keeps the flag of
   ///   one that sent nothing and names method foreground, with the other window as the second place to act.
   /// - An Open or Save panel does not give it up, and is not marked modal (Blocker): the way on is in it.
-  private func checkKeyWindow(_ w: WindowInfo) throws {
-    guard let k = platform.focusedWindow(pid: w.pid) ?? keyWindowByLadder(w) else {
-      throw ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so keys could go elsewhere; retry with method foreground")
+  ///
+  /// An app that names no focused window is asked first whether a dialog of it stands in front of this window
+  /// (dialogInFront). One that does has the keys, whatever else the app says of its focus, and the answer is the
+  /// modal window's: `blocked`, not retryable. Only with no dialog there is the rest of what the app says read
+  /// (keyWindowByLadder). `unanswered` is the refusal for an app that says nothing to go by, where a caller has a
+  /// better one than this check's: a look between keys, which does not tell its caller to begin again in front.
+  private func checkKeyWindow(_ w: WindowInfo, unanswered: (() -> ScreenError)? = nil) throws {
+    let named = platform.focusedWindow(pid: w.pid)
+    if named == nil, let dialog = dialogInFront(w) { throw Self.keysBehindDialog(dialog, w, inFront: false) }
+    guard let k = named ?? keyWindowByLadder(w) else {
+      throw unanswered?() ?? ScreenError(.needsForeground, "\(w.app) does not say which window has keyboard focus, so keys could go elsewhere; retry with method foreground")
     }
     if k != w.id, !platform.ownsFocusedWindow(w) {
       if let b = Blocker.holdingKeys(platform.blockers(w), keyWindow: k) {
@@ -4366,6 +4398,43 @@ public final class Runner<P: Platform> {
   /// Whether a refusal of checkKeyWindow names a modal window of the app (`blocked`). A click in a field behind one
   /// does not bring the keyboard over, since the modal window keeps it, so none is sent for it.
   static func heldByModalWindow(_ refused: ScreenError) -> Bool { refused.extra["reason"] as? String == "blocked" }
+
+  /// The dialog of the app that stands in front of `w`, as a command of the menu bar is held to it (Blocker.dialog):
+  /// the frontmost window of the same app in front of `w` that is modal. A window counts when it is on screen and
+  /// at least 40 points each way, and it is modal at the modal-panel layer or where accessibility marks it AXModal.
+  /// Windows above that layer are no app windows (Stacking.isAppWindow): a pop-up menu, a help tag, a list of
+  /// suggestions a field puts up there. So none of those stops typing. It costs one read of the window list, and a
+  /// read of AXModal only for a window of the app in front of `w` that the layer does not already mark. System
+  /// chrome has no dialog.
+  ///
+  /// Keys are asked this where the app does not say which window has its keyboard. A modal window takes all its
+  /// app's input, so it has the keys whatever else the app says of its focus (its focused element, its main
+  /// window), and nothing read after a raise would tell: in front such an app is taken at its pid. So keys, typed
+  /// text and a paste for the window behind it are refused before any goes, behind (checkKeyWindow) and in front
+  /// (bringForward), and the looks between keys ask again. A write that goes to an element by accessibility is not
+  /// keys and is not asked. An app that names its focused window is not asked either: the window it names decides.
+  private func dialogInFront(_ w: WindowInfo) -> Blocker? {
+    w.systemChrome ? nil : Blocker.dialog(platform.blockers(w))
+  }
+
+  /// The refusal for keys meant for a window behind a dialog of its app, where the app does not say which window has
+  /// its keyboard (dialogInFront). It is the answer a dialog gets that the app names as its key window: not
+  /// retryable, the reason `blocked`, the dialog in `blocked_by`, needs_foreground behind and a failure in front.
+  /// The sentence says what stands in front and not what was sent: a value can be written by then, with its keys or
+  /// its Return still to come, and the reply says that beside it (`input_sent`).
+  static func keysBehindDialog(_ dialog: Blocker, _ w: WindowInfo, inFront: Bool) -> ScreenError {
+    ScreenError(inFront ? .failed : .needsForeground,
+                "\(dialog.phrase) is a dialog in front of window \(w.id), so keys would not reach window \(w.id)\(inFront ? "" : " in front either"); act in window \(dialog.window.id) instead",
+                retryable: false, extra: ["reason": "blocked", "blocked_by": dialog.json])
+  }
+
+  /// What a look between keys in front says when the keyboard is no longer the window's: the reason, and the dialog
+  /// that stands in front of it where that is why (keysElsewhere).
+  static func focusChanged(by dialog: Blocker?) -> JSON {
+    var extra: JSON = ["reason": "focus_changed"]
+    if let dialog { extra["blocked_by"] = dialog.json }
+    return extra
+  }
 
   /// A command of the app's menu bar acts on the key window, as keys do (checkKeyWindow), and is refused while that
   /// is another window, with the reason `key_window` for a caller to act on. A press on the item cannot bring the
