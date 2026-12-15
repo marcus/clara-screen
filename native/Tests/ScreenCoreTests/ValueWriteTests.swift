@@ -1558,6 +1558,81 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(mac.front, 100)
   }
 
+  /// Where the two stops meet. In a page of a WebKit browser that is not in front the field's focus is not written,
+  /// and the refusal for that names method foreground beside a click on the field. With a password field holding
+  /// the page's keyboard the foreground is no sure way on for a value: there the write comes first, and it is
+  /// stopped for the same password field where that keeps the keyboard past the field's press, as it does on this
+  /// page. So the keys stop as they do in front, with the refusal that names the click alone.
+  func testBehindAPasswordFieldThatHasTheKeyboardOfAWebKitPageStopsTheKeysOfAValueAndNamesTheClick() throws {
+    let field = "\(AXTree.shortRole("AXTextField")) \"Cabin note\""
+    func behind(focus: String?) {
+      setUp()
+      page(focus: focus, pressMoves: false)
+      mac.stealFocusOnFocus = true
+      mac.values = ["field": "Ferry ticket", "other": "Ada"]
+      mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]   // it could be clicked
+      selectAllInTheMenu()
+      keysLand { [unowned self] in self.mac.focused }
+    }
+    func untouched(_ what: String) {
+      XCTAssertFalse(mac.log.contains("focus field"), "\(what): no focus was written")
+      XCTAssertFalse(mac.log.contains("menu Edit > Select All"), what)
+      XCTAssertTrue(mac.posted.isEmpty, "\(what): no key and no click went")
+      XCTAssertEqual(mac.front, 100, "\(what): the app that was in front still is")
+      XCTAssertEqual(mac.values, ["field": "Ferry ticket", "other": "Ada"], what)
+    }
+    behind(focus: "pw")
+    let e = error { try self.set("field", "Pier 9", .event) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false, "the same call would find the keyboard there again")
+    XCTAssertEqual(e?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(e?.detail, "Target has its keyboard focus in a password field, where the keys of a value for \(field) would go; nothing was typed. Click \(field) first, then send the value again")
+    XCTAssertFalse(e?.detail.contains("foreground") ?? true, "the way that is stopped for the same field is not named")
+    XCTAssertFalse(e?.detail.contains("Passphrase") ?? true, "the password field is called that and nothing else")
+    XCTAssertNil(e?.extra["focus_click"])
+    untouched("a password field has the keyboard")
+    // The way the other refusal names is stopped for the same field, with the window in front too.
+    try foregroundLease()
+    let front = error { try self.set("field", "Pier 9", .foreground) }
+    XCTAssertEqual(front?.code, .failed)
+    XCTAssertEqual(front?.extra["reason"] as? String, "secure_field")
+    XCTAssertTrue(mac.posted.isEmpty)
+
+    // What is not that stop keeps the refusal it had, which may be sent again in front: another field of the page
+    // that has the keyboard, a page that names no focus, and a password field in another window of the app.
+    let others: [(what: String, make: (FakeMac) -> Void)] = [
+      ("another field has the keyboard", { _ in }),
+      ("the app names no focus", { $0.focused = nil }),
+      ("a password field in another window of the app", { $0.focused = "pw"; $0.elementWindows["pw"] = 8 }),
+    ]
+    for c in others {
+      behind(focus: "other")
+      c.make(mac)
+      let gate = error { try self.set("field", "Pier 9", .event) }
+      XCTAssertEqual(gate?.code, .needsForeground, c.what)
+      XCTAssertEqual(gate?.retryable, true, c.what)
+      XCTAssertEqual(gate?.extra["reason"] as? String, "takes_front", c.what)
+      XCTAssertTrue(gate?.detail.hasSuffix("retry with method foreground, or click the field first and send this again") == true, "\(c.what): \(gate?.detail ?? "")")
+      untouched(c.what)
+    }
+
+    // A repair keeps its own refusal too, which says that a write went before the keys were tried: the page takes
+    // the field's press, takes the write nowhere and puts its focus in its password field as it does.
+    setUp()
+    page(focus: "other")
+    mac.stealFocusOnFocus = true
+    mac.values = ["field": "Ferry ticket", "other": "Ada"]
+    selectAllInTheMenu()
+    keysLand { [unowned self] in self.mac.focused }
+    mac.writesLandIn = { [unowned self] _ in self.mac.focused = "pw"; return nil }
+    let repair = error { try self.set("field", "Pier 9") }
+    XCTAssertEqual(repair?.code, .needsForeground)
+    XCTAssertEqual(repair?.extra["reason"] as? String, "takes_front")
+    XCTAssertTrue(repair?.detail.hasPrefix("\(field) did not take the accessibility write, and it could not be typed instead: ") == true, repair?.detail ?? "")
+    XCTAssertFalse(mac.log.contains("focus field"))
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
   func testAPasteThatDoesNotShowIsAMissAndNoKeyFollowsIt() {
     mac.ignoreSetValue = true
     mac.values = ["field": "Ferry ticket", "area": "Draft"]

@@ -3465,12 +3465,15 @@ public final class Runner<P: Platform> {
               // the app names as its focus is looked at here.
               _ = try replacementFocus(e, in: w, info, clicked: extra["focus_click"] != nil, foreground: foreground)
             }
-          } catch let kept as ScreenError where !repair && inWeb && kept.extra["reason"] as? String == "focus_elsewhere"
-                    && keyboardIsInPasswordField(of: w) {
-            // The keyboard stayed in a password field of the page. The refusal for any other element names method
-            // foreground, which for a value is the write first: that is stopped for the same password field. A
-            // repair keeps the refusal it had, which says that a write went before the keys were tried.
-            throw Self.keysBesidePassword(w, info, clicked: kept.extra["focus_click"] != nil)
+          } catch let kept as ScreenError where !repair && inWeb && Self.leftTheKeyboardWhereItWas(kept) && keyboardIsInPasswordField(of: w) {
+            // The keyboard is in a password field of the page. It stayed there after the field was focused, or the
+            // focus was not written at all, since from the background that write brings a WebKit browser forward
+            // (the refusal `takes_front`). The refusal for any other element names method foreground, which for a
+            // value is the write first: where the password field keeps the keyboard past the field's press, that
+            // is stopped for it too. The click is the way that needs neither. A repair keeps the refusal it had,
+            // which says that a write went before the keys were tried.
+            throw Self.keysBesidePassword(w, info, clicked: kept.extra["focus_click"] != nil,
+                                          focusAsked: kept.extra["reason"] as? String != "takes_front")
           }
         } catch let refused as ScreenError where repair && (refused.code == .needsForeground || refused.code == .failed) && d.typed == 0
                   && refused.extra["reason"] as? String != "secure_field" {
@@ -3520,6 +3523,14 @@ public final class Runner<P: Platform> {
     var keys = a; keys.op = .keys; keys.keys = [combo]
     try sendEvents(keys, w, element: e, globalPoint: point, start: start, foreground: true, d)
     return true
+  }
+
+  /// A refusal that ends the keys of a value before any went, with the keyboard still where it was: the app went
+  /// on naming another element after the field was focused (`focus_elsewhere`), or the focus was not written,
+  /// since from the background that write brings a WebKit browser forward (`takes_front`).
+  private static func leftTheKeyboardWhereItWas(_ refusal: ScreenError) -> Bool {
+    let reason = refusal.extra["reason"] as? String
+    return reason == "focus_elsewhere" || reason == "takes_front"
   }
 
   /// Whether the app names a password field of this window as its keyboard focus: what stops a value write into
