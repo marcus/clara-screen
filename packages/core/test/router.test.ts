@@ -702,6 +702,41 @@ test("letters inside a title bar label press what has them in the window, and ne
   assert.deepEqual([(await fares.router.click(MAIL, 'Minimize')).detail?.ref, sent(fares.desktop)], ['e4', [['press', 'e4']]])
 })
 
+test("a title bar button's line is listed for the name whose letters it holds, and for no other: each end of a drag has its own", async () => {
+  const minimize = 'e4 AXButton "minimize" press titlebar @28,8 14×14', fullScreen = 'e6 AXButton "full screen" press titlebar @68,8 14×14'
+  const text = 'e1 AXStaticText "Sailings today"'
+  const { desktop, router } = setup()
+  desktop.tree = [text, minimize, fullScreen].join('\n')
+  const ended = async (from: string, to: string) => {
+    const drag = await router.drag(MAIL, from, to)
+    return [drag.ok, drag.error?.code, drag.error?.message, drag.error?.detail]
+  }
+  // The start is a name that nothing holds and the end is letters of `full screen`. The refusal is about the start,
+  // and the button that holds the end's letters is no answer about it.
+  assert.deepEqual(await ended('Archive', 'Screen'), [false, 'not_found', '"Archive" was not found', { reason: 'target_not_found' }])
+  // Both ends are letters of a button. The refusal names the start, and lists the start's button and not the end's.
+  assert.deepEqual(await ended('Min', 'Screen'), [false, 'not_found', '"Min" was not found', { reason: 'target_not_found', candidates: [minimize] }])
+  // The start is an element, so the refusal is about the end, and lists the end's button.
+  assert.deepEqual(await ended('Sailings today', 'Screen'), [false, 'not_found', '"Screen" was not found', { reason: 'target_not_found', candidates: [fullScreen] }])
+  assert.equal(desktop.of('act').length, 0)
+
+  // Intents in flight in one route context: each refusal lists the button that holds its own name's letters, and
+  // the one about a name no button holds lists none.
+  const shared = {}
+  const said = (results: Awaited<ReturnType<typeof router.click>>[]) => results.map(r => [r.error?.message, r.error?.detail?.candidates])
+  assert.deepEqual(said(await Promise.all(['Screen', 'Min', 'Archive'].map(name => router.click(MAIL, name, {}, shared)))),
+    [['"Screen" was not found', [fullScreen]], ['"Min" was not found', [minimize]], ['"Archive" was not found', undefined]])
+  // And in its own window: the same letters in a window whose title bar has no such button list none.
+  desktop.tree = window => (window === MAIL ? [text, fullScreen] : [text]).join('\n')
+  assert.deepEqual(said(await Promise.all([MAIL, NOTES].map(window => router.click(window, 'Screen', {}, shared)))),
+    [['"Screen" was not found', [fullScreen]], ['"Screen" was not found', undefined]])
+  // A line is kept for the intent that found it. The next one in that context, by the same letters in the same
+  // window, reads a title bar that no longer has the button, and lists none.
+  desktop.tree = text
+  assert.deepEqual((await router.click(MAIL, 'Screen', {}, shared)).error?.detail, { reason: 'target_not_found' })
+  assert.equal(desktop.of('act').length, 0)
+})
+
 test("the title bar's own button wins no tie, and is not pressed after a look past the view that fell short", async () => {
   const titleBar = ['e3 AXButton "close" press titlebar @8,8 14×14', 'e4 AXButton "minimize" press titlebar @28,8 14×14', 'e5 AXButton "zoom" press titlebar @48,8 14×14']
   const sent = (desktop: Desktop) => desktop.of('act').map(f => [f.act, f.target.ref])

@@ -106,13 +106,15 @@ const words = (t: TargetSpec): string | undefined => t.name ?? t.text
 const named = (t: TargetSpec): boolean => Boolean(t.ref || t.exactName || t.name || t.text || t.role)
 const ok = (detail?: Record<string, unknown>): Outcome => ({ ok: true, ...(detail ? { detail } : {}) })
 const fail = (code: RouteErrorCode, message: string, extra: { terminal?: boolean; detail?: Record<string, unknown> } = {}): Outcome => ({ ok: false, code, message, ...extra })
-const notFound = (what: string): Outcome => fail('not_found', `${what} was not found`)
+/** The sentence for what a route did not find. A title bar button's line is kept under it (heldUnder), so it is written in one place. */
+const missing = (what: string): string => `${what} was not found`
+const notFound = (what: string): Outcome => fail('not_found', missing(what))
 /**
  * A target that a route did not find, by its own way of looking: the tree, or a page. Nothing was sent for it, and
  * the next route looks its own way. `detail.reason` is the one a named act gives when a whole read has no such
  * element, so a caller tells none from several (`target_ambiguous`) the same way on an intent and on an act.
  */
-const noTarget = (what: string): Outcome => ({ ok: false, code: 'not_found', message: `${what} was not found`, detail: { reason: 'target_not_found' }, unsent: true })
+const noTarget = (what: string): Outcome => ({ ok: false, code: 'not_found', message: missing(what), detail: { reason: 'target_not_found' }, unsent: true })
 const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 /** How long a text is in characters, as the helper counts them: a letter with its accents is one, and so is an emoji. */
 const characters = (text: string): number => [...GRAPHEMES.segment(text)].length
@@ -130,6 +132,8 @@ const READ_WITHOUT_PAGE = "the window's page was missing from the read, and this
 type Lookup = { menubar?: boolean; prefer?: readonly string[]; dropdown?: boolean; in?: 'web' }
 /** An element a name stands for, by reading alone, with its line where the read has one. `offscreen`: it lies outside the visible part of the window. */
 type Looked = { ref: string; line?: string; offscreen?: true }
+/** What a title bar button's line is kept under (IntentRouter.holders): the window it was read in, and the sentence a route says of the words it holds the letters of when it does not find them. */
+const heldUnder = (window: number, sentence: string): string => JSON.stringify([window, sentence])
 /** One lookup of a name: the same window, words, role and way of looking are the same question. */
 const lookupKey = (window: number, t: TargetSpec, options: Lookup): string => JSON.stringify([window, t.exactName ?? null, t.role ?? null, words(t) ?? null, options.prefer ?? null, options.menubar === true, options.dropdown === true, options.in ?? null])
 /** What an exact name may stand beside. A second aim would be read by some routes and not by others. */
@@ -382,8 +386,13 @@ export class IntentRouter {
   private options: RouterOptions
   /** What the names of an intent stand for, as looked up ahead of its routes (settle), by the context it runs in. */
   private settled = new WeakMap<RouteContext, Map<string, { found: Looked | undefined; at: number }>>()
-  /** The lines of the title bar's buttons that only hold a name no element has (lookUp), for the refusal that ends the intent. */
-  private holders = new WeakMap<RouteContext, string[]>()
+  /**
+   * The lines of the title bar's buttons that only hold a name no element has (lookUp), by the context an intent
+   * runs in. Each is kept with the words it was found for (heldUnder), for the refusal that says of those words
+   * that they were not found: a drag has two names, and the line of one end is no answer about the other. An
+   * intent starts with none (routed), so what an earlier one in the same context kept is not listed by a later one.
+   */
+  private holders = new WeakMap<RouteContext, Map<string, string[]>>()
   constructor(registry: CapabilityRegistry, options: RouterOptions = {}) { this.registry = registry; this.options = options }
 
   private now(): number { return this.options.now?.() ?? Date.now() }
@@ -632,10 +641,10 @@ export class IntentRouter {
     error ??= strategy === 'auto'
       ? { code: 'no_route', message: `nothing could attempt this ${intent.verb}: ${skipped.map(s => `${s.backend} (${s.reason})`).join('; ') || 'no backend is registered'}` }
       : skipError ?? { code: 'no_route', message: `no ${strategy} backend is registered` }
-    // No route found the name, and a title bar button holds its letters: the refusal lists that button's line, where
-    // it lists none of its own.
-    const holders = this.holders.get(ctx)
-    if (holders && error.code === 'not_found' && !error.detail?.candidates) error = { ...error, detail: { ...error.detail, candidates: holders } }
+    // No route found a name, and a title bar button holds its letters: the refusal that says of that name that it
+    // was not found lists that button's line. A refusal about another name, or about anything else, lists none.
+    const holders = this.holders.get(ctx)?.get(heldUnder(intent.window, error.message))
+    if (holders) error = { ...error, detail: { ...error.detail, candidates: holders } }
     return finish({ ok: false, error, ...(blocker ? { blocker } : {}) })
   }
 
@@ -886,9 +895,14 @@ export class IntentRouter {
       found = await look({})
     }
     // No element has the words, and a title bar button only holds them (AxBackend.only): none for the tree, as for
-    // any name it does not hold, and the routes go on. The button's line goes with the refusal that ends the intent.
+    // any name it does not hold, and the routes go on. The button's line is kept with those words, for the refusal
+    // that says they were not found.
     if (found && !('ref' in found) && !t.exactName && found.detail.reason === 'target_not_found') {
-      if (found.detail.candidates) this.holders.set(ctx, found.detail.candidates)
+      if (found.detail.candidates) {
+        // A button holds the words, so there are words, and describeTarget says them as every route does.
+        const kept = this.holders.get(ctx) ?? new Map<string, string[]>()
+        this.holders.set(ctx, kept.set(heldUnder(window, missing(describeTarget(t)!)), found.detail.candidates))
+      }
       return undefined
     }
     // Words that a read without its page lists none or one of: no route that reads the tree goes by it, and the others do.
