@@ -23,7 +23,7 @@ import { ACT_KINDS, CdpBackend, INTENT_VERBS, refusalFromHelper, OffHelperPort, 
 import type { BlockerInfo, HelperEvent, HelperPort, HelperReply, HelperState, Intent } from '../../core/src/index.ts'
 import { COMMAND_OPTIONS, main, toolCall } from '../src/cli.ts'
 import { installSkill } from '../src/install-skill.ts'
-import { MAX_BATCH_REPLY_BYTES, MCP_PROTOCOL_VERSIONS, McpServer, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, SERVER_USAGE, TOOLS, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, serverOptionsFromArgv, toolFailed } from '../src/mcp.ts'
+import { MAX_BATCH_REPLY_BYTES, MCP_PROTOCOL_VERSIONS, McpServer, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, SERVER_USAGE, TOOLS, TOOL_TABLE, callTool, createRuntime, defaultShotsPath, runtimeOptionsFromArgv, serveStdio, serverOptionsFromArgv, toolFailed } from '../src/mcp.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const CLI = join(here, '../src/cli.ts'), MCP = join(here, '../src/mcp.ts')
@@ -2187,6 +2187,178 @@ test('tools/list offers porcelain and plumbing with schemas', async () => {
   assert.deepEqual((intent.inputSchema.properties.strategy as { enum: string[] }).enum, ['auto', 'ax', 'cdp', 'vla', 'event', 'foreground'])
   assert.match(intent.description, /click: ax > cdp > vla > window_event > foreground/)
   assert.match(intent.description, /drag: cdp > vla\+cdp > vla\+foreground > foreground/)
+})
+
+test('tools/list keeps to the part of JSON Schema that readers of tool parameters share, and to a size in bytes: one type for every schema, no union, no keyword off the list', async () => {
+  const { rt } = await runtime()
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 4, method: 'tools/list' })
+  const tools = (reply!.result as { tools: { name: string; description: string; inputSchema: Record<string, unknown> }[] }).tools
+  // A client hands the list to a reader of tool parameters: a validator, or whatever makes a typed parameter of
+  // each property. Several of those know only a part of JSON Schema, and one that meets a schema it cannot read
+  // may refuse the whole list, not the one tool. No such reader is asked here. So each rule below has a reason
+  // that can be checked without one: in the schema dialects, or in what a typed parameter can hold. What the list
+  // may not say, a description says in words, and a call is held to the table all the same (the test after this).
+  //
+  // 1. Every schema names one type, by one of these words. A schema with no type takes any value and a list of
+  //    types several kinds, and neither is one typed parameter. A list of types is not in the OpenAPI 3.0 schema
+  //    object either, where a type is one word.
+  const TYPES = ['string', 'number', 'integer', 'boolean', 'array', 'object']
+  // 2. No keyword but these. Each has had one meaning in JSON Schema from draft 4 to 2020-12 and has it in the
+  //    OpenAPI 3.0 schema object. That leaves out:
+  //    - every union (anyOf, oneOf, allOf, not). A value of several shapes has no one type (rule 1), so the list
+  //      names one shape and the description says the others. A union under a type of its own says only which
+  //      keys are needed, in branches that are schemas with no type, and that is said in words as well.
+  //    - an exclusive bound. It is a number in JSON Schema from draft 6 on and a boolean before that and in
+  //      OpenAPI 3.0, so one reading of it is always wrong. minimum reads alike in all of them.
+  //    - what no tool needs today ($ref, const, format, pattern and the like). A tool that comes to need one
+  //      fails here, which makes the keyword a decision.
+  //    additionalProperties is how a client that validates is told that a call takes no other key.
+  const KEYWORDS = ['type', 'description', 'properties', 'required', 'additionalProperties', 'items', 'enum', 'minimum', 'maximum', 'minItems', 'maxItems', 'minProperties', 'default']
+  const faults: string[] = []
+  const once = (list: unknown[]): boolean => new Set(list).size === list.length
+  const walk = (schema: unknown, at: string): void => {
+    if (!schema || typeof schema !== 'object' || Array.isArray(schema)) { faults.push(`${at} is no schema`); return }
+    const s = schema as Record<string, unknown>
+    const { type, description, items, required, additionalProperties } = s
+    const values = s.enum
+    if (typeof type !== 'string' || !TYPES.includes(type)) faults.push(`${at}: type ${JSON.stringify(type)}`)
+    for (const key of Object.keys(s)) if (!KEYWORDS.includes(key)) faults.push(`${at}: ${key}`)
+    if (description !== undefined && (typeof description !== 'string' || !description)) faults.push(`${at}: description`)
+    // 3. An enum is a list of strings on a string, at least one and each once. A reader that makes names out of an
+    //    enum has no name for true or 2, and an enum of true and false says no more than the type boolean does.
+    //    Before draft 6 an enum with nothing in it, or with a value twice, is not allowed.
+    if (values !== undefined && (type !== 'string' || !Array.isArray(values) || !values.length || !once(values) || values.some(value => typeof value !== 'string'))) faults.push(`${at}: enum`)
+    // 4. A list says what it holds, as one schema, and nothing else has items. The OpenAPI 3.0 schema object asks
+    //    for items on a list, and a list of schemas there, one for each place, is in neither it nor 2020-12.
+    if (type === 'array' ? !items || Array.isArray(items) : items !== undefined) faults.push(`${at}: items`)
+    if (items !== undefined) walk(items, `${at}[]`)
+    // 5. Properties, required keys and a closed set of keys are an object's. The required keys are among its
+    //    properties, at least one and each once. A key twice is allowed in no draft, and an empty list not before
+    //    draft 6 or in OpenAPI 3.0. A key that is required and not described gives a reader no parameter to make.
+    //    A set of keys is closed with false or left open: a schema there would describe keys the list does not name.
+    const properties = (type === 'object' && s.properties && typeof s.properties === 'object' ? s.properties : {}) as Record<string, unknown>
+    if (type !== 'object' && ['properties', 'required', 'additionalProperties', 'minProperties'].some(key => key in s)) faults.push(`${at}: a keyword of an object on ${String(type)}`)
+    if (required !== undefined && !(Array.isArray(required) && required.length > 0 && once(required) && required.every(key => typeof key === 'string' && key in properties))) faults.push(`${at}: required`)
+    if (additionalProperties !== undefined && additionalProperties !== false) faults.push(`${at}: additionalProperties`)
+    // 6. A range is a number's and a count of items a list's. JSON Schema passes over a keyword on a type it is
+    //    not for, so one there is a mistake, and a reader that is stricter than JSON Schema may refuse it.
+    if (type !== 'number' && type !== 'integer' && ('minimum' in s || 'maximum' in s)) faults.push(`${at}: a range on ${String(type)}`)
+    if (type !== 'array' && ('minItems' in s || 'maxItems' in s)) faults.push(`${at}: a count of items on ${String(type)}`)
+    for (const [name, sub] of Object.entries(properties)) walk(sub, `${at}.${name}`)
+  }
+  for (const tool of tools) {
+    walk(tool.inputSchema, tool.name)
+    // The arguments of a tool are an object that lists its keys, and closed.
+    assert.deepEqual([tool.inputSchema.type, typeof tool.inputSchema.properties, tool.inputSchema.additionalProperties], ['object', 'object', false], tool.name)
+  }
+  assert.deepEqual(faults, [])
+
+  // Which shape the list names for each value that takes more than one, and the words of its description that say
+  // the other. The other is taken as before. A caller that sends it is served, and one that checks its arguments
+  // against the list first sends the one named here.
+  const named = (path: string): { type?: unknown; description?: string } => path.split('.').reduce<any>((schema, key) => key.endsWith('[]') ? schema?.properties?.[key.slice(0, -2)]?.items : schema?.properties?.[key], { properties: Object.fromEntries(tools.map(tool => [tool.name, tool.inputSchema])) }) ?? {}
+  const SHAPES: Record<string, [type: string, other: RegExp]> = {
+    'desktop_act.keys': ['array', /A string is a list of one\./],
+    'desktop_intent.path': ['array', / or "File>Export>PNG"/],
+    'desktop_act.target': ['object', /Or the same as a string: /],
+    'desktop_act.to': ['object', /Or the same as a string: /],
+    'desktop_act.path[]': ['object', /Or the same as a string: /],
+    'desktop_intent.target': ['string', / or an object with any of /],
+    'desktop_intent.from': ['string', / or an object with any of /],
+    'desktop_intent.to': ['string', / or an object with any of /],
+    'desktop_intent.container': ['string', / or an object with any of /],
+    'desktop_look.crop': ['object', / or "x,y,w,h"/],
+    'desktop_read_text.crop': ['object', /as desktop_look takes it/],
+    'desktop_intent.roi': ['object', / or "100,40,300,200"/],
+    'desktop_vla.roi': ['object', / or "100,40,300,200"/],
+    'desktop_window.display': ['string', / or numeric display id/],
+    'desktop_batch.steps[].requireEffect': ['boolean', /"changed": /],
+    'desktop_batch.steps[].expectChanged': ['boolean', /Alias for requireEffect/],
+    // Text says both that a lease takes, the digits of a window and the word. The number is the other shape.
+    'desktop_lease.window': ['string', /A window number, or "foreground"/],
+  }
+  for (const expect of ['desktop_intent.expect', 'desktop_act.expect', 'desktop_batch.expect', 'desktop_batch.steps[].expect']) {
+    // One shape, and the words for the branches that said which of its keys are needed.
+    SHAPES[expect] = ['object', /: give ax, window or both\./]
+    SHAPES[`${expect}.ax.value`] = ['string', /A number is taken as its text, and true or false /]
+  }
+  assert.deepEqual(Object.entries(SHAPES).filter(([path, [type, other]]) => named(path).type !== type || !other.test(named(path).description ?? '')).map(([path]) => `${path} is listed as ${String(named(path).type)}: ${named(path).description}`), [])
+  // And no other place takes a shape the list does not name. The table, which judges a call, is walked beside the
+  // list: where it has a union, a list of types or no type at all, the place is on the list above. So a value that
+  // comes to take a second shape fails here, until its description says so and the words are pinned above.
+  const wider: string[] = []
+  const judged = (schema: any, at: string): void => {
+    if (schema.anyOf || typeof schema.type !== 'string') wider.push(at)
+    const shape = schema.anyOf?.find((branch: any) => branch.type !== undefined) ?? schema
+    for (const [name, sub] of Object.entries(shape.properties ?? {})) judged(sub, `${at}.${name}`)
+    if (shape.items) judged(shape.items, `${at}[]`)
+  }
+  for (const tool of TOOL_TABLE) for (const [name, sub] of Object.entries(tool.inputSchema.properties)) judged(sub, `${tool.name}.${name}`)
+  assert.deepEqual(wider.sort(), Object.keys(SHAPES).sort())
+
+  // Bytes. A model reads the whole list before its first call, in every session, so the list has a size that it
+  // does not outgrow unseen: each tool's, and the whole. A tool's number is its size when it was written, with
+  // the changes then open counted in, to the next hundred. The whole's is the same to the next thousand, so that
+  // a sentence on one tool is a decision on that tool's line and the size of the list a decision on its own. A
+  // tool or a list that passes its number fails here. Whoever raises a number does it in the same change, and
+  // says there what the bytes buy.
+  const CEILING: Record<string, number> = {
+    desktop_intent: 7200,
+    desktop_clipboard: 700,
+    desktop_windows: 2000,
+    desktop_window: 1400,
+    desktop_look: 1500,
+    desktop_read_text: 1200,
+    desktop_ax: 3300,
+    desktop_act: 7500,
+    desktop_vla: 1700,
+    desktop_open: 3800,
+    desktop_quit: 800,
+    desktop_batch: 9500,
+    desktop_cdp: 600,
+    desktop_lease: 800,
+    desktop_health: 600,
+    desktop_policy: 1000,
+  }
+  const WHOLE = 43_000
+  const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value))
+  assert.deepEqual(tools.map(tool => tool.name).sort(), Object.keys(CEILING).sort(), 'a new tool is given a ceiling of its own here')
+  assert.deepEqual(tools.filter(tool => bytes(tool) > CEILING[tool.name]!).map(tool => `${tool.name} is ${bytes(tool)} bytes, over ${CEILING[tool.name]}`), [])
+  assert.ok(bytes(tools) <= WHOLE, `the list is ${bytes(tools)} bytes, over ${WHOLE}`)
+  await rt.session.close()
+})
+
+test('a call may still give every shape the tool list does not name: the list describes a call, and the check of its values is the judge', async () => {
+  const { helper, rt } = await runtime(noApps)
+  const act = (args: object, beside: object = {}) => ({ tool: 'desktop_act', args: { window: 11, ...args }, ...beside })
+  const hold = (window: unknown) => ({ tool: 'desktop_lease', args: { action: 'hold', window } })
+  const steps = [
+    // keys is listed as a list of strings. One string is a list of one.
+    act({ act: 'keys', keys: 'cmd+s' }),
+    // path is listed as a list of titles. One string names the same path.
+    { tool: 'desktop_intent', args: { verb: 'menu', window: 11, path: 'File>Save' } },
+    // display is listed as main or secondary. The number of a display is taken too.
+    { tool: 'desktop_window', args: { window: 11, display: 2 } },
+    // The window of a lease is listed as text. Its number is taken too, and the text says both: digits, the word.
+    hold(11), hold('11'), hold('foreground'),
+    // The target of an act is listed as an object, and that of an intent as a string.
+    act({ act: 'press', target: 'ref:e3' }),
+    act({ act: 'drag', target: 'point:10,20', to: 'point:30,40', path: ['point:20,30'] }),
+    { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: { name: 'Save', role: 'button' } } },
+    // A region is listed as an object.
+    { tool: 'desktop_look', args: { window: 11, crop: '0,0,100,50' } },
+    { tool: 'desktop_read_text', args: { window: 11, crop: '0,0,100,50' } },
+    { tool: 'desktop_vla', args: { window: 11, instruction: 'Click Save', roi: '100,40,300,200' } },
+    // An expected value is listed as text, and requireEffect as true or false.
+    act({ act: 'press', target: 'ref:e3', expect: { ax: { exactName: 'Save', value: true }, waitMs: 0 } }, { requireEffect: 'changed' }),
+    act({ act: 'press', target: 'ref:e3', expect: { ax: { exactName: 'Port', value: 7 }, waitMs: 0 } }, { expectChanged: 'changed' }),
+  ]
+  // A batch checks every step in full, in order, before it runs the first. So a last step that is wrong on purpose
+  // shows that every step before it passed the check, and that nothing ran.
+  const refused = await refusal(callTool(rt, 'desktop_batch', { steps: [...steps, act({ act: 'tap', target: 'ref:e3' })] }))
+  assert.deepEqual([refused.code, refused.message.split(',')[0]], ['bad_request', `steps[${steps.length}]: act is one of press`])
+  assert.deepEqual([helper.calls, rt.session.leases.all()], [[], []])
+  await rt.session.close()
 })
 
 test('tools/call returns text and structured content, marks failures, and attaches the image for a look', async () => {
@@ -5817,7 +5989,8 @@ test('MCP returns the full negotiated ROI view and trace for both Dexter tools i
   for (const { tool, args } of steps) {
     const props = tools.find((t: { name: string }) => t.name === tool).inputSchema.properties
     assert.match(props.roi.description, /magnify.*Dexter.*x, y, width, height.*window points/i)
-    assert.deepEqual(props.roi.anyOf.map((v: { type: string }) => v.type), ['object', 'string'])
+    // The list names the object. The string is in the description, and the second step sends one.
+    assert.deepEqual([props.roi.type, props.roi.required], ['object', ['x', 'y', 'width', 'height']])
     assert.equal(props.trace.type, 'boolean')
     assert.equal(props.noProgress.properties.minCalls.minimum, 2)
     const reply = await call(tool, args)

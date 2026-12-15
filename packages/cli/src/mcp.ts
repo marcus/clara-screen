@@ -202,11 +202,11 @@ const VLA_CONTROLS = {
 }
 const EXPECT = {
   type: 'object', additionalProperties: false, anyOf: [{ required: ['ax'] }, { required: ['window'] }],
-  description: 'Verify all requested conditions before continuing. Returns verification.outcome verified, failed or inconclusive. Verification never replays input. Default waitMs 1000.',
+  description: 'Verify all requested conditions before continuing: give ax, window or both. Returns verification.outcome verified, failed or inconclusive. Verification never replays input. Default waitMs 1000.',
   properties: {
     waitMs: WAIT,
     ax: { type: 'object', additionalProperties: false, minProperties: 1, description: 'Give exactName or role, or use the named or ref target of the action.',
-      properties: { exactName: { type: 'string' }, role: { type: 'string' }, value: { type: ['string', 'number', 'boolean'] },
+      properties: { exactName: { type: 'string' }, role: { type: 'string' }, value: { type: ['string', 'number', 'boolean'], description: 'The value as text. A number is taken as its text, and true or false for a checkbox or switch that reads 1 or 0.' },
         valueChanged: BOOL, focused: BOOL, selected: BOOL, exists: BOOL } },
     window: { type: 'object', additionalProperties: false, minProperties: 1,
       properties: { opened: BOOL, closed: BOOL, titleContains: { type: 'string' }, titleChanged: BOOL } },
@@ -226,8 +226,9 @@ const STEP = {
 }
 
 // Each schema lists every key its tool takes and is closed: callTool refuses what the schema does not list, so the
-// table is the only list there is and the two cannot drift.
-export const TOOLS: readonly ToolDef[] = [
+// table is the only list there is and the two cannot drift. A value is held to the shapes its schema names here
+// (checkValues). What a client is given is TOOLS, below the table: the same keys, each said as `listed` says it.
+export const TOOL_TABLE: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
     description: `Do something to a window and let the engine pick how. Verbs: ${INTENT_VERBS.join(', ')}. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Use {exactName, role?} for a whole label. Ambiguous matches return error.detail.candidates (reason target_ambiguous) before any route is tried. A named target is looked for once past the visible part of the window unless a control of that very name is in view (an exactName: unless an element in view has it); a match from a look there that was cut short comes back as a candidate, and one that stays out of view when asked to scroll there is refused with its ref (reason out_of_view). choose (not set_field) brings a dropdown to the option text names: exact, then ignoring case, then one unique part. One approval per route covers its focus, keys, presses, click and Escape. detail has chosen, valueAfter, verified, already (nothing was sent); no match, or several, is not_found with error.detail.options or candidates. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
@@ -370,6 +371,48 @@ export const TOOLS: readonly ToolDef[] = [
     inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['show', 'profiles', 'check'] }, actionClass: { type: 'string', enum: [...ACTION_CLASSES] }, window: { type: 'integer', description: 'With check: decide for this window, as a call on it. Then give no bundle and no userActive.' }, bundle: { type: 'string' }, userActive: { type: 'boolean' }, caller: { type: 'string' }, trustTier: { type: 'string' } } },
   },
 ]
+
+// Defined above the list, which is made as the module loads.
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+
+/**
+ * The shape the list gives a property to which the table gives none, because its tool judges it. The window of a
+ * lease is listed as text, which says both that a lease takes: the digits of a window (windowOf reads them as its
+ * number), and the word foreground. A number could not say the word.
+ */
+const LISTED_AS: Readonly<Record<string, Record<string, unknown>>> = { 'desktop_lease.window': { type: 'string' } }
+
+/**
+ * A schema of the table as the tool list says it. The list is read by validators of tool parameters that know only
+ * a part of JSON Schema, and one that meets a schema it cannot read may refuse the whole list. So the list keeps to
+ * what they share: one `type` for every schema, and no `anyOf`. Of the shapes a value may have, in an `anyOf` or
+ * a list of types, the list names the first the table names, which is the one its description leads with, and
+ * the description says the others. An `anyOf` whose branches name no type says only which keys are needed, and is
+ * left to the description as well. An exclusive bound is left out: it is a number in JSON Schema from draft 6 on
+ * and a boolean before that and in OpenAPI 3.0, so one of its readings is always wrong. The check says the bound
+ * to a call that is at it.
+ *
+ * The list describes a call and does not judge it. A call is held to the table (checkValues, and the parsers of
+ * targets, regions and expectations), whichever shape the list names, so nothing here changes what a call may
+ * send. A test holds the list to the subset and to its size in bytes, and every place where the table takes more
+ * than the list names to the words that say so.
+ */
+function listed(schema: Record<string, unknown>, at: string): Record<string, unknown> {
+  const { anyOf, ...own } = schema
+  const shape: unknown = Array.isArray(anyOf) ? anyOf.find(branch => isObject(branch) && branch.type !== undefined) : undefined
+  // Where the property and its shape both say a thing, as a description, the property's own stands.
+  if (isObject(shape)) return listed({ ...shape, ...own }, at)
+  return Object.fromEntries(Object.entries({ ...own, ...LISTED_AS[at] }).flatMap(([key, value]): [string, unknown][] => {
+    if (key === 'exclusiveMinimum') return []
+    if (key === 'type') return [[key, Array.isArray(value) ? value[0] : value]]
+    if (key === 'properties' && isObject(value)) return [[key, Object.fromEntries(Object.entries(value).map(([name, sub]) => [name, isObject(sub) ? listed(sub, `${at}.${name}`) : sub]))]]
+    if (key === 'items' && isObject(value)) return [[key, listed(value, `${at}[]`)]]
+    return [[key, value]]
+  }))
+}
+
+/** The tools as `tools/list` and the `tools` command give them: the table, with each schema as `listed` says it. */
+export const TOOLS: readonly ToolDef[] = TOOL_TABLE.map(tool => ({ ...tool, inputSchema: listed(tool.inputSchema, tool.name) as ToolDef['inputSchema'] }))
 
 type Args = Record<string, unknown>
 
@@ -950,7 +993,6 @@ const settleOf = (value: unknown): number => {
   return value
 }
 
-const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 /** `120,40` as a point. */
 const xy = (value: string): { x: number; y: number } | undefined => {
@@ -1368,7 +1410,8 @@ const PARSED = ['expect', 'steps', 'target', 'from', 'to', 'container', 'crop', 
  * once its targets are read (actNeeds, intentNeeds), so a target that cannot be read is named first.
  */
 function checkValues(tool: string, args: Args): void {
-  const properties = TOOLS.find(t => t.name === tool)?.inputSchema.properties as Record<string, Schema> | undefined
+  // The table, not the list a client is given: a value may have more shapes than the list names.
+  const properties = TOOL_TABLE.find(t => t.name === tool)?.inputSchema.properties as Record<string, Schema> | undefined
   if (!properties) return
   for (const [key, value] of Object.entries(args)) {
     if (value === undefined || value === null) continue
