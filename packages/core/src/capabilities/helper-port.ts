@@ -81,8 +81,8 @@ export interface HelperState { connected: boolean; socket: string; hello?: Helpe
 /**
  * An app that took the front during an act which reached it past the helper, and whether the front was handed back.
  * `focusNote` is the helper's reason beside a false: the front is left where it is when the person's own input may
- * have brought the app forward, when they had moved on, after the act's time, and while nothing may be brought
- * forward (a stop, a locked screen, another caller's hold).
+ * have brought the app forward, after the act's time, and while nothing may be brought forward (a stop, a locked
+ * screen, another caller's hold).
  */
 export interface FrontTaken { tookFocus: true; focusRestored: boolean; focusNote?: string }
 /** The helper's watch on the front for one such act (`HelperClient.watchFront`). */
@@ -407,6 +407,8 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.value_after === 'string' ? { valueAfter: message.value_after } : {}),
       ...(typeof message.took_focus === 'boolean' ? { tookFocus: message.took_focus } : {}),
       ...(typeof message.focus_restored === 'boolean' ? { focusRestored: message.focus_restored } : {}),
+      // Why the helper left the front where it is, beside a false: its own words, as on a reply.
+      ...(message.focus_restored === false && typeof message.focus_note === 'string' ? { focusNote: message.focus_note } : {}),
       // A choose aimed at what holds no options: the role that was found.
       ...(typeof message.role === 'string' ? { role: heldRole(message.role) } : {}),
     },

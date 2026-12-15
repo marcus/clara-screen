@@ -61,7 +61,7 @@ public final class LeaseTable {
   /// and a holder that has gone this long without renewing gives way to another client.
   public static let longestHold: TimeInterval = 60
 
-  private let lock = NSLock()
+  private let lock = StopLock()   // the stop key and a Stop on an agent take it
   private var leases: [String: Lease] = [:]
   /// The client (a socket connection) that set each lease last, and until when the lease keeps other clients out.
   /// `also`: the other clients that set it before and are still there. None: nobody said.
@@ -409,12 +409,15 @@ public final class LeaseTable {
     case could         // a shortcut, swipe, or click outside the front app
   }
   /// What the user did since `start` that bears on `target` coming forward over `front`. A click inside `front` cannot
-  /// bring another app forward.
+  /// bring another app forward. A click in `target` is theirs for certain only while nothing they did after it may
+  /// have taken them away again: a click anywhere else, a shortcut or a swipe. `start` can lie before the act that
+  /// is asked about, so they may have clicked in the app, left it, and have it brought forward over them.
   public func switchInput(since start: Date, front: Int32, target: Int32) -> SwitchSince {
     lock.withLock {
       let recent = switchInputs.filter { $0.at > start && !$0.opens }
       if recent.contains(where: { !$0.placed }) { return .pending }
-      if recent.contains(where: { $0.click && $0.pid == target }) { return .intoTarget }
+      if let into = recent.filter({ $0.click && $0.pid == target }).map(\.at).max(),
+         !recent.contains(where: { $0.at > into && (!$0.click || $0.pid != target) }) { return .intoTarget }
       if recent.contains(where: { !$0.click || $0.pid == nil || $0.pid != front }) { return .could }
       return .none
     }

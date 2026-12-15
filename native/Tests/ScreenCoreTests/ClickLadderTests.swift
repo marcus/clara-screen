@@ -1040,6 +1040,21 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(e?.extra["focus_restored"] as? Bool, true)
   }
 
+  func testAPressThatBroughtTheAppForwardHandsTheFrontBackWhateverThePersonPressedJustBefore() {
+    leases.noteOpenInput(now: t0.addingTimeInterval(-0.4))      // the person pressed Return a moment before
+    mac.onPress = { [unowned self] _ in mac.front = 200 }
+    let e = error { try self.click("port") }
+    XCTAssertEqual(e?.extra["reason"] as? String, "still_closed")
+    XCTAssertEqual(mac.front, 100)
+    let back = mac.log.firstIndex(of: "activate 100"), pointer = mac.log.firstIndex(of: "event")
+    XCTAssertNotNil(back)
+    XCTAssertNotNil(pointer)
+    if let back, let pointer { XCTAssertLessThan(back, pointer, "the pointer event is not sent with the app in front on the click's account") }
+    XCTAssertEqual(e?.extra["took_focus"] as? Bool, true)
+    XCTAssertEqual(e?.extra["focus_restored"] as? Bool, true)
+    XCTAssertNil(e?.extra["focus_note"])
+  }
+
   func testTheReplySaysTheFrontWasTakenWhereItCannotBeHandedBack() throws {
     // Another agent holds the foreground: the front is theirs to arrange, and the reply still says what happened.
     try leases.set(Lease(id: "F", agent: Agent(id: "doc", name: "Doc", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))

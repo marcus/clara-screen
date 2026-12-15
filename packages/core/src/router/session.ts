@@ -4740,7 +4740,7 @@ export class DesktopSession {
    * helper sees that: it hands the front back to where the person was. What this returns is called before the
    * reply. It answers `tookFocus` and `focusRestored` when the app took the front, with the helper's reason beside
    * a false when the front was left as it is (`focusNote`): the person's own input may have brought the app
-   * forward, they had moved on, or nothing may be brought forward just then. It answers nothing when the app stayed
+   * forward, or nothing may be brought forward just then. It answers nothing when the app stayed
    * behind, when the person clicked it themselves, and when no helper is there to see (`--socket off`, or a helper
    * that keeps no such watch). What the helper finds in the two seconds after that is kept for this caller's next
    * reply (`lateFocusOf`). The watch is for the process that owns the window. A page with no window of its own, as
