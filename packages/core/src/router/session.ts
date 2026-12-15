@@ -479,8 +479,9 @@ export interface LookResult {
   ax?: string
   /**
    * With `annotate`, in place of `ax`: why the legend was left out. The picture has its marks all the same. The
-   * word is the code a read of the tree would be refused with (`policy_denied`), or `needs_approval` where a
-   * person would be asked for the read: a look asks nobody for it, and `desktop_ax` does.
+   * word is the code a read of the tree would be refused with (`policy_denied`, or `approval_unavailable` where the
+   * read needs a person's yes and nothing is set up to ask), or `needs_approval` where a person would be asked for
+   * the read: a look asks nobody for it, and `desktop_ax` does.
    */
   axWithheld?: string
   /** Other windows fully cover this image's region. Pixels may be stale even when AX is live. */
@@ -3034,7 +3035,9 @@ export class DesktopSession {
     this.foregroundHolds.get(caller.id)?.looks.add(id)
     // The line of a picture taken after an act says where its file is. The act's line says it too, and a batch
     // that asked for a picture of its own writes no line: there this one is the only line that has it.
-    this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id, ...(after ? { path: result.path, after: true } : {}), ...(result.axWithheld ? { axWithheld: result.axWithheld } : {}) } })
+    // A look that gave its legend handed over the text of the window's tree, and its line says so (`ax`). A read of
+    // the tree leaves a decision on the trail, and the same text through a look is not to leave a plain look's line.
+    this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id, ...(after ? { path: result.path, after: true } : {}), ...(result.ax !== undefined ? { ax: true } : {}), ...(result.axWithheld ? { axWithheld: result.axWithheld } : {}) } })
     return result
   }
 
@@ -3063,7 +3066,9 @@ export class DesktopSession {
   private axWithheldFrom(caller: Caller, info: WindowInfo): string | undefined {
     const decision = this.policy.evaluate({ caller, actionClass: 'observe.ax', ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false })
     if (decision.effect === 'allow') return undefined
-    return decision.effect === 'prompt' ? 'needs_approval' : refusalFor(decision).code
+    // A read that needs a person's yes is asked for only where somebody can be asked. Where nothing is set up to
+    // ask, as under the stock command line and server, the read is refused, and the word is that refusal's.
+    return decision.effect === 'prompt' && this.policy.asks ? 'needs_approval' : refusalFor(decision).code
   }
 
   /**
