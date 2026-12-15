@@ -8543,6 +8543,38 @@ test('a policy file that writes a key twice stops the command and the server, na
   assert.deepEqual([decided.json.effect, decided.json.code], ['deny', 'hidden_app'])
 })
 
+test('a policy file that would be read looser than it was written stops the command and the server, naming the key and what its place takes', async () => {
+  const file = (name: string, policy: object): string => { const path = join(scratch, name); writeFileSync(path, JSON.stringify(policy)); return path }
+  const open = { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt', clipboard: 'deny' }
+  const none = Object.fromEntries(Object.keys(open).map(actionClass => [actionClass, 'deny']))
+  // The restriction that keeps the front for when the person is idle, written inside `effects`: a check of an act in
+  // front while the person is at work answered allow. `readonly` written again to deny a look: a check of a look
+  // answered allow. `systemChrome` written "false" in quotes: it stayed on. Each loaded, with at most a warning.
+  const stops: [name: string, policy: object, command: string[], message: string][] = [
+    ['late-brace-policy.json', { version: 1, defaultProfile: 'careful', profiles: { careful: { effects: { ...open, idleOnlyForeground: true } } } },
+      ['policy', 'check', '--class', 'act.foreground', '--bundle', 'com.example.till', '--user-active'], 'effects of profile careful holds idleOnlyForeground, which is a key of the profile: it goes beside effects, not in it'],
+    ['builtin-again-policy.json', { version: 1, defaultProfile: 'readonly', profiles: { readonly: { effects: none } } },
+      ['policy', 'check', '--class', 'observe.pixels', '--bundle', 'com.example.till'], 'profiles in the policy file holds readonly, which is a built-in profile: a built-in is not written again. Give yours another name'],
+    ['quoted-false-policy.json', { version: 1, systemChrome: 'false' }, ['policy', 'show'], 'systemChrome in the policy file is true or false, not a text'],
+  ]
+  for (const [name, policy, command, message] of stops) {
+    const path = file(name, policy)
+    const answer = await run('--socket', 'off', '--policy', path, ...command, '--compact')
+    assert.deepEqual([answer.code, answer.json.error, answer.json.effect, answer.json.systemChrome, answer.err], [1, { code: 'bad_config', message }, undefined, undefined, ''], name)
+    const server = await shell(MCP, ['--policy', path])
+    assert.deepEqual([server.code, server.stdout, server.stderr.trim()], [1, '', `clara-screen-mcp: ${message}`], name)
+    const viaCli = await shell(CLI, ['mcp', '--policy', path])
+    assert.deepEqual([viaCli.code, viaCli.stdout, viaCli.stderr.trim().split('\n')], [1, '', [`clara-screen: ${message}`, 'The MCP server did not start.']], name)
+  }
+  // Each written as its place takes it, the file decides: the front is kept for when the person is idle, a profile
+  // under a name of its own denies the look, and the preference is off.
+  const right = file('right-place-policy.json', { version: 1, defaultProfile: 'careful', systemChrome: false, callers: { 'night-desk': 'blind' }, profiles: { careful: { effects: open, idleOnlyForeground: true }, blind: { effects: none } } })
+  const front = await run('--socket', 'off', '--policy', right, 'policy', 'check', '--class', 'act.foreground', '--bundle', 'com.example.till', '--user-active', '--compact')
+  const look = await run('--socket', 'off', '--policy', right, 'policy', 'check', '--class', 'observe.pixels', '--bundle', 'com.example.till', '--for', 'night-desk', '--compact')
+  const shown = await run('--socket', 'off', '--policy', right, 'policy', 'show', '--compact')
+  assert.deepEqual([front.json.code, look.json.effect, shown.json.systemChrome, shown.json.warnings], ['user_active', 'deny', false, undefined])
+})
+
 test('a default policy file that cannot be reached stops the command and the server: only a name that is not there is no file', async () => {
   const { chmodSync } = await import('node:fs')
   const { policyFile } = await import('../src/mcp.ts')

@@ -119,6 +119,8 @@ A profile of your own goes in `profiles` under its name, with an effect for each
 | A name in `bundles`, `apps`, `callers`, `trustTiers` or `profiles` | A name that is not a key of the file itself: `version`, `defaultProfile`, `systemChrome`, `bundles`, `callers`, `trustTiers`, `profiles`, `protectedHosts`, `apps`. | Stops the file: such a name is a key of the file written a brace too late. Read as a name, `defaultProfile` inside `callers` would bind a caller that nobody is, and the default would stay as it was. |
 | A name in `profiles` | Up to 128 letters, digits, `.`, `_`, `:`, `/` and `-`, starting with a letter or digit, and none of `readonly`, `supervised`, `concurrent` and `unattended`. Under it an object. `name` in that object is left out or is the same name. | Stops the file. A built-in profile is not written again, stricter or looser: dropped, the built-in would be the one that applies. Give yours another name. A note such as `_comment` is no profile, and stops the file here. |
 | `defaultProfile`, and what a caller or a trust tier is bound to | The name of a built-in profile or of a profile in `profiles`, in the same case. | Stops the file, and the error lists the profiles there are. Read as `readonly`, such a reference would let a caller look where the profile that was meant may deny it. A note in `callers` or `trustTiers` is a caller or a tier bound to no profile, and stops the file. |
+| `systemChrome` | `true` or `false`, without quotes. | Stops the file: read loosely, `"false"` in quotes would leave it on. |
+| `version` | `1`, or left out. | Stops the file: a file written for another reader is not read by the rules of this one. |
 
 ## Apps an agent starts
 

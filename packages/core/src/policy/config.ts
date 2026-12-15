@@ -28,6 +28,8 @@
  * - a built-in profile written again, stricter or looser: the built-in was the one that applied.
  * - a profile that cannot be read, and a reference to a profile that is not there: it fell to `readonly`, which
  *   lets a caller look, and a profile of the file's own may deny that.
+ * - a preference that is not `true` or `false`: `systemChrome` written `"false"` stayed on.
+ * - a `version` that is not this reader's, and a file that holds `null`.
  *
  * Every one of those stops goes through one function (`unreadable` in parsePolicyConfig), so whether such a file
  * stops or loads without the part and with a warning is decided in one place.
@@ -133,8 +135,9 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   const unreadable: Unreadable = (message, detail) => { throw new ScreenRefusal('bad_config', message, detail ? { detail } : {}) }
   const file = isObject(raw) ? raw : {}
   // A file or a section that is something else has no rules to read, and no stricter reading: taken as empty, a
-  // list of apps to hide hid none of them.
-  if (raw !== undefined && raw !== null && !isObject(raw)) unreadable(`the policy file is an object, not ${shown(raw)}`)
+  // list of apps to hide hid none of them. A file that holds `null` is one of them. No file at all is given as
+  // nothing, and reads as the defaults. What the file holds in its place is named by its kind and not repeated.
+  if (raw !== undefined && !isObject(raw) && (raw !== null || typeof input === 'string')) unreadable(`the policy file is an object, not ${kind(raw)}`)
   // A key written twice in one object: only the last was read. Seen in the text alone, so a file given as an object
   // has none. The message names keys, each cut as `shown` cuts, and nothing a key holds.
   const twice = typeof input === 'string' ? writtenTwice(input, unreadKey) : undefined
@@ -147,7 +150,7 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     })
   }
   for (const name of ['bundles', 'callers', 'trustTiers', 'profiles', 'apps']) {
-    if (file[name] !== undefined && file[name] !== null && !isObject(file[name])) unreadable(`${name} in the policy file is an object, not ${shown(file[name])}`)
+    if (file[name] !== undefined && file[name] !== null && !isObject(file[name])) unreadable(`${name} in the policy file is an object, not ${kind(file[name])}`)
   }
   const migrated = isObject(file.apps) && file.version === undefined
   fileKeys('the policy file', file, FILE_KEYS, unreadable)
@@ -158,6 +161,8 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     const stray = entries(file[section]).map(([key]) => key).find(key => FILE_KEYS.includes(key))
     if (stray !== undefined) unreadable(`${section} in the policy file holds ${stray}, which is a key of the file: it goes beside ${section}, not in it`)
   }
+  // A file written for another reader is not read by this one's rules.
+  if (file.version !== undefined && file.version !== POLICY_CONFIG_VERSION) unreadable(`version in the policy file is ${POLICY_CONFIG_VERSION} or is left out: a file written for another reader is not read by this one's rules`)
 
   const profiles: Record<string, RiskProfile> = {}
   for (const [name, value] of entries(file.profiles)) {
@@ -245,7 +250,7 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   }
 
   // A list of hosts, each one readable: one that is not names no host to keep an agent from.
-  if (file.protectedHosts !== undefined && file.protectedHosts !== null && !Array.isArray(file.protectedHosts)) unreadable(`protectedHosts in the policy file is a list, not ${shown(file.protectedHosts)}`)
+  if (file.protectedHosts !== undefined && file.protectedHosts !== null && !Array.isArray(file.protectedHosts)) unreadable(`protectedHosts in the policy file is a list, not ${kind(file.protectedHosts)}`)
   const protectedHosts: string[] = []
   for (const entry of Array.isArray(file.protectedHosts) ? file.protectedHosts : []) {
     let read
@@ -253,9 +258,10 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     if (!protectedHosts.includes(read.entry)) protectedHosts.push(read.entry)
   }
 
-  // A preference with a permissive default: only a plain `false` switches it off.
+  // A preference: on unless the file says `false`. Anything but `true` or `false` was read as on, so `"false"`, 0
+  // and `"off"` left it on, with a word that only an agent reads.
+  if (file.systemChrome !== undefined && typeof file.systemChrome !== 'boolean') unreadable(`systemChrome in the policy file is true or false, not ${kind(file.systemChrome)}`)
   const systemChrome = file.systemChrome !== false
-  if (file.systemChrome !== undefined && typeof file.systemChrome !== 'boolean') warnings.push(`systemChrome is true or false, not ${JSON.stringify(file.systemChrome)}; leaving it on`)
 
   return {
     config: {

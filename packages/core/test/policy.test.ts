@@ -452,14 +452,15 @@ test('an empty or missing config parses to the defaults', () => {
 test('a section that is not an object, or a file that is not one, stops it: read as empty, a list of apps to hide hid none', () => {
   const said = (input: unknown): string => { try { parsePolicyConfig(input) } catch (error) { assert.ok(badConfig(error), String(error)); return (error as ScreenRefusal).message } return assert.fail(`read: ${JSON.stringify(input)}`) }
   const effects = BUILTIN_PROFILES.concurrent.effects
-  assert.equal(said({ bundles: ['com.example.ledger'] }), 'bundles in the policy file is an object, not ["com.example.ledger"]')
-  assert.equal(said('{"callers":"readonly"}'), 'callers in the policy file is an object, not "readonly"')
-  assert.equal(said({ trustTiers: 3 }), 'trustTiers in the policy file is an object, not 3')
-  assert.equal(said({ profiles: [{ name: 'careful', effects }] }), 'profiles in the policy file is an object, not [{"name":"careful","effects":{"observe.m...')
-  assert.equal(said({ apps: ['com.example.ledger'] }), 'apps in the policy file is an object, not ["com.example.ledger"]')
-  // And a file that is not an object at all: as text, or as what an embedder parsed from it.
-  for (const text of ['[]', '["readonly"]', '"readonly"', '7', 'true']) assert.equal(said(text), `the policy file is an object, not ${text}`)
-  for (const parsed of [[], ['readonly'], 7, true]) assert.equal(said(parsed), `the policy file is an object, not ${JSON.stringify(parsed)}`)
+  assert.equal(said({ bundles: ['com.example.ledger'] }), 'bundles in the policy file is an object, not a list')
+  assert.equal(said('{"callers":"readonly"}'), 'callers in the policy file is an object, not a text')
+  assert.equal(said({ trustTiers: 3 }), 'trustTiers in the policy file is an object, not a number')
+  assert.equal(said({ profiles: [{ name: 'careful', effects }] }), 'profiles in the policy file is an object, not a list')
+  assert.equal(said({ apps: ['com.example.ledger'] }), 'apps in the policy file is an object, not a list')
+  // And a file that is not an object at all: as text, or as what an embedder parsed from it. What stands there
+  // instead is named by its kind, and not repeated.
+  for (const [text, what] of [['[]', 'a list'], ['["readonly"]', 'a list'], ['"readonly"', 'a text'], ['7', 'a number'], ['true', 'true or false']] as const) assert.equal(said(text), `the policy file is an object, not ${what}`)
+  for (const [parsed, what] of [[[], 'a list'], [['readonly'], 'a list'], [7, 'a number'], [true, 'true or false']] as const) assert.equal(said(parsed), `the policy file is an object, not ${what}`)
   // Left out or null, a section has no rules, as before.
   assert.deepEqual(parsePolicyConfig({ bundles: null, callers: null, trustTiers: null, profiles: null, apps: null }), { config: { defaultProfile: 'concurrent', bundles: {}, callers: {}, trustTiers: {}, profiles: {}, systemChrome: true }, warnings: [], migrated: false })
 })
@@ -945,6 +946,38 @@ test('a built-in profile written again stops the file, and so does a profile tha
   assert.equal(long, `caller ${'c'.repeat(40)}... names a profile that is not there. The profiles are ${builtins}`)
 })
 
+test('a preference that is not true or false stops the file, and so does a version that is not this reader\'s and a file that holds null: what stands in a wrong place is named by its kind and not repeated', () => {
+  const said = (input: unknown): string => { try { parsePolicyConfig(input) } catch (error) { assert.ok(badConfig(error), String(error)); assert.equal((error as ScreenRefusal).detail, undefined); return (error as ScreenRefusal).message } return assert.fail(`read: ${JSON.stringify(input).slice(0, 200)}`) }
+  const kinds = [['false', 'a text'], ['off', 'a text'], [0, 'a number'], [null, 'null'], [[], 'a list'], [{}, 'an object']] as const
+
+  // `systemChrome` written "false" stayed on, with a warning that only an agent reads.
+  for (const [value, what] of kinds) assert.equal(said({ systemChrome: value }), `systemChrome in the policy file is true or false, not ${what}`)
+  assert.equal(said('{"version":1,"systemChrome":"false"}'), 'systemChrome in the policy file is true or false, not a text')
+  assert.deepEqual([true, false].map(value => parsePolicyConfig({ systemChrome: value }).config.systemChrome), [true, false])
+
+  // A file written for another reader was read by this one's rules, whatever it meant by its own.
+  const version = 'version in the policy file is 1 or is left out: a file written for another reader is not read by this one\'s rules'
+  for (const value of [2, 0, 1.5, '1', null, true, [1]]) assert.equal(said({ version: value, defaultProfile: 'readonly' }), version, JSON.stringify(value))
+  assert.equal(said('{"version":2,"bundles":{"com.example.till":"hidden"}}'), version)
+  assert.deepEqual([parsePolicyConfig({ version: 1 }).warnings, parsePolicyConfig('{"version":1.0}').warnings, parsePolicyConfig({}).migrated], [[], [], false])
+  // What a save writes is read again.
+  assert.equal(parsePolicyConfig(serializePolicyConfig({ defaultProfile: 'readonly' })).config.defaultProfile, 'readonly')
+
+  // A file that holds `null` has no rules to read, like one that holds a list. Given nothing at all, as by an
+  // embedder that has no file, the reader still answers with the defaults.
+  assert.deepEqual([said('null'), said(' null\n')], ['the policy file is an object, not null', 'the policy file is an object, not null'])
+  assert.deepEqual([parsePolicyConfig(null).config.defaultProfile, parsePolicyConfig(undefined).config.defaultProfile], ['concurrent', 'concurrent'])
+
+  // Nothing that stands in a wrong place is repeated, a megabyte of it no more than a word.
+  const big = 'v'.repeat(1_000_000)
+  for (const input of [{ systemChrome: big }, { bundles: big }, { callers: big }, { profiles: big }, { protectedHosts: big }, JSON.stringify(big)]) {
+    const message = said(input)
+    assert.ok(message.length < 80 && !message.includes('vv'), message.slice(0, 200))
+  }
+  assert.equal(said({ protectedHosts: 'bank.example' }), 'protectedHosts in the policy file is a list, not a text')
+  assert.equal(said({ protectedHosts: { host: 'bank.example' } }), 'protectedHosts in the policy file is a list, not an object')
+})
+
 // Preferences
 
 test('system chrome is a preference that is on by default, under every profile, and only a plain false switches it off', () => {
@@ -958,11 +991,9 @@ test('system chrome is a preference that is on by default, under every profile, 
   assert.equal(parsePolicyConfig({}).config.systemChrome, true)
   assert.deepEqual([parsePolicyConfig({ systemChrome: false }).config.systemChrome, parsePolicyConfig({ systemChrome: false }).warnings], [false, []])
   assert.equal(parsePolicyConfig({ systemChrome: true }).config.systemChrome, true)
-  // Read loosely, and the loose reading of a preference is its default.
+  // Anything else stops the file. Read loosely it was the default, and "false" in quotes left the preference on.
   for (const junk of ['false', 0, null, 'off']) {
-    const { config, warnings } = parsePolicyConfig({ systemChrome: junk })
-    assert.deepEqual([config.systemChrome, warnings.length], [true, 1], String(junk))
-    assert.match(warnings[0]!, /systemChrome is true or false/)
+    assert.throws(() => parsePolicyConfig({ systemChrome: junk }), (error: unknown) => badConfig(error) && (error as ScreenRefusal).message.startsWith('systemChrome in the policy file is true or false, not '), String(junk))
   }
   const saved = serializePolicyConfig({ systemChrome: false })
   assert.equal(JSON.parse(saved).systemChrome, false)
