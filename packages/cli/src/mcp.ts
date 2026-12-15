@@ -99,10 +99,11 @@ const isLink = (path: string): boolean => { try { return lstatSync(path).isSymbo
  * The refusal for a policy file that cannot be read: `file` is the policy file as it was looked up or named, `at`
  * is the name on its way that the error is about (the file itself, or a folder above it), and `error` is what the
  * system said, or its code. One sentence names the file and says why in words. It names paths as they were looked
- * up and nothing a link leads to: no link is read here. `wayOut` is for the default place, which nobody named: the
- * sentence then ends with how to run by another file.
+ * up and nothing a link leads to: no link is read here. `unnamed` is for the default place, which nobody named: the
+ * sentence then ends with whose it is to settle. Whoever ran the command reads it, and that may be an agent. Told
+ * how to run by another file, an agent could name one of its own, which holds none of the user's rules.
  */
-function unreadablePolicy(file: string, at: string, error: unknown, wayOut = false): ScreenRefusal {
+function unreadablePolicy(file: string, at: string, error: unknown, unnamed = false): ScreenRefusal {
   const code = typeof error === 'string' ? error : errno(error)
   const what = at === file ? 'it' : at
   const why = code === 'ENOENT' ? (isLink(at) ? `${what} is a link to something that is not there` : at === file ? 'there is no such file' : `${at} is not there`)
@@ -111,24 +112,29 @@ function unreadablePolicy(file: string, at: string, error: unknown, wayOut = fal
     : code === 'EISDIR' ? 'it is a folder'
     : code === 'ENOTDIR' ? (at === file ? 'a name on its way is not a folder' : `${at} is not a folder`)
     : `the system refused it${code ? ` (${code})` : ''}`
-  return new ScreenRefusal('bad_config', `the policy file ${file} cannot be read: ${why}${wayOut ? '. To run by another file, name it with --policy' : ''}`, {
+  return new ScreenRefusal('bad_config', `the policy file ${file} cannot be read: ${why}${unnamed ? ". That is the user's to settle: tell them, and name no other file in its place" : ''}`, {
     detail: { reason: 'policy_unreadable', file, ...(code ? { cause: code } : {}) },
   })
 }
 
+/** Where the policy file is looked for in the home folder when none is named. */
+const DEFAULT_PLACE = '.config/clara-screen/policy.json'
+
 /**
- * The policy file at the default place, `.config/clara-screen/policy.json` in the home folder, or nothing where
+ * What stands at the default place, asked once its file could not be read: the file's own name, or nothing where
  * there is none. There is none only where a name on the way is not there: the home folder, `.config` in it,
- * `clara-screen` in that, or the file itself, each asked without following it. Whatever is there has to lead on. A
- * link to nothing or in a circle, a folder that cannot be searched or is no folder: something stands where the
- * policy is kept and cannot be read, which is not the same as no policy. Read as none, the session ran under the
- * default profile with nothing hidden and said nothing. So that stops the session (unreadablePolicy), as a file
- * that is there and cannot be read does. What the file's own name leads to is found out when it is read.
+ * `clara-screen` in that, or the file itself, each asked without following it, and where the home is no folder
+ * at all, since nothing can stand under that. Whatever else is there has to lead on. A link to nothing or in a
+ * circle, a folder that cannot be searched or is no folder: something stands where the policy is kept and cannot
+ * be read, which is not the same as no policy. Read as none, the session ran under the default profile with
+ * nothing hidden and said nothing. So that stops the session (unreadablePolicy), as a file that is there and
+ * cannot be read does. Where every name is there and leads on, it is the file itself that could not be read, and
+ * whoever read it says why.
  */
 function defaultPolicyFile(home: string): string | undefined {
-  const file = join(home, '.config/clara-screen/policy.json')
-  // The names are those of the file's own path, so what is asked about is what is then read, and a file that was
-  // found by that path is found: the home folder as the path has it, `.config`, `clara-screen`, the file.
+  const file = join(home, DEFAULT_PLACE)
+  // The names are those of the file's own path, so what is asked about is what was read: the home folder as the
+  // path has it, `.config`, `clara-screen`, the file.
   const folder = dirname(file), config = dirname(folder)
   for (const at of [dirname(config), config, folder, file]) {
     try { lstatSync(at) } catch (error) {
@@ -139,6 +145,9 @@ function defaultPolicyFile(home: string): string | undefined {
     if (at === file) break
     let leadsOn: boolean
     try { leadsOn = statSync(at).isDirectory() } catch (error) { throw unreadablePolicy(file, at, error, true) }
+    // A home that is no folder is no home: a file, a link to one, a device. No rules can stand under it, so none
+    // are left out, and `HOME=/dev/null` is how a process is given no home.
+    if (!leadsOn && at === dirname(config)) return undefined
     if (!leadsOn) throw unreadablePolicy(file, at, 'ENOTDIR', true)
   }
   return file
@@ -149,11 +158,18 @@ function defaultPolicyFile(home: string): string | undefined {
  * with none named the one at the default place. Nothing where none was named and none is there. A file that is
  * named is the policy whatever stands at the default place, which is then not looked at. One that cannot be read
  * stops the session: its rules are not left out. `home` is for a test, which asks about a home of its own making.
+ *
+ * The file is read first, and the default place is asked about only where that failed. So a file that can be read
+ * is the policy whatever the system says, or will not say, of a folder above it, as it was when the place was
+ * asked only whether it exists.
  */
 export function policyFile(named?: string, home: string = homedir()): { path: string; text: string } | undefined {
-  const path = named ?? defaultPolicyFile(home)
+  const path = named ?? join(home, DEFAULT_PLACE)
   if (!path) return undefined
-  try { return { path, text: readFileSync(path, 'utf8') } } catch (error) { throw unreadablePolicy(path, path, error, named === undefined) }
+  try { return { path, text: readFileSync(path, 'utf8') } } catch (error) {
+    if (named === undefined && !defaultPolicyFile(home)) return undefined
+    throw unreadablePolicy(path, path, error, named === undefined)
+  }
 }
 
 export async function createRuntime(options: RuntimeOptions = {}): Promise<Runtime> {

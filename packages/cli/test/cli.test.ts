@@ -8644,13 +8644,15 @@ test('a default policy file that cannot be reached stops the command and the ser
   const elsewhere = join(scratch, 'kept-elsewhere')
   mkdirSync(elsewhere)
   writeFileSync(join(elsewhere, 'kept.json'), strict)
-  const wayOut = '. To run by another file, name it with --policy'
+  // How the stop ends for the default place: with whose it is to settle, and with no word on how to run by another
+  // file. Whoever ran the command reads it, and an agent that named a file of its own would run by none of these rules.
+  const whose = ". That is the user's to settle: tell them, and name no other file in its place"
 
   // The default place is a link to a file that is not there. Asked whether a file exists, that is a no, and the
   // session ran under the default profile with nothing hidden, exit 0, with no word of it.
   const dangling = home()
   symlinkSync(join(elsewhere, 'gone.json'), join(folder(dangling), 'policy.json'))
-  const message = `the policy file ${place(dangling)} cannot be read: it is a link to something that is not there${wayOut}`
+  const message = `the policy file ${place(dangling)} cannot be read: it is a link to something that is not there${whose}`
   const shown = await at(dangling, CLI, ['policy', 'show', '--compact'])
   assert.deepEqual([shown.code, JSON.parse(shown.stdout), shown.stderr], [1, { error: { code: 'bad_config', message, detail: { reason: 'policy_unreadable', file: place(dangling), cause: 'ENOENT' } } }, ''])
   const bare = home(), plain = home()
@@ -8661,7 +8663,7 @@ test('a default policy file that cannot be reached stops the command and the ser
     try { policyFile(named, of) } catch (error) { assert.ok(refusedAs('bad_config')(error), String(error)); return { message: (error as ScreenRefusal).message, detail: (error as ScreenRefusal).detail } }
     return assert.fail(`${named ?? of} was read`)
   }
-  const unread = (of: string, why: string, cause: string) => ({ message: `the policy file ${place(of)} cannot be read: ${why}${wayOut}`, detail: { reason: 'policy_unreadable', file: place(of), cause } })
+  const unread = (of: string, why: string, cause: string) => ({ message: `the policy file ${place(of)} cannot be read: ${why}${whose}`, detail: { reason: 'policy_unreadable', file: place(of), cause } })
   // No file: a name on the way is not there. A home with nothing in it, one with `.config` alone, one with the
   // folder and no file in it, and a home that is not there itself.
   const half = home(), empty = home()
@@ -8675,6 +8677,9 @@ test('a default policy file that cannot be reached stops the command and the ser
   // The names asked about are those of the path that is read. A home written by way of a folder that is not there
   // still names its file, which was found before and is found now.
   assert.deepEqual(policyFile(undefined, plain.replace(scratch, `${scratch}/not-here/..`)), { path: place(plain), text: strict })
+  // Where the file cannot be read, the names asked about are those of that path too. Asked by the home as it was
+  // written, the folder that is not there would make this place no file at all.
+  assert.deepEqual(stop(dangling.replace(scratch, `${scratch}/not-here/..`)), unread(dangling, 'it is a link to something that is not there', 'ENOENT'))
   // A link at the place that leads to nothing, to itself, or round by another link.
   const circle = home(), pair = home()
   symlinkSync(place(circle), join(folder(circle), 'policy.json'))
@@ -8728,7 +8733,7 @@ test('a default policy file that cannot be reached stops the command and the ser
   }
 
   // A file that was named is the policy whatever stands at the default place. One that cannot be read stops in
-  // the same sentence, with no way out to add: its name is what the person wrote.
+  // the same sentence, with nothing to add: its name is what the person wrote.
   assert.deepEqual(policyFile(join(elsewhere, 'kept.json'), dangling), { path: join(elsewhere, 'kept.json'), text: strict })
   const named = (path: string, why: string, cause: string) => ({ message: `the policy file ${path} cannot be read: ${why}`, detail: { reason: 'policy_unreadable', file: path, cause } })
   assert.deepEqual(stop(plain, join(elsewhere, 'gone.json')), named(join(elsewhere, 'gone.json'), 'there is no such file', 'ENOENT'))
@@ -8758,6 +8763,90 @@ test('a default policy file that cannot be reached stops the command and the ser
   assert.deepEqual([over.profile.name, over.file], ['readonly', place(plain)])
   // No link is read, so nothing that a link leads to is in a message.
   for (const each of [dangling, circle, pair, lost, round]) assert.doesNotMatch(JSON.stringify(stop(each)), /kept-elsewhere|gone\.json|no-such-folder|other\.json/, each)
+})
+
+test('the default policy file is read first, and its place is asked about only where that failed', async t => {
+  const { createRequire, syncBuiltinESMExports } = await import('node:module')
+  const { policyFile } = await import('../src/mcp.ts')
+  // Homes of the test's own making, each with the folder its policy file goes in.
+  let homes = 0
+  const home = (): string => { const made = join(scratch, `first-${++homes}`); mkdirSync(join(made, '.config/clara-screen'), { recursive: true }); return made }
+  const place = (of: string): string => join(of, '.config/clara-screen/policy.json')
+  const strict = JSON.stringify({ version: 1, defaultProfile: 'readonly', bundles: { 'com.example.till': 'hidden' } })
+  const kept = home(), empty = home()
+  writeFileSync(place(kept), strict)
+  // The system lets a file be read and will not say what the folder above it is, as a sandbox may. Asked about
+  // first, that place stopped a session whose policy file could be read, and was read before the place was asked
+  // about at all. The `fs` that is changed here is the one every module's own imports are kept in step with.
+  const unsaid = [join(kept, '.config'), join(empty, '.config')]
+  const fs = createRequire(import.meta.url)('node:fs') as { lstatSync: (...args: unknown[]) => unknown }
+  const real = fs.lstatSync
+  t.mock.method(fs, 'lstatSync', (path: unknown, ...rest: unknown[]) => {
+    if (unsaid.includes(String(path))) throw Object.assign(new Error('EPERM: operation not permitted, lstat'), { code: 'EPERM' })
+    return real(path, ...rest)
+  })
+  syncBuiltinESMExports()
+  try {
+    assert.deepEqual(policyFile(undefined, kept), { path: place(kept), text: strict })
+    // With no file to read, the place is asked about, and a folder that cannot be asked about stops the session.
+    assert.throws(() => policyFile(undefined, empty), (e: unknown) => refusedAs('bad_config')(e)
+      && (e as ScreenRefusal).message.startsWith(`the policy file ${place(empty)} cannot be read: ${empty} cannot be searched (permission denied)`)
+      && (e as ScreenRefusal).detail?.cause === 'EPERM')
+  } finally {
+    t.mock.restoreAll()
+    syncBuiltinESMExports()
+  }
+  // Only the default place is asked about. A file that was named and is not there stops the session, also beside
+  // a default place that holds nothing: read as no file there, it would be a session with none of its rules.
+  assert.throws(() => policyFile(join(empty, 'kept.json'), empty), (e: unknown) => refusedAs('bad_config')(e) && (e as ScreenRefusal).message === `the policy file ${join(empty, 'kept.json')} cannot be read: there is no such file`)
+  // Asked as the system answers again, the home with nothing at the place has no policy file.
+  assert.equal(policyFile(undefined, empty), undefined)
+  // An empty name is no file, as it was, and the default place is then not read either.
+  assert.equal(policyFile('', kept), undefined)
+})
+
+test('a home that is no folder is no home: there is no policy file, as before, and what stands under a home still stops the session', async () => {
+  const { policyFile } = await import('../src/mcp.ts')
+  const place = (of: string): string => join(of, '.config/clara-screen/policy.json')
+  const at = (of: string, file: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> => new Promise(resolve =>
+    execFile(process.execPath, [file, ...args], { env: { ...ENV, HOME: of, CLARA_SCREEN_POLICY: '' }, timeout: 20_000 }, (error, stdout, stderr) => resolve({ code: error ? Number((error as { code?: number }).code ?? 1) : 0, stdout, stderr })))
+  // A file where the home goes, a link to one, and the device that a process is given for no home.
+  const flat = join(scratch, 'nohome-file'), linked = join(scratch, 'nohome-link')
+  writeFileSync(flat, '')
+  symlinkSync(flat, linked)
+  for (const each of [flat, linked, '/dev/null']) assert.equal(policyFile(undefined, each), undefined, each)
+  // A command runs as it did, under the default profile with no file, and the server starts and ends with its input.
+  for (const each of [flat, '/dev/null']) {
+    const shown = await at(each, CLI, ['policy', 'show', '--compact'])
+    const said = JSON.parse(shown.stdout)
+    assert.deepEqual([shown.code, said.profile.name, said.file, said.bundles], [0, 'concurrent', undefined, []], each)
+  }
+  const served = await new Promise<{ code: number | null; stdout: string; stderr: string }>(resolve => {
+    const child = spawn(process.execPath, [MCP], { env: { ...ENV, HOME: '/dev/null', CLARA_SCREEN_POLICY: '' }, stdio: ['pipe', 'pipe', 'pipe'], timeout: 20_000 })
+    let stdout = '', stderr = ''
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('close', code => resolve({ code, stdout, stderr }))
+    child.stdin.end()
+  })
+  assert.deepEqual([served.code, served.stdout], [0, ''])
+  assert.doesNotMatch(served.stderr, /policy file/)
+
+  // A home that is a link to nothing is not that: what the link leads to may hold the rules, out of reach for now.
+  const stop = (of: string): { message: string; cause: unknown } => {
+    try { policyFile(undefined, of) } catch (error) { assert.ok(refusedAs('bad_config')(error), String(error)); return { message: (error as ScreenRefusal).message, cause: (error as ScreenRefusal).detail?.cause } }
+    return assert.fail(`${of} was read`)
+  }
+  const lost = join(scratch, 'nohome-lost')
+  symlinkSync(join(scratch, 'no-such-volume'), lost)
+  const gone = stop(lost)
+  assert.deepEqual([gone.message.startsWith(`the policy file ${place(lost)} cannot be read: ${lost} is a link to something that is not there`), gone.cause], [true, 'ENOENT'], gone.message)
+  // And a file where a folder goes under a home that is a folder still stops: rules could stand there.
+  const home = join(scratch, 'nohome-home')
+  mkdirSync(home)
+  writeFileSync(join(home, '.config'), '')
+  const under = stop(home)
+  assert.deepEqual([under.message.startsWith(`the policy file ${place(home)} cannot be read: ${join(home, '.config')} is not a folder`), under.cause], [true, 'ENOTDIR'], under.message)
 })
 
 test('the help names every option a command takes, and none that no command does', async () => {
