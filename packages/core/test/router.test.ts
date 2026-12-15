@@ -13986,7 +13986,7 @@ test('a value the helper refuses outright ends set_field where its target takes 
     const f = readsAs(setup({ page: page.cdp }), BUTTON)
     refuses(f.desktop)
     const viaPage = await f.router.run(named)
-    assert.deepEqual([viaPage.ok, viaPage.backendUsed, viaPage.triedBackends, page.log, elementReads(f.desktop)], [true, 'cdp', ['ax', 'cdp'], ['focus Save', 'insert Hello'], 0], reason)
+    assert.deepEqual([viaPage.ok, viaPage.backendUsed, viaPage.triedBackends, page.log, elementReads(f.desktop)], [true, 'cdp', ['ax', 'cdp'], ['locate Save', 'focus 100,50', 'insert Hello'], 0], reason)
     // A ref gives the page route nothing to go by, so there the intent ends as it does in any other window.
     const g = readsAs(setup({ page: fakePage().cdp }), BUTTON)
     refuses(g.desktop)
