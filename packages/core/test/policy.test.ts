@@ -978,6 +978,46 @@ test('a preference that is not true or false stops the file, and so does a versi
   assert.equal(said({ protectedHosts: { host: 'bank.example' } }), 'protectedHosts in the policy file is a list, not an object')
 })
 
+test('a caller or a tier bound by a name that nobody has stops the file, and so does an app that is given the name of a profile: each bound no one, and nothing said so', () => {
+  const said = (input: unknown): string => { try { parsePolicyConfig(input) } catch (error) { assert.ok(badConfig(error), String(error)); assert.equal((error as ScreenRefusal).detail, undefined); return (error as ScreenRefusal).message } return assert.fail(`read: ${JSON.stringify(input).slice(0, 200)}`) }
+  const forAll = 'The profile for every caller is defaultProfile'
+
+  // `"*": "readonly"` reads as every caller on readonly. A caller is bound by its whole name, so it bound nobody,
+  // and every caller ran under the default profile.
+  const everyone = { callers: { '*': 'readonly' } }
+  assert.equal(said(everyone), `the policy file binds a caller by "*": a caller is bound by its whole name, and a * stands for nothing there. ${forAll}`)
+  assert.equal(parsePolicyConfig({ defaultProfile: 'readonly' }).config.defaultProfile, 'readonly')
+  assert.equal(said({ callers: { 'agent-*': 'readonly' } }), `the policy file binds a caller by "agent-*": a caller is bound by its whole name, and a * stands for nothing there. ${forAll}`)
+  assert.equal(said({ trustTiers: { '*': 'readonly' } }), `the policy file binds a trust tier by "*": a trust tier is bound by its whole name, and a * stands for nothing there. ${forAll}`)
+  // An empty name was passed over without a word.
+  assert.equal(said({ callers: { '': 'readonly' } }), `the policy file binds a caller by an empty name, which none has. ${forAll}`)
+  assert.equal(said({ trustTiers: { '': 'readonly' } }), `the policy file binds a trust tier by an empty name, which none has. ${forAll}`)
+  // A space at an end is part of a name that no caller gives itself.
+  for (const name of [' night-desk', 'night-desk ', '\tnight-desk', 'night-desk\n', ' ']) {
+    assert.equal(said({ callers: { [name]: 'readonly' } }), `the policy file binds a caller by ${JSON.stringify(name)}, a name that begins or ends with a space`)
+    assert.equal(said({ trustTiers: { [name]: 'readonly' } }), `the policy file binds a trust tier by ${JSON.stringify(name)}, a name that begins or ends with a space`)
+  }
+  // The key is cut, and what it is bound to is not looked at first: a name nobody has stops the file by itself.
+  assert.equal(said({ callers: { [`*${'k'.repeat(5000)}`]: 'v'.repeat(5000) } }), `the policy file binds a caller by "*${'k'.repeat(38)}...: a caller is bound by its whole name, and a * stands for nothing there. ${forAll}`)
+  // Any other name is a name: a space inside, another case, a name that reads like a profile.
+  assert.deepEqual(parsePolicyConfig({ callers: { 'night desk': 'readonly', 'Night-Desk': 'supervised', readonly: 'unattended' }, trustTiers: { 'on site': 'supervised' } }).config, {
+    defaultProfile: 'concurrent', bundles: {}, callers: { 'night desk': 'readonly', 'Night-Desk': 'supervised', readonly: 'unattended' }, trustTiers: { 'on site': 'supervised' }, profiles: {}, systemChrome: true,
+  })
+
+  // A caller written among the apps. Read as an app that nobody has, it was hidden, and the caller that was meant
+  // stayed on the default profile.
+  const among = 'is given the name of a profile where drive, look, prompt or hidden goes: a caller is bound to a profile in callers'
+  assert.equal(said({ bundles: { 'night-desk': 'readonly' } }), `app "night-desk" ${among}`)
+  for (const profile of Object.keys(BUILTIN_PROFILES)) assert.equal(said({ apps: { 'com.example.till': profile } }), `app "com.example.till" ${among}`)
+  assert.equal(said({ bundles: { 'com.example.till': 'careful' }, profiles: { careful: { effects: BUILTIN_PROFILES.readonly.effects } } }), `app "com.example.till" ${among}`)
+  assert.equal(said({ bundles: { [`com.example.${'k'.repeat(200)}`]: 'readonly' } }), `app "com.example.${'k'.repeat(27)}... ${among}`)
+  // A profile of the file's own that is named like an access is no slip: the word is the access.
+  assert.deepEqual(parsePolicyConfig({ bundles: { 'com.example.till': 'look' }, profiles: { look: { effects: BUILTIN_PROFILES.readonly.effects } } }).config.bundles, { 'com.example.till': 'look' })
+  // Any other word that is no access still hides the app, with a warning: no rule for an app is stricter.
+  const hidden = parsePolicyConfig({ bundles: { 'com.example.till': 'deny', 'com.example.roster': 'careful' } })
+  assert.deepEqual([hidden.config.bundles, hidden.warnings.length], [{ 'com.example.till': 'hidden', 'com.example.roster': 'hidden' }, 2])
+})
+
 // Preferences
 
 test('system chrome is a preference that is on by default, under every profile, and only a plain false switches it off', () => {

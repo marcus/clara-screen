@@ -30,6 +30,8 @@
  *   lets a caller look, and a profile of the file's own may deny that.
  * - a preference that is not `true` or `false`: `systemChrome` written `"false"` stayed on.
  * - a `version` that is not this reader's, and a file that holds `null`.
+ * - a caller or a tier bound by a name that is empty, has a `*` or has a space at an end: it matched nobody.
+ * - an app given a profile's name where its access goes: a caller written among the apps.
  *
  * Every one of those stops goes through one function (`unreadable` in parsePolicyConfig), so whether such a file
  * stops or loads without the part and with a warning is decided in one place.
@@ -218,6 +220,9 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     const pattern = bundlePattern(bundle), problem = bundleKeyProblem(bundle)
     // The engine refuses the same key. Dropped with a warning, a rule meant to hide an app would leave it open.
     if (!pattern || problem) { unreadable(`app rule ${shown(bundle)} cannot be read: ${problem}`); continue }
+    // A profile's name where an access goes is a caller written among the apps. Hidden as an app that nobody has,
+    // it left the caller on the default profile.
+    if (!BUNDLE_ACCESS.includes(value as BundleAccess) && known(value)) { unreadable(`app ${shown(bundle)} is given the name of a profile where drive, look, prompt or hidden goes: a caller is bound to a profile in callers`); continue }
     let access: BundleAccess = 'hidden'
     if (BUNDLE_ACCESS.includes(value as BundleAccess)) access = value as BundleAccess
     else warnings.push(`app ${bundle} has unknown access ${String(value)}; hiding it`)
@@ -243,7 +248,14 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     spelled[section].set(key, bundle)
   }
 
+  // A caller and a tier are bound by their whole names. An empty name, one with a `*` and one with a space at an
+  // end are names nobody has, so the binding applied to no one and said nothing: `"*": "readonly"` bound no caller.
   const bindings = (what: string, value: unknown): Record<string, string> => {
+    for (const [key] of entries(value)) {
+      const forAll = 'The profile for every caller is defaultProfile'
+      const slip = !key ? `an empty name, which none has. ${forAll}` : key.includes('*') ? `${shown(key)}: a ${what} is bound by its whole name, and a * stands for nothing there. ${forAll}` : key !== key.trim() ? `${shown(key)}, a name that begins or ends with a space` : undefined
+      if (slip) unreadable(`the policy file binds a ${what} by ${slip}`)
+    }
     const out: Record<string, string> = {}
     for (const [key, name] of entries(value)) if (key) out[key] = profileRef(`${what} ${cut(key)}`, name)
     return out
