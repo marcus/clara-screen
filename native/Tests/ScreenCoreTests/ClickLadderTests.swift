@@ -1090,6 +1090,26 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(tried(plain), ["ax no_change", "ax_focus_key not_in_front"])
   }
 
+  func testBorrowedFocusReturnsUnderTheCallersOwnForegroundLease() throws {
+    for method in [InputMethod.auto, .ax] {
+      for sameClient in [true, false] {
+        setUp()
+        let window = try XCTUnwrap(leases.lease(forWindow: 7))
+        try leases.set(window, client: "one", now: t0)
+        let hold = Lease(id: "F", agent: window.agent, window: nil, expires: window.expires)
+        try runner.setForegroundLease(hold, prompt: false, client: sameClient ? "one" : "two")
+        mac.stealFocusOnFocus = true
+        mac.onFocus = { [unowned self] e in mac.focused = e }
+        openPort(onKey: 125)
+        let r = try click("port") { $0.method = method; $0.borrowFocus = true }
+        XCTAssertEqual(r["took_focus"] as? Bool, true)
+        XCTAssertEqual(r["focus_restored"] as? Bool, sameClient)
+        XCTAssertEqual(mac.front, sameClient ? 100 : 200)
+        XCTAssertEqual(leases.foregroundLease, hold)
+      }
+    }
+  }
+
   func testAllowedToComeForwardAPageGetsItsKeyAndTheFrontIsHandedBack() throws {
     // The write brings this browser forward, as WebKit does, and the caller allowed that for this click.
     for method in [InputMethod.auto, .ax] {

@@ -84,6 +84,18 @@ public final class LeaseTable {
   public var armed: Bool { lock.withLock { _armed } }
   public var all: [Lease] { lock.withLock { Array(leases.values) } }
   public var foregroundLease: Lease? { lock.withLock { leases.values.first(where: \.foreground) } }
+
+  /// A borrowed key returns focus immediately, even under its own foreground hold. Two clients can
+  /// use the same agent name, so the window and hold must belong to the same connection too.
+  func canReturnFocus(for lease: Lease, borrowingUnder holdID: String?, now: Date) -> Bool {
+    lock.withLock {
+      guard _armed else { return false }
+      guard let front = leases.values.first(where: \.foreground) else { return true }
+      return front.id == holdID && front.agent.id == lease.agent.id && front.expires > now
+        && leases[lease.id]?.agent.id == lease.agent.id && clients[front.id]?.id == clients[lease.id]?.id
+    }
+  }
+
   public func lease(forWindow w: UInt32) -> Lease? { lock.withLock { leases.values.first { $0.window == w } } }
   public func agent(id: String) -> Agent? { lock.withLock { leases.values.first { $0.agent.id == id }?.agent } }
 

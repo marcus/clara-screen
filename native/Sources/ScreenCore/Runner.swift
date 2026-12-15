@@ -745,6 +745,7 @@ public final class Runner<P: Platform> {
       watchLock.withLock { foregroundActs += 1; watches = [:] }
     }
     defer { if foreground { watchLock.withLock { foregroundActs -= 1 } } }
+    let borrowingUnder = a.borrowFocus ? leases.foregroundLease?.id : nil
     let focusBefore = foreground ? nil : platform.focusedPid()
     // Whatever happens next, put the user's front app back if the action took it (Safari came forward on an AX focus).
     var focusReport: (took: Bool, restored: Bool) = (false, false)
@@ -755,7 +756,7 @@ public final class Runner<P: Platform> {
             leases.switchInput(since: start, front: focusBefore, target: after) == .none else { return }
       // The front is not handed back over another agent's foreground lease, after a stop or under a locked
       // screen. The reply still says that it was taken.
-      guard leases.armed, leases.foregroundLease == nil, !platform.isLocked() else { focusReport = (true, false); return }
+      guard leases.canReturnFocus(for: lease, borrowingUnder: borrowingUnder, now: now()), !platform.isLocked() else { focusReport = (true, false); return }
       _ = platform.activate(pid: focusBefore)
       platform.pause(0.15)
       focusReport = (true, platform.focusedPid() == focusBefore)
