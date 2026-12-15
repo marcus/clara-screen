@@ -29,6 +29,7 @@ import type { ActMethod, ActRequest, ActResult, ActTarget, BlockedBy, BlockerInf
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
 import { Leases, listedAs, shownName, type EndReason } from '../leases.ts'
 import type { Lease, LeaseKey } from '../leases.ts'
+import { mayHaveScrolled } from './router.ts'
 import { PolicyEngine, isActClass, refusalFor } from '../policy/index.ts'
 import { guardedHelper, pinAction } from './target-facts.ts'
 import type { ActionClass, PolicyConfig, PolicyDecision, PolicyRequest, TargetFacts } from '../policy/index.ts'
@@ -447,6 +448,12 @@ export interface SessionActResult extends ActResult {
    * under a target policy, where no act is added to the one asked for: the act then went to it where it is.
    */
   scrolledIntoView?: boolean
+  /**
+   * With `offscreen`: the scroll that was to bring the target into view was sent, and the app answered it with an
+   * error. It may have moved what the window shows all the same, and where the target is now is not known: the act
+   * went to it where it is, and earlier pictures of the window are stale.
+   */
+  mayHaveScrolled?: true
   incidentalChange?: true
   verification?: Verification
   /**
@@ -4423,7 +4430,7 @@ export class DesktopSession {
     const lease = await this.lease(caller, request.window)
     let leave: LeaveForeground | undefined
     let result: SessionActResult | undefined
-    let found: Pick<SessionActResult, 'offscreen' | 'scrolledIntoView'> | undefined
+    let found: Pick<SessionActResult, 'offscreen' | 'scrolledIntoView' | 'mayHaveScrolled'> | undefined
     // Whether the act has been handed to the helper or the page. Until then nothing of it can have gone out.
     let handed = false
     // What the helper said of the target when it was described for a person or a classifier: out of view, or not.
@@ -4466,14 +4473,14 @@ export class DesktopSession {
         if (beyond && named.offscreen) {
           handed = true
           const shown = guarded ? undefined : await revealAndTrack(
-            () => this.registry.ax!.reveal(info.window, named.ref, lease.id, rest.generation),
+            went => this.registry.ax!.reveal(info.window, named.ref, lease.id, rest.generation, went),
             () => this.shots.noteScroll(info.window, caller.id))
           // Asked to come into view and still outside it: no scroll reaches it, so its name is not enough to act on it.
           if (shown === 'away') {
             const refused = awayFromView(named, { name: target.exactName })
             throw new ScreenRefusal('stale_ref', refused.message, { retryable: false, detail: { window: info.window, ...refused.detail } })
           }
-          found = { offscreen: true, scrolledIntoView: shown === 'shown' }
+          found = { offscreen: true, scrolledIntoView: shown === 'shown', ...(shown === 'maybe' ? { mayHaveScrolled: true as const } : {}) }
         }
       } else if (isObject(target) && !pointAim(target) && ('name' in target || 'text' in target || 'role' in target)) {
         // The words of an intent's target, looked up as an intent looks them up: one element, or its candidates.
@@ -4511,13 +4518,13 @@ export class DesktopSession {
         if (hit.offscreen) {
           handed = true
           const shown = guarded ? undefined : await revealAndTrack(
-            () => ax.reveal(info.window, hit.ref, lease.id, rest.generation),
+            went => ax.reveal(info.window, hit.ref, lease.id, rest.generation, went),
             () => this.shots.noteScroll(info.window, caller.id))
           if (shown === 'away') {
             const refused = awayFromView(hit, { ...(given(words) ? { name: words } : {}), ...(given(role) ? { role } : {}) })
             throw new ScreenRefusal('stale_ref', refused.message, { retryable: false, detail: { window: info.window, ...refused.detail } })
           }
-          found = { offscreen: true, scrolledIntoView: shown === 'shown' }
+          found = { offscreen: true, scrolledIntoView: shown === 'shown', ...(shown === 'maybe' ? { mayHaveScrolled: true as const } : {}) }
         }
       } else if (target) resolved = this.target(target, current, caller)
       else if (request.act === 'scroll') {
@@ -4574,7 +4581,8 @@ export class DesktopSession {
       } catch (error) {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
         const lost = deliveryUnknown(error)
-        if (lost && scrolls) this.shots.noteScroll(request.window, caller.id)
+        // A scroll that failed moved nothing only where its refusal says that nothing was sent.
+        if (scrolls && mayHaveScrolled(error)) this.shots.noteScroll(request.window, caller.id)
         // Input of this act went out, and a dialog ended it or opened behind it.
         if (lost && page?.dialog && page.dialog !== openBefore) this.raisedByAct.add(page.dialog)
         if (!verify || !(error instanceof ScreenRefusal) || !lost) throw error

@@ -1694,6 +1694,18 @@ test('a search that finds nothing in view looks once past it, for a caller that 
   assert.equal(await ax.reveal(11, 'e9'), 'stayed', 'an element that cannot scroll itself stays where it is')
   visible = new ScreenRefusal('not_leased', 'window 11 is not held')
   await assert.rejects(ax.reveal(11, 'e9'), refusal('not_leased'), 'anything else is the act\'s own failure')
+
+  // A caller that tracks what a scroll does to its pictures says how it reads such a failure. The same refusal is an
+  // element that stayed where that reading says nothing was sent, and a scroll that may have gone where it does
+  // not. It is asked with the refusal, and only for the helper's own failure.
+  const asked: unknown[] = []
+  visible = refusalFromHelper({ error: 'failed', detail: 'scrolltovisible failed (AXError -25204); it may have happened, so read the element before retrying', retryable: false, input_sent: true })
+  assert.equal(await ax.reveal(11, 'e9', undefined, undefined, refused => { asked.push(refused); return true }), 'maybe', 'the scroll may have gone')
+  assert.equal(await ax.reveal(11, 'e9', undefined, undefined, () => false), 'stayed', 'nothing was sent')
+  assert.equal(await ax.reveal(11, 'e9'), 'stayed', 'with no reading, as before')
+  assert.deepEqual(asked, [visible])
+  visible = new ScreenRefusal('not_leased', 'window 11 is not held')
+  await assert.rejects(ax.reveal(11, 'e9', undefined, undefined, () => { throw new Error('the reading is not asked') }), refusal('not_leased'))
 })
 
 // A menu bar as the helper prints it whole. "Column" stands in two menus, and "Standard" twice in one.

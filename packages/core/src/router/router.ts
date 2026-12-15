@@ -16,6 +16,7 @@ import { HelperVlaSurface, neverWritten, replyLost } from '../capabilities/helpe
 import { withoutPage } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry } from '../capabilities/registry.ts'
 import { countingSent } from '../capabilities/sent.ts'
+import { sentBefore } from '../capabilities/helper-port.ts'
 import { fieldHolds } from '../capabilities/ax-backend.ts'
 import { blockerFromError, blockerFromWindow } from '../capabilities/types.ts'
 import type { ActResult, ActTarget, BlockerInfo, VlaSurface } from '../capabilities/types.ts'
@@ -35,13 +36,60 @@ export function deliveryUnknown(error: unknown): boolean {
 }
 
 /**
- * A reveal that the app took, or that lost its reply, invalidates earlier pictures, just like a wheel step: the view
- * may have moved, whether or not the element is in it now. One the element could not take moved nothing.
+ * Whether a scroll that was refused may have moved the view all the same: a wheel, the action that shows an element,
+ * an element's own scroll actions. Only a refusal that says nothing was sent says that it did not, and what says so
+ * is read here as the host reads it everywhere else, by the functions that hold those readings. The first is the one
+ * that makes `sent` (sentBefore): the helper's own word, a request that was never written, and what a helper from
+ * before that word did say. That reading leaves one refusal of such a helper open, an action the element does not
+ * have, which is refused before anything goes: the refusal that is certain (certainRefusal). Whoever names
+ * `delivery_unknown` or lost the reply says that the scroll may have gone (deliveryUnknown). A page says it by the
+ * call it wrote, on a refusal that is not retryable. The helper names no reason for a wheel or for the action that
+ * shows an element when it is not sure of one, and a page names none for a wheel, so that whoever scrolls may scroll
+ * on another way: the reason and the code are not what tells here.
  */
-export async function revealAndTrack(reveal: () => Promise<AxReveal>, scrolled?: () => void): Promise<AxReveal> {
+export function mayHaveScrolled(error: unknown): boolean {
+  if (deliveryUnknown(error)) return true
+  if (!(error instanceof ScreenRefusal)) return true
+  // What the refusal says of input itself is taken as it is. Only where it gives no word is it read by the rest.
+  if (error.sent !== undefined) return error.sent
+  if (error.detail?.helper === true) return !certainRefusal(error.detail, error.message) && sentBefore(error)
+  return sentBefore(error) || (error.retryable === false && typeof error.detail?.method === 'string')
+}
+
+/**
+ * What the refusal of a scroll into view says once the scroll may have gone: that it was that scroll and not the act
+ * it went ahead of, that it may have moved what the window shows, and that nothing was sent after it. The helper
+ * names no reason for a scroll the app did not return from in time, and whoever scrolls may then scroll on another
+ * way. Here an act is what comes next. The app may still run the scroll, and it would land after the next route has
+ * read the window and gone on by what it read. So that refusal is named `delivery_unknown` here, as the helper's
+ * port names a scroll that the helper did not answer in time, and an intent ends at it. Any other refusal keeps what
+ * it names: a stop that names no reason is read by that.
+ */
+function revealUnconfirmed(error: unknown): unknown {
+  if (!(error instanceof ScreenRefusal)) return error
+  const running = error.detail?.helper === true && error.code === 'timeout' && error.detail.reason === undefined
+  const said = 'That was the scroll into view that goes ahead of an act on an element found out of view: it may have moved what the window shows, and nothing was sent after it'
+  return new ScreenRefusal(error.code, `${error.message.replace(/[\s.]*$/, '')}. ${said}`, {
+    ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), ...(error.sent !== undefined ? { sent: error.sent } : {}),
+    ...(running ? { detail: { ...error.detail, reason: 'delivery_unknown' } } : error.detail ? { detail: error.detail } : {}),
+  })
+}
+
+/**
+ * A reveal invalidates earlier pictures, just like a wheel step, unless it is known to have moved nothing: the view
+ * may have moved, whether or not the element is in it now. One the element could not take, with nothing sent, moved
+ * nothing. One that failed and may have gone all the same counts (mayHaveScrolled): the reveal is given that reading
+ * for a failure it would call an element that stayed, and a refusal it passes on is made to say what is known
+ * (revealUnconfirmed).
+ */
+export async function revealAndTrack(reveal: (went: (refusal: unknown) => boolean) => Promise<AxReveal>, scrolled?: () => void): Promise<AxReveal> {
   let shown: AxReveal
-  try { shown = await reveal() }
-  catch (error) { if (deliveryUnknown(error)) scrolled?.(); throw error }
+  try { shown = await reveal(mayHaveScrolled) }
+  catch (error) {
+    if (!mayHaveScrolled(error)) throw error
+    scrolled?.()
+    throw revealUnconfirmed(error)
+  }
   if (shown !== 'stayed') scrolled?.()
   return shown
 }
@@ -252,8 +300,12 @@ export type CheckedRoute = RouteContext & {
   blocker?: () => Promise<BlockerInfo | undefined>
 }
 
-/** A target as a ref. `found` is there when it was not in view: it was found past the visible part of the window, and this says whether it was brought into view before the act. */
-interface AxHit { ref: string; found?: { offscreen: true; scrolledIntoView: boolean } }
+/**
+ * A target as a ref. `found` is there when it was not in view: it was found past the visible part of the window, and
+ * this says whether it was brought into view before the act. `mayHaveScrolled`: the scroll that was to bring it there
+ * was sent and the app answered it with an error, so the view may have moved all the same.
+ */
+interface AxHit { ref: string; found?: { offscreen: true; scrolledIntoView: boolean; mayHaveScrolled?: true } }
 
 /** What a helper refusal carries once input has left it: a click that went for focus, typed characters, pressed keys. */
 function sentInput(detail: Record<string, unknown>): boolean {
@@ -849,13 +901,13 @@ export class IntentRouter {
     const found = ahead && this.now() - ahead.at <= SETTLED_MS ? ahead.found : await this.lookUp(window, t, options)
     if (!found) return undefined
     if (!found.offscreen) return { ref: found.ref }
-    const shown = ctx.guarded ? undefined : await revealAndTrack(() => ax.reveal(window, found.ref, ctx.lease), ctx.scrolled)
+    const shown = ctx.guarded ? undefined : await revealAndTrack(went => ax.reveal(window, found.ref, ctx.lease, undefined, went), ctx.scrolled)
     // Asked to come into view and still outside it: no scroll reaches it, so the name is not enough to act on it.
     if (shown === 'away') {
       const refused = awayFromView(found, { name: t.exactName ?? words(t), role: t.role })
       throw new Unresolved(refused.message, refused.detail, false)
     }
-    return { ref: found.ref, found: { offscreen: true, scrolledIntoView: shown === 'shown' } }
+    return { ref: found.ref, found: { offscreen: true, scrolledIntoView: shown === 'shown', ...(shown === 'maybe' ? { mayHaveScrolled: true as const } : {}) } }
   }
 
   /** The reading half of axRef: the one element a named target stands for, and whether it is out of view. Nothing is sent. */
@@ -1669,9 +1721,10 @@ export class IntentRouter {
     const settle = this.options.scrollSettleMs ?? 80
     const lease = ctx.lease ? { lease: ctx.lease } : {}
 
-    // A scroll whose reply was lost may have moved the content: it counts, as it does for a `scroll` act.
+    // A scroll that failed may have moved the content unless its refusal says that nothing was sent
+    // (mayHaveScrolled): it counts, as it does for a `scroll` act.
     const sent = async <T>(scroll: Promise<T>): Promise<T> => {
-      try { return await scroll } catch (error) { if (deliveryUnknown(error)) ctx.scrolled?.(); throw error }
+      try { return await scroll } catch (error) { if (mayHaveScrolled(error)) ctx.scrolled?.(); throw error }
     }
     const visibleInAx = async (): Promise<boolean> => (await r.ax!.findAll(window, { text: targetText }, { fresh: true })).length > 0
     const centre = async (): Promise<Point | undefined> => {
