@@ -778,7 +778,7 @@ public final class Runner<P: Platform> {
     if a.op == .action, a.action.flatMap(Semantic.parse) == .choose, let element, let info = elementInfo {
       try refuseUnlessItHoldsOptions(element, info, a.target)
     }
-    let globalPoint: CGPoint?
+    var globalPoint: CGPoint?
     if a.op == .scroll, let element, let frame = elementInfo?.frame {
       globalPoint = try scrollPoint(element, frame: frame, window: w)
     } else {
@@ -791,6 +791,34 @@ public final class Runner<P: Platform> {
     var ladderWatched = false   // the control says it is closed, so the ladder watches it after each way
     var ladderSeen: ClickLadder.Seen?
     var plan: Plan = try ladder == nil ? Methods.choose(a, actions: elementInfo?.actions ?? []) : .webClick
+    // A pointer event at a ref lands on whatever is drawn where it goes. So a click, a press or a drag by ref that
+    // is about to send one aims at a place where the ref shows, and sends none at a ref that is out of view
+    // (pointerAim): a row its list has scrolled away lies inside the window's frame, with something else
+    // drawn in its place. A point outside the window keeps its own refusal, and a scroll has its own aim
+    // (scrollPoint). `unpressed` is what accessibility answered first, where it was asked.
+    func aim(unpressed: String? = nil) throws -> CGPoint? {
+      guard case .ref(let r)? = a.target, let element, let info = elementInfo, let frame = info.frame,
+            [.click, .press, .drag].contains(a.op) else { return globalPoint }
+      let to = pointerAim(element, info, frame: frame, in: w)
+      if inWindow(to.point, w), to.away {
+        throw Self.outOfViewRefusal(Self.refNamed(r, info), info, after: unpressed)
+      }
+      return to.point
+    }
+    // Where the plan is a pointer event already, that is settled here: before the cursor moves, before the window
+    // comes forward and before anything is sent.
+    if plan == .events || plan == .foreground { globalPoint = try aim() }
+    // An event that is aimed only where accessibility leaves the click to one (a right click in a page, a press the
+    // app refused, the last way of a click in a page) may go to another place than the cursor went to. What is over
+    // that place is asked as it was for the first, and the cursor goes there. The picture is compared around it.
+    func pointerMoves(to p: CGPoint?) throws {
+      guard let p, p != globalPoint else { return }
+      if let top = platform.topWindow(at: p), top.id != w.id, platform.isHidden(bundle: top.bundle) {
+        throw ScreenError(.hiddenApp, "\(top.app) is over that point and hidden from agents")
+      }
+      globalPoint = p
+      platform.glide(agent: lease.agent, window: w, to: p, label: describe(a, w, elementInfo))
+    }
 
     if let p = globalPoint, let top = platform.topWindow(at: p), top.id != w.id, platform.isHidden(bundle: top.bundle) {
       throw ScreenError(.hiddenApp, "\(top.app) is over that point and hidden from agents")
@@ -859,7 +887,8 @@ public final class Runner<P: Platform> {
       }
     }
     // A drag by point is judged too: a canvas that took the drag changes some pixels of the window.
-    let probePoint = (a.op == .click || a.op == .press || a.op == .drag) ? globalPoint.map { WindowSpace.toLocal($0, frame: w.frame) } : nil
+    // Asked where it is used: around the place the event goes to, which an event that is aimed late moves.
+    var probePoint: CGPoint? { (a.op == .click || a.op == .press || a.op == .drag) ? globalPoint.map { WindowSpace.toLocal($0, frame: w.frame) } : nil }
     let isPointTarget: Bool = { if case .point = a.target { return true }; return false }()
     let pointClick = isPointTarget && (a.op == .click || a.op == .press)
     // A right click or a control-click by point: the clicks that open a context menu. Only these pay for the menu
@@ -913,6 +942,7 @@ public final class Runner<P: Platform> {
     if plan == .axShowMenu, let element, platform.isInsideWebArea(element) {
       plan = .events
       extra["fallback"] = "event"
+      try pointerMoves(to: aim())
     }
     // A click by point lands on whatever is under it in this window: never a password field (including one in a sheet
     // or whose window could not be read). Only another window's password field is ignored. The reply names what a
@@ -1023,6 +1053,8 @@ public final class Runner<P: Platform> {
         // Web content can refuse AXPress outright: then, and only then, the element's middle gets a window-targeted
         // click, after checking that no password field or covering control sits under that point. An uncertain or
         // delivered press is never sent again.
+        // The pointer event that stands in for it is aimed as any is, and none goes to an element out of view.
+        if case .unsupported = r, a.method == .auto { try pointerMoves(to: aim(unpressed: "\(AXTree.shortAction(raw)) is not supported here")) }
         if case .unsupported = r, a.method == .auto, elementInfo?.frame != nil, let p = globalPoint, inWindow(p, w) {
           let under = platform.pickCandidates(pid: w.pid, at: p).filter { $0.window == nil || $0.window == w.id }
           try refuseSecure(under.map(\.info))
@@ -1121,7 +1153,8 @@ public final class Runner<P: Platform> {
       ladderWatched = ClickLadder.opens(role: c.info.role, expanded: ladderBefore?.expanded, takesCaret: c.caret,
                                         listsExpanded: platform.listsAttribute(c.control, "AXExpanded"))
       let answer = try climb(c, a, w, ref: element!, at: globalPoint, watched: ladderWatched, start: start, d,
-                             inFront: focusBefore == w.pid, front: { restoreFocus(); return focusReport }, beforePointer: watchPointer)
+                             inFront: focusBefore == w.pid, front: { restoreFocus(); return focusReport }, beforePointer: watchPointer,
+                             moved: pointerMoves)
       methodUsed = answer.rung.rawValue
       if !answer.outcome.earlier.isEmpty { extra["tried"] = answer.outcome.earlier.map(\.json) }
       if answer.outcome.pointerIsFallback { extra["fallback"] = "event" }
@@ -2483,6 +2516,8 @@ public final class Runner<P: Platform> {
     guard foreground || !focusWriteTakesFront(e, in: w) else { return false }
     let p = WindowSpace.center(f)
     guard w.frame.contains(p) else { return false }
+    // Nor at a field that is out of view, where the click would land on whatever is drawn in its place.
+    guard outOfView(e, info, in: w) != true else { return false }
     let allUnder = platform.pickCandidates(pid: w.pid, at: p)
     guard !allUnder.contains(where: { ($0.window == nil || $0.window == w.id) && $0.info.secure }) else { return false }
     let under = allUnder.filter { $0.window == w.id }
@@ -2511,6 +2546,8 @@ public final class Runner<P: Platform> {
     /// The key that activates the control once it has keyboard focus, when its role has one.
     let key: UInt16?
     let rungs: [ClickLadder.Rung]
+    /// The ref itself, as it was read when the click began: a pointer event goes to a place in its frame.
+    let ref: NodeInfo
   }
 
   /// Whether the element is a field that text goes into (ClickLadder.isField).
@@ -2559,7 +2596,7 @@ public final class Runner<P: Platform> {
       throw ScreenError(.failed, "the element has no accessibility action for this click; method auto or event sends a pointer event",
                         retryable: false, extra: ["reason": "unsupported_action"])
     }
-    return WebClick(control: control, info: controlInfo, above: above, caret: caret, key: key, rungs: rungs)
+    return WebClick(control: control, info: controlInfo, above: above, caret: caret, key: key, rungs: rungs, ref: info)
   }
 
   /// What a click on a ref inside web content is a click on: the ref, or the pressable element just above it (the
@@ -2654,16 +2691,25 @@ public final class Runner<P: Platform> {
   /// nothing at all was seen to change. A click that nothing could send says why, and one whose rungs changed
   /// nothing says exactly that. Every rung tried is named. `inFront` is whether the app was in front when the act
   /// began, and `front` hands the front back if the click took it and says what was taken: every refusal says so
-  /// too. `beforePointer` starts the watch any pointer click gets, for a control that is not watched here. `above`
+  /// too. `beforePointer` starts the watch any pointer click gets, for a control that is not watched here. `moved`
+  /// is told where the pointer event goes, right before it is sent: not the ref's middle where that is hidden. `above`
   /// is the windows above the app layer as they were before the first rung of a control that is watched.
   private func climb(_ c: WebClick, _ a: ActRequest, _ w: WindowInfo, ref element: P.Element, at point: CGPoint?,
                      watched saysClosed: Bool, start: Date, _ d: Delivery, inFront: Bool,
-                     front: () -> (took: Bool, restored: Bool), beforePointer: () -> Void) throws
+                     front: () -> (took: Bool, restored: Bool), beforePointer: () -> Void,
+                     moved: (CGPoint?) throws -> Void) throws
     -> (rung: ClickLadder.Rung, seen: ClickLadder.Seen, outcome: ClickLadder.Outcome, above: Set<UInt32>?) {
     // What a watched control is compared against, read right before a rung is sent: its own state, the app's keyboard
     // focus, the app's windows on screen, the windows above the app layer and the picture of the window. This
     // watch is the only one that takes the picture for such a click.
-    let around = point.map { WindowSpace.toLocal($0, frame: w.frame) } ?? CGPoint(x: w.frame.width / 2, y: w.frame.height / 2)
+    var around = point.map { WindowSpace.toLocal($0, frame: w.frame) } ?? CGPoint(x: w.frame.width / 2, y: w.frame.height / 2)
+    /// Where a pointer event at the ref goes, and whether the ref is out of view (pointerAim). Asked only where
+    /// one is about to be sent: most clicks end at a press.
+    func aim() -> (point: CGPoint, away: Bool)? {
+      guard let point else { return nil }
+      guard let frame = c.ref.frame else { return (point, false) }
+      return pointerAim(element, c.ref, frame: frame, in: w)
+    }
     typealias Mark = (state: AXState?, focus: P.Element?, windows: Set<UInt32>, above: Set<UInt32>,
                       picture: (thumb: [UInt8], region: [UInt8])?)
     var firstAbove: Set<UInt32>?
@@ -2781,8 +2827,11 @@ public final class Runner<P: Platform> {
           }
           return ended(watch(before))
         case .pointer:
-          guard let point else { return .skipped(.noPosition) }
+          guard let to = aim() else { return .skipped(.noPosition) }
+          let point = to.point
           guard inWindow(point, w) else { return .skipped(.outsideWindow) }
+          // Nor at a ref that is out of view: the event would land on whatever is drawn in its place.
+          guard !to.away else { return .skipped(.offscreen) }
           // The event lands on whatever is under the ref's middle in this window: never a password field, and never
           // something else that covers the ref. What is inside the ref, however deep, is the ref.
           let there = under(point, w)
@@ -2792,7 +2841,10 @@ public final class Runner<P: Platform> {
             return .skipped(.covered)
           }
           // From here the click is a pointer event, judged by what shows afterwards: by the watch below where the
-          // control says it is closed, and as any pointer click is where it does not.
+          // control says it is closed, and as any pointer click is where it does not. Either watch looks around the
+          // place the event goes to.
+          try moved(point)
+          around = WindowSpace.toLocal(point, frame: w.frame)
           let before = mark()
           if before == nil { beforePointer() }
           try sendPointer(a, w, point, start: start, foreground: false, d)
@@ -2819,11 +2871,17 @@ public final class Runner<P: Platform> {
       let ways = sent.count == 1 ? "\(sent[0]) was delivered" : "\(sent.joined(separator: " and ")) were delivered"
       extra["tried"] = outcome.tried.map(\.json)
       let closed = "\(ways) to \(name) and nothing in the window changed: it still reads closed."
-      // The way not tried is a click with the real pointer, which goes to the middle of the ref as a pointer event
-      // does. Where something else is over that point, no pointer click reaches the ref with the window in front
+      // The way not tried is a click with the real pointer, which goes where a pointer event at the ref does
+      // (aim). Where something else is over that point, no pointer click reaches the ref with the window in front
       // either, so the click ends here and names what is there instead of the foreground. Looked at now: the
       // pointer event may never have been reached, after two ways that were delivered.
-      if a.method != .ax, let point, inWindow(point, w), let over = whatCovers(element, control: c.control, among: under(point, w)) {
+      // Nor does one reach a ref that is out of view, and that is asked before what is over the point.
+      let to = a.method != .ax ? aim() : nil
+      if let to, inWindow(to.point, w), to.away {
+        extra["reason"] = "offscreen"
+        throw refusal(.failed, Self.outOfViewWords(name, c.ref, after: closed), retryable: false, extra)
+      }
+      if let to, inWindow(to.point, w), let over = whatCovers(element, control: c.control, among: under(to.point, w)) {
         let said = covered(over, name, w, extra, after: closed)
         throw refusal(.failed, said.text, retryable: false, said.extra)
       }
@@ -2857,6 +2915,9 @@ public final class Runner<P: Platform> {
       case .skipped(.outsideWindow)?:
         extra["reason"] = "outside_window"
         throw refusal(.badRequest, "target point is outside the window; scroll it into view first", retryable: false, extra)
+      case .skipped(.offscreen)?:
+        extra["reason"] = "offscreen"
+        throw refusal(.badRequest, Self.outOfViewWords(name, c.ref), retryable: false, extra)
       case .skipped(.noPosition)?:
         extra["reason"] = "no_position"
         throw refusal(.badRequest, "no point for \(a.op.rawValue): \(name) has no place in the window", retryable: false, extra)
@@ -3996,6 +4057,73 @@ public final class Runner<P: Platform> {
     }
   }
 
+  /// Whether an element is out of view, by the test a read marks a line `offscreen` by (`AXTree.inView`): its frame
+  /// misses the window or a scroll area above it, so a row its list has scrolled away is out of view though it lies
+  /// inside the window's frame. One answer for the person asked to approve an act, who cannot look at what it goes
+  /// to (`offscreen` in the facts), and for the act itself, which sends no pointer event at such an element: the
+  /// event would land on whatever is drawn in its place. False where the frames cannot say, as a read lists such
+  /// an element. Nil for a menu bar or a menu, which are not in the window.
+  func outOfView(_ e: P.Element, role: String, frame: CGRect?, in w: WindowInfo, until: Date? = nil) -> Bool? {
+    Self.outOfView(role: role, frame: frame, in: w, above: parents(of: e, until: until))
+  }
+  func outOfView(_ e: P.Element, _ info: NodeInfo, in w: WindowInfo, until: Date? = nil) -> Bool? {
+    outOfView(e, role: info.role, frame: info.frame, in: w, until: until)
+  }
+  /// The same answer from parents that were read already, nearest first.
+  static func outOfView<S: Sequence>(role: String, frame: CGRect?, in w: WindowInfo, above: S) -> Bool? where S.Element == AXTree.Above {
+    if menuRoles.contains(role) { return nil }
+    return AXTree.inView(frame, viewport: w.frame, above: above) == false
+  }
+
+  /// Where a pointer event at an element goes, and whether the element is out of view (outOfView), from one read
+  /// of its parents up to what it is shown in: the window, a sheet, a popover or a menu, where `AXTree.inView`
+  /// ends its walk too.
+  ///
+  /// The event goes to the middle of the element's frame, as ever, where that shows. Where the window's edge or a
+  /// scroll area above the element hides the middle, it goes to the middle of the part that shows, as a scroll by
+  /// ref is aimed (scrollPoint): an event at the hidden middle would land on whatever is drawn there. So a click
+  /// whose point shows keeps that point. Where no part shows the frame's middle stands, and the event is refused
+  /// for it: as out of view, or as a point outside the window.
+  func pointerAim(_ e: P.Element, _ info: NodeInfo, frame: CGRect, in w: WindowInfo) -> (point: CGPoint, away: Bool) {
+    var above: [AXTree.Above] = []
+    for parent in parents(of: e).prefix(64) {
+      above.append(parent)
+      if let role = parent.role, role == "AXWindow" || role == "AXApplication" || AXTree.surfaceRoles.contains(role) { break }
+    }
+    let away = Self.outOfView(role: info.role, frame: frame, in: w, above: above) == true
+    let middle = WindowSpace.center(frame)
+    var part = frame.intersection(w.frame)
+    for parent in above where parent.role == "AXScrollArea" {
+      if let shows = parent.frame { part = part.intersection(shows) }
+    }
+    return (part.isEmpty || part.contains(middle) ? middle : WindowSpace.center(part), away)
+  }
+
+  /// What a refusal says of an element that is out of view where a pointer event was to go to it: that none was
+  /// sent, and the scroll that brings it into view. `what` names the element. `delivered` is what was sent before
+  /// and changed nothing, when anything was.
+  static func outOfViewWords(_ what: String, _ info: NodeInfo, after delivered: String? = nil) -> String {
+    let scroll = info.actions.contains("AXScrollToVisible")
+      ? "the action scroll_to on its ref, or a scroll of what holds it"
+      : "a scroll of what holds it, since it has no scroll_to of its own (no AXScrollToVisible)"
+    let why = "\(what) is out of view: a pointer event would go to whatever is drawn in its place"
+    guard let delivered else { return "\(why), so none was sent. Scroll it into view first: \(scroll)" }
+    return "\(delivered) \(why), in the background or in front, so none was sent. Read the window before sending more. A pointer click needs it in view: \(scroll)"
+  }
+
+  /// The refusal of a pointer event at an element that is out of view: nothing was sent, as nothing is to a point
+  /// outside the window, and the same call would be refused again until the element shows. `unpressed` is what
+  /// accessibility answered first, where it was asked and certainly did nothing.
+  static func outOfViewRefusal(_ what: String, _ info: NodeInfo, after unpressed: String? = nil) -> ScreenError {
+    ScreenError(.badRequest, (unpressed.map { "\($0), and " } ?? "") + outOfViewWords(what, info), retryable: false, extra: ["reason": "offscreen"])
+  }
+
+  /// A ref with its role and name for a refusal: `e12 (button "Berth 40")`. A password field goes unnamed, as in a
+  /// reply.
+  static func refNamed(_ ref: String, _ i: NodeInfo) -> String {
+    "\(ref) (\(i.secure ? AXTree.shortRole(i.role) : named(i)))"
+  }
+
   /// An element's parents, nearest first, each read as it is asked for: the walk up them for `AXTree.inView` stops
   /// at the window, so nothing above it costs a round trip. Past `until` no more are read, and the test then says
   /// what it can of the ones it has.
@@ -4091,6 +4219,8 @@ public final class Runner<P: Platform> {
       },
       click: { target, p in
         guard events, self.inWindow(p, w) else { return false }
+        // Nor at one that is out of view, the control or an option of its list.
+        if let box = self.platform.box(target), self.outOfView(target, role: box.role, frame: box.frame, in: w) == true { return false }
         // Whatever is under the point takes the click: never a password field, and only the element meant. What
         // lies over it there is hit first, so it may only be the element's own text or picture: a button, a radio
         // button or a field inside it would take the click for itself.
@@ -4558,13 +4688,15 @@ public final class Runner<P: Platform> {
       }
       return WindowSpace.toGlobal(p, frame: w.frame)
     case .ref(let r):
-      let (_, info) = try live(r, window: w, generation: generation)
+      let (e, info) = try live(r, window: w, generation: generation)
       guard let f = info.frame else { throw ScreenError(.staleRef, "\(r) has no position in the window; read it again") }
-      let p = WindowSpace.center(f)
-      guard inWindow(p, w) else {
+      let to = pointerAim(e, info, frame: f, in: w)
+      guard inWindow(to.point, w) else {
         throw ScreenError(.badRequest, "\(r) is outside the window; scroll it into view first", retryable: false)
       }
-      return p
+      // A drag does not pass through, or end at, an element that is out of view either.
+      if to.away { throw Self.outOfViewRefusal(Self.refNamed(r, info), info) }
+      return to.point
     }
   }
 
