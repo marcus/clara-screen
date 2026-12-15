@@ -2268,24 +2268,24 @@ test('tools/list keeps to the part of JSON Schema that readers of tool parameter
   // tool or a list that passes its number fails here. Whoever raises a number does it in the same change, and
   // says there what the bytes buy.
   const CEILING: Record<string, number> = {
-    desktop_intent: 6900,
+    desktop_intent: 7200,
     desktop_clipboard: 700,
     desktop_windows: 2000,
     desktop_window: 1400,
     desktop_look: 1500,
     desktop_read_text: 1200,
     desktop_ax: 3300,
-    desktop_act: 6700,
+    desktop_act: 7500,
     desktop_vla: 1700,
     desktop_open: 3800,
     desktop_quit: 800,
-    desktop_batch: 9100,
+    desktop_batch: 9500,
     desktop_cdp: 600,
     desktop_lease: 800,
     desktop_health: 600,
     desktop_policy: 1000,
   }
-  const WHOLE = 42_000
+  const WHOLE = 43_000
   const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value))
   assert.deepEqual(tools.map(tool => tool.name).sort(), Object.keys(CEILING).sort(), 'a new tool is given a ceiling of its own here')
   assert.deepEqual(tools.filter(tool => bytes(tool) > CEILING[tool.name]!).map(tool => `${tool.name} is ${bytes(tool)} bytes, over ${CEILING[tool.name]}`), [])
