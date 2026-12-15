@@ -10139,6 +10139,59 @@ test('a quit does not take a look that failed for an app that has gone: before t
   for (const made of [early, recovered, lost, shown, blind]) await made.session.close()
 })
 
+test('a quit that its client cancels once the app was asked is on the audit trail and is not one to make again', async () => {
+  const doc = { window: 90, pid: 9, bundle: 'org.example.ledger', app: 'Ledger', title: 'Untitled', frame: { x: 0, y: 0, width: 600, height: 400 }, onscreen: true }
+  /** An app that stays where it is when it is asked to quit, as one that asks about unsaved changes does. It quits nothing real. */
+  const scripted = (onQuit: () => void, options: Partial<SessionOptions> & { config?: PolicyConfig } = {}) => {
+    const app = { quits: 0 }
+    const made = sessionFor({ ...options, launcher: {
+      bundleOf: async () => 'org.example.ledger', launch: async () => {}, isRunning: async () => true,
+      quit: async () => { app.quits += 1; onQuit() },
+    } })
+    made.desktop.windows.push(doc)
+    return { ...made, app }
+  }
+  const lines = (made: { audit: AuditEntry[] }) => made.audit.filter(e => e.event === 'screen.quit').map(e => [e.effect, e.reason, e.detail])
+
+  // The client cancels the call in the wait for the app to go: as the app is asked, and 40 ms later. Before, the
+  // call answered that it could be made again, and the trail had no line for a quit that had gone out.
+  for (const afterMs of [0, 40]) {
+    const cancel = new AbortController()
+    const sent = scripted(() => { if (afterMs) setTimeout(() => cancel.abort(), afterMs); else cancel.abort() })
+    await assert.rejects(sent.session.during(() => sent.session.quit(alice, { app: 'Ledger', timeoutMs: 5_000 }), cancel.signal), (error: unknown) => {
+      assert.ok(error instanceof ScreenRefusal, String(error))
+      assert.deepEqual(error.toJSON(), {
+        code: 'stopped', message: 'The client cancelled this call after Ledger was asked to quit, so whether it has gone was not waited for. List its windows before asking it again',
+        retryable: false, detail: { reason: 'cancelled', quitSent: true },
+      }, `${afterMs} ms after the app was asked`)
+      return true
+    })
+    assert.deepEqual([sent.app.quits, lines(sent)], [1, [['unknown', 'the app was asked to quit and the call was cancelled before it was seen to go', { app: 'Ledger', cancelled: true }]]], `${afterMs} ms after the app was asked`)
+    await sent.session.close()
+  }
+
+  // Cancelled while a person is asked about it, which is before the app is asked: nothing went out, so the call
+  // can be made again, and there is no quit to put on the trail.
+  const early = new AbortController()
+  const unsent = scripted(() => {}, {
+    config: { defaultProfile: 'supervised', bundles: { 'org.example.ledger': 'prompt' } },
+    approvals: { requestApproval: async () => { early.abort(); return { approved: true } } },
+  })
+  await assert.rejects(unsent.session.during(() => unsent.session.quit(alice, { app: 'Ledger', timeoutMs: 5_000 }), early.signal), (error: unknown) => {
+    assert.ok(error instanceof ScreenRefusal, String(error))
+    assert.deepEqual([error.code, error.retryable, error.detail], ['stopped', true, { reason: 'cancelled' }])
+    return true
+  })
+  assert.deepEqual([unsent.app.quits, lines(unsent)], [0, []])
+  await unsent.session.close()
+
+  // A call that nobody cancels waits for the app as it did: still there at the deadline, and said so.
+  const waited = scripted(() => {})
+  const held = await waited.session.during(() => waited.session.quit(alice, { app: 'Ledger', timeoutMs: 60 }), new AbortController().signal)
+  assert.deepEqual([held.quit, held.timedOut, lines(waited).map(line => line[0])], [false, true, ['failed']])
+  await waited.session.close()
+})
+
 /** A launcher over made-up installed apps, name to bundle id, that keeps what it was asked. */
 function launcherOf(apps: Record<string, string>) {
   const made = {

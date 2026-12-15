@@ -2382,6 +2382,10 @@ export class DesktopSession {
    * nothing is sent: a check that failed is not an app that is not running. Once the app was asked, a look that
    * fails is tried again until the deadline, and a call that could never look ends as `inconclusive`.
    *
+   * A call that its client cancels while the app is waited for has asked the app all the same. It leaves its line
+   * on the audit trail as every quit that was sent does, and its refusal is the stop of a cancelled call that is
+   * not one to make again: `retryable: false`, with `detail.quitSent`.
+   *
    * Quitting an app on the `sensitiveBundles` list is `act.sensitive`, as opening it is: the agent behind a system
    * prompt is one by default, and quitting it would dismiss the prompt.
    */
@@ -2429,7 +2433,13 @@ export class DesktopSession {
     const deadline = Date.now() + Math.max(0, request.timeoutMs ?? QUIT_TIMEOUT_MS)
     let state = await after()
     while ((state.unread !== undefined || there(state)) && Date.now() < deadline) {
-      await sleep(Math.min(APP_POLL_MS, Math.max(1, deadline - Date.now())))
+      // A wait ends at once when the client cancels the call. The app was asked by then, so the call is on the
+      // audit trail as every quit that was sent is, and it is not one to make again: that would ask the app twice.
+      await sleep(Math.min(APP_POLL_MS, Math.max(1, deadline - Date.now()))).catch(error => {
+        this.record('screen.quit', caller, { actionClass, bundle, effect: 'unknown', reason: 'the app was asked to quit and the call was cancelled before it was seen to go', detail: { app, cancelled: true } })
+        if (!(error instanceof ScreenRefusal) || error.detail?.reason !== 'cancelled') throw error
+        throw new ScreenRefusal('stopped', `The client cancelled this call after ${app} was asked to quit, so whether it has gone was not waited for. List its windows before asking it again`, { retryable: false, detail: { ...error.detail, quitSent: true } })
+      })
       state = await after()
     }
     if (state.unread !== undefined) {
