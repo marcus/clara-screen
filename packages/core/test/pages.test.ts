@@ -2756,6 +2756,609 @@ test('a real page: a filter takes a name as it is typed and a role as a window r
   } finally { await chrome.stop() }
 })
 
+/** A page that is not there whose document answers a selector: a page read asks it for the elements it lists, and a target's lookup for those of a role. */
+const answering = (parts: ReturnType<typeof element>[]) => {
+  const world = formWorld(parts)
+  return formPage(parts, { ...world, document: { ...world.document, querySelectorAll: (selector: string) => parts.filter(part => part.matches(selector)) } })
+}
+/** An element that holds something, as a browser answers for its `value`: a number for a slider, a progress bar, a meter and a list item, a string for a button. */
+const holding = (value: unknown, tag: string, attrs: Record<string, string> = {}, text = '') => Object.assign(element(tag, attrs, text), { value })
+/** What a target finds on such a page: the tag of the element and its row, counted from 0. */
+const rowOf = async (page: CdpBackend, query: Parameters<CdpBackend['locate']>[0]) => { const found = await page.locate(query); return found && `${found.tag} ${(found.y - 22) / 30}` }
+
+test('a name that is a number finds the element that shows the number, and one that only holds it where a page read names it by the number: by the whole of it, with no label and no text, and nothing that a read leaves out', async () => {
+  const item = (text: string) => holding(0, 'li', {}, text), button = (text: string) => holding('', 'button', {}, text)
+  const slider = (value = 50, attrs: Record<string, string> = {}) => holding(value, 'ferry-slider', { role: 'slider', ...attrs })
+  // A list of pages above a keypad. Every list item holds a number, 0, and none of them is the 0 that was asked for.
+  const keypad = answering([item('Timetable'), item('Fares'), button('1'), button('0')])
+  assert.deepEqual([await rowOf(keypad, { name: '0' }), await rowOf(keypad, { text: '0' }), await rowOf(keypad, { name: '1' })], ['button 3', 'button 3', 'button 2'])
+  // A meter at 3 beside the button that says 3, and a slider at 50 beside the button that says 50: what shows the
+  // words goes first. Where the slider is meant, its role says so.
+  assert.equal(await rowOf(answering([holding(3, 'meter'), button('3')]), { name: '3' }), 'button 1')
+  const beside = answering([slider(), button('50')])
+  assert.deepEqual([await rowOf(beside, { name: '50' }), await rowOf(beside, { text: '50' }), await rowOf(beside, { name: '50', role: 'slider' })], ['button 1', 'button 1', 'ferry-slider 0'])
+  // Alone, the slider is found by the number a read prints as its name, and only by the whole of it.
+  const alone = answering([slider()])
+  assert.deepEqual(await namesOf(alone, {}), ['50'])
+  assert.deepEqual([await rowOf(alone, { name: '50' }), await rowOf(alone, { text: '50' }), await rowOf(alone, { name: '5' }), await rowOf(alone, { name: '0' })], ['ferry-slider 0', 'ferry-slider 0', undefined, undefined])
+  assert.deepEqual([await rowOf(answering([slider(0.5)]), { name: '0.5' }), await rowOf(answering([slider(0.5)]), { name: '.5' })], ['ferry-slider 0', undefined])
+  // A whole name goes before a text that only has the words in it, as a label does.
+  const loading = answering([element('p', {}, '10 cars on deck'), holding(0, 'progress', { role: 'progressbar' })])
+  assert.deepEqual([await rowOf(loading, { name: '0' }), await rowOf(loading, { name: '10' })], ['progress 1', 'p 0'])
+  // What a read names otherwise, or does not list, is not found by the number it holds. Each is alone on its page,
+  // so nothing else there has the number, and the read and the lookup say the same of every one.
+  const cases: [what: string, part: () => ReturnType<typeof holding>, number: string, named: boolean][] = [
+    ['a slider that nothing else names', () => slider(), '50', true],
+    ['a progress bar with a role, at zero', () => holding(0, 'progress', { role: 'progressbar' }), '0', true],
+    ['a slider with a label', () => slider(50, { 'aria-label': 'Volume' }), '50', false],
+    ['a control with a text of its own', () => holding(2, 'ferry-step', { role: 'spinbutton' }, 'Cars'), '2', false],
+    ['a meter with no role, which a read does not list', () => holding(3, 'meter'), '3', false],
+    ['a progress bar with no role', () => holding(0, 'progress'), '0', false],
+    ['a list item', () => item('Timetable'), '0', false],
+    ['a control for a one-time code', () => holding(737, 'ferry-code', { role: 'spinbutton', autocomplete: 'one-time-code' }), '737', false],
+  ]
+  for (const [what, part, number, named] of cases) {
+    const page = answering([part()])
+    assert.deepEqual([(await namesOf(page, { exactName: number })).length === 1, await rowOf(page, { name: number }) !== undefined], [named, named], what)
+  }
+  // Its label and its text are what such an element is found by.
+  assert.deepEqual([await rowOf(answering([slider(50, { 'aria-label': 'Volume' })]), { name: 'volume' }), await rowOf(answering([holding(2, 'ferry-step', { role: 'spinbutton' }, 'Cars')]), { name: 'cars' })], ['ferry-slider 0', 'ferry-step 0'])
+})
+
+test('the number of a list item is its place in the list and names nothing: a page read gives an item with a role and no text no name, and no target finds an item by a number', async () => {
+  // A menu as a list: a rule between its items, an item that shows a picture and no text, to which the page gave
+  // the place 3, and an item with a text. Below it a progress bar at zero, which a read does name by its number.
+  const page = answering([holding(0, 'li', { role: 'separator' }), holding(3, 'li', { role: 'menuitem' }), holding(0, 'li', { role: 'menuitem' }, 'Fares'), holding(0, 'progress', { role: 'progressbar' })])
+  assert.deepEqual(listed((await page.outline()).text), ['separator "" 10,10 200x24', 'menuitem "" 10,40 200x24', 'menuitem "Fares" 10,70 200x24', 'progressbar "0" 10,100 200x24'])
+  assert.deepEqual([await namesOf(page, { exactName: '0' }), await namesOf(page, { exactName: '3' }), await namesOf(page, { query: '3' })], [['0'], [], []])
+  // A target by a number finds the bar, and no item: not by its role either, and not alone on a page.
+  assert.deepEqual([await rowOf(page, { name: '0' }), await rowOf(page, { name: '0', role: 'progressbar' }), await rowOf(page, { name: '0', role: 'separator' }), await rowOf(page, { name: '3' }), await rowOf(page, { name: '3', role: 'menuitem' })],
+    ['progress 3', 'progress 3', undefined, undefined, undefined])
+  assert.equal(await rowOf(answering([holding(0, 'li', { role: 'separator' })]), { name: '0' }), undefined)
+})
+
+test('a real page: a click by a name that is a number is heard by the button that shows it, on a page with list items, a progress bar and meters, and only what a read names by a number is found by one', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0; font: 16px/24px sans-serif">
+      <ul style="margin: 0"><li><a href="#timetable" style="display: block">Timetable</a></li><li>Fares</li></ul>
+      <ol style="margin: 0"><li value="3">Car deck</li></ol>
+      <div><button id="one" type="button">1</button> <button id="zero" type="button">0</button> <button id="three" type="button">3</button></div>
+      <div><progress id="load" value="0" max="10"></progress> <meter id="tide" value="3" max="10"></meter> <meter id="swell" value="6" max="10"></meter></div>
+      <ul role="menu" style="margin: 0; padding: 0; list-style: none"><li role="menuitem">Day ticket</li><li id="rule" role="separator" style="height: 4px; background: gray"></li></ul>
+      <ferry-slider id="cars" role="slider" style="display: block; width: 200px; height: 24px"></ferry-slider>
+      <ferry-slider id="bikes" role="slider" aria-label="Bikes" style="display: block; width: 200px; height: 24px"></ferry-slider>
+      <script>
+        const clicks = []
+        window.__clicks = () => clicks.splice(0)
+        document.addEventListener('click', event => clicks.push(event.target.id || event.target.tagName.toLowerCase()))
+        document.getElementById('zero').addEventListener('click', () => { document.title = 'Zero pressed' })
+        document.getElementById('cars').value = 50
+        document.getElementById('bikes').value = 7
+      </script>`)
+    // What the page itself answers for `value`: a number for every list item, 0 where the page gave it no place,
+    // as for the bar and the meters.
+    assert.deepEqual(await page.evaluate('Array.from(document.querySelectorAll("li,progress,meter"), e => e.tagName.toLowerCase() + " " + typeof e.value + " " + e.value)'),
+      ['li number 0', 'li number 0', 'li number 3', 'progress number 0', 'meter number 3', 'meter number 6', 'li number 0', 'li number 0'])
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    const clicks = () => page.evaluate<string[]>('window.__clicks()')
+    const click = async (target: { name?: string; text?: string }) => {
+      const result = await session.intent(agent, { verb: 'click', window, target, strategy: 'cdp' })
+      return [result.ok, result.sent, result.error?.detail?.reason, await clicks()]
+    }
+    // The number that was asked for is on a button, and that button hears the click: not the first list item, whose
+    // middle is on its link, and no meter. The page is where it was, and the button did what it does.
+    assert.deepEqual(await click({ name: '0' }), [true, true, undefined, ['zero']])
+    assert.deepEqual(await click({ text: '0' }), [true, true, undefined, ['zero']])
+    assert.deepEqual([await page.evaluate('location.hash'), await page.evaluate('document.title')], ['', 'Zero pressed'])
+    assert.deepEqual(await click({ name: '3' }), [true, true, undefined, ['three']])
+    assert.deepEqual(await click({ name: '1' }), [true, true, undefined, ['one']])
+    // The slider that a read names 50 is found by it. The slider with a label is not found by the 7 it holds, nor a
+    // meter by its 6, nor the first slider by a part of its number: nothing is sent.
+    assert.deepEqual(await click({ name: '50' }), [true, true, undefined, ['cars']])
+    for (const name of ['7', '6', '5']) assert.deepEqual(await click({ name }), [false, false, 'target_not_found', []], name)
+    assert.deepEqual(await click({ name: 'Bikes' }), [true, true, undefined, ['bikes']])
+    // A read lists the link, the buttons, the menu and the sliders. The rule of the menu has no name, where its
+    // place in the list would be one, and the slider with a label is named by the label. No target finds the rule by
+    // a 0, where nothing else of its role is on the page.
+    assert.deepEqual(await namesOf(page, {}), ['Timetable', '1', '0', '3', 'Day ticket', 'Day ticket', '', '50', 'Bikes'])
+    assert.equal(await page.locate({ name: '0', role: 'separator' }), undefined)
+  } finally { await chrome.stop() }
+})
+
+test('a form value is no name: what an element holds finds it only where a page read names it by that, a button, a checkbox and a radio button are named by nothing a form sends for them, and a range is found by its number after what shows it', async () => {
+  const button = (text: string) => holding('', 'button', {}, text)
+  // Each kind of control with what a browser answers for its `value`: the line a read gives it, whether the words
+  // of that value find it alone on a page, and what they find where a button beside it shows them.
+  const kinds: [kind: string, control: () => ReturnType<typeof holding>, words: string, line: string, alone: boolean, beside: 'the control' | 'the button'][] = [
+    ['a button with a text, whose form value is 1', () => holding('1', 'button', { value: '1' }, 'Add a bike'), '1', 'button "Add a bike"', false, 'the button'],
+    ['a button with no text, whose form value is del', () => holding('del', 'button', { value: 'del' }), 'del', 'button ""', false, 'the button'],
+    ['an input that is a submit button and says Book', () => holding('Book', 'input', { type: 'submit' }), 'book', 'input "Book"', true, 'the control'],
+    ['an input that is a button and says Clear', () => holding('Clear', 'input', { type: 'button' }), 'clear', 'input "Clear"', true, 'the control'],
+    ['an input that is a reset button and says Start again', () => holding('Start again', 'input', { type: 'reset' }), 'start again', 'input "Start again"', true, 'the control'],
+    ['a checkbox the page gave no value, for which a form sends on', () => holding('on', 'input', { type: 'checkbox' }), 'on', 'input ""', false, 'the button'],
+    ['a checkbox with a label, whose form value is 1', () => holding('1', 'input', { type: 'checkbox', 'aria-label': 'Return trip' }), '1', 'input "Return trip"', false, 'the button'],
+    ['a radio button whose form value is upper', () => holding('upper', 'input', { type: 'radio' }), 'upper', 'input ""', false, 'the button'],
+    ['a range at 3', () => holding('3', 'input', { type: 'range' }), '3', 'input "3"', true, 'the button'],
+    ['a range with a label, at 3', () => holding('3', 'input', { type: 'range', 'aria-label': 'Bikes' }), '3', 'input "Bikes"', false, 'the button'],
+    ['a select whose chosen option sends 0', () => holding('0', 'select', {}, 'All routes\nExpress'), '0', 'select "All routes Express"', false, 'the button'],
+    ['a select to which the browser gives no text', () => holding('0', 'select'), '0', 'select ""', false, 'the button'],
+    ['an option in a list, which sends 2', () => holding('2', 'option', { value: '2' }, 'Express'), '2', '', false, 'the button'],
+    ['a control the page built, with a role, that holds express', () => holding('express', 'ferry-toggle', { role: 'switch' }), 'express', 'switch "express"', true, 'the control'],
+    ['a control the page built with no role, which a read does not list', () => holding('express', 'ferry-toggle'), 'express', '', false, 'the button'],
+    ['a field that holds Ada Lark', () => holding('Ada Lark', 'input', { placeholder: 'Passenger' }), 'ada lark', 'input "Ada Lark"', true, 'the control'],
+    ['a field with a label, that holds Ada Lark', () => holding('Ada Lark', 'input', { 'aria-label': 'Passenger' }), 'ada lark', 'input "Passenger"', false, 'the button'],
+    ['a number field that holds 1', () => holding('1', 'input', { type: 'number' }), '1', 'input "1"', true, 'the control'],
+    ['a text area that holds Window seat', () => holding('Window seat', 'textarea'), 'window seat', 'textarea "Window seat"', true, 'the control'],
+  ]
+  for (const [kind, control, words, line, alone, beside] of kinds) {
+    const one = answering([control()])
+    assert.deepEqual([listed((await one.outline()).text), await rowOf(one, { name: words }) !== undefined], [line ? [`${line} 10,10 200x24`] : [], alone], kind)
+    assert.equal(await rowOf(answering([control(), button(words)]), { name: words }), beside === 'the control' ? `${control().tagName.toLowerCase()} 0` : 'button 1', kind)
+  }
+  // The range is the one found where its role says so, and by the whole of its number only.
+  const range = (value: string) => holding(value, 'input', { type: 'range' })
+  assert.deepEqual([await rowOf(answering([range('3'), button('3')]), { name: '3', role: 'slider' }), await rowOf(answering([range('30')]), { name: '3' }), await rowOf(answering([range('30')]), { name: '30' })], ['input 0', undefined, 'input 0'])
+  // A field that a read names by what it holds is found by a part of it, as by a part of any label. One with a
+  // label is found by the label, and an option by the text it shows.
+  const who = () => holding('Ada Lark', 'input', { placeholder: 'Passenger' }), labelled = () => holding('Ada Lark', 'input', { 'aria-label': 'Passenger' })
+  assert.deepEqual([await rowOf(answering([who()]), { name: 'lark' }), await rowOf(answering([labelled()]), { name: 'lark' }), await rowOf(answering([labelled()]), { name: 'passenger' }), await rowOf(answering([holding('2', 'option', { value: '2' }, 'Express')]), { name: 'express' })],
+    ['input 0', undefined, 'input 0', 'option 0'])
+})
+
+test('a real page: words find the button that shows them and not a checkbox, a radio button, a button or a select by what a form sends for it, a range after the button that shows its number, and a field by what it holds only where a read names it so', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0; font: 16px/24px sans-serif">
+      <div><input id="mail" type="checkbox"> <button id="on" type="button">On</button></div>
+      <div><button id="add" type="button" value="1">Add a bike</button> <button id="one" type="button">1</button></div>
+      <div><input id="book" type="submit" value="Book"> <input id="upper" type="radio" value="upper"> <button id="up" type="button">Upper</button></div>
+      <div><input id="bikes" type="range" min="0" max="10" value="3"> <button id="three" type="button">3</button></div>
+      <div><select id="route"><option value="0">All routes</option><option value="9">Express</option></select> <button id="zero" type="button">0</button></div>
+      <div><input id="who" placeholder="Passenger" value="Ada Lark"> <input id="seat" aria-label="Seat" value="12A"></div>
+      <div><textarea id="notes">Window seat</textarea></div>
+      <script>
+        const clicks = []
+        window.__clicks = () => clicks.splice(0)
+        document.addEventListener('click', event => clicks.push(event.target.id || event.target.tagName.toLowerCase()))
+      </script>`)
+    // What the page itself answers for the `value` of each control: text, the form value where it shows none.
+    assert.deepEqual(await page.evaluate('["mail", "add", "book", "upper", "bikes", "route", "who", "seat", "notes"].map(id => typeof document.getElementById(id).value + " " + document.getElementById(id).value)'),
+      ['string on', 'string 1', 'string Book', 'string upper', 'string 3', 'string 0', 'string Ada Lark', 'string 12A', 'string Window seat'])
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    const clicks = () => page.evaluate<string[]>('window.__clicks()')
+    const click = async (target: { name?: string; role?: string }) => {
+      const result = await session.intent(agent, { verb: 'click', window, target, strategy: 'cdp' })
+      return [result.ok, result.sent, result.error?.detail?.reason, await clicks()]
+    }
+    // The words are on a button, and that button hears the click: not the checkbox for which a form sends "on",
+    // not the button whose form value is 1, not the radio button, not the select whose chosen option sends 0.
+    assert.deepEqual(await click({ name: 'On' }), [true, true, undefined, ['on']])
+    assert.deepEqual(await click({ name: '1' }), [true, true, undefined, ['one']])
+    assert.deepEqual(await click({ name: 'Upper' }), [true, true, undefined, ['up']])
+    assert.deepEqual(await click({ name: '0' }), [true, true, undefined, ['zero']])
+    // An input that is a button shows its value, and is found by it as before.
+    assert.deepEqual(await click({ name: 'Book' }), [true, true, undefined, ['book']])
+    // A field is found by what it holds where a read names it so. One with a label is found by the label, and by
+    // what it holds nothing is found and nothing is sent.
+    assert.deepEqual(await click({ name: 'Ada Lark' }), [true, true, undefined, ['who']])
+    assert.deepEqual(await click({ name: '12A' }), [false, false, 'target_not_found', []])
+    assert.deepEqual(await click({ name: 'Seat' }), [true, true, undefined, ['seat']])
+    assert.deepEqual(await click({ name: 'Window seat' }), [true, true, undefined, ['notes']])
+    // The number of the range is on a button too: the button first, and the range where its role is asked for.
+    assert.deepEqual(await click({ name: '3' }), [true, true, undefined, ['three']])
+    assert.deepEqual(await click({ name: '3', role: 'slider' }), [true, true, undefined, ['bikes']])
+    // The lines of a read. The checkbox and the radio button have no name, where on is what a form sends for the
+    // one and upper for the other, and the button with a text is named by the text. The select is named by the
+    // text the browser gives it, never by the 0 its chosen option sends. The text area is named by its text where
+    // the browser gives it one, and by what it holds where not. The range says where the last click left it.
+    const [options, typed, bikes] = await page.evaluate<string[]>('[document.getElementById("route").innerText, document.getElementById("notes").innerText, document.getElementById("bikes").value].map(text => text.replace(/\\s+/g, " ").trim())')
+    assert.deepEqual(await namesOf(page, {}), ['', 'On', 'Add a bike', '1', 'Book', '', 'Upper', bikes, '3', options, '0', 'Ada Lark', 'Seat', typed || 'Window seat'])
+  } finally { await chrome.stop() }
+})
+
+test('the name attribute finds a field that takes text, as a whole and after what shows the words, and it finds no checkbox, radio button, button, select or range', async () => {
+  const button = (text: string) => holding('', 'button', {}, text)
+  // A form whose labels are not linked to its fields: the word Email is shown beside a field, and only the
+  // field's name attribute ties the two.
+  const mail = () => holding('', 'input', { name: 'email' })
+  const form = answering([element('span', {}, 'Email'), mail()])
+  assert.deepEqual([await rowOf(form, { name: 'Email' }), await rowOf(form, { name: 'Email', role: 'textfield' }), await rowOf(answering([mail()]), { name: 'email' })], ['span 0', 'input 1', 'input 0'])
+  // As a whole only. A text area is found as an input is, and so is a field whose content is withheld.
+  assert.deepEqual([await rowOf(answering([mail()]), { name: 'mail' }), await rowOf(answering([holding('', 'textarea', { name: 'notes' })]), { name: 'Notes' }), await rowOf(answering([holding('tide-4-kelp', 'input', { type: 'password', name: 'passphrase' })]), { name: 'passphrase' })],
+    [undefined, 'textarea 0', 'input 0'])
+  // After a label that equals the words and after an element that a number names, and before a label that only
+  // has the words in it.
+  assert.equal(await rowOf(answering([mail(), holding('', 'input', { placeholder: 'Email' })]), { name: 'email' }), 'input 1')
+  assert.equal(await rowOf(answering([holding('', 'input', { name: '5' }), holding(5, 'ferry-slider', { role: 'slider' })]), { name: '5' }), 'ferry-slider 1')
+  assert.equal(await rowOf(answering([holding('', 'input', { placeholder: 'Your email address' }), mail()]), { name: 'email' }), 'input 1')
+  // What takes no text is never found by its name attribute. Radio buttons share one, and a checkbox named save
+  // is not the button that says Save.
+  const never: [kind: string, part: () => ReturnType<typeof holding>][] = [
+    ['a checkbox', () => holding('on', 'input', { type: 'checkbox', name: 'save' })],
+    ['a radio button', () => holding('on', 'input', { type: 'radio', name: 'save' })],
+    ['a button', () => holding('', 'button', { name: 'save' }, 'Keep')],
+    ['an input that is a button', () => holding('Keep', 'input', { type: 'submit', name: 'save' })],
+    ['a select', () => holding('0', 'select', { name: 'save' }, 'All routes')],
+    ['a range', () => holding('3', 'input', { type: 'range', name: 'save' })],
+  ]
+  for (const [kind, part] of never) {
+    assert.deepEqual([await rowOf(answering([part()]), { name: 'save' }), await rowOf(answering([part(), button('Save')]), { name: 'Save' })], [undefined, 'button 1'], kind)
+  }
+})
+
+test('a word that is only part of the name attribute of a field finds no field for a set_field, and what shows the word is not pressed for it: beside a button that says the word, or plain text that does, nothing is clicked and nothing is typed', async () => {
+  // A page on a connection that keeps what it was sent. Its search for a target is the page's own script, run here
+  // against these elements, and after a click for the keyboard it says that what was clicked has it. An answer
+  // ends with what the page was sent, and with the element that lies where it was pressed.
+  const pageOf = (parts: ReturnType<typeof element>[]) => {
+    const world = formWorld(parts)
+    const scripts = { ...world, document: {
+      querySelectorAll: (selector: string) => parts.filter(part => part.matches(selector)), querySelector: () => null,
+      elementFromPoint: (_x: number, y: number) => parts.find(part => { const r = part.getBoundingClientRect(); return y >= r.top && y < r.bottom }) ?? null,
+    } }
+    const { page, sockets } = scriptedPage(call => {
+      if (call.method !== 'Runtime.evaluate') return {}
+      const asked = String(call.params.expression)
+      if (asked.startsWith('((q, x, y) =>')) return { result: { value: true } }
+      return asked.startsWith('(q =>') ? { result: { value: runInNewContext(asked, scripts) } } : onePage(call)
+    })
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    let seen = 0
+    return async (name: string, how: object = {}) => {
+      const result = await session.intent(agent, { verb: 'set_field', window, target: { name }, text: 'Bo Reed', ...how })
+      const input = sockets.flatMap(socket => socket.sent).filter(call => call.method.startsWith('Input.')).slice(seen)
+      seen += input.length
+      const pressed = input.filter(call => call.params.type === 'mousePressed').map(call => parts[(call.params.y - 22) / 30]?.tagName.toLowerCase())
+      return [result.ok, result.error?.code, result.error?.retryable, result.sent, result.error?.detail, result.error?.message, brief(input), pressed]
+    }
+  }
+  const named = (name: string) => holding('', 'input', { name })
+  const says = (text: string) => holding('', 'button', {}, text)
+  const ways = [{}, { strategy: 'cdp' }, { submit: true }, { strategy: 'cdp', submit: true }]
+  const none = (words: string, has: string) => [false, 'not_found', false, false, { reason: 'target_not_found' },
+    `"${words}" was not found: no field that takes text has those words. ${has} To fill a field, name it by a selector. Words find only an input, a text area or an editable element, and only by what it carries itself, such as a placeholder or an aria-label, or by its label element`, [], []]
+  const filled = [true, undefined, undefined, true, undefined, undefined, ['mouseMoved', 'mousePressed', 'mouseReleased', 'insert Bo Reed'], ['input']]
+
+  // A search field that only its name attribute names, beside the button that says Search. The word is a part of
+  // the attribute and not the whole of it, so it finds no field. It is on the button, which is not pressed for a
+  // field: no click, no text, and no Return of a submit, which would press the button again. The sentence says
+  // what has the word by its kind alone, and the way on is a selector: a part of the attribute is no name for it.
+  const search = pageOf([named('search_query'), says('Search')])
+  const button = 'a button has them, and a set_field does not press it: nothing was clicked and nothing was typed. To press it, send an intent click.'
+  for (const how of ways) assert.deepEqual(await search('Search', how), none('Search', button), JSON.stringify(how))
+  // The same where plain text shows the word beside the field.
+  const mail = pageOf([element('span', {}, 'Email'), named('user_email')])
+  const word = 'another element has them, and a set_field does not press it: nothing was clicked and nothing was typed.'
+  for (const how of ways) assert.deepEqual(await mail('Email', how), none('Email', word), JSON.stringify(how))
+  // The whole of the attribute still finds its field, beside the word and beside a button that says it, and so
+  // does a part of a placeholder: the field is what is clicked, and the text goes into it.
+  assert.deepEqual(await pageOf([element('span', {}, 'Email'), named('email')])('Email'), filled)
+  assert.deepEqual(await pageOf([named('search'), says('Search')])('Search'), filled)
+  assert.deepEqual(await pageOf([holding('', 'input', { name: 'q', placeholder: 'Search the timetable' }), says('Search')])('Search'), filled)
+})
+
+test('a real page: words find the button that shows them and not a checkbox, a radio button or a button of that name attribute, and a field whose label is not linked to it is still found and filled by its name attribute', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0; font: 16px/24px sans-serif">
+      <div><span id="word">Email</span> <input id="mail" name="email"></div>
+      <div><input id="keep" type="checkbox" name="save"> <button id="save" type="button">Save</button></div>
+      <div><input id="lower" type="radio" name="deck"> <input id="upper" type="radio" name="deck"> <button id="deck" type="button">Deck</button></div>
+      <div><button id="go" type="button" name="search">Go</button> <button id="search" type="button">Search</button></div>
+      <div><select id="route" name="line"><option>All routes</option></select></div>
+      <div><input id="query" name="search_query"></div>
+      <div><span id="pier">Harbour</span> <input id="harbour" name="home_harbour"></div>
+      <script>
+        const clicks = []
+        window.__clicks = () => clicks.splice(0)
+        document.addEventListener('click', event => clicks.push(event.target.id || event.target.tagName.toLowerCase()))
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    const clicks = () => page.evaluate<string[]>('window.__clicks()')
+    const click = async (target: { name?: string; role?: string }) => {
+      const result = await session.intent(agent, { verb: 'click', window, target, strategy: 'cdp' })
+      return [result.ok, result.sent, result.error?.detail?.reason, await clicks()]
+    }
+    // The words are on a button, and it hears the click: not the checkbox named save, not the first of the radio
+    // buttons named deck, not the button named search that says Go.
+    assert.deepEqual(await click({ name: 'Save' }), [true, true, undefined, ['save']])
+    assert.deepEqual(await click({ name: 'Deck' }), [true, true, undefined, ['deck']])
+    assert.deepEqual(await click({ name: 'Search' }), [true, true, undefined, ['search']])
+    // A select is not found by its name attribute, and nothing is sent.
+    assert.deepEqual(await click({ name: 'Line' }), [false, false, 'target_not_found', []])
+    // The word Email is shown beside its field and is not linked to it. A click by it goes to the word, and with
+    // the role of a text field to the field, which only its name attribute ties to the word.
+    assert.deepEqual(await click({ name: 'Email' }), [true, true, undefined, ['word']])
+    assert.deepEqual(await click({ name: 'Email', role: 'textfield' }), [true, true, undefined, ['mail']])
+    // So text for the field by that word still goes into the field, and the field is what hears the click.
+    const set = await session.intent(agent, { verb: 'set_field', window, target: { name: 'Email' }, text: 'ada@ferry.example', strategy: 'cdp' })
+    assert.deepEqual([set.ok, await clicks(), await page.evaluate('document.getElementById("mail").value')], [true, ['mail'], 'ada@ferry.example'])
+    // A word that is only a part of a field's name attribute finds no field. It is on the button that says Search,
+    // and as plain text beside the field named home_harbour: neither is pressed for a set_field, with a Return to
+    // follow or without. Nothing is sent, the page hears no click and both fields stay empty.
+    const fill = async (name: string, how: object = {}) => {
+      const result = await session.intent(agent, { verb: 'set_field', window, target: { name }, text: 'Lark', strategy: 'cdp', ...how })
+      return [name, result.ok, result.error?.code, result.error?.detail?.reason, result.sent, (await clicks()).join(' '), await page.evaluate('["query", "harbour"].map(id => document.getElementById(id).value).join("|")')]
+    }
+    const none = (name: string) => [name, false, 'not_found', 'target_not_found', false, '', '|']
+    assert.deepEqual([await fill('Search'), await fill('Search', { submit: true }), await fill('Harbour'), await fill('Harbour', { submit: true })], [none('Search'), none('Search'), none('Harbour'), none('Harbour')])
+    // By the whole of its name attribute a field is found and filled as before, and by a selector.
+    assert.deepEqual(await fill('home_harbour'), ['home_harbour', true, undefined, undefined, true, 'harbour', '|Lark'])
+    const named = await session.intent(agent, { verb: 'set_field', window, target: { selector: '#query' }, text: 'Lark', strategy: 'cdp' })
+    assert.deepEqual([named.ok, await clicks(), await page.evaluate('document.getElementById("query").value')], [true, ['query'], 'Lark'])
+  } finally { await chrome.stop() }
+})
+
+/** A piece of a page's text as its scripts see it: a node that is no element. */
+const textNode = (text: string) => ({ nodeType: 3, textContent: text })
+/**
+ * A block of a page with what stands in it, in order: elements, and the text between them. Each part knows what
+ * comes after it and what it stands in, the block's own text is the text between its elements, and the block holds
+ * them. The block is a tag, or a tag with its attributes. Gives the block and its elements, in the order of the
+ * document.
+ */
+const blockOf = (tag: string | [tag: string, attrs: Record<string, string>], ...inside: (ReturnType<typeof element> | string)[]): ReturnType<typeof element>[] => {
+  const parts = inside.filter((part): part is ReturnType<typeof element> => typeof part !== 'string')
+  const nodes: object[] = inside.map(part => typeof part === 'string' ? textNode(part) : part)
+  const [name, attrs]: [string, Record<string, string>] = typeof tag === 'string' ? [tag, {}] : tag
+  const block = Object.assign(element(name, attrs, inside.map(part => typeof part === 'string' ? part : part.innerText).join(' ')), { childNodes: nodes as never[] })
+  nodes.forEach((node, at) => Object.assign(node, { nextSibling: nodes[at + 1] ?? null, parentElement: block }))
+  block.contains = (other: unknown) => other === block || parts.includes(other as ReturnType<typeof element>)
+  return [block, ...parts]
+}
+/** A checkbox, or a radio button, with the attributes the page wrote on it. A form sends `on` for one the page gave no value. */
+const box = (attrs: Record<string, string> = {}, kind: 'checkbox' | 'radio' = 'checkbox') => holding(attrs.value ?? 'on', 'input', { type: kind, ...attrs })
+
+test('a checkbox or a radio button with no label is named by the text right after it where that text is the page\'s own word for it, its value or its name attribute: a read prints it, the words find the control and not the block around it, and a word the page does not show there names nothing', async () => {
+  const button = (text: string) => holding('', 'button', {}, text)
+  // Two checkboxes in a paragraph, each with its word after it and the same word as its value. A read prints the
+  // word, and it finds the box: by a name, by a text, in any case, and with the role of a checkbox.
+  const extras = answering(blockOf('p', box({ name: 'extra', value: 'Bike' }), ' Bike', element('br'), box({ name: 'extra', value: 'Cabin' }), ' Cabin'))
+  assert.deepEqual(await namesOf(extras, {}), ['Bike', 'Cabin'])
+  assert.deepEqual([await rowOf(extras, { name: 'Cabin' }), await rowOf(extras, { text: 'cabin' }), await rowOf(extras, { name: 'Bike' }), await rowOf(extras, { name: 'Cabin', role: 'checkbox' }), await rowOf(extras, { name: 'Cabin', role: 'radio' })],
+    ['input 3', 'input 3', 'input 1', 'input 3', undefined])
+  // Two radio buttons on one line of a block, and one alone in a block whose whole text is its word: the block
+  // says the word too, and the control is what the word finds.
+  const decks = answering(blockOf('div', box({ name: 'deck', value: 'Upper' }, 'radio'), ' Upper ', box({ name: 'deck', value: 'Lower' }, 'radio'), ' Lower'))
+  assert.deepEqual(await namesOf(decks, {}), ['Upper', 'Lower'])
+  assert.deepEqual([await rowOf(decks, { name: 'Lower' }), await rowOf(decks, { name: 'Upper' }), await rowOf(decks, { name: 'Lower', role: 'radio' }), await rowOf(decks, { name: 'Lower', role: 'radiobutton' })], ['input 2', 'input 1', 'input 2', 'input 2'])
+  assert.equal(await rowOf(answering(blockOf('div', box({ value: 'Lower' }, 'radio'), ' Lower')), { name: 'Lower' }), 'input 1')
+  // A checkbox whose name attribute is the word after it, with a form value that is shown nowhere, and one with
+  // no value. The caption is a label: a part of it finds the control before the block that only has the words in
+  // its text. The form value finds nothing.
+  const letters: Record<string, string>[] = [{ name: 'newsletter', value: 'yes' }, { name: 'newsletter' }]
+  for (const attrs of letters) {
+    const news = answering(blockOf('div', box(attrs), ' Newsletter'))
+    assert.deepEqual([await namesOf(news, {}), await rowOf(news, { name: 'Newsletter' }), await rowOf(news, { name: 'news' }), await rowOf(news, { name: 'yes' }), await rowOf(news, { name: 'on' }), await rowOf(news, { name: 'yes', role: 'checkbox' })],
+      [['Newsletter'], 'input 1', 'input 1', undefined, undefined, undefined], JSON.stringify(attrs))
+  }
+  // What is no caption: the control has no name in a read, and with its role the word finds nothing. The text has
+  // to be the whole of the page's word, it has to come after the control, and it has to be text of the block
+  // itself. A value the page did not write is not its word, and a control that has a label has its name.
+  const none: [what: string, parts: () => ReturnType<typeof element>[], names: string[]][] = [
+    ['a text that says more than the word', () => blockOf('li', box({ value: 'cabin' }), ' Cabin (2 berths)'), ['']],
+    ['a word that says more than the text', () => blockOf('li', box({ value: 'Cabin class' }), ' Cabin'), ['']],
+    ['a word that stands before its box', () => blockOf('p', 'Bike ', box({ value: 'Bike' }), ' Cabin ', box({ value: 'Cabin' })), ['', '']],
+    ['a word in an element of its own', () => blockOf('div', box({ value: 'Cabin' }), element('span', {}, 'Cabin')), ['']],
+    ['on, which a form sends for a checkbox the page gave no value', () => blockOf('div', box(), ' On'), ['']],
+    ['a checkbox with an aria-label', () => blockOf('div', box({ value: 'Cabin', 'aria-label': 'Berth' }), ' Cabin'), ['Berth']],
+    ['a checkbox with a label element', () => blockOf('div', Object.assign(box({ value: 'Cabin' }), { labels: [{ innerText: 'Berth' }] as never[] }), ' Cabin'), ['']],
+  ]
+  for (const [what, parts, names] of none) {
+    assert.deepEqual([await namesOf(answering(parts()), {}), await rowOf(answering(parts()), { name: 'Cabin', role: 'checkbox' }), await rowOf(answering(parts()), { name: 'on', role: 'checkbox' })], [names, undefined, undefined], what)
+  }
+  // Only a checkbox and a radio button are named so. A field that takes text is not: the word after it is found
+  // as the text it is.
+  assert.equal(await rowOf(answering(blockOf('div', holding('', 'input', { name: 'cabin' }), ' Cabin')), { name: 'Cabin' }), 'div 0')
+  // A form value or a name attribute that is not the text after the control still names nothing, with text around
+  // it: the button that says the word is what the word finds.
+  const unshown: Record<string, string>[] = [{ value: 'Stern' }, { name: 'stern' }]
+  for (const attrs of unshown) {
+    assert.equal(await rowOf(answering([...blockOf('div', box(attrs), ' Keep a copy'), button('Stern')]), { name: 'Stern' }), 'button 2', JSON.stringify(attrs))
+  }
+  // A captioned checkbox beside a button that says the same word: the checkbox, whichever comes first, since a
+  // label is tried before a text. A checkbox with a label element is found the same way.
+  const captioned = () => blockOf('div', box({ value: 'Quiet' }), ' Quiet')
+  assert.deepEqual([await rowOf(answering([...captioned(), button('Quiet')]), { name: 'Quiet' }), await rowOf(answering([button('Quiet'), ...captioned()]), { name: 'Quiet' }),
+    await rowOf(answering([button('Quiet'), Object.assign(box(), { labels: [{ innerText: 'Quiet' }] as never[] })]), { name: 'Quiet' })], ['input 1', 'input 2', 'input 1'])
+})
+
+test('the words on an input that is a button find it beside its aria-label, and what a field or a range with an aria-label holds still finds nothing', async () => {
+  for (const type of ['submit', 'button', 'reset']) {
+    const go = answering([holding('Go', 'input', { type, 'aria-label': 'Search the timetable' })])
+    assert.deepEqual([await namesOf(go, {}), await rowOf(go, { name: 'Go' }), await rowOf(go, { name: 'search the timetable' }), await rowOf(go, { name: 'Go', role: 'button' })], [['Search the timetable'], 'input 0', 'input 0', 'input 0'], type)
+  }
+  // What an image button, a field and a range with a label hold is not drawn on them as words, and what a
+  // credential control holds is never read.
+  const held: [what: string, part: () => ReturnType<typeof holding>, words: string][] = [
+    ['an image button', () => holding('Go', 'input', { type: 'image', 'aria-label': 'Search the timetable' }), 'Go'],
+    ['a field', () => holding('Ada Lark', 'input', { 'aria-label': 'Passenger' }), 'Ada Lark'],
+    ['a range', () => holding('3', 'input', { type: 'range', 'aria-label': 'Bikes' }), '3'],
+    ['a field for a passphrase', () => holding('tide-4-kelp', 'input', { type: 'password', 'aria-label': 'Passphrase' }), 'tide-4-kelp'],
+    ['an input that is a button and is marked as a credential', () => holding('tide-4-kelp', 'input', { type: 'submit', autocomplete: 'current-password', 'aria-label': 'Sign in' }), 'tide-4-kelp'],
+  ]
+  for (const [what, part, words] of held) assert.equal(await rowOf(answering([part()]), { name: words }), undefined, what)
+})
+
+test('a real page: a click by the word right after a checkbox or a radio button with no label presses the control and not the block around it, a read prints the word, a form value that the page does not show there finds nothing, and the words on an input that is a button find it beside its aria-label', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0; font: 16px/24px sans-serif">
+      <p id="extras" style="margin: 0"><input id="bike" type="checkbox" name="extra" value="Bike"> Bike<br><input id="cabin" type="checkbox" name="extra" value="Cabin"> Cabin</p>
+      <div id="decks"><input id="upper" type="radio" name="deck" value="Upper"> Upper <input id="lower" type="radio" name="deck" value="Lower"> Lower</div>
+      <div id="news"><input id="letter" type="checkbox" name="newsletter" value="yes"> Newsletter</div>
+      <div id="side"><input id="aft" type="radio" value="Aft"><!-- port or starboard --> Aft</div>
+      <div id="copy"><input id="keep" type="checkbox" value="Stern"> Keep a copy <button id="stern" type="button">Stern</button></div>
+      <div id="both"><button id="hush" type="button">Quiet</button> <input id="quiet" type="checkbox" value="Quiet"> Quiet</div>
+      <form onsubmit="return false"><input id="go" type="submit" value="Go" aria-label="Search the timetable"></form>
+      <script>
+        const clicks = []
+        window.__clicks = () => clicks.splice(0)
+        document.addEventListener('click', event => clicks.push(event.target.id || event.target.tagName.toLowerCase()))
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    const state = () => page.evaluate<string>('window.__clicks().join(" ") + " | " + Array.from(document.querySelectorAll("input"), e => e.checked ? e.id : "").filter(Boolean).join(" ")')
+    const click = async (target: { name?: string; role?: string }) => {
+      const result = await session.intent(agent, { verb: 'click', window, target, strategy: 'cdp' })
+      return [result.ok, result.sent, result.error?.detail?.reason, await state()]
+    }
+    // The word after a checkbox in a paragraph of two, and after a radio button on a line of two: the control hears
+    // the click and is set, not the block the word stands in. With the role of the control as well.
+    assert.deepEqual(await click({ name: 'Cabin' }), [true, true, undefined, 'cabin | cabin'])
+    assert.deepEqual(await click({ name: 'Bike', role: 'checkbox' }), [true, true, undefined, 'bike | bike cabin'])
+    assert.deepEqual(await click({ name: 'Lower' }), [true, true, undefined, 'lower | bike cabin lower'])
+    assert.deepEqual(await click({ name: 'Upper', role: 'radio' }), [true, true, undefined, 'upper | bike cabin upper'])
+    // A checkbox whose name attribute is the word after it, and a radio button alone in a block whose whole text
+    // is its word, with a comment of the page between the two. The form value that the page shows nowhere finds
+    // nothing, and nothing is sent.
+    assert.deepEqual(await click({ name: 'Newsletter' }), [true, true, undefined, 'letter | bike cabin upper letter'])
+    assert.deepEqual(await click({ name: 'Aft' }), [true, true, undefined, 'aft | bike cabin upper letter aft'])
+    assert.deepEqual(await click({ name: 'yes' }), [false, false, 'target_not_found', ' | bike cabin upper letter aft'])
+    // A form value that is not the text after its checkbox does not take the click from the button that says the
+    // word. A captioned checkbox goes before a button that says the same word and stands before it, as a
+    // checkbox with a label element does.
+    assert.deepEqual(await click({ name: 'Stern' }), [true, true, undefined, 'stern | bike cabin upper letter aft'])
+    assert.deepEqual(await click({ name: 'Quiet' }), [true, true, undefined, 'quiet | bike cabin upper letter aft quiet'])
+    // The words on an input that is a button find it, and so does its label.
+    assert.deepEqual(await click({ name: 'Go' }), [true, true, undefined, 'go | bike cabin upper letter aft quiet'])
+    assert.deepEqual(await click({ name: 'Search the timetable' }), [true, true, undefined, 'go | bike cabin upper letter aft quiet'])
+    // The lines of a read: each captioned control by its caption, the checkbox whose form value is no caption by
+    // nothing, the input that is a button by its label.
+    assert.deepEqual(await namesOf(page, {}), ['Bike', 'Cabin', 'Upper', 'Lower', 'Newsletter', 'Aft', '', 'Stern', 'Quiet', 'Quiet', 'Search the timetable'])
+  } finally { await chrome.stop() }
+})
+
+test('words that an element with no press of its own shows are given on to the one checkbox or radio button with no label that the page calls by them, by its value or its name attribute: not where two elements have the words, not past a button, a link or a label that says them, and past an element that a label names by them only where the control comes first', async () => {
+  const button = (text: string) => holding('', 'button', {}, text)
+  const cabins = () => blockOf('p', 'Bike ', box({ value: 'Bike' }), ' Cabin ', box({ value: 'Cabin' }))
+  // The page shows the word where a press does nothing, and calls one control by it. None of these controls has a
+  // caption: the word is only a part of the text after the box, or stands before it, or in an element of its own.
+  const given: [what: string, parts: () => ReturnType<typeof element>[], words: string, found: string][] = [
+    ['a value that is one word of the text after the box', () => blockOf('p', box({ name: 'vehicle', value: 'Bike' }), ' I have a bike'), 'Bike', 'input 1'],
+    ['a name attribute that is one word of the text after the box', () => blockOf('div', box({ name: 'terms' }), ' I agree to the terms'), 'terms', 'input 1'],
+    ['a name attribute beside a form value of 1', () => blockOf('div', box({ name: 'remember', value: '1' }), ' Remember me'), 'remember', 'input 1'],
+    ['a word that stands before its box', cabins, 'Bike', 'input 1'],
+    ['the word before the second box', cabins, 'Cabin', 'input 2'],
+    ['a word in an element of its own after a radio button', () => blockOf('div', box({ value: 'Lower' }, 'radio'), element('span', {}, 'Lower')), 'Lower', 'input 1'],
+    ['a word in the next cell of a table', () => [...blockOf('td', box({ name: 'newsletter' })), element('td', {}, 'Newsletter')], 'Newsletter', 'input 1'],
+    ['a heading above a box that stands apart from it', () => [element('h2', {}, 'Newsletter'), element('p', {}, 'Sailings and fares, once a month'), box({ name: 'newsletter' })], 'Newsletter', 'input 2'],
+    ['a box before a picture whose alt text is the word', () => [box({ value: 'Kennel' }), element('img', { alt: 'Kennel' })], 'Kennel', 'input 0'],
+    ['a box inside an element whose title is the word', () => blockOf(['div', { title: 'Kennel' }], box({ value: 'Kennel' })), 'Kennel', 'input 1'],
+    ['a passphrase field that holds the word, which is not read', () => [element('span', {}, 'Harbour'), holding('harbour', 'input', { type: 'password' }), box({ value: 'harbour' })], 'Harbour', 'input 2'],
+  ]
+  for (const [what, parts, words, found] of given) {
+    // A read gives such a control no name, and with a role only elements of that role are looked at.
+    assert.deepEqual([await rowOf(answering(parts()), { name: words }), await rowOf(answering(parts()), { text: words }), await rowOf(answering(parts()), { name: words, role: 'checkbox' }), (await namesOf(answering(parts()), { role: 'input' })).join('')], [found, found, undefined, ''], what)
+  }
+  // Where the element that shows the words stays: two elements have them, or it takes a press, or a label equals
+  // them, or the control is not one the page calls so.
+  const labelled = (attrs: Record<string, string>) => Object.assign(box(attrs), { labels: [{ innerText: 'Berth' }] as never[] })
+  const stays: [what: string, parts: () => ReturnType<typeof element>[], words: string, found: string | undefined][] = [
+    ['two boxes of a group that share the name', () => blockOf('p', 'Extras: ', box({ name: 'extras', value: '1' }), ' Kayak ', box({ name: 'extras', value: '2' }), ' Tent'), 'Extras', 'p 0'],
+    ['a field and a box that both have the word', () => [element('span', {}, 'Trailer'), holding('', 'input', { name: 'trailer' }), box({ value: 'trailer' })], 'Trailer', 'span 0'],
+    ['a button whose form value is the word, and a box', () => [element('span', {}, 'Trailer'), holding('trailer', 'button', { value: 'trailer' }, 'Add'), box({ value: 'trailer' })], 'Trailer', 'span 0'],
+    ['a button that says the word', () => [...blockOf('div', box({ value: 'Pets' }), ' Animals on board'), button('Pets')], 'Pets', 'button 2'],
+    ['a link that says the word', () => [box({ name: 'zone' }, 'radio'), element('a', { href: '#zone' }, 'Zone')], 'Zone', 'a 1'],
+    ['a label element that says the word', () => [box({ value: 'Sauna' }), element('label', {}, 'Sauna')], 'Sauna', 'label 1'],
+    ['text inside a button', () => [box({ value: 'Sauna' }), ...blockOf('button', element('span', {}, 'Sauna'))], 'Sauna', 'span 2'],
+    ['text in an element the page gave a click handler', () => [box({ value: 'Sauna' }), element('div', { onclick: 'book()' }, 'Sauna')], 'Sauna', 'div 1'],
+    ['a picture whose alt text is the word, before the box', () => [element('img', { alt: 'Kennel' }), box({ value: 'Kennel' })], 'Kennel', 'img 0'],
+    ['on, which a form sends for a checkbox the page gave no value', () => [element('span', {}, 'On'), box()], 'On', 'span 0'],
+    ['a box with a label element', () => [element('span', {}, 'Cabin'), labelled({ value: 'Cabin' })], 'Cabin', 'span 0'],
+    ['a box with an aria-label', () => [element('span', {}, 'Cabin'), box({ value: 'Cabin', 'aria-label': 'Berth' })], 'Cabin', 'span 0'],
+    ['a word that nothing on the page shows', () => [box({ name: 'extra', value: 'Bike' })], 'extra', undefined],
+    ['a value that only has the words in it', () => [element('span', {}, 'Cab'), box({ value: 'Cabin' })], 'Cab', 'span 0'],
+    ['a value that is only a part of the words', () => [element('span', {}, 'Cabin class'), box({ value: 'Cabin' })], 'Cabin class', 'span 0'],
+    ['a name attribute that only has the words in it, on a box with a form value', () => [element('span', {}, 'News'), box({ name: 'newsletter', value: '1' })], 'News', 'span 0'],
+  ]
+  for (const [what, parts, words, found] of stays) assert.equal(await rowOf(answering(parts()), { name: words }), found, what)
+  // Everything that takes a press keeps the words: a control, a summary, an editing host, what the page made
+  // focusable, and each role that is pressed.
+  const pressed: [tag: string, attrs: Record<string, string>][] = [['summary', {}], ['select', {}], ['textarea', {}], ['div', { tabindex: '0' }], ['div', { contenteditable: 'true' }],
+    ...['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'option', 'textbox', 'combobox', 'slider', 'spinbutton'].map((role): [string, Record<string, string>] => ['div', { role }])]
+  for (const [tag, attrs] of pressed) assert.equal(await rowOf(answering([box({ value: 'Sauna' }), element(tag, attrs, 'Sauna')]), { name: 'Sauna' }), `${tag} 1`, JSON.stringify([tag, attrs]))
+  assert.equal(await rowOf(answering([box({ value: 'Sauna' }), holding('', 'input', { placeholder: 'Sauna' })]), { name: 'Sauna' }), 'input 1')
+})
+
+test('a real page: a click by a word that only plain text shows presses the one checkbox or radio button with no label that the page calls by it, and not where two share the word, a hidden input has it, a button or a link says it, a picture before the box is labelled with it or the text is shown as pressable', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0; font: 16px/24px sans-serif">
+      <p id="have" style="margin: 0"><input id="bike" type="checkbox" name="vehicle" value="Bike"> I have a bike</p>
+      <div id="agree"><input id="terms" type="checkbox" name="terms"> I agree to the terms</div>
+      <div id="stay"><input id="remember" type="checkbox" name="remember" value="1"> Remember me</div>
+      <p id="before" style="margin: 0">Cabin <input id="cabin" type="checkbox" value="Cabin"> Deck <input id="deck" type="checkbox" value="Deck"></p>
+      <table><tr><td><input id="letter" type="checkbox" name="newsletter"></td><td id="cell">Newsletter</td></tr></table>
+      <div id="berths"><input id="lower" type="radio" name="berth" value="Lower"><span id="low">Lower</span></div>
+      <p id="group" style="margin: 0">Extras: <input id="kayak" type="checkbox" name="extras" value="1"> Kayak <input id="tent" type="checkbox" name="extras" value="2"> Tent</p>
+      <div><input type="hidden" name="pier" value="Quay"> <span id="quay">Quay</span></div>
+      <div><input id="pets" type="checkbox" value="Pets"> Animals on board <button id="kennel" type="button">Pets</button></div>
+      <div><input id="quiet" type="radio" name="zone"> A seat away from the bar <a id="zone" href="#zone">Zone</a></div>
+      <div><img id="plan" alt="Car lane" width="24" height="24" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="> <input id="car" type="checkbox" value="Car lane"> One car</div>
+      <div><input id="van" type="checkbox" value="Van lane"> <img id="vans" alt="Van lane" width="24" height="24" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="></div>
+      <div><span id="tap" style="cursor: pointer">Sauna</span> <input id="sauna" type="checkbox" value="Sauna"> An hour in the evening</div>
+      <div><span id="model">Trailer</span> <input id="tow" name="trailer"> <input id="hitch" type="checkbox" value="trailer"> With a hitch</div>
+      <script>
+        const clicks = []
+        window.__clicks = () => clicks.splice(0)
+        document.addEventListener('click', event => clicks.push(event.target.id || event.target.tagName.toLowerCase()))
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    const state = () => page.evaluate<string>('window.__clicks().join(" ") + " | " + Array.from(document.querySelectorAll("input"), e => e.checked ? e.id : "").filter(Boolean).join(" ")')
+    const click = async (target: { name?: string; role?: string }) => {
+      const result = await session.intent(agent, { verb: 'click', window, target, strategy: 'cdp' })
+      return [result.ok, result.sent, result.error?.detail?.reason, await state()]
+    }
+    // The page's word for the box is one word of the text after it, or its name attribute is: the box hears the
+    // click and is set, not the block the text stands in.
+    assert.deepEqual(await click({ name: 'Bike' }), [true, true, undefined, 'bike | bike'])
+    assert.deepEqual(await click({ name: 'terms' }), [true, true, undefined, 'terms | bike terms'])
+    assert.deepEqual(await click({ name: 'remember' }), [true, true, undefined, 'remember | bike terms remember'])
+    // The word stands before its box, in the next cell of a table, or in an element of its own after the box.
+    assert.deepEqual(await click({ name: 'Cabin' }), [true, true, undefined, 'cabin | bike terms remember cabin'])
+    assert.deepEqual(await click({ name: 'Deck' }), [true, true, undefined, 'deck | bike terms remember cabin deck'])
+    assert.deepEqual(await click({ name: 'Newsletter' }), [true, true, undefined, 'letter | bike terms remember cabin deck letter'])
+    assert.deepEqual(await click({ name: 'Lower' }), [true, true, undefined, 'lower | bike terms remember cabin deck letter lower'])
+    // A picture after the box is labelled with the word: the box comes first in the document, as the first of
+    // two that a label names is, and is the one pressed.
+    assert.deepEqual(await click({ name: 'Van lane' }), [true, true, undefined, 'van | bike terms remember cabin deck letter lower van'])
+    const set = 'bike terms remember cabin deck letter lower van'
+    // Two boxes share the name of their group: nothing says which is meant, and the block that shows the word
+    // hears the click. A hidden input is no element of the page that anything could press.
+    assert.deepEqual(await click({ name: 'Extras' }), [true, true, undefined, `group | ${set}`])
+    assert.deepEqual(await click({ name: 'Quay' }), [true, true, undefined, `quay | ${set}`])
+    // A button and a link that say the word go first, over a box whose form value or name attribute it is. So
+    // does a picture that is labelled with the word and stands before the box, and text that the page shows as
+    // pressable.
+    assert.deepEqual(await click({ name: 'Pets' }), [true, true, undefined, `kennel | ${set}`])
+    assert.deepEqual(await click({ name: 'Zone' }), [true, true, undefined, `zone | ${set}`])
+    assert.deepEqual(await click({ name: 'Car lane' }), [true, true, undefined, `plan | ${set}`])
+    assert.deepEqual(await click({ name: 'Sauna' }), [true, true, undefined, `tap | ${set}`])
+    // A field and a box both have the word: the text that shows it stays.
+    assert.deepEqual(await click({ name: 'Trailer' }), [true, true, undefined, `model | ${set}`])
+    // With a role only elements of that role are looked at, and a word that nothing shows finds nothing: no box is
+    // found by its form value or its name attribute alone, and nothing is sent.
+    assert.deepEqual(await click({ name: 'Bike', role: 'checkbox' }), [false, false, 'target_not_found', ` | ${set}`])
+    assert.deepEqual(await click({ name: 'vehicle' }), [false, false, 'target_not_found', ` | ${set}`])
+    // A read gives none of these boxes a name: the button and the link are the only names on the page.
+    const names = await namesOf(page, {})
+    assert.deepEqual([names.length, names.filter(Boolean)], [18, ['Pets', 'Zone']])
+  } finally { await chrome.stop() }
+})
+
 // A click over DevTools looks at its point first
 
 test('a click over DevTools asks the page what is at its point before the press: one that would land on something else, or on a password field, is not sent', async () => {
@@ -2854,6 +3457,8 @@ function fieldPage() {
   return { says, page, window, session: new DesktopSession({ registry }), input }
 }
 const NAME_THE_FIELD = 'To act on the field, name it: an intent with a selector or its label, and strategy cdp'
+/** The way on of a set_field whose words found no field: a selector. It does not send a caller back to a label, which leads to no field that another element names or that the page built. */
+const FIELD_BY_SELECTOR = 'To fill a field, name it by a selector. Words find only an input, a text area or an editable element, and only by what it carries itself, such as a placeholder or an aria-label, or by its label element'
 
 test('set_field over DevTools looks at the click that takes the keyboard to its field before it presses: one that would land on something else, or on a password field that is not the field, is not sent, and no text follows it', async () => {
   const { says, page, window, session, input } = fieldPage()
@@ -2951,8 +3556,25 @@ test('set_field over DevTools types only where the field it clicked has the keyb
     assert.deepEqual(await set(target, how), kept, JSON.stringify([target, how]))
   }
   assert.equal((await session.intent(agent, { verb: 'set_field', window, target: { selector: '#port' }, text: 'Bo Reed' })).error?.message,
-    'the click on input "Port" went out and it did not take the keyboard, so nothing was selected and nothing was typed: the text would have gone to whatever has the keyboard. A field that is disabled takes none, and a page can keep the keyboard where it is. Read the page before sending anything else')
+    'the click on the input went out and it did not take the keyboard, so nothing was selected and nothing was typed: the text would have gone to whatever has the keyboard. A field that is disabled takes none, and a page can keep the keyboard where it is. Read the page before sending anything else')
   input()
+  // The field is said by its kind alone, in this tool's words, and never by its label: a caller that may press a
+  // field need not be one that may read the page, and the click of a set_field goes to whatever a selector names.
+  // What the page calls the element is not repeated, whatever it is: a role with a label, a role in the page's
+  // own letters, a role or a tag that is no word of this tool's, a long name. A name that is no text names nothing.
+  const clicked = async (name: unknown) => {
+    says.under = { name }
+    const told = (await session.intent(agent, { verb: 'set_field', window, target: { selector: '#port' }, text: 'Bo Reed' })).error!.message
+    input()
+    return told.replace(` went out and it did not take the keyboard, so nothing was selected and nothing was typed: the text would have gone to whatever has the keyboard. A field that is disabled takes none, and a page can keep the keyboard where it is. Read the page before sending anything else`, '').replace(/ went out and what is there did not take the keyboard, .*$/, '')
+  }
+  assert.deepEqual([
+    await clicked('input "Cabin for the 09:40 sailing"'), await clicked('textarea "Notes"'), await clicked('label "Port"'), await clicked('TextBox "Port"'), await clicked('the password field'),
+    await clicked('div "Cabin for the 09:40 sailing"'), await clicked('cabin-0940 "Port"'), await clicked('é'.repeat(300)), await clicked('Cabin for the 09:40 sailing'), await clicked(7), await clicked('  '),
+  ], [
+    'the click on the input', 'the click on the text area', 'the click on the label', 'the click on the text box', 'the click on the password field',
+    'the click on the element', 'the click on the element', 'the click on the element', 'the click on the element', 'the click at that point', 'the click at that point',
+  ])
   says.under = {}
   assert.deepEqual(await set({ point: at }, { submit: true }), kept)
   assert.match((await session.intent(agent, { verb: 'set_field', window, target: { point: at }, text: 'Bo Reed' })).error!.message, /^the click at that point went out and what is there did not take the keyboard, so nothing was selected and nothing was typed: /)
@@ -3049,6 +3671,327 @@ test('a page says whether the field that was clicked for the keyboard has it, an
   assert.deepEqual(await asked({ selector: '#hold' }, row(hold), hold), [true, [], 0])
 })
 
+test('set_field over DevTools presses only what text can go into: words that are on a button find no field, a selector that names a control of another kind is not pressed, and a click that left the keyboard on such a control is followed by no text and no Return', async () => {
+  const { says, page, window, session, input } = fieldPage()
+  const at = { x: 60, y: 22 }
+  const set = async (target: { selector: string } | { name: string; role?: string } | { point: { x: number; y: number } }, how: object = {}) => {
+    const result = await session.intent(agent, { verb: 'set_field', window, target, text: 'Bo Reed', ...how })
+    return [result.ok, result.error?.code, result.error?.retryable, result.sent, result.error?.detail, result.triedBackends, input()]
+  }
+  const message = async (target: { selector: string } | { name: string } | { point: { x: number; y: number } }) => {
+    const result = await session.intent(agent, { verb: 'set_field', window, target, text: 'Bo Reed', submit: true })
+    input()
+    return result.error?.message
+  }
+  const ways = [{}, { strategy: 'cdp' }, { submit: true }, { strategy: 'cdp', submit: true }]
+  const click = ['mouseMoved', 'mousePressed', 'mouseReleased']
+
+  // The page says of what the search found that it is not one for text: the words are on a button. That is no
+  // field found. Nothing is pressed, with a strategy or none, with a Return to follow or without, and it ends there.
+  says.found = { notField: { kind: 'button' } }
+  const none = [false, 'not_found', false, false, { reason: 'target_not_found' }, ['cdp'], []]
+  for (const target of [{ name: 'Search' }, { name: 'Search', role: 'button' }]) for (const how of ways) assert.deepEqual(await set(target, how), none, JSON.stringify([target, how]))
+  const fill = FIELD_BY_SELECTOR
+  assert.equal(await message({ name: 'Search' }),
+    `"Search" was not found: no field that takes text has those words. a button has them, and a set_field does not press it: nothing was clicked and nothing was typed. To press it, send an intent click. ${fill}`)
+  // What has the words is said by its kind alone. A heading is no control of any kind, a select is picked from
+  // with choose, the label of a checkbox is the label of one, a file input is pressed by nothing here, and a
+  // credential field is the password field, of whatever kind it is.
+  const said = async (notField: object) => { says.found = { notField }; return (await message({ name: 'Search' }))!.replace('"Search" was not found: no field that takes text has those words. ', '').replace(` ${fill}`, '') }
+  assert.deepEqual([
+    await said({}), await said({ kind: 'select' }), await said({ kind: 'checkbox', label: true }), await said({ kind: 'file' }),
+    await said({ secure: true }), await said({ kind: 'button', secure: true }),
+  ], [
+    'another element has them, and a set_field does not press it: nothing was clicked and nothing was typed.',
+    'a select has them, and a set_field does not press it: nothing was clicked and nothing was typed. To pick one of its options, send an intent choose.',
+    'the label of a checkbox has them, and a set_field does not press it: nothing was clicked and nothing was typed. To press it, send an intent click.',
+    'a file input has them, and a set_field does not press it: nothing was clicked and nothing was typed.',
+    'the password field has them, and a set_field does not press it: nothing was clicked and nothing was typed.',
+    'the password field has them, and a set_field does not press it: nothing was clicked and nothing was typed. To press it, send an intent click.',
+  ])
+
+  // A selector names its element, and the page says that it is a control of another kind. It takes no text, so it
+  // is not pressed either: the refusal is the one for an element that does not take an act, with the intent that fits.
+  says.found = { notField: { kind: 'button' } }
+  const control = [false, 'unavailable', false, false, { reason: 'unsupported_action' }, ['cdp'], []]
+  for (const how of ways) assert.deepEqual(await set({ selector: '#go' }, how), control, JSON.stringify(how))
+  assert.equal(await message({ selector: '#go' }), 'the element is a button, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed. To press it, send an intent click')
+  says.found = { notField: { kind: 'select' } }
+  assert.equal(await message({ selector: '#route' }), 'the element is a select, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed. To pick one of its options, send an intent choose')
+  says.found = { notField: { kind: 'color' } }
+  assert.equal(await message({ selector: '#hull' }), 'the element is a colour input, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed')
+  says.found = { notField: { kind: 'option' } }
+  assert.equal(await message({ selector: '#fast' }), 'the element is an option of a select, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed. To pick it, send an intent choose that names its select')
+  says.found = { notField: { kind: 'checkbox', label: true, secure: true } }
+  assert.equal(await message({ selector: '#pin' }), 'the password field is the label of a checkbox, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed. To press it, send an intent click')
+  // Every kind in the words of a refusal, with the intent that fits it where one does. A kind the page words in
+  // its own way is a control of another kind.
+  const kinds: Record<string, string> = {}
+  for (const kind of ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'summary', 'select', 'option', 'slider', 'file', 'color', 'dial']) {
+    says.found = { notField: { kind } }
+    kinds[kind] = (await message({ selector: '#it' }))!.replace(/^the element is /, '').replace(', which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed', '')
+  }
+  const press = '. To press it, send an intent click'
+  assert.deepEqual(kinds, {
+    button: `a button${press}`, link: `a link${press}`, checkbox: `a checkbox${press}`, radio: `a radio button${press}`, switch: `a switch${press}`, tab: `a tab${press}`,
+    menuitem: `a menu item${press}`, menuitemcheckbox: `a menu item${press}`, menuitemradio: `a menu item${press}`, summary: `a summary${press}`,
+    select: 'a select. To pick one of its options, send an intent choose', option: 'an option of a select. To pick it, send an intent choose that names its select',
+    slider: 'a slider', file: 'a file input', color: 'a colour input', dial: 'a control of another kind',
+  })
+  // Nothing of the element is quoted. Nothing was sent for these answers, and a caller that may act on a page
+  // need not be one that may read it, so a page that says more of the element than its kind is not repeated: a
+  // name with the label in it, as a look gives one, a role or a kind in the page's own words. Not for words, and
+  // not for a selector, where the caller gave nothing that the label could be part of.
+  for (const more of [
+    { name: 'button "Cancel the 09:40 sailing"', kind: 'button' }, { name: 'h2 "Cancel the 09:40 sailing"' }, { name: 7, kind: 'button' },
+    { name: 'é'.repeat(300), role: 'Cancel the 09:40 sailing', label: 'Cancel the 09:40 sailing', kind: 'Cancel the 09:40 sailing', secure: 'Cancel the 09:40 sailing' },
+  ]) {
+    says.found = { notField: more }
+    for (const target of [{ name: 'Search' }, { selector: '#go' }]) {
+      const told = (await message(target))!
+      assert.ok(!/Cancel|09:40|sailing|é|h2|\b7\b/.test(told), `${JSON.stringify(target)}: ${told}`)
+      assert.match(told, 'name' in target ? /^"Search" was not found: no field that takes text has those words\. (a button|another element|a control of another kind) has them, / : /^the element is a (button|control of another kind), /)
+    }
+  }
+  // The page's own method for it asks the same. Words on something else find no field, and a control that a
+  // selector names is refused: nothing is pressed for either.
+  says.found = { notField: { kind: 'button' } }
+  const refused = await page.focus({ selector: '#go' }).then(() => undefined, (thrown: unknown) => thrown as ScreenRefusal)
+  assert.deepEqual([refused?.code, refused?.retryable, refused?.detail, await page.focus({ name: 'Go' }), input()], ['unavailable', false, { reason: 'unsupported_action' }, false, []])
+
+  // The element is pressed where the page says nothing against it: a field, a box around one, a bare point. After
+  // the click the page says that a control of another kind has the keyboard. The click went out and nothing else:
+  // no text, and no Return of a submit, which would press that control again. What the click did is not known.
+  says.found = {}
+  says.under = { name: 'div "Toolbar"' }
+  says.took = { other: 'button' }
+  const pressed = [false, 'unavailable', false, true, { point: at, reason: 'delivery_unknown', focusClick: true, pressesSent: 1, releasesSent: 1 }, ['cdp'], click]
+  for (const target of [{ selector: '#bar' }, { name: 'Toolbar' }]) for (const how of ways) assert.deepEqual(await set(target, how), pressed, JSON.stringify([target, how]))
+  assert.equal(await message({ selector: '#bar' }),
+    'the click on the element went out and the keyboard is on a button after it, which takes no text, so nothing was selected, nothing was typed and no Return was sent. What the click did there is not known: read the page before sending anything else')
+  says.under = {}
+  says.took = { other: 'checkbox' }
+  assert.deepEqual(await set({ point: at }, { submit: true }), pressed)
+  assert.equal(await message({ point: at }),
+    'the click at that point went out and the keyboard is on a checkbox after it, which takes no text, so nothing was selected, nothing was typed and no Return was sent. What the click did there is not known: read the page before sending anything else')
+  // A kind the page words in its own way is said as a control of another kind, and the page's own method refuses the same way.
+  says.took = { other: 'constructor' }
+  assert.match((await message({ point: at }))!, /^the click at that point went out and the keyboard is on a control of another kind after it, which takes no text, /)
+  const after = await page.focus({ selector: '#bar' }).then(() => undefined, (thrown: unknown) => thrown as ScreenRefusal)
+  assert.deepEqual([after?.code, after?.retryable, after?.detail, input()], ['unavailable', false, { reason: 'delivery_unknown', focusClick: true, pressesSent: 1, releasesSent: 1 }, click])
+  // The element that was clicked is said by its kind alone here too, and never by its label, whatever the page calls it.
+  says.took = { other: 'link' }
+  for (const [name, kind] of [['input "Cabin for the 09:40 sailing"', 'the input'], ['div "Cabin for the 09:40 sailing"', 'the element'], ['é'.repeat(300), 'the element']] as const) {
+    says.under = { name }
+    const told = await page.focus({ selector: '#bar' }).then(() => undefined, (thrown: unknown) => thrown as ScreenRefusal)
+    assert.ok(told!.message.startsWith(`the click on ${kind} went out and the keyboard is on a link after it, `), told!.message)
+    input()
+  }
+  says.under = {}
+  // A page that names no kind has said nothing against the field: the text goes, and the Return of a submit.
+  for (const took of [{ other: '' }, { other: 7 }, { kind: 'button' }] as unknown[]) {
+    says.took = took
+    assert.deepEqual(await set({ selector: '#bar' }, { submit: true }), [true, undefined, undefined, true, undefined, ['cdp'], [...click, 'insert Bo Reed', 'down Enter', 'up Enter']], JSON.stringify(took))
+  }
+
+  // What the page is asked. Both searches of a set_field are for a field, and the search of a click is not.
+  const asks: string[] = []
+  const plain = scriptedPage(call => {
+    if (call.method !== 'Runtime.evaluate') return {}
+    const asked = String(call.params.expression)
+    if (!asked.startsWith('(q =>')) return onePage(call)
+    asks.push(asked.slice(asked.lastIndexOf('})(') + 2))
+    return { result: { value: null } }
+  })
+  const registry = new CapabilityRegistry()
+  const board = registry.attachCdp(plain.page)
+  const asking = new DesktopSession({ registry })
+  await asking.intent(agent, { verb: 'set_field', window: board, target: { name: 'Search' }, text: 'Bo Reed', strategy: 'cdp' })
+  await asking.intent(agent, { verb: 'click', window: board, target: { name: 'Search' }, strategy: 'cdp' })
+  assert.deepEqual(asks, ['({"name":"Search","role":"textfield","look":true,"field":true})', '({"name":"Search","look":true,"field":true})', '({"name":"Search","look":true})'])
+})
+
+test('a page says of what a search for a field found whether text can go into it, before anything is scrolled: words find a field, a label of one or an editing host, a selector is held back only for a control of another kind, and a click finds what it found before', async () => {
+  // Elements one to a row, as a page's scripts see them. `scrolls` counts what the page was asked to bring into view.
+  type El = ReturnType<typeof element> & Record<string, any>
+  let scrolls = 0
+  const make = (id: string, tag: string, attrs: Record<string, string> = {}, text = '', more: Record<string, unknown> = {}): El =>
+    Object.assign(element(tag, { id, ...attrs }, text), { isContentEditable: false, closest: () => null, scrollIntoView: () => { scrolls += 1 }, ...more })
+  const labelOf = (id: string, text: string, control: El) => { const label: El = make(id, 'label', {}, text, { control }); label.closest = () => label; return label }
+  const pageOf = (parts: El[]) => {
+    const world = formWorld(parts as never)
+    return formPage([], { ...world, document: {
+      querySelectorAll: (selector: string) => parts.filter(part => part.matches(selector)),
+      querySelector: (selector: string) => parts.find(part => `#${part.getAttribute('id')}` === selector) ?? null,
+      elementFromPoint: (_x: number, y: number) => parts.find(part => { const r = part.getBoundingClientRect(); return y >= r.top && y < r.bottom }) ?? null,
+    } })
+  }
+  // What a search says: the tag where the element is one to press, what is not a field where it is not, and
+  // whether the point was looked at.
+  const found = async (parts: El[], query: { name?: string; selector?: string; role?: string }, field = true) => {
+    const at = await pageOf(parts).locate(query, { look: true, ...(field ? { field: true } : {}) })
+    return !at ? undefined : at.notField ? [{ ...at.notField }, at.under === undefined] : [at.tag, at.under !== undefined]
+  }
+  const input = (id: string, attrs: Record<string, string> = {}) => make(id, 'input', attrs)
+  const port = () => input('port')
+  const boxed = () => { const box = input('trip', { type: 'checkbox' }); return [box, labelOf('label', 'Return trip', box)] }
+
+  // By words. Text can go into a field, into an element with the role of one, and into an editing host or a
+  // paragraph inside one. A label, or text inside a label, leads to its control where that takes text.
+  assert.deepEqual({
+    field: await found([input('q', { placeholder: 'Search' })], { name: 'Search' }),
+    area: await found([make('note', 'textarea', { placeholder: 'Notes' })], { name: 'Notes' }),
+    role: await found([make('find', 'div', { role: 'textbox', 'aria-label': 'Search' })], { name: 'Search' }),
+    host: await found([make('log', 'div', { contenteditable: 'plaintext-only' }, 'Deck notes', { isContentEditable: true })], { name: 'Deck notes' }),
+    inHost: await found([make('line', 'p', {}, 'Calm sea', { isContentEditable: true })], { name: 'Calm sea' }),
+    label: await (async () => { const field = port(); return found([field, labelOf('label', 'Harbour of call', field)], { name: 'Harbour of call' }) })(),
+    inLabel: await (async () => { const field = port(), label = labelOf('label', '', field); return found([field, label, make('words', 'span', {}, 'Harbour of call', { closest: () => label })], { name: 'Harbour of call' }) })(),
+  }, { field: ['input', true], area: ['textarea', true], role: ['div', true], host: ['div', true], inHost: ['p', true], label: ['label', true], inLabel: ['span', true] })
+  // Anything else that has the words is not pressed for a field, whatever role was asked for. A control of
+  // another kind is named by its kind, and the label of one as the label. Nothing was looked at.
+  assert.deepEqual({
+    button: await found([make('go', 'button', {}, 'Search')], { name: 'Search' }),
+    asButton: await found([make('go', 'button', {}, 'Search')], { name: 'Search', role: 'button' }),
+    submit: await found([input('go', { type: 'submit', 'aria-label': 'Search' })], { name: 'Search' }),
+    link: await found([make('fares', 'a', { href: '#fares' }, 'Fares')], { name: 'Fares' }),
+    checkbox: await found([input('trip', { type: 'checkbox', 'aria-label': 'Return trip' })], { name: 'Return trip' }),
+    select: await found([make('route', 'select', { 'aria-label': 'Route' }, 'All routes')], { name: 'Route' }),
+    tab: await found([make('fares', 'div', { role: 'tab' }, 'Fares')], { name: 'Fares' }),
+    labelOfBox: await found(boxed(), { name: 'Return trip' }),
+    heading: await found([make('title', 'h2', {}, 'Search')], { name: 'Search' }),
+    box: await found([make('bar', 'div', {}, 'Search')], { name: 'Search' }),
+    built: await found([make('find', 'ferry-search', { 'aria-label': 'Search' })], { name: 'Search' }),
+    // A control of another kind inside the label of a field is that control: a press on it does not reach the field.
+    buttonInLabel: await (async () => { const field = port(), label = labelOf('label', 'Port', field); return found([field, label, make('help', 'button', {}, 'Help', { closest: () => label })], { name: 'Help' }) })(),
+  }, {
+    button: [{ kind: 'button' }, true], asButton: [{ kind: 'button' }, true], submit: [{ kind: 'button' }, true], link: [{ kind: 'link' }, true],
+    checkbox: [{ kind: 'checkbox' }, true], select: [{ kind: 'select' }, true], tab: [{ kind: 'tab' }, true], labelOfBox: [{ kind: 'checkbox', label: true }, true],
+    heading: [{}, true], box: [{}, true], built: [{}, true], buttonInLabel: [{ kind: 'button' }, true],
+  })
+  // By a selector the caller named the element. Only a control of another kind is held back, and the label of
+  // one: a box around a field, an element the page built and a link with no address are pressed.
+  assert.deepEqual({
+    button: await found([make('go', 'button', {}, 'Go')], { selector: '#go' }),
+    reset: await found([input('go', { type: 'reset' })], { selector: '#go' }),
+    radio: await found([input('deck', { type: 'radio' })], { selector: '#deck' }),
+    range: await found([input('bikes', { type: 'range' })], { selector: '#bikes' }),
+    file: await found([input('ticket', { type: 'file' })], { selector: '#ticket' }),
+    colour: await found([input('hull', { type: 'color' })], { selector: '#hull' }),
+    select: await found([make('route', 'select', {}, 'All routes')], { selector: '#route' }),
+    option: await found([make('fast', 'option', {}, 'Express')], { selector: '#fast' }),
+    summary: await found([make('more', 'summary', {}, 'More')], { selector: '#more' }),
+    asButton: await found([make('go', 'div', { role: 'button' }, 'Go')], { selector: '#go' }),
+    asSwitch: await found([make('wifi', 'span', { role: 'switch', 'aria-label': 'Wi-Fi' })], { selector: '#wifi' }),
+    labelOfBox: await found(boxed(), { selector: '#label' }),
+  }, {
+    button: [{ kind: 'button' }, true], reset: [{ kind: 'button' }, true], radio: [{ kind: 'radio' }, true],
+    range: [{ kind: 'slider' }, true], file: [{ kind: 'file' }, true], colour: [{ kind: 'color' }, true],
+    select: [{ kind: 'select' }, true], option: [{ kind: 'option' }, true], summary: [{ kind: 'summary' }, true],
+    asButton: [{ kind: 'button' }, true], asSwitch: [{ kind: 'switch' }, true],
+    labelOfBox: [{ kind: 'checkbox', label: true }, true],
+  })
+  // What is said of an element that is not pressed is nothing the page wrote: its kind in a word of this tool's,
+  // whether it is the label of that kind, and whether it is a credential field. Its label, its role as the page
+  // writes it and its tag are in no answer, whether words found it or a selector names it.
+  const saidOf = async (parts: El[], query: { name?: string; selector?: string }) => JSON.stringify((await pageOf(parts).locate(query, { look: true, field: true }))?.notField)
+  assert.deepEqual([
+    await saidOf([make('go', 'button', { 'aria-label': 'Cancel the 09:40 sailing' }, 'Cancel')], { name: 'Cancel' }),
+    await saidOf([make('go', 'div', { role: ' Button ', 'aria-label': 'Cancel the 09:40 sailing' })], { selector: '#go' }),
+    await saidOf([make('fare', 'ferry-fare', { 'aria-label': 'Cancel the 09:40 sailing' })], { name: 'Cancel' }),
+    await saidOf([make('pin', 'ferry-code', { 'aria-label': 'Boarding code', autocomplete: 'one-time-code' })], { name: 'Boarding code' }),
+    await saidOf([make('pin', 'input', { type: 'checkbox', 'aria-label': 'Boarding code', autocomplete: 'one-time-code' })], { selector: '#pin' }),
+  ], ['{"kind":"button"}', '{"kind":"button"}', '{}', '{"secure":true}', '{"kind":"checkbox","secure":true}'])
+  assert.deepEqual({
+    field: await found([port()], { selector: '#port' }),
+    box: await found([make('bar', 'div', {}, 'Search')], { selector: '#bar' }),
+    built: await found([make('find', 'ferry-search')], { selector: '#find' }),
+    anchor: await found([make('top', 'a', {}, 'Top')], { selector: '#top' }),
+    label: await (async () => { const field = port(); return found([field, labelOf('label', 'Port', field)], { selector: '#label' }) })(),
+    // A control of another kind that is edited as text is one for text.
+    edited: await found([make('go', 'div', { role: 'button' }, 'Go', { isContentEditable: true })], { selector: '#go' }),
+  }, { field: ['input', true], box: ['div', true], built: ['ferry-search', true], anchor: ['a', true], label: ['label', true], edited: ['div', true] })
+  // Every kind there is, by the selector of one element of it: its tag, the type of an input, or its role.
+  const kindOf = async (tag: string, attrs: Record<string, string>) => (await pageOf([make('it', tag, attrs)]).locate({ selector: '#it' }, { look: true, field: true }))?.notField?.kind ?? null
+  const kinds: [string | null, string, Record<string, string>][] = [
+    ['button', 'button', {}], ['select', 'select', {}], ['option', 'option', {}], ['summary', 'summary', {}], ['link', 'a', { href: '#fares' }], ['link', 'area', { href: '#fares' }],
+    ['checkbox', 'input', { type: 'checkbox' }], ['radio', 'input', { type: 'radio' }], ['slider', 'input', { type: 'range' }], ['file', 'input', { type: 'file' }], ['color', 'input', { type: 'color' }],
+    ['button', 'input', { type: 'button' }], ['button', 'input', { type: 'submit' }], ['button', 'input', { type: 'reset' }], ['button', 'input', { type: 'image' }],
+    ...['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'slider'].map((role): [string, string, Record<string, string>] => [role, 'div', { role }]),
+    // A role is read whatever its case and the space around it.
+    ['button', 'span', { role: ' Button ' }],
+    // No kind: text goes into it, or a page script cannot tell what a press on it leads to.
+    [null, 'input', {}], [null, 'input', { type: 'search' }], [null, 'input', { type: 'number' }], [null, 'textarea', {}], [null, 'div', { role: 'textbox' }], [null, 'input', { role: 'button' }],
+    [null, 'div', {}], [null, 'a', {}], [null, 'area', {}], [null, 'div', { role: 'heading' }], [null, 'div', { role: 'searchbox' }], [null, 'details', {}], [null, 'label', {}], [null, 'ferry-search', {}],
+  ]
+  for (const [kind, tag, attrs] of kinds) assert.equal(await kindOf(tag, attrs), kind, `${tag} ${JSON.stringify(attrs)}`)
+  // A search that is not for a field finds what it found before: a click's, the ends of a drag. And a search for
+  // a field scrolls nothing for an element it does not press, where one that is pressed is brought into view.
+  assert.deepEqual([await found([make('go', 'button', {}, 'Search')], { name: 'Search' }, false), await found([make('go', 'button', {}, 'Go')], { selector: '#go' }, false)], [['button', true], ['button', true]])
+  const far = (tag: string, attrs: Record<string, string>) => make('far', tag, attrs, '', { getBoundingClientRect: () => ({ left: 10, top: 900, right: 210, bottom: 924, width: 200, height: 24 }) })
+  scrolls = 0
+  assert.deepEqual([await found([far('button', {})], { selector: '#far' }), scrolls, await found([far('input', {})], { selector: '#far' }), scrolls], [[{ kind: 'button' }, true], 0, ['input', true], 1])
+})
+
+test('a page says after the click for the keyboard when a control of another kind has it: nothing is selected, a control that hands the keyboard on to a field is waited for, and what a script cannot see into is taken as before', async () => {
+  // A page of rows, one element to a row. `has` is what has the keyboard, and what was selected is written down.
+  type El = ReturnType<typeof element> & Record<string, any>
+  const selected: string[] = []
+  let waits = 0, meanwhile: (() => void) | undefined
+  const make = (id: string, tag: string, attrs: Record<string, string> = {}, more: Record<string, unknown> = {}): El =>
+    Object.assign(element(tag, { id, ...attrs }), { id, isContentEditable: false, select() { selected.push(id) }, closest: () => null, ...more })
+  const who = make('who', 'input'), go = make('go', 'button'), fares = make('fares', 'a', { href: '#fares' }), trip = make('trip', 'input', { type: 'checkbox' })
+  const label = make('label', 'label', {}, { control: trip })
+  label.closest = () => label
+  const bar = make('bar', 'div'), menu = make('menu', 'div', { role: 'menuitem' }), built = make('built', 'ferry-search'), crew = make('crew', 'iframe')
+  bar.contains = (other: unknown) => other === bar || other === go || other === who
+  Object.defineProperty(crew, 'contentDocument', { get() { throw new Error('a frame of another origin') } })
+  const mute: El = Object.assign(make('mute', 'button'), { matches: undefined })
+  const all = [who, go, fares, trip, label, bar, menu, built, crew, mute]
+  const body: El = { tagName: 'BODY', isContentEditable: false, contains: () => true } as never
+  const doc: Record<string, any> = {
+    body, activeElement: body,
+    querySelectorAll: (selector: string) => all.filter(e => typeof e.matches === 'function' && e.matches(selector)),
+    querySelector: (selector: string) => all.find(e => `#${e.id}` === selector) ?? null,
+    elementFromPoint: (_x: number, y: number) => all.find(e => { const r = e.getBoundingClientRect(); return y >= r.top && y < r.bottom }) ?? body,
+    execCommand: (command: string) => { selected.push(command) },
+  }
+  const world = { ...formWorld(all as never), document: doc, setTimeout: (again: () => void) => { waits += 1; meanwhile?.(); again() } }
+  for (const e of [...all, body]) e.ownerDocument = doc
+  const page = Object.assign(formPage([], world), { click: async () => ({}) })
+  const row = (e: El) => 22 + 30 * all.indexOf(e)
+  const asked = async (query: { selector?: string }, at: El, has: El, then?: () => void) => {
+    selected.length = 0; waits = 0; meanwhile = then; doc.activeElement = has
+    return [await page.focusAt({ x: 100, y: row(at) }, query), [...selected], waits]
+  }
+  assert.deepEqual({
+    // The field has the keyboard: what it holds is selected at once.
+    field: await asked({ selector: '#who' }, who, who),
+    // A button, a link, an element with the role of a menu item, at a point or by a selector: each took the
+    // keyboard and takes no text. The page is asked to the end of the wait, and nothing is selected.
+    button: await asked({}, go, go),
+    link: await asked({}, fares, fares),
+    item: await asked({ selector: '#menu' }, menu, menu),
+    // The label of a checkbox was pressed, and the checkbox has the keyboard.
+    behindLabel: await asked({ selector: '#label' }, label, trip),
+    // A box around a button and a field: the button in it took the keyboard, and then the field.
+    inBox: await asked({ selector: '#bar' }, bar, go),
+    handedOn: await asked({ selector: '#bar' }, bar, go, () => { if (waits === 2) doc.activeElement = who }),
+    // What a script cannot see into is taken to have the keyboard for text, as before: an element the page
+    // built, which can keep a field where no script sees it, a frame of another origin, and an element that
+    // cannot be asked what it is.
+    built: await asked({ selector: '#built' }, built, built),
+    frame: await asked({ selector: '#crew' }, crew, crew),
+    mute: await asked({}, mute, mute),
+    // The keyboard stayed with a button that had it before, while a field that is disabled was clicked: it is
+    // elsewhere, as before, and that is not the answer for a control that was pressed.
+    elsewhere: await asked({ selector: '#who' }, who, go),
+  }, {
+    field: [true, ['who'], 0], button: [{ other: 'button' }, [], 5], link: [{ other: 'link' }, [], 5], item: [{ other: 'menuitem' }, [], 5],
+    behindLabel: [{ other: 'checkbox' }, [], 5], inBox: [{ other: 'button' }, [], 5], handedOn: [true, ['who'], 2],
+    built: [true, ['built'], 0], frame: [true, ['crew'], 0], mute: [true, ['mute'], 0], elsewhere: [false, [], 5],
+  })
+})
+
 test('a click over DevTools whose point is outside the part of the page that shows is not sent, and an element that the page scrolled into view to find says so', async () => {
   const { says, window, session, input } = fieldPage()
   const at = { x: 60, y: 22 }
@@ -3060,7 +4003,12 @@ test('a click over DevTools whose point is outside the part of the page that sho
   const parked = { point: at, reason: 'out_of_view', offscreen: true, scrolledIntoView: false }
   const click = await session.intent(agent, { verb: 'click', window, target: skip, strategy: 'cdp' })
   assert.deepEqual([click.ok, click.error?.code, click.error?.retryable, click.sent, click.error?.detail, click.triedBackends, input()], [false, 'bad_point', false, false, parked, ['cdp'], []])
-  assert.equal(click.error?.message, 'the middle of a "Skip to the timetable" is outside the part of the page that shows and stayed there when the page was asked to scroll it into view, so a click there would not reach it; nothing was clicked. A page parks what a person is not meant to see that way. Read the page to tell, and where part of it shows, click that part at a point')
+  // The element is said by its kind alone: nothing was clicked, and what a page parks out of view is often text
+  // it keeps for a reader of its own. Its label is not quoted, and a tag that is no word of this tool's is the element.
+  assert.equal(click.error?.message, 'the middle of the link is outside the part of the page that shows and stayed there when the page was asked to scroll it into view, so a click there would not reach it; nothing was clicked. A page parks what a person is not meant to see that way. Read the page to tell, and where part of it shows, click that part at a point')
+  says.under = { away: true, name: 'div "Skip to the timetable"' }
+  assert.equal((await session.intent(agent, { verb: 'click', window, target: skip, strategy: 'cdp' })).error?.message, 'the middle of the element is outside the part of the page that shows and stayed there when the page was asked to scroll it into view, so a click there would not reach it; nothing was clicked. A page parks what a person is not meant to see that way. Read the page to tell, and where part of it shows, click that part at a point')
+  says.under = { away: true, name: 'a "Skip to the timetable"' }
   const set = await session.intent(agent, { verb: 'set_field', window, target: skip, text: 'Bo Reed', submit: true })
   assert.deepEqual([set.ok, set.error?.code, set.error?.retryable, set.sent, set.error?.detail, input()], [false, 'bad_point', false, false, parked, []])
 
@@ -3170,7 +4118,7 @@ test('a real page: an element whose middle is out of view is brought into view a
       parked: [false, 'out_of_view', false, true, false, [], false],
     })
     assert.deepEqual([parked.error?.code, parked.error?.retryable], ['bad_point', false])
-    assert.match(parked.error!.message, /^the middle of a "Skip to the timetable" is outside the part of the page that shows and stayed there when the page was asked to scroll it into view, so a click there would not reach it; nothing was clicked\. /)
+    assert.match(parked.error!.message, /^the middle of the link is outside the part of the page that shows and stayed there when the page was asked to scroll it into view, so a click there would not reach it; nothing was clicked\. /)
   } finally { await chrome.stop() }
 })
 
@@ -3279,13 +4227,197 @@ test('a real page: set_field types only into a field that took the keyboard when
     await page.evaluate('window.__keyboard("who")')
     const refused = (await session.intent(agent, { verb: 'set_field', window, target: { selector: '#port' }, text: 'Bo Reed', strategy: 'cdp' })).error!
     assert.deepEqual([refused.code, refused.retryable, refused.detail], ['no_effect', false, { point: { x: 120, y: 85 }, reason: 'focus_elsewhere', focusClick: true, pressesSent: 1, releasesSent: 1 }])
-    assert.match(refused.message, /^the click on input "Port" went out and it did not take the keyboard, so nothing was selected and nothing was typed: /)
+    assert.match(refused.message, /^the click on the input went out and it did not take the keyboard, so nothing was selected and nothing was typed: /)
     // The fields that take the keyboard take the text: one in the frame and one in the shadow root at a point, one
     // that is given the keyboard a moment after its click, and the passenger field, whose text is replaced.
     assert.deepEqual(await set({ point: { x: 110, y: 235 } }), [true, null, true, ['Ada Lark', '', '', '', 'Bo Reed', '', '', '']])
     assert.deepEqual(await set({ point: { x: 110, y: 325 } }), [true, null, true, ['Ada Lark', '', '', '', 'Bo Reed', '', 'Bo Reed', '']])
     assert.deepEqual(await set({ selector: '#deck' }), [true, null, true, ['Ada Lark', '', '', 'Bo Reed', 'Bo Reed', '', 'Bo Reed', '']])
     assert.deepEqual(await set({ name: 'Passenger' }), [true, null, true, ['Bo Reed', '', '', 'Bo Reed', 'Bo Reed', '', 'Bo Reed', '']])
+  } finally { await chrome.stop() }
+})
+
+test('a real page: set_field presses only what text can go into: words that only a button, a select or a checkbox has find no field and nothing is sent, a selector that names such a control is not pressed, a point on a button gets its click and no text and no Return, and a field behind a second label, an editing host and a box around a field are filled as before', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const box = (top: number, left = 20) => `position: absolute; left: ${left}px; top: ${top}px; width: 200px; height: 30px; margin: 0; box-sizing: border-box`
+    const fills = 'display: block; width: 100%; height: 100%; margin: 0; box-sizing: border-box'
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0">
+      <button id="go" type="button" style="${box(20)}">Search</button>
+      <input id="who" placeholder="Passenger" style="${box(70)}">
+      <label for="port" style="${box(120)}">Port</label>
+      <input id="port" style="${box(170)}">
+      <label id="call" for="port" style="${box(220)}">Harbour of call</label>
+      <div id="log" contenteditable="plaintext-only" style="${box(270)}">Deck notes</div>
+      <div id="bar" style="${box(320)}"><input id="find" style="${fills}"></div>
+      <div id="tools" style="${box(370)}"><button id="menu" type="button" style="${fills}">Menu</button></div>
+      <select id="route" aria-label="Route" style="${box(20, 260)}"><option>All routes</option><option>Express</option></select>
+      <input id="trip" type="checkbox" style="position: absolute; left: 260px; top: 70px; width: 20px; height: 20px; margin: 0">
+      <label id="back" for="trip" style="position: absolute; left: 290px; top: 70px; width: 170px; height: 20px">Return trip</label>
+      <script>
+        const heard = []
+        const said = event => event.target.id || event.target.tagName.toLowerCase()
+        const by = id => document.getElementById(id)
+        document.addEventListener('click', event => heard.push('click ' + said(event)))
+        document.addEventListener('keydown', event => heard.push('key ' + event.key + ' ' + said(event)))
+        window.__state = () => [heard.splice(0).join(', '), by('who').value, by('port').value, by('find').value, by('log').innerText.trim(), by('trip').checked, by('route').value,
+          document.activeElement.id || document.activeElement.tagName.toLowerCase()]
+        // The page as it was loaded: nothing typed, nothing ticked or chosen, and the keyboard nowhere.
+        window.__fresh = () => {
+          for (const id of ['who', 'port', 'find']) by(id).value = ''
+          by('log').textContent = 'Deck notes'
+          by('trip').checked = false
+          by('route').selectedIndex = 0
+          if (document.activeElement !== document.body) document.activeElement.blur()
+          heard.length = 0
+          return true
+        }
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    // One set_field on the page as it was loaded. After the answer (whether it is ok, the refusal's code and
+    // reason, whether anything was sent): the clicks and keys the page heard, each with the element that heard it;
+    // what the passenger field, the port field and the field in the box hold; the text of the editing host; whether
+    // the box is ticked; what the select has chosen; and what has the keyboard.
+    const set = async (target: { selector: string } | { name: string } | { point: { x: number; y: number } }, how: object = {}) => {
+      await page.evaluate('window.__fresh()')
+      const result = await session.intent(agent, { verb: 'set_field', window, target, text: 'Bo Reed', strategy: 'cdp', ...how })
+      return [result.ok, result.error?.code ?? null, result.error?.detail?.reason ?? null, result.sent, ...await page.evaluate<unknown[]>('window.__state()')]
+    }
+    const asWas = ['', '', '', 'Deck notes', false, 'All routes']
+    const none = [false, 'not_found', 'target_not_found', false, '', ...asWas, 'body'], control = [false, 'unavailable', 'unsupported_action', false, '', ...asWas, 'body']
+    assert.deepEqual({
+      // Only a button says Search. By those words no field is found: the button is not pressed, and no text and no
+      // Return go anywhere. The same for the words of a select and of a checkbox.
+      words: await set({ name: 'Search' }),
+      wordsThenReturn: await set({ name: 'Search' }, { submit: true }),
+      wordsOfSelect: await set({ name: 'Route' }),
+      wordsOfCheckbox: await set({ name: 'Return trip' }, { submit: true }),
+      // A selector that names the button, or the select: not pressed either.
+      selector: await set({ selector: '#go' }),
+      selectorThenReturn: await set({ selector: '#go' }, { submit: true }),
+      selectorOfSelect: await set({ selector: '#route' }),
+      // A point on the button is pressed as it was aimed, and so is a box that a selector names, whose middle is on
+      // a button. The button heard the click and has the keyboard: no text follows, and no Return that would press
+      // it again.
+      point: await set({ point: { x: 120, y: 35 } }, { submit: true }),
+      boxAroundButton: await set({ selector: '#tools' }, { submit: true }),
+      // What text can go into is filled as before: a field by its placeholder, with the Return of a submit; a
+      // field by the words of its second label, which is pressed for it; an editing host that the role of a text
+      // field does not name, by the text it shows; and a box around a field, by a selector.
+      field: await set({ name: 'Passenger' }, { submit: true }),
+      secondLabel: await set({ name: 'Harbour of call' }),
+      editingHost: await set({ name: 'Deck notes' }),
+      boxAroundField: await set({ selector: '#bar' }),
+    }, {
+      words: none, wordsThenReturn: none, wordsOfSelect: none, wordsOfCheckbox: none, selector: control, selectorThenReturn: control, selectorOfSelect: control,
+      point: [false, 'unavailable', 'delivery_unknown', true, 'click go', ...asWas, 'go'],
+      boxAroundButton: [false, 'unavailable', 'delivery_unknown', true, 'click menu', ...asWas, 'menu'],
+      field: [true, null, null, true, 'click who, key Enter who', 'Bo Reed', '', '', 'Deck notes', false, 'All routes', 'who'],
+      secondLabel: [true, null, null, true, 'click call, click port', '', 'Bo Reed', '', 'Deck notes', false, 'All routes', 'port'],
+      editingHost: [true, null, null, true, 'click log', '', '', '', 'Bo Reed', false, 'All routes', 'log'],
+      boxAroundField: [true, null, null, true, 'click find', '', '', 'Bo Reed', 'Deck notes', false, 'All routes', 'find'],
+    })
+    // The sentences say what has the words, or what the selector names, by its kind alone, and the intent that fits it.
+    const told = async (target: { selector: string } | { name: string }) => (await session.intent(agent, { verb: 'set_field', window, target, text: 'Bo Reed', strategy: 'cdp' })).error?.message
+    assert.deepEqual([await told({ name: 'Search' }), await told({ selector: '#route' })], [
+      `"Search" was not found: no field that takes text has those words. a button has them, and a set_field does not press it: nothing was clicked and nothing was typed. To press it, send an intent click. ${FIELD_BY_SELECTOR}`,
+      'the element is a select, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed. To pick one of its options, send an intent choose',
+    ])
+  } finally { await chrome.stop() }
+})
+
+test('a real page: a set_field that finds no field quotes nothing of what it found, and one whose click went says what it clicked by its kind alone; the way on holds where a label leads to no field: a field that another element names, and a field the page built with a label element of its own, are not found by words and are filled by a selector', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const box = (top: number) => `position: absolute; left: 20px; top: ${top}px; width: 200px; height: 30px; margin: 0; box-sizing: border-box`
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0">
+      <a id="fares" href="#fares" aria-label="Fares for the island route" style="${box(20)}">Fares</a>
+      <select id="deck" aria-label="Deck for the night crossing" style="${box(70)}"><option>Upper</option><option>Lower</option></select>
+      <span id="crew-words" style="${box(120)}">Crew list</span>
+      <input id="crew" aria-labelledby="crew-words" style="${box(170)}">
+      <label id="berth-words" for="berth" style="${box(220)}">Berth</label>
+      <ferry-berth id="berth" style="${box(270)}; display: block"></ferry-berth>
+      <input id="cabin" aria-label="Cabin for the night crossing" disabled style="${box(320)}">
+      <p id="gate" style="${box(370)}">Gate 4 closes at 09:25</p>
+      <div id="tools" aria-label="Tools for the island route" style="${box(420)}"><button id="menu" type="button" style="display: block; width: 100%; height: 100%; margin: 0; box-sizing: border-box">Menu</button></div>
+      <script>
+        // A field the page built: a form control of its own, with its input in a shadow root, and a label element.
+        customElements.define('ferry-berth', class extends HTMLElement {
+          static formAssociated = true
+          constructor() {
+            super()
+            this.attachInternals()
+            this.attachShadow({ mode: 'open', delegatesFocus: true }).innerHTML = '<input style="display: block; width: 100%; height: 100%; margin: 0; box-sizing: border-box">'
+          }
+        })
+        const heard = []
+        const by = id => document.getElementById(id)
+        const berth = () => by('berth').shadowRoot.querySelector('input')
+        document.addEventListener('click', event => heard.push('click ' + (event.target.id || event.target.tagName.toLowerCase())))
+        // The clicks the page heard, what the two fields hold, what the select has chosen, and whether the label
+        // element has the built field for its control.
+        window.__state = () => [heard.splice(0).join(', '), by('crew').value, berth().value, by('deck').value, by('berth-words').control === by('berth')]
+        window.__fresh = () => {
+          by('crew').value = ''
+          berth().value = ''
+          by('deck').selectedIndex = 0
+          berth().blur()
+          if (document.activeElement !== document.body) document.activeElement.blur()
+          heard.length = 0
+          return true
+        }
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    // One set_field on the page as it was loaded: whether it is ok, the refusal's code, whether anything was
+    // sent, the refusal's sentence, and then what the page says of itself.
+    const set = async (target: { selector: string } | { name: string }) => {
+      await page.evaluate('window.__fresh()')
+      const result = await session.intent(agent, { verb: 'set_field', window, target, text: 'Bo Reed', strategy: 'cdp' })
+      return [result.ok, result.error?.code ?? null, result.sent, result.error?.message ?? null, ...await page.evaluate<unknown[]>('window.__state()')]
+    }
+    const asWas = ['', '', '', 'Upper', true]
+    const noField = (words: string, has: string, way = '') => [false, 'not_found', false,
+      `"${words}" was not found: no field that takes text has those words. ${has} has them, and a set_field does not press it: nothing was clicked and nothing was typed. ${way}${FIELD_BY_SELECTOR}`, ...asWas]
+    const control = (kind: string, way: string) => [false, 'unavailable', false, `the element is ${kind}, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed. ${way}`, ...asWas]
+    assert.deepEqual({
+      // Nothing is sent for these answers, so they quote nothing of the page. The link's label says more than
+      // the word that found it, and a part of the select's label found the select: each is said by its kind
+      // alone. So is what a selector names, where the caller gave no words that a label could be part of.
+      wordsOnALink: await set({ name: 'Fares' }),
+      partOfALabel: await set({ name: 'Deck for' }),
+      selectorOfALink: await set({ selector: '#fares' }),
+      selectorOfASelect: await set({ selector: '#deck' }),
+      // A field that another element names, by aria-labelledby: the words are on that element, which is no field.
+      // A field the page built: the words are on its label element, which is not pressed, since the page script
+      // cannot tell that its control takes text. A selector fills each, as the sentence says.
+      namedByAnother: await set({ name: 'Crew list' }),
+      namedByAnotherBySelector: await set({ selector: '#crew' }),
+      builtByItsLabel: await set({ name: 'Berth' }),
+      builtBySelector: await set({ selector: '#berth' }),
+    }, {
+      wordsOnALink: noField('Fares', 'a link', 'To press it, send an intent click. '),
+      partOfALabel: noField('Deck for', 'a select', 'To pick one of its options, send an intent choose. '),
+      selectorOfALink: control('a link', 'To press it, send an intent click'),
+      selectorOfASelect: control('a select', 'To pick one of its options, send an intent choose'),
+      namedByAnother: noField('Crew list', 'another element'),
+      namedByAnotherBySelector: [true, null, true, null, 'click crew', 'Bo Reed', '', 'Upper', true],
+      builtByItsLabel: noField('Berth', 'another element'),
+      builtBySelector: [true, null, true, null, 'click berth', '', 'Bo Reed', 'Upper', true],
+    })
+    // A click that went, and what the page then said of the keyboard: the element that was clicked is said by its
+    // kind alone as well. A field that is disabled, a paragraph and a box around a button, each by a selector:
+    // the answer has nothing of the field's label, of the paragraph's text or of the box's label.
+    const went = async (selector: string) => (await set({ selector })).slice(0, 4)
+    const noKeyboard = 'it did not take the keyboard, so nothing was selected and nothing was typed: the text would have gone to whatever has the keyboard. A field that is disabled takes none, and a page can keep the keyboard where it is. Read the page before sending anything else'
+    assert.deepEqual({ disabledField: await went('#cabin'), plainText: await went('#gate'), boxAroundButton: await went('#tools') }, {
+      disabledField: [false, 'no_effect', true, `the click on the input went out and ${noKeyboard}`],
+      plainText: [false, 'no_effect', true, `the click on the element went out and ${noKeyboard}`],
+      boxAroundButton: [false, 'unavailable', true, 'the click on the element went out and the keyboard is on a button after it, which takes no text, so nothing was selected, nothing was typed and no Return was sent. What the click did there is not known: read the page before sending anything else'],
+    })
   } finally { await chrome.stop() }
 })
 

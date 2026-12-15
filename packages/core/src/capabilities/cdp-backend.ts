@@ -62,7 +62,23 @@ export interface CdpLocated {
    * (LOCATE). What the page shows has moved: a picture of it from before is a picture of the page as it was.
    */
   scrolled?: true
+  /**
+   * Asked for with `field`: the element is not one for text (PAGE_FIELD), so nothing is to be pressed for it. The
+   * page was not scrolled for it, and the answer says nothing of what is at the point (`under`).
+   */
+  notField?: PageNotField
 }
+/**
+ * An element that a search for a field found and that is not one for text. `kind` is there where the element is
+ * known to take no text, because it is a control of another kind: a word such as `button`, `link`, `checkbox` or
+ * `select`. With `label` the element is the label of such a control, or inside one, and the kind is the control's.
+ * `secure`: the element is a credential field (SECRET_FIELD).
+ *
+ * Nothing the page wrote is in it: no label, and no role or tag in the page's own words. Nothing was sent for
+ * this answer, and a caller that may act on a page need not be one that may read it, so an answer that quoted the
+ * element would read a page out to such a caller, one search at a time.
+ */
+export interface PageNotField { kind?: string; label?: true; secure?: true }
 /**
  * What a page has at a point, looked at before a click is pressed there (LOOK). `covered`: what is on top there is
  * neither the element the click is meant for nor inside it, and `cover` names it by its role and its label. A
@@ -124,6 +140,28 @@ const heldTo = (text: string, bytes: number): string => {
 /** The most bytes of a cover's label a refusal carries, as the helper's cover label. */
 const COVER_LABEL_BYTES = 512
 
+/** A role or a tag that says what an element is, in the words of a refusal (namedKind). */
+const NAMED_KINDS: Readonly<Record<string, string>> = {
+  input: 'the input', textarea: 'the text area', textbox: 'the text box', searchbox: 'the search box', combobox: 'the combo box', select: 'the select', label: 'the label',
+  button: 'the button', a: 'the link', link: 'the link', checkbox: 'the checkbox', radio: 'the radio button', switch: 'the switch', tab: 'the tab', menuitem: 'the menu item', option: 'the option',
+}
+
+/**
+ * An element that a click was sent to, or was meant for, in the words of a refusal: by its kind alone. A look
+ * calls the element by its role and its label, both as the page writes them (PageUnder.name). Neither is
+ * repeated: the role is said in this file's words where it is one of NAMED_KINDS and is "the element" otherwise,
+ * and the label is not said at all. That holds for every caller. One that may act on a page need not be one that
+ * may read it, and a refusal that quoted the element would read the page out to it: the start of any element's
+ * text for one selector, with nothing sent or with one click. A credential field is the password field, as a look
+ * calls it. Undefined where the look named no element, as for a click at a bare point.
+ */
+const namedKind = (name: unknown): string | undefined => {
+  if (typeof name !== 'string' || !name.trim()) return undefined
+  if (name === 'the password field') return name
+  const role = name.split(' "')[0]!.trim().toLowerCase()
+  return Object.hasOwn(NAMED_KINDS, role) ? NAMED_KINDS[role]! : 'the element'
+}
+
 /**
  * The refusal of a click over DevTools that would not land where it is meant to, from what the page had at its
  * point before the press (PageUnder, LOOK). Nothing was sent, and the same click would be refused again. The
@@ -134,7 +172,9 @@ const COVER_LABEL_BYTES = 512
  * gives for an element that stayed out of view): a press there does not reach the element, since a real page gives
  * it to its root, so a click that went would be answered as done with the element never pressed. The point of an
  * element is its middle, and one that is outside is still outside after the page was asked to scroll it in
- * (LOCATE): no scroll reaches it.
+ * (LOCATE): no scroll reaches it. That refusal is this route's own, and it says the element by its kind alone
+ * (namedKind). The words for a cover, and for a password field at the middle of the element, name the element as
+ * a look does.
  * What the page said is held to its limits again here: a page answers a look with its own script.
  * Undefined when the click may go.
  */
@@ -143,8 +183,9 @@ export function clickRefusal(under: PageUnder | undefined): ScreenRefusal | unde
   const name = typeof under.name === 'string' && under.name.trim() ? heldTo(under.name, 120) : undefined
   const field = 'To act on the field, name it: an intent with a selector or its label, and strategy cdp'
   if (under.away === true) {
-    const where = name
-      ? `the middle of ${name} is outside the part of the page that shows and stayed there when the page was asked to scroll it into view, so a click there would not reach it; nothing was clicked. A page parks what a person is not meant to see that way. Read the page to tell, and where part of it shows, click that part at a point`
+    const kind = namedKind(under.name)
+    const where = kind
+      ? `the middle of ${kind} is outside the part of the page that shows and stayed there when the page was asked to scroll it into view, so a click there would not reach it; nothing was clicked. A page parks what a person is not meant to see that way. Read the page to tell, and where part of it shows, click that part at a point`
       : 'that point is outside the part of the page that shows, so a click there would not reach anything the page shows; nothing was clicked. Aim at a point inside the page'
     return new ScreenRefusal('bad_point', where, { retryable: false, detail: { reason: 'out_of_view' } })
   }
@@ -170,13 +211,88 @@ export function clickRefusal(under: PageUnder | undefined): ScreenRefusal | unde
  * would have gone to whatever has the keyboard. The click went out, so input was sent: `focusClick` is the
  * helper's word for a click that went for the keyboard, and the press and the release are counted as a page act
  * counts them. The reason is the helper's for a keyboard that another element kept (`focus_elsewhere`), and the code
- * is the one for input that was seen not to do what it was sent for. `name` is the field in the words of a refusal
- * (PageUnder.name), and nothing for a click at a bare point.
+ * is the one for input that was seen not to do what it was sent for. `name` is the field as a look calls it
+ * (PageUnder.name), and nothing for a click at a bare point. The sentence says the field by its kind alone, never by
+ * its label (namedKind).
  */
 export function keyboardElsewhere(name?: string): ScreenRefusal {
-  const what = typeof name === 'string' && name.trim() ? `the click on ${heldTo(name, 120)} went out and it` : 'the click at that point went out and what is there'
+  const kind = namedKind(name)
+  const what = kind ? `the click on ${kind} went out and it` : 'the click at that point went out and what is there'
   return new ScreenRefusal('no_effect', `${what} did not take the keyboard, so nothing was selected and nothing was typed: the text would have gone to whatever has the keyboard. A field that is disabled takes none, and a page can keep the keyboard where it is. Read the page before sending anything else`, {
     retryable: false, detail: { reason: 'focus_elsewhere', focusClick: true, pressesSent: 1, releasesSent: 1 },
+  })
+}
+
+/** A control of another kind in the words of a refusal, and the intent that fits it, where one does. */
+interface ControlKind { said: string; tool?: 'click' | 'choose' | 'choose it' }
+const CONTROL_KINDS: Readonly<Record<string, ControlKind>> = {
+  button: { said: 'a button', tool: 'click' }, link: { said: 'a link', tool: 'click' }, checkbox: { said: 'a checkbox', tool: 'click' },
+  radio: { said: 'a radio button', tool: 'click' }, switch: { said: 'a switch', tool: 'click' }, tab: { said: 'a tab', tool: 'click' },
+  menuitem: { said: 'a menu item', tool: 'click' }, menuitemcheckbox: { said: 'a menu item', tool: 'click' }, menuitemradio: { said: 'a menu item', tool: 'click' },
+  summary: { said: 'a summary', tool: 'click' }, select: { said: 'a select', tool: 'choose' }, option: { said: 'an option of a select', tool: 'choose it' },
+  slider: { said: 'a slider' }, file: { said: 'a file input' }, color: { said: 'a colour input' },
+}
+const controlKind = (found: PageNotField | string): ControlKind => {
+  const word = String(typeof found === 'string' ? found : found.kind)
+  const kind: ControlKind = Object.hasOwn(CONTROL_KINDS, word) ? CONTROL_KINDS[word]! : { said: 'a control of another kind' }
+  return typeof found !== 'string' && found.label === true ? { ...kind, said: `the label of ${kind.said}` } : kind
+}
+const fitting = (tool: ControlKind['tool']) => tool === 'choose' ? 'To pick one of its options, send an intent choose' : tool === 'choose it' ? 'To pick it, send an intent choose that names its select' : tool === 'click' ? 'To press it, send an intent click' : undefined
+
+/**
+ * How a field is named so that a set_field finds it: the way on of a set_field whose words found no field. A
+ * selector names any field. Words find less (LOCATE): only what a page script knows to take text, and only by
+ * what that element carries itself or by its label element. So the sentence does not send a caller back to the
+ * label. A field that another element names (`aria-labelledby`) is not found by the words of that element, and a
+ * field the page built is not found by words at all, not by the words of a label element whose control it is
+ * either: a press on such a label could as well tick a box the page built.
+ */
+const FIELD_BY = 'To fill a field, name it by a selector. Words find only an input, a text area or an editable element, and only by what it carries itself, such as a placeholder or an aria-label, or by its label element'
+
+/**
+ * What a set_field by words says of the element that has the words, where that is not one for text (LOCATE with
+ * `field`): the sentence that follows "was not found". Nothing was pressed for it. A set_field puts text into a
+ * field, and the words are on something else: a button, a link, a heading. A press there would press that, and the
+ * text, and the Return of a submit, would go to whatever has the keyboard afterwards.
+ *
+ * The element is said by its kind alone, in the words of this file (CONTROL_KINDS): no label and no role of the
+ * page's is quoted, to any caller (PageNotField). A credential field is the password field, as a look names it.
+ */
+export function noFieldWords(found: PageNotField): string {
+  const kind = found.kind ? controlKind(found) : undefined
+  const has = found.secure === true ? 'the password field' : kind ? kind.said : 'another element'
+  const way = fitting(kind?.tool)
+  return `no field that takes text has those words. ${has} has them, and a set_field does not press it: nothing was clicked and nothing was typed. ${way ? `${way}. ` : ''}${FIELD_BY}`
+}
+
+/**
+ * The refusal of a set_field whose selector names a control of another kind (LOCATE with `field`): a button, a
+ * link, a checkbox, a select. It takes no text, so it is not pressed, and nothing is typed. The reason is the one
+ * for an element that does not take an act, and the sentence names the kind and the intent that fits it. It quotes
+ * nothing of the element either (PageNotField): the caller named it by a selector, and may not be one to read it.
+ */
+export function controlRefusal(found: PageNotField): ScreenRefusal {
+  const kind = controlKind(found)
+  const what = found.secure === true ? 'the password field' : 'the element'
+  const way = fitting(kind.tool)
+  return new ScreenRefusal('unavailable', `${what} is ${kind.said}, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed${way ? `. ${way}` : ''}`, {
+    retryable: false, detail: { reason: 'unsupported_action' },
+  })
+}
+
+/**
+ * The refusal of text after a click that went for the keyboard and left it on a control of another kind (TOOK): a
+ * button, a link, a checkbox. That takes no text, and the Return of a submit would press it, so nothing was
+ * selected or typed and no Return was sent. The click went out and reached that control: what it did there is not
+ * known, which is the reason for input that went out with its effect unknown. `kind` is the control in a word, as
+ * the page says it, and `name` the element that was clicked as a look calls it (PageUnder.name), or nothing for a
+ * click at a bare point. The sentence says that element by its kind alone too, never by its label (namedKind).
+ */
+export function keyboardOnControl(kind: string, name?: string): ScreenRefusal {
+  const clicked = namedKind(name)
+  const what = clicked ? `the click on ${clicked}` : 'the click at that point'
+  return new ScreenRefusal('unavailable', `${what} went out and the keyboard is on ${controlKind(kind).said} after it, which takes no text, so nothing was selected, nothing was typed and no Return was sent. What the click did there is not known: read the page before sending anything else`, {
+    retryable: false, detail: { reason: 'delivery_unknown', focusClick: true, pressesSent: 1, releasesSent: 1 },
   })
 }
 
@@ -450,6 +566,87 @@ const SECRET_FIELD = `(() => {
 const PAGE_VALUE = `value => typeof value === 'string' ? value : typeof value === 'number' ? String(value) : ''`
 
 /**
+ * What an element holds as its name. A page read prints what an element holds, its `value`, as its name where
+ * nothing else names it (OUTLINE): the text in a field, the words on an input that is a button, the number of a
+ * slider, a progress bar or a control the page built, zero included. A target finds an element by what it holds
+ * (LOCATE) only where a read names it so, so that words never go to an element their caller cannot have meant:
+ *
+ * - A read names the element by what it holds. It is one that a read lists (PAGE_LISTED), it has no `aria-label`
+ *   and no text, and it is no credential field. A progress bar or a meter with no role is not listed, a button
+ *   with a text is named by the text, and a field or a slider with a label by the label. One more is found by
+ *   what it holds: an input that is a button with an `aria-label`. Its `value` is the words drawn on it
+ *   (PAGE_WORDS), which a person sees whatever else names it, so they find it beside the label.
+ * - Text that an element holds is a label like its other labels: what a field holds, the words on an input that
+ *   is a button. A state is not: a number, and the value of a range input, which is a number written as text
+ *   (PAGE_RANGE). A state finds its element by the whole of it only, and only after every element that shows the
+ *   words, as a label or as its text: `0` is the button that says 0 before it is a slider at zero.
+ * - Never a `value` that the element does not show (PAGE_UNSHOWN). The place of a list item in its list: a
+ *   number on every `li` of every page, 0 where the page gave it none. And the form value of a button, a
+ *   checkbox, a radio button and a select, which is what a form sends for them: `on` for a checkbox the page
+ *   gave none. It says nothing of the element, so a read does not print it either. (An option holds one too,
+ *   and a read lists no option.) What names a checkbox or a radio button with no label is its caption, the text
+ *   the page shows right after it (PAGE_CAPTION).
+ *
+ * The `name` attribute is no label either. It is the page's own word for a control, shown nowhere, and radio
+ * buttons share one. A target finds only a field that takes text by it (the `textfield` role), where it often
+ * stands for a label that the page shows beside the field without linking the two: by the whole of it, after
+ * every element that shows the words and after one that a number names, and before what only has the words in it.
+ *
+ * One thing the `name` attribute and the `value` of a checkbox or a radio button with no label still do. Words
+ * that find an element which takes no press itself (PAGE_PRESSED) are given on to such a control where the page
+ * ties the words to it and to nothing else: it is the one element of the page that has them as its `name`
+ * attribute or as what it holds, the whole of them. `<input type="checkbox" name="terms"> I agree to the terms`
+ * is found by `terms`, and a box in one table cell by the word in the next. The page shows the words, a press on
+ * what shows them would do nothing, and one control is called by them. Where two elements have them, as the boxes
+ * of a group share a `name`, nothing says which is meant and the element that shows the words stays. So it does
+ * where it takes a press: a button or a link that says the words goes first. Against an element that a label
+ * names by the whole of the words, as `alt` names a picture, the control is one more element of that rank: it is
+ * taken where it comes first in the document or stands inside that element. A `value` the page did not write
+ * (`on`) is not its word. With a `role` the control has to be of that role, as everything that is looked at.
+ */
+const PAGE_LISTED = 'a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label'
+/** Whether an element's `value` is one it never shows: that of a list item, a button, a select, a checkbox or a radio button. Evaluates to the function. */
+const PAGE_UNSHOWN = `e => /^(li|button|select)$/i.test(e.tagName || '') || (/^input$/i.test(e.tagName || '') && /^(checkbox|radio)$/i.test(e.type || ''))`
+/** Whether an element's `value` is a state written as text: a range input's. Evaluates to the function. */
+const PAGE_RANGE = `e => /^input$/i.test(e.tagName || '') && /^range$/i.test(e.type || '')`
+/** Whether an element's `value` is the words drawn on it: an input that is a button. Evaluates to the function. */
+const PAGE_WORDS = `e => /^input$/i.test(e.tagName || '') && /^(button|submit|reset)$/i.test(e.type || '')`
+/**
+ * Whether an element takes a press itself, as far as a page script can tell. It is, or is inside, a link with an
+ * address, a button, a control, a label, a summary, an editing host, an element the page made focusable or gave a
+ * click handler in its markup, or one with a role that is pressed, or the page shows a pointer over it. A listener
+ * that a script added shows in none of these. Evaluates to the function.
+ */
+const PAGE_PRESSED = `e => {
+  for (let p = e; p; p = p.parentElement) if (typeof p.matches === 'function' && p.matches('a[href],button,input,select,textarea,summary,label,[tabindex],[contenteditable],[onclick],[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],[role=tab],[role=menuitem],[role=option],[role=textbox],[role=combobox],[role=slider],[role=spinbutton]')) return true;
+  return getComputedStyle(e).cursor === 'pointer';
+}`
+/** Whether an element is a checkbox or a radio button that nothing labels: no `aria-label` and no `<label>`. Evaluates to the function. */
+const PAGE_BARE = `e => /^input$/i.test(e.tagName || '') && /^(checkbox|radio)$/i.test(e.type || '') && !e.getAttribute('aria-label') && !(e.labels && e.labels.length)`
+
+/**
+ * The caption of a checkbox or a radio button that has no label: the text right after it, where that text is the
+ * page's own word for the control. A page that writes `<input type="checkbox" value="Cabin"> Cabin` shows a box
+ * with its word beside it and links the two by nothing: no `<label>`, no `aria-label`. A person reads them as one,
+ * so the caption names the control as a label does, in a read and for a target. Evaluates to the function, which
+ * gives the caption as the page shows it, or nothing.
+ *
+ * The text is what follows the control up to the next element. It is the control's only where it is, in any case,
+ * the whole of the `value` the page wrote on the control or of its `name` attribute. Neither names anything by
+ * itself (PAGE_UNSHOWN, and the `name` attribute below), and the text alone is not enough: a page that writes the
+ * word before its box has the next box's word after this one. The two together are the page saying the same
+ * thing twice. A `value` the page did not write, `on`, is not its word.
+ */
+const PAGE_CAPTION = `e => {
+  if (!(${PAGE_BARE})(e)) return '';
+  let after = '';
+  for (let n = e.nextSibling; n && (n.nodeType === 3 || n.nodeType === 8); n = n.nextSibling) if (n.nodeType === 3) after += n.textContent;
+  after = after.replace(/\\s+/g, ' ').trim();
+  const says = word => typeof word === 'string' && word.replace(/\\s+/g, ' ').trim().toLowerCase() === after.toLowerCase();
+  return after && (says(e.getAttribute('value')) || says(e.getAttribute('name'))) ? after : '';
+}`
+
+/**
  * Text as it is typed on a keyboard, which is how the helper compares a query and an exact name with what a window
  * shows (AXTree.foldPunctuation): curly quotes straight, the typographic hyphens a plain "-", no-break and thin
  * spaces a plain space, direction marks gone. A page writes "Don’t save" with a curly apostrophe and "Wi-Fi" with a
@@ -475,6 +672,40 @@ const PAGE_ROLE = `role => String(role).toLowerCase().replace(/^ax/, '')`
  * own role, and a file or a colour input is under none: `input`, the tag, names every input.
  */
 const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type=submit],input[type=reset],input[type=image]', link: 'a,[role=link]', textfield: 'input${['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'range', 'color'].map(type => `:not([type=${type}])`).join('')},textarea,[contenteditable=true],[role=textbox]', textarea: 'textarea,[contenteditable=true]', checkbox: 'input[type=checkbox],[role=checkbox]', radiobutton: 'input[type=radio],[role=radio]', radio: 'input[type=radio],[role=radio]', slider: 'input[type=range],[role=slider]', heading: 'h1,h2,h3,h4,h5,h6,[role=heading]', menuitem: '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],li,a,button' }`
+
+/**
+ * Whether text can go into an element of a page, and what an element is where it cannot. Evaluates to an object of
+ * functions, for a search that looks for a field (LOCATE with `field`) and for the look at what has the keyboard
+ * after the click that went for it (TOOK).
+ *
+ * `takes`: text can go into the element. It is what the role `textfield` names (an input that takes text, a text
+ * area, an element with the role `textbox`), or it is edited as text itself: an editing host, or inside one.
+ * `leads`: the element is a label, or inside one, whose control takes text, so a press on it gives that control
+ * the keyboard. `control` is the control of the label an element is, or is in.
+ *
+ * `other`: the element is known to take no text, because it is a control of another kind, and the answer is the
+ * kind in a word. A button, a link with an address, a select and its options, a summary, an input that is none of
+ * the text kinds (a checkbox, a radio button, a button, a range, a file, a colour), and an element with the role of
+ * a button, a link, a checkbox, a radio button, a switch, a tab, a menu item, an option or a slider.
+ * Nothing for any other element: a box around a field, or an element the page built, may take text or hand the
+ * keyboard on to what does, and a page script cannot tell. An element that cannot be asked says nothing either.
+ */
+const PAGE_FIELD = `(() => {
+  const text = (${ROLE_TAGS}).textfield;
+  const roles = ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'slider'];
+  const asks = e => !!e && typeof e.matches === 'function';
+  const takes = e => asks(e) && (e.isContentEditable === true || e.matches(text));
+  const control = e => { const l = e && typeof e.closest === 'function' ? e.closest('label') : null; return l ? l.control : null; };
+  const other = e => {
+    if (!asks(e) || takes(e)) return '';
+    const role = String((typeof e.getAttribute === 'function' && e.getAttribute('role')) || '').trim().toLowerCase(), tag = String(e.tagName || '').toLowerCase();
+    if (roles.includes(role)) return role;
+    if (tag === 'input') return { checkbox: 'checkbox', radio: 'radio', range: 'slider', file: 'file', color: 'color' }[String(e.type || '').toLowerCase()] || 'button';
+    if (tag === 'a' || tag === 'area') return e.matches('[href]') ? 'link' : '';
+    return tag === 'button' || tag === 'select' || tag === 'option' || tag === 'summary' ? tag : '';
+  };
+  return { takes, leads: e => takes(control(e)), control, other };
+})()`
 
 /**
  * What the page has at a point, as a click there would find it. Evaluates to a function of the test for a credential
@@ -559,13 +790,29 @@ const LOOK = `(secret => {
  *
  * With `find` it evaluates to the element itself and scrolls nothing: for a page script that asks about the
  * element a search found (TOOK). No caller of the backend can ask for that.
+ *
+ * With `field` the search is for a field that text is to go into, and an element that is not one for text is not
+ * pressed: the answer says so (`notField`) before anything is scrolled or looked at (PAGE_FIELD). An element that
+ * words found has to take text, or to be a label, or inside one, whose control does, and no control of another
+ * kind itself: a button inside the label of a field is a button. Anything else that has the words is what the
+ * lookup chose and nobody named: a button, a link, a heading. An element that a selector names
+ * was named by its caller, so only a control of another kind is held back there, and a label of one: a box around a
+ * field, or an element the page built, is pressed, and what has the keyboard after the click is looked at (TOOK).
+ * What is said of an element that is not pressed is its kind in a word, whether it is the label of that kind, and
+ * whether it is a credential field: nothing that the page wrote, so no label and no role (PageNotField).
  */
 const LOCATE = `(q => {
   const secret = ${SECRET_FIELD};
   const valueText = ${PAGE_VALUE};
+  const unshown = ${PAGE_UNSHOWN};
+  const range = ${PAGE_RANGE};
+  const words = ${PAGE_WORDS};
+  const caption = ${PAGE_CAPTION};
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   const visible = el => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
-  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('alt'), secret(el) ? null : valueText(el.value), el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
+  let listed = null;
+  const named = e => !unshown(e) && !secret(e) && !e.getAttribute('aria-label') && !e.innerText && (listed || (listed = new Set(document.querySelectorAll('${PAGE_LISTED}')))).has(e);
+  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('alt'), typeof el.value === 'string' && el.value && !range(el) && (named(el) || (words(el) && !secret(el))) ? el.value : null, caption(el) || null, el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
   let el = null;
   if (q.selector) el = document.querySelector(q.selector);
   else {
@@ -575,20 +822,38 @@ const LOCATE = `(q => {
     const tags = ${ROLE_TAGS};
     const pool = Array.from(document.querySelectorAll(role && tags[role] ? tags[role] : role ? '[role=' + role + ']' : '*')).filter(visible);
     const own = e => secret(e) ? '' : norm(Array.from(e.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join(' '));
-    const tests = [e => label(e).some(v => norm(v) === want), e => own(e) === want, e => norm(e.innerText) === want, e => label(e).some(v => norm(v).includes(want)), e => own(e).includes(want), e => norm(e.innerText).includes(want)];
+    const number = e => (typeof e.value === 'number' || range(e)) && named(e) ? norm(String(e.value)) : '';
+    const fieldName = e => { const n = e.getAttribute('name'); return n && typeof e.matches === 'function' && e.matches(tags.textfield) ? norm(n) : ''; };
+    const tests = [e => label(e).some(v => norm(v) === want), e => own(e) === want, e => norm(e.innerText) === want, e => number(e) === want, e => fieldName(e) === want, e => label(e).some(v => norm(v).includes(want)), e => own(e).includes(want), e => norm(e.innerText).includes(want)];
+    let rank = 0;
     for (const t of tests) {
       const hits = pool.filter(t);
       if (hits.length) { el = hits.reduce((a, b) => (a.contains(b) ? b : a)); break; }
+      rank += 1;
+    }
+    if (el && !(${PAGE_PRESSED})(el)) {
+      const has = e => norm(e.getAttribute('name')) === want || (!secret(e) && norm(valueText(e.value)) === want);
+      const held = pool.filter(has);
+      if (held.length === 1 && (${PAGE_BARE})(held[0]) && (norm(held[0].getAttribute('name')) === want || held[0].getAttribute('value') !== null) && (rank || el.contains(held[0]) || pool.indexOf(held[0]) < pool.indexOf(el))) el = held[0];
     }
   }
   if (!el) return null;
   if (q.find) return el;
+  const look = ${LOOK}(secret);
+  if (q.field) {
+    const field = ${PAGE_FIELD};
+    const own = field.other(el), kind = own || (field.takes(el) ? '' : field.other(field.control(el)));
+    if (q.selector ? kind : own || !(field.takes(el) || field.leads(el))) {
+      const b = el.getBoundingClientRect(), x = b.left + b.width / 2, y = b.top + b.height / 2;
+      return { x, y, frame: { x: b.left, y: b.top, width: b.width, height: b.height }, tag: el.tagName.toLowerCase(), notField: { ...(kind ? { kind } : {}), ...(kind && !own ? { label: true } : {}), ...(secret(el) ? { secure: true } : {}) } };
+    }
+  }
   let r = el.getBoundingClientRect();
   const away = b => { const x = b.left + b.width / 2, y = b.top + b.height / 2; return x < 0 || y < 0 || x >= innerWidth || y >= innerHeight; };
   const scrolled = away(r);
   if (scrolled) { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); r = el.getBoundingClientRect(); }
   const found = { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : valueText(el.value)) || '').slice(0, 120), ...(secret(el) ? { secure: true } : {}), ...(scrolled ? { scrolled: true } : {}) };
-  if (q.look) found.under = ${LOOK}(secret)(found.x, found.y, el);
+  if (q.look) found.under = look(found.x, found.y, el);
   return found;
 })`
 
@@ -615,9 +880,17 @@ const KEYBOARD_WAIT_MS = 250, KEYBOARD_STEP_MS = 50
  * field that is disabled leaves it there, or leaves it where it was. A page can hand the keyboard on a moment
  * after the click, as one does that builds the field when it is clicked: the page is asked again at short steps
  * (KEYBOARD_STEP_MS) until the field has the keyboard, and the answer is no once KEYBOARD_WAIT_MS have gone by.
+ *
+ * A third answer, `{ other }`: what was clicked has the keyboard and is known to take no text, because it is a
+ * control of another kind (PAGE_FIELD), named in a word. A button that was pressed keeps the keyboard, and so
+ * does a link or a checkbox. Text would go nowhere there and the Return of a submit would press the control again,
+ * so nothing is selected. It is asked again like a no, since a control can hand the keyboard on to a field. What a
+ * page script cannot see into has the keyboard as before: a frame of another origin, and the host of a closed
+ * shadow root, which is a plain element to a script.
  */
 const TOOK = `((q, x, y) => {
   const el = q ? ${LOCATE}(Object.assign({}, q, { find: true })) : null;
+  const other = ${PAGE_FIELD}.other;
   const took = () => {
     let at = document.elementFromPoint(x, y), has = document.activeElement, px = x, py = y;
     for (let i = 0; at && has && at === has && i < 32; i++) {
@@ -642,13 +915,16 @@ const TOOK = `((q, x, y) => {
     if (!has || (page && (has === page.body || has === page.documentElement) && has.isContentEditable !== true)) return false;
     const holds = e => !!e && (e === has || e.contains(has));
     const control = e => { const l = e && typeof e.closest === 'function' ? e.closest('label') : null; return l ? l.control : null; };
-    return holds(el) || holds(at) || (has.isContentEditable === true && !!at && has.contains(at)) || holds(control(el)) || holds(control(at));
+    if (!(holds(el) || holds(at) || (has.isContentEditable === true && !!at && has.contains(at)) || holds(control(el)) || holds(control(at)))) return false;
+    const kind = other(has);
+    return kind ? { other: kind } : true;
   };
   const select = () => { const e = document.activeElement; if (e && typeof e.select === "function") e.select(); else if (e && e.isContentEditable) document.execCommand("selectAll"); return true; };
-  if (took()) return select();
+  let last = took();
+  if (last === true) return select();
   return new Promise(done => {
     let waited = 0;
-    const again = () => { if (took()) return done(select()); waited += ${KEYBOARD_STEP_MS}; if (waited >= ${KEYBOARD_WAIT_MS}) return done(false); setTimeout(again, ${KEYBOARD_STEP_MS}); };
+    const again = () => { last = took(); if (last === true) return done(select()); waited += ${KEYBOARD_STEP_MS}; if (waited >= ${KEYBOARD_WAIT_MS}) return done(last); setTimeout(again, ${KEYBOARD_STEP_MS}); };
     setTimeout(again, ${KEYBOARD_STEP_MS});
   });
 })`
@@ -659,6 +935,12 @@ const TOOK = `((q, x, y) => {
  * its label does. An element that lies outside the viewport says `offscreen` before its place, as a line of an AX
  * read does: a target by its name is scrolled into view first. A role attribute is shown to 40 characters: a longer
  * one would take the bytes of the elements after it.
+ *
+ * An element with no `aria-label` and no text is named by what it holds: the text in a field, the words on an
+ * input that is a button, the number of a slider or a progress bar, zero included. Not by a `value` that it never
+ * shows (PAGE_UNSHOWN): the place of a list item in its list, the form value of a button, a checkbox, a radio
+ * button or a select. Such an element has no name where nothing else names it. A checkbox or a radio button with
+ * no label is named by its caption, the text right after it where that is the page's own word for it (PAGE_CAPTION).
  *
  * The filters are applied to every element before the cut, and they compare as the helper's do (PAGE_FOLD, PAGE_ROLE).
  * `query` is text in what a line says of its element: the role, the name, whole even where the line cuts it, and
@@ -675,6 +957,8 @@ const TOOK = `((q, x, y) => {
 const OUTLINE = `(o => {
   const secret = ${SECRET_FIELD};
   const valueText = ${PAGE_VALUE};
+  const unshown = ${PAGE_UNSHOWN};
+  const caption = ${PAGE_CAPTION};
   const tags = ${ROLE_TAGS};
   const fold = ${PAGE_FOLD};
   const bytes = s => { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 0x80) n += 1; else if (c < 0x800) n += 2; else if (c >= 0xd800 && c < 0xdc00) { n += 4; i++; } else n += 3; } return n; };
@@ -685,12 +969,12 @@ const OUTLINE = `(o => {
   const exact = typeof o.exactName === 'string' ? fold(o.exactName) : null;
   const wide = globalThis.innerWidth, high = globalThis.innerHeight;
   const lines = [], cuts = []; let total = 0, used = 0;
-  for (const e of document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')) {
+  for (const e of document.querySelectorAll('${PAGE_LISTED}')) {
     const r = e.getBoundingClientRect();
     if (!(r.width > 0 && r.height > 0)) continue;
     if (kind && !e.matches(kind)) continue;
     const hidden = secret(e);
-    const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : valueText(e.value)) || e.getAttribute('placeholder') || (hidden && e.labels && e.labels[0] && e.labels[0].innerText) || '').replace(/\\s+/g, ' ').trim();
+    const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : unshown(e) ? caption(e) : valueText(e.value)) || e.getAttribute('placeholder') || (hidden && e.labels && e.labels[0] && e.labels[0].innerText) || '').replace(/\\s+/g, ' ').trim();
     if (exact !== null && (!exact || fold(name) !== exact)) continue;
     const label = name.length > 80 ? Array.from(name.slice(0, 162)).slice(0, 80).join('') : name;
     const cut = label.length < name.length;
@@ -1164,11 +1448,13 @@ export class CdpBackend implements CapabilityBackend {
 
   /**
    * The element a query names, or a bare point. Undefined when the page has no such element. With `look`, for a
-   * click: what the page has at the point comes with it (`under`), asked before anything is pressed there.
+   * click: what the page has at the point comes with it (`under`), asked before anything is pressed there. With
+   * `field`, for a click that takes the keyboard to a field: an element that is not one for text says so
+   * (`notField`), and is the answer whatever point the query has to fall back on.
    */
-  async locate(query: CdpQuery, options: { look?: boolean } = {}): Promise<CdpLocated | undefined> {
+  async locate(query: CdpQuery, options: { look?: boolean; field?: boolean } = {}): Promise<CdpLocated | undefined> {
     if (query.selector || query.text || query.name) {
-      const found = await this.evaluate<CdpLocated | null>(`${LOCATE}(${JSON.stringify({ selector: query.selector, text: query.text, name: query.name, role: query.role, ...(options.look ? { look: true } : {}) })})`)
+      const found = await this.evaluate<CdpLocated | null>(`${LOCATE}(${JSON.stringify({ selector: query.selector, text: query.text, name: query.name, role: query.role, ...(options.look ? { look: true } : {}), ...(options.field ? { field: true } : {}) })})`)
       if (found) return found
       if (!query.point) return undefined
     }
@@ -1472,13 +1758,21 @@ export class CdpBackend implements CapabilityBackend {
    * took its click. True once the click has gone out whole and the element has the keyboard (focusAt). Where it
    * does not have it after the click, nothing is selected and the refusal says so (keyboardElsewhere): text that
    * followed would go to whatever has the keyboard.
+   *
+   * The element has to be one for text (LOCATE with `field`). Words that are on something else find no field:
+   * false, with nothing pressed. A selector that names a control of another kind is refused with nothing pressed
+   * (controlRefusal). And where the click left the keyboard on such a control, nothing is selected and the refusal
+   * says that the click went out (keyboardOnControl).
    */
   async focus(query: CdpQuery): Promise<boolean> {
-    const at = await this.locate(query, { look: true })
+    const at = await this.locate(query, { look: true, field: true })
     if (!at) return false
+    if (at.notField) { if (query.selector) throw controlRefusal(at.notField); return false }
     const elsewhere = clickRefusal(at.under)
     if (elsewhere) throw elsewhere
-    if (!await this.focusAt(at, query)) throw keyboardElsewhere(at.under?.name)
+    const took = await this.focusAt(at, query)
+    if (took === false) throw keyboardElsewhere(at.under?.name)
+    if (took !== true) throw keyboardOnControl(took.other, at.under?.name)
     return true
   }
 
@@ -1489,16 +1783,20 @@ export class CdpBackend implements CapabilityBackend {
    *
    * Resolves once the click has gone out whole, one press and one release, with whether the field has the keyboard
    * after it (TOOK). False: it does not, nothing was selected, and text that followed would go to whatever has the
-   * keyboard, so none is to follow. A page that answers with anything but that no is taken to have said nothing
-   * against it. A page that shows a dialog by then takes no selection and is asked nothing, and whoever asked hears
-   * of the dialog with the next thing it sends.
+   * keyboard, so none is to follow. `{ other }`: a control of another kind has it, named in a word, which takes
+   * no text: none is to follow either, and no Return. A page that answers with anything but one of those two is
+   * taken to have said nothing against it. A page that shows a dialog by then takes no selection and is asked
+   * nothing, and whoever asked hears of the dialog with the next thing it sends.
    */
-  async focusAt(point: Point, query: CdpQuery = {}): Promise<boolean> {
+  async focusAt(point: Point, query: CdpQuery = {}): Promise<boolean | { other: string }> {
     await this.click(point.x, point.y)
     if (this.openDialog) return true
     const found = query.selector || query.text || query.name ? { selector: query.selector, text: query.text, name: query.name, role: query.role } : null
     try {
-      return await this.evaluate<unknown>(`${TOOK}(${JSON.stringify(found)}, ${Number(point.x)}, ${Number(point.y)})`) !== false
+      const took = await this.evaluate<unknown>(`${TOOK}(${JSON.stringify(found)}, ${Number(point.x)}, ${Number(point.y)})`)
+      if (took === false) return false
+      const other = took !== null && typeof took === 'object' ? (took as { other?: unknown }).other : undefined
+      return typeof other === 'string' && other ? { other } : true
     } catch (error) { if (!(error instanceof ScreenRefusal) || error.code !== 'dialog_open') throw error }
     return true
   }
