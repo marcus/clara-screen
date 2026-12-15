@@ -230,7 +230,7 @@ const STEP = {
 export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
-    description: `Do something to a window and let the engine pick how. Verbs: ${INTENT_VERBS.join(', ')}. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Use {exactName, role?} for a whole label. Ambiguous matches return error.detail.candidates before any route is tried. A named target is looked for once past the visible part of the window unless a control of that very name is in view (an exactName: unless an element in view has it); a match from a look there that was cut short comes back as a candidate, and one that stays out of view when asked to scroll there is refused with its ref (reason out_of_view). choose (not set_field) brings a dropdown to the option text names: exact, then ignoring case, then one unique part. One approval per route covers its focus, keys, presses, click and Escape. detail has chosen, valueAfter, verified, already (nothing was sent); no match, or several, is not_found with error.detail.options or candidates. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
+    description: `Do something to a window and let the engine pick how. Verbs: ${INTENT_VERBS.join(', ')}. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Use {exactName, role?} for a whole label. Ambiguous matches return error.detail.candidates (reason target_ambiguous) before any route is tried. A named target is looked for once past the visible part of the window unless a control of that very name is in view (an exactName: unless an element in view has it); a match from a look there that was cut short comes back as a candidate, and one that stays out of view when asked to scroll there is refused with its ref (reason out_of_view). choose (not set_field) brings a dropdown to the option text names: exact, then ignoring case, then one unique part. One approval per route covers its focus, keys, presses, click and Escape. detail has chosen, valueAfter, verified, already (nothing was sent); no match, or several, is not_found with error.detail.options or candidates. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['window'],
       properties: {
@@ -298,7 +298,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_ax',
-    description: 'Read a window as text with element refs. A line says the state the app reports: selected, checked (a menu item), expanded or collapsed, level=N (an outline row), running (a Dock item). A line cuts a long label or value, and clipped counts those: read one by ref (element has its label and value whole, line breaks and quotes kept), or pass full to fit as much of each as maxBytes leaves (no element is dropped; a text still cut is followed by its size, valueBytes=N). Only the visible part of the window is read, and offscreen counts what lies outside it (a page below the fold, rows scrolled away): offscreen: true reads and searches there too, each such line marked offscreen, within maxBytes. in: "web" keeps a read to the page in a browser window, without its toolbar and tabs. ' + MENUBAR + ' A menubar read names in blockedBy the dialog of the app that holds its menu commands back from the window, while one is open: act in that window first. If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. A page attached over DevTools is read as an outline that takes query, role, exactName and maxBytes, in waits too. Its lines have no ref (refs counts them) and say offscreen outside the viewport. When it leaves elements out, truncated is true, omitted counts them and its last line says how many.',
+    description: 'Read a window as text with element refs. A line says the state the app reports: selected, checked (a menu item), expanded or collapsed, level=N (an outline row), running (a Dock item). titlebar marks the close, minimize, zoom and full screen buttons of the window itself. A line cuts a long label or value, and clipped counts those: read one by ref (element has its label and value whole, line breaks and quotes kept), or pass full to fit as much of each as maxBytes leaves (no element is dropped; a text still cut is followed by its size, valueBytes=N). Only the visible part of the window is read, and offscreen counts what lies outside it (a page below the fold, rows scrolled away): offscreen: true reads and searches there too, each such line marked offscreen, within maxBytes. in: "web" keeps a read to the page in a browser window, without its toolbar and tabs. ' + MENUBAR + ' A menubar read names in blockedBy the dialog of the app that holds its menu commands back from the window, while one is open: act in that window first. If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. A page attached over DevTools is read as an outline that takes query, role, exactName and maxBytes, in waits too. Its lines have no ref (refs counts them) and say offscreen outside the viewport. When it leaves elements out, truncated is true, omitted counts them and its last line says how many.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, full: { type: 'boolean' }, offscreen: { type: 'boolean' }, in: { type: 'string', enum: ['web'] }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' },
       gone: { type: 'boolean', description: 'With waitMs: wait until a fresh, complete read of what is in view has no match, or the window closes. neverSeen: no look matched. offscreen, omitted: elements and rows out of view that were not read, so what went may only have moved there.' } } },
   },
@@ -308,7 +308,7 @@ export const TOOLS: readonly ToolDef[] = [
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['act', 'window'],
       properties: {
-        expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match.' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
+        expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match, and "text:back" or {name|text, role?} for the one element those words fit, as on desktop_intent. Either takes in:"web".' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
         method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
         mods: { type: 'array', items: { type: 'string' } },
         borrowFocus: { type: 'boolean', description: 'For click or press on a ref, method auto or ax. A control in a page that a press leaves closed can need keyboard focus and its key. Behind other apps that way is left out (tried says ax_focus_key not_in_front), since the focus write can bring the app forward. true allows it: the app may come forward for the key, the front is handed back, and tookFocus and focusRestored say what was taken.' },
@@ -943,9 +943,12 @@ const pointOf = (value: unknown, what: string): { x: number; y: number } => {
 // The keys an object takes in each place one is read. The schemas say them in prose: listing them there too would
 // cost every client the bytes on every connection.
 const POINT_AIM = ['ref', 'point', 'shot', 'x', 'y', 'shotPoint']
-const ACT_TARGET = [...POINT_AIM, 'exactName', 'role']
-/** The keys of each way to aim an act, in the order actTargetOf reads them: the first a target has is its aim. */
-const ACT_AIMS = [['exactName', 'role'], ['ref'], ['point'], ['shotPoint'], ['shot', 'x', 'y'], ['x', 'y']]
+const ACT_TARGET = [...POINT_AIM, 'exactName', 'name', 'text', 'role', 'in']
+/**
+ * The keys of each way to aim an act, in the order actTargetOf reads them: the first a target has is its aim. A
+ * role alone is an aim only where nothing else is, so it comes last.
+ */
+const ACT_AIMS = [['exactName', 'role', 'in'], ['name', 'role', 'in'], ['text', 'role', 'in'], ['ref'], ['point'], ['shotPoint'], ['shot', 'x', 'y'], ['x', 'y'], ['role', 'in']]
 const INTENT_TARGET = ['ref', 'role', 'name', 'exactName', 'text', 'selector', 'point', 'shotPoint', 'description', 'shot', 'x', 'y']
 const REGION = ['x', 'y', 'width', 'height', 'w', 'h']
 const CROP = [...REGION, 'shot']
@@ -953,13 +956,13 @@ const NO_PROGRESS = Object.keys(VLA_CONTROLS.noProgress.properties)
 
 /**
  * Refuses a key a target does not take, in it and in the point or shot point it holds. A suggestion is made only
- * where taking it gives a target: beside an aim, only that aim's own keys. An act's exactName is offered for a name.
- * An intent takes both, and they differ: its name also fits a label that only holds the words.
+ * where taking it gives a target: beside an aim, only that aim's own keys. An act and an intent take a name in the
+ * same two ways, and they differ: exactName is the whole label, and name also fits a label that only holds the words.
  */
 function targetKeys(value: unknown, what: string, accepted: readonly string[]): void {
   if (!isObject(value)) return
   const aim = accepted === INTENT_TARGET ? undefined : ACT_AIMS.find(keys => accepted.includes(keys[0]!) && value[keys[0]!] !== undefined)
-  refuseUnknownKeys(what, value, accepted, accepted === ACT_TARGET && !aim ? { name: 'exactName' } : {}, aim ?? accepted)
+  refuseUnknownKeys(what, value, accepted, {}, aim ?? accepted)
   if (isObject(value.point)) refuseUnknownKeys(`${what}.point`, value.point, ['x', 'y'])
   if (isObject(value.shotPoint)) refuseUnknownKeys(`${what}.shotPoint`, value.shotPoint, ['shot', 'x', 'y'])
 }
@@ -967,24 +970,48 @@ function targetKeys(value: unknown, what: string, accepted: readonly string[]): 
 /**
  * A desktop_act target in either spelling, as the session takes it: `{ref}`, `{point: {x, y}}` or `{shot, x, y}`.
  * Strings are `ref:e12` (or a bare ref), `point:120,40` (or a bare `120,40`) and `shot:<id>:x,y`.
+ *
+ * A target (never `to` or a point of a path) is also an element by its name. `{exactName, role?}` or the string
+ * `name:Go Back` is the whole label in the same case, as it always was here. `{name, role?}`, `{text, role?}`,
+ * `{role}` or the string `text:back` are the words of a desktop_intent target, which fit a label or a value that
+ * holds them. Either takes `in: "web"`. So the string `name:` is the exact name on an act and the words on an
+ * intent: that spelling is older than the object, and what it presses is left as it was.
  */
 export function actTargetOf(value: unknown, what = 'target'): Record<string, unknown> {
   const wrong = (): ScreenRefusal => bad(`${what} is {ref}, {point: {x, y}} or {shot, x, y}, or a string: "ref:e12", "point:120,40", "shot:<id>:x,y"`)
   targetKeys(value, what, what === 'target' ? ACT_TARGET : POINT_AIM)
   if (what === 'target' && (typeof value === 'string' && value.startsWith('name:') || isObject(value) && 'exactName' in value)) {
     const named = typeof value === 'string' ? { exactName: value.slice(5).trim() } : value
-    if (typeof named.exactName !== 'string' || !named.exactName.trim() || Object.keys(named).some(k => k !== 'exactName' && k !== 'role')) throw wrong()
+    if (typeof named.exactName !== 'string' || !named.exactName.trim() || Object.keys(named).some(k => k !== 'exactName' && k !== 'role' && k !== 'in')) throw wrong()
+    if (isObject(value) && value.in !== undefined && value.in !== 'web') throw bad(`${what}.in takes "web": only what is inside the window's web page`)
     return named
   }
+  // The first aim a target has is its aim (ACT_AIMS): a role beside a ref or a point is not a name, as it never was.
+  const aim = what === 'target' && isObject(value) ? ACT_AIMS.find(keys => value[keys[0]!] !== undefined) : undefined
+  if (isObject(value) && aim && ['name', 'text', 'role'].includes(aim[0]!)) {
+    const beside = Object.keys(value).filter(key => !aim.includes(key))
+    if (beside.length) throw bad(`${what}: ${aim[0]} goes with ${aim.slice(1).join(' and ')} and nothing else, and ${beside.join(', ')} was given beside it`)
+    const { name, text, role } = value
+    if ([name, text, role].some(v => v !== undefined && (typeof v !== 'string' || !v.trim()))) throw bad(`${what}: name, text and role are each a nonempty string`)
+    if (value.in !== undefined && value.in !== 'web') throw bad(`${what}.in takes "web": only what is inside the window's web page`)
+    return Object.fromEntries(Object.entries({ name, text, role, in: value.in }).filter(([, v]) => v !== undefined))
+  }
+  if (isObject(value) && value.in !== undefined) throw bad(`${what}.in narrows where a name is looked for: it goes with exactName, name, text or role`)
   if (typeof value === 'string') {
     const text = value.trim()
-    // An intent's spelling. Any other string here is a ref, and this one would be sent to the helper as one.
-    if (text.startsWith('exactName:')) {
+    // An intent's spelling, in any case. Any other string here is a ref, and this one would be sent to the helper as one.
+    if (/^exactname:/i.test(text)) {
       const name = text.slice(10).trim()
       if (what !== 'target' || !name) throw wrong()
       // The name is said back in the spelling that works, unless that takes the refusal past 200 bytes.
       const say = (shown: string): string => `${what}: "exactName:" is how desktop_intent spells an exact name. Here it is ${JSON.stringify(`name:${shown}`)} or ${JSON.stringify({ exactName: shown })}`
       throw bad(Buffer.byteLength(say(name)) > 200 ? say('...') : say(name))
+    }
+    // The words of an intent's target. Only an act's target is an element by its name.
+    if (text.startsWith('text:')) {
+      const words = text.slice(5).trim()
+      if (what !== 'target' || !words) throw wrong()
+      return { text: words }
     }
     if (text.startsWith('point:')) return { point: pointOf(text.slice(6), what) }
     if (text.startsWith('shot:')) { const s = shotXy(text.slice(5)); if (!s) throw bad(`${what}: a shot point is "shot:<id>:x,y"`); return s }

@@ -336,9 +336,23 @@ export function borrowRefused(request: { act: string; window: number; method?: s
 /** generation holds an act to the read of the window its target came from. Nothing holds an act on a page to one, so taken there it would be dropped, and the check with it. */
 export const PAGE_GENERATION_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) is not held to a read of the window, so it takes no generation'
 
+/**
+ * An act's target in the words of an intent's: a `name` or a `text`, which fit a label or a value that holds them
+ * in any case, an exact one before one that only holds them; a `role`; or words and a role. It is one element by
+ * the rule an intent goes by (AxBackend.only), or the act is refused with the lines of what it could be.
+ * `in: "web"` looks inside the window's web page alone, and not among the browser's own controls.
+ */
+export type NamedActTarget =
+  | { name: string; text?: never; role?: string; in?: 'web' }
+  | { text: string; name?: never; role?: string; in?: 'web' }
+  | { role: string; name?: never; text?: never; in?: 'web' }
+
 export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method' | 'paste'> {
-  /** A named target must resolve to one live AX ref in a fresh, complete read. */
-  target?: PointInput | { exactName: string; role?: string }
+  /**
+   * A named target must resolve to one live AX ref in a fresh read. `exactName` is the whole label in the same case.
+   * A NamedActTarget is the one element an intent's target of those words stands for.
+   */
+  target?: PointInput | { exactName: string; role?: string; in?: 'web' } | NamedActTarget
   to?: PointInput
   path?: PointInput[]
   /** `cdp` sends the act to the page attached to the window. */
@@ -408,7 +422,7 @@ export interface SessionActResult extends ActResult {
   focused?: boolean
   ok?: boolean
   error?: ReturnType<ScreenRefusal['toJSON']>
-  /** For a target given by exactName: the ref it stood for, and its line in the read where there is one. */
+  /** For a target given by name: the ref it stood for, and its line in the read where there is one. */
   found?: { ref: string; line?: string }
   /** The picture taken after the act, when one was asked for. */
   afterShot?: AfterShot
@@ -756,6 +770,8 @@ const isShotPoint = (p: PointInput): p is ShotPoint => 'shot' in p
 const unidentified = (info?: WindowInfo): { unidentified?: string; undecided?: true; unasked?: true } =>
   info?.detail ? { unidentified: info.detail.unidentified, ...(info.detail.undecided ? { undecided: true } : {}), ...(info.detail.unasked ? { unasked: true } : {}) } : {}
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+/** Whether a target aims by a ref, a point or a shot, whatever else it holds: such a target is not one by its words. */
+const pointAim = (target: object): target is PointInput => 'ref' in target || 'point' in target || 'shot' in target
 
 /** Roles whose value is what was typed into them: it is given even when empty, or the same as the name. */
 const TEXT_ROLES: ReadonlySet<string> = new Set(['textfield', 'textarea', 'combobox', 'searchfield'])
@@ -3666,13 +3682,16 @@ export class DesktopSession {
       if (pictures && !guarded) current = await (asked ? this.windowAgain(request.window) : this.windowInfo(request.window))
       let resolved: ActTarget | undefined
       let one: SessionActResult['found']   // the element an exact name stood for
+      // What a check after the act is of when it names no element: the target as given, or the element its words stood for.
+      let checkOf: unknown = target
       if (isObject(target) && 'exactName' in target) {
         if (method === 'cdp' || request.window < 0 || typeof target.exactName !== 'string' || !target.exactName.trim()
-            || Object.keys(target).some(k => k !== 'exactName' && k !== 'role')
-            || (target.role !== undefined && (typeof target.role !== 'string' || !target.role.trim()))) {
+            || Object.keys(target).some(k => k !== 'exactName' && k !== 'role' && k !== 'in')
+            || (target.role !== undefined && (typeof target.role !== 'string' || !target.role.trim()))
+            || (target.in !== undefined && target.in !== 'web')) {
           throw new ScreenRefusal('bad_request', 'an AX target needs an exactName and optional role')
         }
-        const lookup = { window: info.window, exactName: target.exactName, role: target.role, fresh: true }
+        const lookup = { window: info.window, exactName: target.exactName, role: target.role, fresh: true, ...(target.in ? { in: target.in } : {}) }
         let tree = guarded ? await this.readAx({ ...lookup, agent: caller }) : await this.ax(caller, lookup)
         // Nothing in view has that name, and the read left elements outside the visible part of the window: look
         // there once. Only a whole first read counts, and what is in view is never outvoted by what is not.
@@ -3681,11 +3700,7 @@ export class DesktopSession {
         // One element or none: which it is, and the lines of the ones it could be, are the router's answer too.
         // Several out of view are refused like several in view: the first of them would be a guess.
         const named = exactAxTarget(tree, lookup)
-        // A read without its page says why in `detail.noPage`, and `retryable` whether the same call may find it.
-        if (!('ref' in named)) throw new ScreenRefusal('stale_ref', named.message, {
-          ...(named.retryable !== undefined ? { retryable: named.retryable } : {}),
-          detail: { window: info.window, ...named.detail, ...(beyond ? { offscreen: true } : {}) },
-        })
+        if (!('ref' in named)) throw new ScreenRefusal('stale_ref', named.message, { retryable: named.retryable, detail: { window: info.window, ...named.detail, ...(beyond ? { offscreen: true } : {}) } })
         one = { ref: named.ref, ...(named.line ? { line: named.line } : {}) }
         resolved = { ref: named.ref }
         rest.generation ??= tree.generation
@@ -3699,6 +3714,49 @@ export class DesktopSession {
           // Asked to come into view and still outside it: no scroll reaches it, so its name is not enough to act on it.
           if (shown === 'away') {
             const refused = awayFromView(named, { name: target.exactName })
+            throw new ScreenRefusal('stale_ref', refused.message, { retryable: false, detail: { window: info.window, ...refused.detail } })
+          }
+          found = { offscreen: true, scrolledIntoView: shown === 'shown' }
+        }
+      } else if (isObject(target) && !pointAim(target) && ('name' in target || 'text' in target || 'role' in target)) {
+        // The words of an intent's target, looked up as an intent looks them up: one element, or its candidates.
+        // Beside a ref, a point or a shot they are not the aim: that target is taken as it always was, below.
+        const { name, text, role, in: within, ...other } = target as Record<string, unknown>
+        const given = (value: unknown): value is string => typeof value === 'string' && value.trim() !== ''
+        const words = name ?? text
+        if (method === 'cdp' || request.window < 0) {
+          throw new ScreenRefusal('bad_request', 'a target by name is looked up in the accessibility tree of a window, and an act on a page over DevTools (method cdp, or a headless page) has none: aim at a point, or give the name to desktop_intent')
+        }
+        if (Object.keys(other).length || (name !== undefined && text !== undefined) || [words, role].some(value => value !== undefined && !given(value))
+            || (!given(words) && !given(role)) || (within !== undefined && within !== 'web')) {
+          throw new ScreenRefusal('bad_request', 'an AX target by name needs a name or a text, a role, or both, and takes in: "web"')
+        }
+        const ax = this.registry.ax
+        if (!ax) throw new ScreenRefusal('unavailable', 'no ax backend is registered')
+        // A guarded act has asked for the read above. Any other asks here, as a read of the window would. An act has
+        // no other route to the element, so a read that fell short with no match is said to be that, and not none.
+        if (!guarded) await this.authorize(caller, 'observe.ax', current)
+        const hit = await ax.only(info.window, { ...(given(role) ? { role } : {}), ...(given(words) ? { name: words } : {}) }, { fresh: true, offscreen: true, unsure: true, ...(within === 'web' ? { in: 'web' as const } : {}) })
+        if (!hit) {
+          const what = given(words) ? `matches ${JSON.stringify(words)}${given(role) ? ` with role ${role}` : ''}` : `has role ${role}`
+          throw new ScreenRefusal('stale_ref', `No element ${what}.${given(words) ? ' A name fits a label or a value that holds it, in any case.' : ''} Read the window for what is there.`,
+            { retryable: false, detail: { window: info.window, reason: 'target_not_found', matches: 0 } })
+        }
+        if (!('ref' in hit)) throw new ScreenRefusal('stale_ref', hit.message, { retryable: hit.retryable, detail: { window: info.window, ...hit.detail } })
+        one = { ref: hit.ref, ...(hit.line ? { line: hit.line } : {}) }
+        resolved = { ref: hit.ref }
+        // Read as a name, the words would be the whole label in the same case: another question than the one they
+        // answered here, and a role alone no name at all. The check is of the element that was acted on.
+        checkOf = resolved
+        // Found out of view: brought into view first, by the rule for an exact name above, and not acted on by its
+        // words where it was asked to come into view and stayed outside it.
+        if (hit.offscreen) {
+          handed = true
+          const shown = guarded ? undefined : await revealAndTrack(
+            () => ax.reveal(info.window, hit.ref, lease.id, rest.generation),
+            () => this.shots.noteScroll(info.window, caller.id))
+          if (shown === 'away') {
+            const refused = awayFromView(hit, { ...(given(words) ? { name: words } : {}), ...(given(role) ? { role } : {}) })
             throw new ScreenRefusal('stale_ref', refused.message, { retryable: false, detail: { window: info.window, ...refused.detail } })
           }
           found = { offscreen: true, scrolledIntoView: shown === 'shown' }
@@ -3717,7 +3775,7 @@ export class DesktopSession {
         ...(to ? { to: this.target(to, current, caller) } : {}),
         ...(path ? { path: path.map(p => this.target(p, current, caller)) } : {}),
       }
-      const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, target, undefined, found?.scrolledIntoView === false)
+      const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, checkOf, undefined, found?.scrolledIntoView === false)
       if (foreground && !guarded) {
         const taken = !this.leases.holds('foreground', caller.id)
         leave = await this.enterForeground(caller, describe)

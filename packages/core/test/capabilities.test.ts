@@ -4326,11 +4326,11 @@ test('a name is taken for a dropdown only where it fits one: a control that hold
   const twins = ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e2 AXStaticText "Deck"', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'].join('\n')
   assert.deepEqual(aim(twins, { name: 'Deck' }), {
     message: '2 AXPopUpButton elements match "Deck". Aim at one by its ref.',
-    detail: { matches: 2, candidates: ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'] },
+    detail: { reason: 'target_ambiguous', matches: 2, candidates: ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'] },
   })
   assert.deepEqual(aim(twins, { role: 'popupbutton' }), {
     message: '2 elements have role AXPopUpButton. Aim at one by its ref, or add a name.',
-    detail: { matches: 2, candidates: ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'] },
+    detail: { reason: 'target_ambiguous', matches: 2, candidates: ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'] },
   })
   const many = Array.from({ length: 11 }, (_, i) => `e${i + 1} AXComboBox "Berth"`).join('\n')
   const crowd = aim(many, { name: 'Berth' })
@@ -4538,7 +4538,7 @@ test("a name that only the title bar's button has in view is looked for past it,
   // A control of that very name down there is as good a match, and is the one meant. Where the read that found it
   // was cut it is a candidate, as any one match of a cut look is: another of the name may be in what it left out.
   assert.deepEqual(await rig([below], 5, false).ax.only(11, { name: 'Close' }, { offscreen: true }), {
-    message: '1 or more AXButton elements match "Close". Aim at one by its ref.', detail: { matches: 1, truncated: true, candidates: [below], offscreen: true },
+    message: '1 or more AXButton elements match "Close". Aim at one by its ref.', retryable: false, detail: { reason: 'target_unknown', matches: 1, truncated: true, candidates: [below], offscreen: true },
   })
   assert.deepEqual(await rig([fares.replace('Minimize fares', 'Minimize')], 5, true, minimize).ax.only(11, { name: 'minimize' }, { offscreen: true }), { ref: 'e8', line: fares.replace('Minimize fares', 'Minimize'), offscreen: true })
   // Where the name only partly fits the title bar's own label, what holds the words out of view does not take the
@@ -4549,7 +4549,7 @@ test("a name that only the title bar's button has in view is looked for past it,
   // Two of them out of view are two, and the title bar's is not pressed in their place.
   const twin = below.replace('e9', 'e10')
   assert.deepEqual(await rig([below, twin]).ax.only(11, { name: 'Close' }, { offscreen: true }), {
-    message: '2 AXButton elements match "Close". Aim at one by its ref.', detail: { matches: 2, candidates: [below, twin], offscreen: true },
+    message: '2 AXButton elements match "Close". Aim at one by its ref.', retryable: false, detail: { reason: 'target_ambiguous', matches: 2, candidates: [below, twin], offscreen: true },
   })
   // Nothing else has the name anywhere: the title bar's own button is what it means, as before.
   const b = rig([])
@@ -4674,6 +4674,29 @@ test('scroll areas asked for by role alone are panes, and the biggest of them is
   assert.deepEqual(best('e1 AXScrollArea "" @0,60 220×640 in Group "Lines"\ne2 AXScrollArea "" scroll_to @220,60 680×640 in Group "Lines"', { role: 'AXScrollArea' }), ['e2'])
 })
 
+test('a name looked for in the web page alone asks the helper for that, in view and past it, and a helper that cannot do it is not asked', async () => {
+  const reload = 'e5 AXButton "Reload timetable" press @20,200 120×24', fares = 'e9 AXLink "Fares" press offscreen @20,900 60×18'
+  const helper = new MemoryHelper((op, f) => op !== 'ax_tree' ? {}
+    : f.exact_name ? { text: f.offscreen ? fares : '', refs: f.offscreen ? 1 : 0, ...(f.offscreen ? { unique_ref: 'e9' } : { offscreen: 4 }), window: 11, generation: 2, truncated: false, cached: false }
+      : { text: reload, refs: 1, window: 11, truncated: false })
+  helper.hello = { ...helper.hello, capabilities: { skylight_post: true, ax_offscreen: true, ax_web_scope: true } }
+  const ax = new AxBackend(new HelperClient(helper))
+  assert.deepEqual(await ax.only(11, { name: 'reload' }, { in: 'web' }), { ref: 'e5', line: reload })
+  assert.deepEqual(await ax.named(11, 'Fares', undefined, { offscreen: true, in: 'web' }), { ref: 'e9', line: fares, offscreen: true })
+  assert.deepEqual(helper.of('ax_tree').map(f => [f.query ?? f.exact_name, f.in, f.offscreen]), [['reload', 'web', undefined], ['Fares', 'web', undefined], ['Fares', 'web', true]])
+  // Asked for nowhere in particular, a name is looked for in the whole window, as before.
+  await ax.only(11, { name: 'reload' })
+  await ax.named(11, 'Fares')
+  assert.deepEqual(helper.of('ax_tree').slice(3).map(f => 'in' in f), [false, false])
+  // A helper from before a read of the page alone would read the whole window all the same: it is not asked.
+  const old = new MemoryHelper(() => ({ text: reload, refs: 1, window: 11 }))
+  const before = new AxBackend(new HelperClient(old))
+  for (const look of [() => before.only(11, { name: 'reload' }, { in: 'web' }), () => before.named(11, 'Fares', undefined, { in: 'web' })]) {
+    await assert.rejects(look(), (e: any) => e.code === 'unavailable' && e.detail.reason === 'in_unsupported')
+  }
+  assert.equal(old.of('ax_tree').length, 0)
+})
+
 test('an exact name is one element in a fresh, whole read, and what is not says whether there are none or several', () => {
   const read = { window: 11, generation: 4, truncated: false, cached: false }
   const back = 'e31 AXButton "Go Back" press @20,52 28×28'
@@ -4683,19 +4706,19 @@ test('an exact name is one element in a fresh, whole read, and what is not says 
 
   assert.deepEqual(exactAxTarget({ ...read, text: '', refs: 0 }, { window: 11, exactName: 'Back', role: 'AXButton' }), {
     message: 'No element is named "Back" with role AXButton. An exact name is the whole label, in the same case. Read the window for what is there.',
-    detail: { matches: 0, truncated: false },
+    retryable: false, detail: { reason: 'target_not_found', matches: 0, truncated: false },
   })
   const sailings = Array.from({ length: 12 }, (_, i) => `e${40 + i} AXButton "Book" press @700,${90 + i * 30} 60×22`)
   assert.deepEqual(exactAxTarget({ ...read, text: sailings.join('\n'), refs: 12 }, { window: 11, exactName: 'Book' }), {
     message: '12 elements are named "Book". Aim at one by its ref, or narrow by role.',
-    detail: { matches: 12, truncated: false, candidates: sailings.slice(0, AX_CANDIDATES) },
+    retryable: false, detail: { reason: 'target_ambiguous', matches: 12, truncated: false, candidates: sailings.slice(0, AX_CANDIDATES) },
   })
   assert.equal(AX_CANDIDATES, 8)
   // With a role given there is nothing left to narrow by, and a line that is a note is not a candidate.
   const menu = `${sailings[0]}\nopen menu:\n  e90 AXMenuItem "Book" cancel,press,pick\n… menu truncated; raise maxBytes`
   assert.deepEqual(exactAxTarget({ ...read, text: menu, refs: 2, truncated: true }, { window: 11, exactName: 'Book', role: 'button' }), {
     message: '2 or more elements are named "Book" with role button. Aim at one by its ref.',
-    detail: { matches: 2, truncated: true, candidates: [sailings[0], 'e90 AXMenuItem "Book" cancel,press,pick'] },
+    retryable: false, detail: { reason: 'target_ambiguous', matches: 2, truncated: true, candidates: [sailings[0], 'e90 AXMenuItem "Book" cancel,press,pick'] },
   })
   assert.equal((exactAxTarget({ ...read, text: 'e1 AXButton "Say \'when\'"\ne2 AXButton "Say \'when\'"', refs: 2 }, { window: 11, exactName: 'Say "when"' }) as { message: string }).message, '2 elements are named "Say \\"when\\"". Aim at one by its ref, or narrow by role.')
 
@@ -4709,16 +4732,20 @@ test('an exact name is one element in a fresh, whole read, and what is not says 
     const text = refs ? back : ''
     assert.deepEqual(exactAxTarget({ ...read, text, refs, uniqueRef: 'e31', ...flaw }, { window: 11, exactName: 'Go Back' }), {
       message: 'truncated' in flaw ? short('was cut short') : 'timedOut' in flaw ? short('ran out of time') : unsure,
-      detail: { matches: refs, truncated: 'truncated' in flaw, ...(refs ? { candidates: [back] } : {}) },
+      // Which it is cannot be said, and only a read that ran out of time or came from a cache may say it the next time.
+      retryable: 'timedOut' in flaw || 'cached' in flaw,
+      detail: { reason: 'target_unknown', matches: refs, truncated: 'truncated' in flaw, ...(refs ? { candidates: [back] } : {}) },
     }, JSON.stringify(flaw))
   }
   assert.equal((exactAxTarget({ ...read, text: back, refs: 1, uniqueRef: 'e31', truncated: true, window: 12 }, { window: 11, exactName: 'Go Back' }) as { message: string }).message, unsure, 'a read of another window says nothing of this one')
+  // Nor does it say to ask again: what ran out of time there was not a read of this window.
+  assert.deepEqual(exactAxTarget({ ...read, text: back, refs: 1, uniqueRef: 'e31', timedOut: true, window: 12 }, { window: 11, exactName: 'Go Back' }), { message: unsure, retryable: false, detail: { reason: 'target_unknown', matches: 1, truncated: false, candidates: [back] } })
   // Several in a read that ran out of time are at least that many. Several in another window are not said to be here.
   const two = { text: sailings.slice(0, 2).join('\n'), refs: 2 }
   assert.equal((exactAxTarget({ ...read, ...two, timedOut: true }, { window: 11, exactName: 'Book' }) as { message: string }).message, '2 or more elements are named "Book". Aim at one by its ref, or narrow by role.')
-  assert.deepEqual(exactAxTarget({ ...read, ...two, window: 12 }, { window: 11, exactName: 'Book' }), { message: unsure, detail: { matches: 2, truncated: false, candidates: sailings.slice(0, 2) } })
+  assert.deepEqual(exactAxTarget({ ...read, ...two, window: 12 }, { window: 11, exactName: 'Book' }), { message: unsure, retryable: false, detail: { reason: 'target_unknown', matches: 2, truncated: false, candidates: sailings.slice(0, 2) } })
   // A read that counted no element has no candidates, whatever text it holds.
-  assert.deepEqual(exactAxTarget({ window: 11, truncated: false, refs: 0, text: 'e1 AXButton "Search"\ne2 AXLink "Fares"' }, { window: 11, exactName: 'Book' }), { message: unsure, detail: { matches: 0, truncated: false } })
+  assert.deepEqual(exactAxTarget({ window: 11, truncated: false, refs: 0, text: 'e1 AXButton "Search"\ne2 AXLink "Fares"' }, { window: 11, exactName: 'Book' }), { message: unsure, retryable: false, detail: { reason: 'target_unknown', matches: 0, truncated: false } })
 })
 
 test("an exact name in a read of a browser's window without its page is neither none nor one, and the refusal says why the page is not there", async () => {
@@ -4795,12 +4822,12 @@ test('the backend reads an exact name fresh, and takes words or a role to an ele
 
   assert.deepEqual(await ax.only(11, { name: 'all tabs' }), { ref: 'e20', line: 'e20 AXButton "Close all tabs" press @700,6 90×16' })
   assert.deepEqual(await ax.only(11, { name: 'Close' }), {
-    message: '2 AXButton elements match "Close". Aim at one by its ref.',
-    detail: { matches: 2, candidates: ['e10 AXButton "Close" press @328,6 16×16 in Group "Harbour line"', 'e11 AXButton "Close" press @566,6 16×16 in Group "Island line"'] },
+    message: '2 AXButton elements match "Close". Aim at one by its ref.', retryable: false,
+    detail: { reason: 'target_ambiguous', matches: 2, candidates: ['e10 AXButton "Close" press @328,6 16×16 in Group "Harbour line"', 'e11 AXButton "Close" press @566,6 16×16 in Group "Island line"'] },
   })
   assert.deepEqual(await ax.only(11, { role: 'button' }), {
-    message: '3 elements have role AXButton. Aim at one by its ref, or add a name.',
-    detail: { matches: 3, candidates: TABS.split('\n').slice(1).filter(line => !line.includes('"close"')) },
+    message: '3 elements have role AXButton. Aim at one by its ref, or add a name.', retryable: false,
+    detail: { reason: 'target_ambiguous', matches: 3, candidates: TABS.split('\n').slice(1).filter(line => !line.includes('"close"')) },
   })
   assert.equal(await ax.only(11, { name: 'Sailings' }), undefined)
   assert.deepEqual(await ax.only(11, { ref: 'e9', name: 'whatever' }), { ref: 'e9' }, 'a ref is taken as given')
@@ -4810,16 +4837,29 @@ test('the backend reads an exact name fresh, and takes words or a role to an ele
   const sailings = Array.from({ length: 3 }, (_, i) => `e${40 + i} AXButton "Book" press @700,${90 + i * 30} 60×22`)
   for (const flaw of [{ truncated: true }, { truncated: false, timed_out: true }]) {
     const cut = new AxBackend(new HelperClient(new MemoryHelper(op => op === 'ax_tree' ? { text: sailings.join('\n'), refs: 3, window: 11, ...flaw } : {})))
-    assert.deepEqual(await cut.only(11, { name: 'Book' }), { message: '3 or more AXButton elements match "Book". Aim at one by its ref.', detail: { matches: 3, truncated: true, candidates: sailings } }, JSON.stringify(flaw))
+    assert.deepEqual(await cut.only(11, { name: 'Book' }), { message: '3 or more AXButton elements match "Book". Aim at one by its ref.', retryable: false, detail: { reason: 'target_ambiguous', matches: 3, truncated: true, candidates: sailings } }, JSON.stringify(flaw))
     assert.equal((await cut.only(11, { role: 'button' }) as { message: string }).message, '3 or more elements have role AXButton. Aim at one by its ref, or add a name.')
   }
+  // No match in a read that fell short is not none. A caller with no other way to the element asks to be told
+  // (`unsure`): the answer is unresolved, and only a read that ran out of time may tell the next time. Without
+  // it the answer is nothing, as it was, and a whole read with no match is none either way.
+  for (const [flaw, how, retryable] of [[{ truncated: true }, 'was cut short', false], [{ truncated: false, timed_out: true }, 'ran out of time', true]] as const) {
+    const short = new AxBackend(new HelperClient(new MemoryHelper(op => op === 'ax_tree' ? { text: '', refs: 0, window: 11, ...flaw } : {})))
+    assert.equal(await short.only(11, { name: 'Book' }), undefined, JSON.stringify(flaw))
+    assert.deepEqual(await short.only(11, { name: 'Book' }, { unsure: true }), {
+      message: `No unique AX target: the read ${how} and may not list every match. Read the window and narrow by role or use a ref.`,
+      retryable, detail: { reason: 'target_unknown', matches: 0, truncated: true },
+    }, JSON.stringify(flaw))
+  }
+  const whole = new AxBackend(new HelperClient(new MemoryHelper(op => op === 'ax_tree' ? { text: '', refs: 0, window: 11, truncated: false } : {})))
+  assert.equal(await whole.only(11, { name: 'Book' }, { unsure: true }), undefined)
   // The read that listed them is the one that says so: whole in view and cut past it, and the other way round.
   const below = sailings.map(line => line.replace(' @', ' offscreen @'))
   for (const [cutInView, cutPast, floor] of [[false, true, true], [true, false, false]] as const) {
     const far = new MemoryHelper((op, f) => op === 'ax_tree' ? { text: f.offscreen ? below.join('\n') : '', refs: f.offscreen ? 3 : 0, window: 11, truncated: f.offscreen ? cutPast : cutInView, ...(f.offscreen ? {} : { offscreen: 5 }) } : {})
     far.hello = { ...far.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
     assert.deepEqual(await new AxBackend(new HelperClient(far)).only(11, { name: 'Book' }, { offscreen: true }), {
-      message: `3${floor ? ' or more' : ''} AXButton elements match "Book". Aim at one by its ref.`, detail: { matches: 3, ...(floor ? { truncated: true } : {}), candidates: below, offscreen: true },
+      message: `3${floor ? ' or more' : ''} AXButton elements match "Book". Aim at one by its ref.`, retryable: false, detail: { reason: 'target_ambiguous', matches: 3, ...(floor ? { truncated: true } : {}), candidates: below, offscreen: true },
     }, JSON.stringify({ cutInView, cutPast }))
   }
 
