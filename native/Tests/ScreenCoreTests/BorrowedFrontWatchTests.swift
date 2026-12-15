@@ -100,6 +100,19 @@ final class BorrowedFrontWatchTests: XCTestCase {
     XCTAssertEqual(leases.foregroundLease?.id, "F", "the lease it went back under stands")
   }
 
+  func testRecentReturnDoesNotPreventHandbackAfterABorrowedClickReplies() throws {
+    try hold()
+    leases.noteOpenInput(now: t0.addingTimeInterval(-0.4))
+    let reply = try click()
+    XCTAssertEqual(reply["took_focus"] as? Bool, false)
+    clock = t0.addingTimeInterval(0.8)
+    watch(comesForwardAt: 8)
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(late.first?["restored"] as? Bool, true)
+    XCTAssertNil(late.first?["note"])
+    XCTAssertEqual(leases.foregroundLease?.id, "F")
+  }
+
   func testAForegroundLeaseThatIsToldOfAgainDoesNotEndTheWatchUnderIt() throws {
     let f = try hold()
     try click()
