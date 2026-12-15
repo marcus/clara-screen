@@ -260,6 +260,8 @@ Commands
                                         closed, so nothing shows where those keys would go
                                         a click by point or pointer event that only moved keyboard focus stops too: the keys would go
                                         wherever the keyboard is. Each of these stops names detail.reason click_unseen
+                                        a step between the click and those keys changes nothing of it unless it places the keyboard:
+                                        a click, a press, or a focus, type or keys with a target. A scroll or a set_value places none
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too
                                         a state verb goes by the state it read back instead: the one it names passes both (already: true,
@@ -267,6 +269,8 @@ Commands
                                         --continue-on-error runs the steps after a failed one, except after input that went out and is not
                                         known to have done what was asked: delivery_unknown, wrong_field, focus_changed, a count in typedChars
                                         or combosSent, or error inconclusive. A step that a password field stopped (secure_field) ends it too
+                                        so does a failed click or press that untargeted keys/type follow, unless its error says
+                                        sent false: those keys are held back with or without it
                                         ok covers delivery and checks. unverified lists steps without observed changes,
                                         and clicks that said stillClosed
                                         a gone wait that never saw what it waited for is listed there too

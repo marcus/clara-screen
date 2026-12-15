@@ -338,13 +338,13 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default, and so does a click by point, or one sent to an element as a pointer event, that only moved keyboard focus: the keys would go wherever the keyboard is. It stops too when the click says stillClosed, whatever effect stands beside it: the control still reads closed, so nothing shows where those keys would go. One that says already passes when it says focused too (the field had the keyboard), and stops when it says selected: nothing read says where the keys would go. Each of these stops names detail.reason click_unseen. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures, except after a step whose input went out and is not known to have done what was asked (delivery_unknown, wrong_field, focus_changed, a count in typedChars or combosSent, or inconclusive) or that a password field stopped (secure_field). ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify: steps with no observed change, and clicks that said stillClosed. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
+    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default, and so does a click by point, or one sent to an element as a pointer event, that only moved keyboard focus: the keys would go wherever the keyboard is. It stops too when the click says stillClosed, whatever effect stands beside it: the control still reads closed, so nothing shows where those keys would go. One that says already passes when it says focused too (the field had the keyboard), and stops when it says selected: nothing read says where the keys would go. Each of these stops names detail.reason click_unseen. A step between the click and those keys changes nothing of this unless it places the keyboard itself: a click or a press, or a focus, type or keys with a target. A scroll, a set_value, a set_field, an action, a drag or a menu command leaves the keyboard where it was. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures, except after a step whose input went out and is not known to have done what was asked (delivery_unknown, wrong_field, focus_changed, a count in typedChars or combosSent, or inconclusive) or that a password field stopped (secure_field), and after a failed click or press that untargeted keys or type follow, unless its error says sent false: those keys are held back with or without continueOnError. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify: steps with no observed change, and clicks that said stillClosed. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['steps'],
       properties: {
         steps: { type: 'array', minItems: 1, items: STEP },
         holdForeground: { type: 'boolean', description: 'Focus the first native target before step one and hold through reads and input. Keys and type on that target default to foreground. Hand back once at the end unless already held.' },
-        expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean', description: 'A step whose input went out and is not known to have done what was asked still ends the batch: delivery unknown (detail.reason delivery_unknown), a value that went into another field (detail.reason wrong_field), a check that could not be made (code inconclusive), or keys that stopped part-way (detail.reason focus_changed, or a count in detail.typedChars or detail.combosSent). A step that a password field stopped (detail.reason secure_field) ends it too. Read the window first.' },
+        expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean', description: 'A step whose input went out and is not known to have done what was asked still ends the batch: delivery unknown (detail.reason delivery_unknown), a value that went into another field (detail.reason wrong_field), a check that could not be made (code inconclusive), or keys that stopped part-way (detail.reason focus_changed, or a count in detail.typedChars or detail.combosSent). A step that a password field stopped (detail.reason secure_field) ends it too. So does a failed click or press that keys or type with no target follow in its window, unless its error says sent false: those keys are not sent. Read the window first.' },
         afterShot: { type: 'boolean', description: 'One picture when the batch ends or stops, of the window its last act or intent step went to: afterShot on the result, as on desktop_act. Where the last step that ran took one for itself, it is that one. A step asks for its own in args.' },
       },
     },
@@ -445,11 +445,20 @@ const isMutation = (tool: string) => tool === 'desktop_act' || tool === 'desktop
  * it. A step that a password field stopped (`secure_field`) ends the batch as well: the keyboard is where the
  * steps after it were not planned to find it. These are the marks that end an intent before it tries another
  * route. A tool throws its refusal, an act or an intent returns it in its result.
+ *
+ * `keysNext`: the step is a click or a press that keys naming no target follow in its window. Those keys were
+ * planned for what it was to do and go wherever the keyboard is, so such a step counts however it failed, unless
+ * its failure says that nothing was sent (`sent: false`, a promise: capabilities/sent.ts). That is this batch's
+ * own stop for it (`click_unseen`, whose sentence says that the keys were not sent), and the step's own refusal
+ * after input went: a press that was delivered and then found its ref covered.
  */
 const READ_FIRST: ReadonlySet<unknown> = new Set(['delivery_unknown', 'wrong_field', 'focus_changed', 'secure_field'])
-const inputWent = (entry: BatchStepResult): boolean =>
-  [entry.error, isObject(entry.result) ? entry.result.error : undefined].some(e => isObject(e) && (e.code === 'inconclusive'
-    || (isObject(e.detail) && (READ_FIRST.has(e.detail.reason) || Number(e.detail.typedChars) > 0 || Number(e.detail.combosSent) > 0))))
+const inputWent = (entry: BatchStepResult, keysNext = false): boolean => {
+  const result = isObject(entry.result) ? entry.result : undefined
+  if ([entry.error, result?.error].some(e => isObject(e) && (e.code === 'inconclusive'
+    || (isObject(e.detail) && (READ_FIRST.has(e.detail.reason) || Number(e.detail.typedChars) > 0 || Number(e.detail.combosSent) > 0))))) return true
+  return keysNext && (entry.error ? entry.error.sent : result?.sent) !== false
+}
 const isOpened = (window: unknown) => window === '$new' || window === '$opened'
 
 function intentArgs(input: Args, prefix = ''): Args {
@@ -530,7 +539,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     const args = !isOpened(call.args.window) ? call.args : { ...(call.tool === 'desktop_ax' && (own.exactName || own.query || own.role) ? call.args : own), window: 1 }
     await rehearse(runtime, call.tool, args, `steps[${i}]: `)
   }
-  // A read or a step in another window does not remove the dependency. The next input in this window decides.
+  // A read or a step in another window does not remove the dependency, and neither does a step in this window
+  // that leaves the keyboard where it is. The next step in this window that places the keyboard decides.
   const keyboardNext = new Set<number | '$new'>()
   // The clicks and presses that keys naming no target follow in their window, with how each is aimed: by a point,
   // or by an element. Those keys go wherever the keyboard is, so such a step meets its requirement, this rule's or
@@ -547,7 +557,9 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       if (!call.args.expect && call.requireEffect === undefined) call.requireEffect = true
     }
     if ((action === 'type' || action === 'keys') && call.args.target === undefined) keyboardNext.add(window)
-    else keyboardNext.delete(window)
+    // Keys that name no target go where the last step that placed the keyboard put it. A scroll or a value written
+    // between the click and the keys places nothing, so the keys are still the click's to answer for.
+    else if (placesKeyboard(action, call.args)) keyboardNext.delete(window)
   }
   const unverified: number[] = []
   const results: BatchStepResult[] = []
@@ -648,9 +660,10 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       if (pictured) own = isMutation(call.tool) ? ownAfterShot(entry) : undefined
       // continueOnError is for a step that did nothing. One whose reply was lost may have run, and one whose check
       // could not be made, whose value went into another field, or that names keys it sent before it was refused,
-      // did run: the steps after it were planned for a window it may have changed, so the batch ends there. The
-      // step's error says what to read.
-      if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true || inputWent(entry)) break }
+      // did run: the steps after it were planned for a window it may have changed, so the batch ends there. So it
+      // does at a click or a press that keys naming no target follow, unless it sent nothing: those keys are held
+      // back for it in this mode as in the other. The step's error says what to read.
+      if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true || inputWent(entry, beforeKeys.has(call))) break }
     }
     // The one picture asked of the batch, of the window its last act or intent went to, taken before a foreground
     // the batch holds is given back. Where the last step that ran took one for itself, that is this picture already
@@ -763,6 +776,16 @@ function basisOf(result: unknown): string[] | undefined {
 }
 /** The ways of a click that the app answers itself: a press through accessibility, and the key of a control in a page. */
 const PRESSED: ReadonlySet<string> = new Set(['ax', 'ax_focus_key'])
+/**
+ * Whether a step of a batch puts the keyboard somewhere itself: a click or a press, and a focus, text or keys that
+ * name the element they go to. Keys with no target after such a step go where it put them, so a click before it
+ * no longer answers for them. Every other act and intent leaves the keyboard where it was: a scroll, a drag, an
+ * action, a value written through accessibility (`set_value`, and `set_field`, whose first route is that write), a
+ * menu command, a choice in a dropdown, the answer to a page's dialog, and a focus that names no element, which
+ * brings the window forward and moves nothing in it. `action` is the act's kind or the intent's verb.
+ */
+const placesKeyboard = (action: unknown, args: Args): boolean =>
+  action === 'click' || action === 'press' || ((action === 'focus' || action === 'type' || action === 'keys') && args.target !== undefined)
 /** Whether a click or press step is aimed by a point (a window point, or a pixel of a picture) and not by an element. */
 function aimsByPoint(tool: string, args: Args): boolean {
   try {
