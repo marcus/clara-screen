@@ -509,6 +509,28 @@ function oneWindowChange(args: Args, at = ''): void {
 }
 const isMutation = (tool: string) => tool === 'desktop_act' || tool === 'desktop_intent'
 /**
+ * What a stop holds, said in one place and by tool: `true` for a tool whose every call changes something (input, a
+ * window moved or closed, an app started or quit, a method sent to a page) or reaches the clipboard, which is the
+ * person's to read as well, `false` for one that only reads, and for a tool that does both, which of its calls
+ * change something. These are the calls the session refuses while a stop is on. A stop that has reached a batch
+ * holds every later step of this kind, re-armed or not, and the steps that only read go on (runBatch). A tool that
+ * is not named here is held: one added to the list changes nothing after a stop until it is classed here as a read.
+ */
+export const STOP_HOLDS: Readonly<Record<string, boolean | ((args: Args) => boolean)>> = {
+  desktop_intent: true, desktop_act: true, desktop_vla: true, desktop_cdp: true, desktop_window: true, desktop_clipboard: true,
+  desktop_open: true, desktop_quit: true, desktop_batch: true,
+  desktop_windows: false, desktop_look: false, desktop_read_text: false, desktop_ax: false, desktop_health: false, desktop_policy: false,
+  // Holding a window is where input in it begins. Listing who holds what reads, and a release only gives back.
+  desktop_lease: args => !['list', 'release'].includes(String(args.action ?? 'list')),
+}
+export const stopHolds = (tool: string, args: Args): boolean => {
+  const holds = Object.hasOwn(STOP_HOLDS, tool) ? STOP_HOLDS[tool] : true
+  return typeof holds === 'function' ? holds(args) : holds !== false
+}
+/** Whether a step was refused as stopped: a tool throws its refusal, an intent returns it in its result. */
+const refusedForStop = (entry: BatchStepResult): boolean =>
+  [entry.error, isObject(entry.result) ? entry.result.error : undefined].some(e => isObject(e) && e.code === 'stopped')
+/**
  * A step that failed after its input went out, so that the window may not be the one the steps after it were
  * planned for: its reply was lost (`delivery_unknown`), its value went into another field than the one named
  * (`wrong_field`), or the check that was to tell could not be made (`inconclusive`: an expect, or the look after a
@@ -539,6 +561,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   const steps = args.steps
   if (!Array.isArray(steps) || !steps.length) throw bad('steps is a list of {tool, args}, at least one')
   if (steps.length > MAX_BATCH_STEPS) throw bad(`a batch takes at most ${MAX_BATCH_STEPS} steps`)
+  // A stop that the helper tells of from here on has reached this batch, whatever the person does after it.
+  const stopHeard = runtime.session.stopWatch(runtime.caller)
   // Validate the envelope before running. Targets and refs are resolved on the desktop left by the previous step.
   const lastAct = steps.findLastIndex(s => isMutation(s?.tool))
   if (args.expect !== undefined && lastAct < 0) throw bad('A batch expect needs an act or intent')
@@ -678,6 +702,13 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       // before that (the window it was to act in never opened, the hold on the foreground was lost) sent nothing.
       let called = false
       try {
+        // A stop that has reached this batch (the helper told of it, or a step was refused for it) holds every step
+        // after it that would change something, re-armed or not and in a batch told to go on as well: the person
+        // stopped what was under way, and a step that takes its lease anew would go on with it. The step is refused
+        // as that stop before anything of it is asked or sent, and the ones that only read go on. A batch that
+        // holds the foreground asks its own leases before every step (beforeStep), which a stop ended for good.
+        const stop = focusWindow === undefined && stopHolds(call.tool, call.args) ? stopHeard(results.some(refusedForStop)) : undefined
+        if (stop) throw stop
         await beforeStep()
         const input = { ...call.args }
         // The host's wish for what changed is met by the batch, once, at its end: a step makes a block of its own
