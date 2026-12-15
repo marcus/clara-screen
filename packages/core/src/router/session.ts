@@ -40,7 +40,8 @@ import { actAudit, actRefusal, awayAudit, refusalAudit, shotAudit } from './act-
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, pasteboardOf, revealAndTrack, unchangedHeader } from './router.ts'
 import { refuseNamedHost, refuseWrittenHost, shownHost, webAddress, type AddressProbe } from './web-address.ts'
 import type { CheckedRoute } from './router.ts'
-import type { AfterShot, Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
+import type { AfterShot, Changed, ChangedLines, Intent, IntentResult, OpenedWindow, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
+import { diffOutlines, fitChanged, topLines, type OutlineRead } from './outline-diff.ts'
 
 export interface SessionOptions {
   registry: CapabilityRegistry
@@ -374,6 +375,16 @@ export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' |
    * that kind only. With another kind open nothing is answered, and the act is refused as `dialog_changed`.
    */
   dialog?: PageDialog['type']
+  /**
+   * Say how the window's outline differs from the last one this caller was given, once the act is done: `changed`
+   * on the result, or in the detail of a refusal that sent input (`Changed`, `DesktopSession.watchChanged`). An act
+   * that failed and sent nothing has none.
+   */
+  changed?: boolean
+  /** The most bytes the block takes as JSON: 256 to 8,192, 1,024 when left out. */
+  changedBytes?: number
+  /** The most time the block takes: 50 to 5,000 ms, 500 when left out. */
+  changedMs?: number
 }
 /** A JavaScript dialog a page was showing as its caller left, with the page's window. */
 export interface ExitDialog extends PageDialog { window: number }
@@ -438,6 +449,8 @@ export interface SessionActResult extends ActResult {
   found?: { ref: string; line?: string }
   /** The picture taken after the act, when one was asked for. */
   afterShot?: AfterShot
+  /** How the window's outline differs from the last one this caller was given, when that was asked for. */
+  changed?: Changed
   /** An app that came to the front after the reply of an earlier page act of this caller (`LateFocus`). */
   lateFocus?: LateFocus
 }
@@ -797,6 +810,34 @@ const HELPER_LEASE_MS = 60_000
 const CLOSE_SETTLE_MS = 1_000
 const WINDOW_CACHE_MS = 1_500
 const USED_WINDOWS_MAX = 256
+/**
+ * The outlines a session keeps to say what changed since: for one caller those of the windows it read or acted in
+ * last, and those of the callers that were given one last.
+ */
+export const OUTLINES_PER_CALLER = 4, OUTLINE_CALLERS = 16
+/** The bytes a `changed` block takes as JSON, and the time it takes: what a call gets that names neither, and the least and the most it can name. */
+export const CHANGED_BYTES = 1024, CHANGED_BYTES_MIN = 256, CHANGED_BYTES_MAX = 8192
+export const CHANGED_MS = 500, CHANGED_MS_MIN = 50, CHANGED_MS_MAX = 5000
+/** What a read for a `changed` block is given less than the time that is left, so that its answer arrives within it. */
+const CHANGED_REPLY_MS = 50
+/** How many windows that opened a `changed` block reads, how many of the first lines of each it gives, and the bytes that read is given. */
+const OPENED_WINDOWS = 4, OPENED_LINES = 6, OPENED_BYTES = 1024
+/** As a line of an outline shows a label: 80 characters of a title, then an ellipsis. */
+const shownTitle = (title: string): string => { const letters = [...title]; return letters.length > 80 ? `${letters.slice(0, 80).join('')}…` : title }
+const TIMED_OUT = Symbol('timed out')
+/** `work`, or `TIMED_OUT` once `ms` have passed. Work that is left behind is not waited for, and what it throws then is not thrown. */
+async function within<T>(ms: number, work: Promise<T>): Promise<T | typeof TIMED_OUT> {
+  work.catch(() => {})
+  if (!(ms > 0)) return TIMED_OUT
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([work, new Promise<typeof TIMED_OUT>(resolve => { timer = setTimeout(resolve, ms, TIMED_OUT) })])
+  } finally { clearTimeout(timer) }
+}
+/** The options of a read that say how much of a window it lists: a read with the same ones lists the same view. */
+type OutlineView = Pick<AxTreeOptions, 'offscreen' | 'in' | 'full' | 'maxBytes' | 'maxDepth' | 'inline'>
+/** An outline a caller was given of a window, the options it was read with, and when. */
+interface KeptOutline { read: OutlineRead; view: OutlineView; at: number }
 /** The most dialogs one page has dismissed as its caller leaves: a page can open one after another without end. */
 const MOST_EXIT_DIALOGS = 4
 
@@ -1206,6 +1247,11 @@ function pictured(error: unknown, after: AfterShot | undefined): unknown {
   return new ScreenRefusal(error.code, error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: { ...error.detail, afterShot: after } })
 }
 
+/** A refusal with what changed after the act it refused in its detail (`changed`), saying `sent` as the one it was made from. */
+function withChanged(error: ScreenRefusal, changed: Changed): ScreenRefusal {
+  return new ScreenRefusal(error.code, error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), ...(error.sent !== undefined ? { sent: error.sent } : {}), detail: { ...error.detail, changed } })
+}
+
 function noteVlaHandback(results: VlaRunResult[], handback: HandbackFields | undefined, detail?: Record<string, unknown>): void {
   // Either boolean from lease_clear confirms a take, even if the pointer reply was lost.
   // A held lease or no take leaves the surface's explicit null or earlier evidence intact.
@@ -1366,6 +1412,14 @@ export class DesktopSession {
   /** What this session gave the helper client to ask before an act that types: see `lastTheKeys`. */
   private keepLease?: (lease: string, keysMs: number, foreground: boolean) => Promise<void>
   private sensitive: Set<string>
+  /**
+   * The last outline each caller was given of a window, by caller id and window: what `changed` compares with. At
+   * most `OUTLINES_PER_CALLER` a caller and `OUTLINE_CALLERS` callers, the one given longest ago going first. One
+   * goes when its window is found closed, when the caller's lease on the window ends (unless a call that sent
+   * nothing gives it back), and when the caller ends. It is in memory only.
+   */
+  private outlines = new Map<string, Map<number, KeptOutline>>()
+  private unsubscribeOutlines: (() => void)[]
   /** Callers inside `withForegroundHold`: how deep, the pictures taken meanwhile, and whether the hold took the foreground lease and so gives it back. */
   private foregroundHolds = new Map<string, ForegroundHold>()
   /** Caller and window pairs that were told a bare point may be a pixel of a picture. Said once each. */
@@ -1388,6 +1442,12 @@ export class DesktopSession {
       id: () => `cs_${randomUUID().slice(0, 12)}`,
     })
     this.unsubscribeLeases = this.leases.onEnd((lease, reason) => { this.endings.set(lease, { reason, at: this.now() }); this.forgetHelperLease(lease) })
+    this.unsubscribeOutlines = [
+      // A lease that a refused call took for itself and gives back unused takes no outline with it: the call did
+      // nothing in the window, and its caller has what it had before the call.
+      this.leases.onEnd((lease, _reason, unused) => { if (lease.key !== 'foreground' && !unused) this.dropOutline(lease.caller.id, lease.key) }),
+      this.leases.onCallerEnd(caller => { this.outlines.delete(caller) }),
+    ]
     this.shots = options.shots ?? new Shots({ ...(options.shotsPath ? { path: options.shotsPath } : {}), ...(options.now ? { now: options.now } : {}) })
     this.router = options.router ?? new IntentRouter(this.registry, options.now ? { now: options.now } : {})
     this.sensitive = new Set((options.sensitiveBundles ?? SENSITIVE_BUNDLES).map(b => b.toLowerCase()))
@@ -1526,6 +1586,8 @@ export class DesktopSession {
     if (helper && helper.keepLease === this.keepLease) helper.keepLease = undefined
     this.leases.endAll('released')
     this.unsubscribeLeases()
+    for (const unsubscribe of this.unsubscribeOutlines) unsubscribe()
+    this.outlines.clear()
     await Promise.all(Array.from(this.clearing.values(), clear => clear.result))
   }
 
@@ -3078,7 +3140,9 @@ export class DesktopSession {
     if (waitMs === undefined) {
       if (gone) throw new ScreenRefusal('bad_request', 'gone is a wait: give waitMs beside it, the time to wait for no match (0 looks once)')
       await this.authorize(caller, 'observe.ax', await this.windowInfo(query.window))
-      return this.readAx(readQuery)
+      const read = await this.readAx(readQuery)
+      this.noteOutline(caller, readQuery, read)
+      return read
     }
     waitBudget(waitMs)
     const filters = [query.query, query.exactName, query.role].filter(v => v !== undefined)
@@ -3222,6 +3286,181 @@ export class DesktopSession {
       ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.uniqueRef ? { uniqueRef: reply.uniqueRef } : {}),
       // The dialog a read of the menu bar names: a caller that presses a command by its ref has it from here.
       ...(reply.blockedBy ? { blockedBy: reply.blockedBy } : {}),
+    }
+  }
+
+  /** A read as the comparison of two outlines takes it (outline-diff.ts). */
+  private outlineOf(window: number, read: AxResult): OutlineRead {
+    const page = this.registry.cdpFor(window) !== undefined && (window < 0 || !this.registry.ax)
+    return {
+      text: read.text, ...(page ? { page } : {}), ...(read.generation !== undefined ? { generation: read.generation } : {}),
+      ...(read.truncated || read.timedOut || read.noPage ? { cut: true } : {}),
+    }
+  }
+
+  /** Keeps `read` as the outline `caller` was last given of `window`, in place of the one kept before. */
+  private keepOutline(caller: Caller, window: number, read: OutlineRead, view: OutlineView): void {
+    const kept = this.outlines.get(caller.id) ?? new Map<number, KeptOutline>()
+    // The newest is last, of the callers as of one caller's windows, so the first is the one that was given an
+    // outline longest ago: that one goes.
+    this.outlines.delete(caller.id)
+    this.outlines.set(caller.id, kept)
+    kept.delete(window)
+    kept.set(window, { read, view, at: this.now() })
+    if (kept.size > OUTLINES_PER_CALLER) kept.delete(kept.keys().next().value!)
+    if (this.outlines.size > OUTLINE_CALLERS) this.outlines.delete(this.outlines.keys().next().value!)
+  }
+
+  /** Forgets the outline a caller was given of `window`. A caller that has none left is not one of the callers kept. */
+  private dropOutline(callerId: string, window: number): void {
+    const kept = this.outlines.get(callerId)
+    if (kept?.delete(window) && !kept.size) this.outlines.delete(callerId)
+  }
+
+  /**
+   * A caller's own read of a whole window is the outline its next `changed` block is compared with. A read that was
+   * narrowed (a query, a role, a name, a ref, a skeleton, the menu bar) lists something else and is not one. Neither
+   * is a read that ran out of time or that lacks the page of a browser's window: what it does not list would all
+   * be new to the next one.
+   */
+  private noteOutline(caller: Caller, query: AxTreeOptions, read: AxResult): void {
+    const narrowed = [query.query, query.role, query.exactName, query.ref].some(filter => filter !== undefined) || query.skeleton === true || query.menubar === true
+    if (narrowed || read.sheetInParentWindow !== undefined || read.timedOut || read.noPage) return
+    this.keepOutline(caller, query.window, this.outlineOf(query.window, read), {
+      ...(query.offscreen !== undefined ? { offscreen: query.offscreen } : {}), ...(query.in !== undefined ? { in: query.in } : {}),
+      ...(query.full !== undefined ? { full: query.full } : {}), ...(query.maxBytes !== undefined ? { maxBytes: query.maxBytes } : {}),
+      ...(query.maxDepth !== undefined ? { maxDepth: query.maxDepth } : {}), ...(query.inline !== undefined ? { inline: query.inline } : {}),
+    })
+  }
+
+  /**
+   * For an act, an intent or a batch that is to say what changed (`changed: true`): called before it starts, this
+   * answers with the function that makes the block once the call is done, for the window the call went to. Undefined
+   * when no block was asked for. `changedBytes` and `changedMs` are checked either way.
+   *
+   * The block says how the window's outline differs from the last one this caller was given: its own read of the
+   * whole window (`ax` with no query, role, name, ref, skeleton or menu bar), or the read of an earlier block. It is
+   * read once, after the call, with the options of that earlier read, so that the two list the same view. Nothing
+   * is read before the call but the list of windows, which tells afterwards which ones are new.
+   *
+   * To policy the read is a read of the tree like any other (`observe.ax`, decided for this caller and this window,
+   * with its `policy.decision` line), with one difference: nobody is asked. Where a read would need a person's yes
+   * the block is `error`, since a call that is done does not wait for an answer about what it changed. A yes given
+   * to a read of the tree earlier in the same intent (`approved`) still holds. It takes no lease and never the
+   * foreground. Whatever goes wrong comes back as `error`, never as a refusal: the answer of the call stands.
+   */
+  async watchChanged(caller: Caller, asked: { changed?: unknown; changedBytes?: unknown; changedMs?: unknown }): Promise<((window: number, approved?: Set<ActionClass>) => Promise<Changed>) | undefined> {
+    const cap = (value: unknown, name: string, least: number, most: number, usual: number): number => {
+      if (value === undefined) return usual
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < least || value > most) throw new ScreenRefusal('bad_request', `${name} is a whole number from ${least} to ${most}`, { sent: false })
+      return value
+    }
+    if (asked.changed !== undefined && typeof asked.changed !== 'boolean') throw new ScreenRefusal('bad_request', 'changed is true or false', { sent: false })
+    const bytes = cap(asked.changedBytes, 'changedBytes', CHANGED_BYTES_MIN, CHANGED_BYTES_MAX, CHANGED_BYTES)
+    const ms = cap(asked.changedMs, 'changedMs', CHANGED_MS_MIN, CHANGED_MS_MAX, CHANGED_MS)
+    if (asked.changed !== true) return undefined
+    const before = await this.windowsBefore(caller)
+    return (window, approved) => this.changedAfter(caller, window, { bytes, ms }, before, approved)
+  }
+
+  /**
+   * The helper's windows as they are listed before a call that is to say what changed. Undefined where there is no
+   * helper, where it does not answer, where this caller is stopped, or where it may not list windows without
+   * someone being asked: the block then names no window that opened.
+   */
+  private async windowsBefore(caller: Caller): Promise<WindowInfo[] | undefined> {
+    const helper = this.registry.helper
+    if (!helper) return undefined
+    try {
+      // A caller that is stopped is refused the call itself, so nothing is listed for it.
+      this.refuseStopped(caller)
+      await this.authorize(caller, 'observe.metadata', undefined, 'List the windows before an act, to say afterwards which ones opened', undefined, undefined, () => {
+        throw new ScreenRefusal('approval_unavailable', 'a list of windows needs approval, and nobody is asked for what changed after an act')
+      })
+      return await helper.windows()
+    } catch { return undefined }
+  }
+
+  private async changedAfter(caller: Caller, window: number, caps: { bytes: number; ms: number }, before: WindowInfo[] | undefined, approved?: Set<ActionClass>): Promise<Changed> {
+    const began = this.now()
+    // A front this caller holds is not kept for the look: the look ends where that hold would, and renews nothing.
+    const hold = this.leases.holds('foreground', caller.id) ? this.leases.remaining('foreground') : undefined
+    const until = began + Math.min(caps.ms, hold ?? caps.ms)
+    const left = (): number => until - this.now()
+    // What a read is given: less than what is left, so that what it had read when its time ran out still arrives.
+    const readMs = (): number => Math.max(1, Math.floor(left() - Math.min(CHANGED_REPLY_MS, left() / 2)))
+    const lines: ChangedLines = { lookedMs: 0 }
+    // Once the block is made, a read that comes back late changes neither the block nor the outline that is kept.
+    let open = true
+    let failed: unknown
+    const look = async (): Promise<void> => {
+      const info = await this.windowInfo(window)
+      const name = info.app ?? info.title ?? `window ${window}`
+      await this.authorize(caller, 'observe.ax', info, `Read what changed in ${name} after an act`, undefined, approved, () => {
+        if (!approved?.has('observe.ax')) throw new ScreenRefusal('approval_unavailable', `a read of ${name} needs approval, and nobody is asked for what changed after an act. A read of your own asks`)
+      })
+      const kept = this.outlines.get(caller.id)?.get(window)
+      const read = await this.readAx({ window, ...kept?.view, fresh: true, agent: caller, maxMs: readMs() })
+      if (!open) return
+      if (read.sheetInParentWindow !== undefined) throw new ScreenRefusal('no_window', `window ${window} is a sheet, and its controls are read in its parent window ${read.sheetInParentWindow}`)
+      const now = this.outlineOf(window, read)
+      Object.assign(lines, diffOutlines(kept?.read, now))
+      if (kept) lines.sinceMs = Math.max(0, Math.round(began - kept.at))
+      if (kept?.read.cut || read.truncated || read.noPage) lines.more = true
+      if (read.timedOut) lines.timedOut = true
+      // The next block is compared with this read, unless it stopped part-way or lacks its page: then with the one before.
+      else if (!read.noPage) this.keepOutline(caller, window, now, kept?.view ?? {})
+      if (before && window >= 0) await this.openedAfter(caller, info, before, lines, () => open, readMs).catch(() => {})
+    }
+    // With no time left nothing is begun: not the read, and not the question to policy that comes before it.
+    if (left() <= 0 || await within(left(), look().catch(error => { if (open) failed = error })) === TIMED_OUT) lines.timedOut = true
+    open = false
+    if (failed !== undefined) {
+      const refused = failed instanceof ScreenRefusal ? failed : undefined
+      // A window that is gone has no outline to compare the next read with.
+      if (refused?.code === 'no_window') this.dropOutline(caller.id, window)
+      return fitChanged({ error: { code: refused?.code ?? 'failed', message: failed instanceof Error ? failed.message : String(failed) } }, caps.bytes)
+    }
+    const { appeared, gone, updated, windows, focus, sinceMs, more, timedOut, replaced } = lines
+    return fitChanged({
+      ...(appeared ? { appeared } : {}), ...(gone ? { gone } : {}), ...(updated ? { updated } : {}), ...(windows?.length ? { windows } : {}),
+      ...(focus !== undefined ? { focus } : {}), ...(sinceMs !== undefined ? { sinceMs } : {}), lookedMs: Math.max(0, Math.round(this.now() - began)),
+      ...(more ? { more } : {}), ...(timedOut ? { timedOut } : {}), ...(replaced ? { replaced } : {}),
+    }, caps.bytes)
+  }
+
+  /**
+   * The windows of the same app that are listed now and were not before the call, as `$new` tells them
+   * (`openedSince`), into `lines.windows`. Each is decided for itself, as a read of it by this caller would be and
+   * with nobody asked, before anything of it is given: its title and its first lines where the read is allowed,
+   * and where it is not, its number and the code of the refusal. A yes given for the window that was acted in is
+   * no yes for another.
+   */
+  private async openedAfter(caller: Caller, info: WindowInfo, before: WindowInfo[], lines: ChangedLines, open: () => boolean, readMs: () => number): Promise<void> {
+    const opened = openedSince({ owner: info, windows: before }, await this.ownerWindows(info)).filter(w => w.window !== info.window)
+    if (!open() || !opened.length) return
+    const listed: OpenedWindow[] = lines.windows = []
+    if (opened.length > OPENED_WINDOWS) lines.more = true
+    for (const w of opened.slice(0, OPENED_WINDOWS)) {
+      const name = w.app ?? w.title ?? `window ${w.window}`
+      try {
+        await this.authorize(caller, 'observe.ax', w, `Read window ${w.window} of ${name}, which opened after an act`, undefined, undefined, () => {
+          throw new ScreenRefusal('approval_unavailable', `a read of ${name} needs approval, and nobody is asked for what changed after an act`)
+        })
+      } catch (error) {
+        if (!open()) return
+        listed.push({ window: w.window, reason: error instanceof ScreenRefusal ? error.code : 'failed' })
+        continue
+      }
+      if (!open()) return
+      const entry: { window: number; title: string; lines?: string[] } = { window: w.window, title: shownTitle(w.title ?? '') }
+      listed.push(entry)
+      try {
+        const read = await this.readAx({ window: w.window, fresh: true, maxBytes: OPENED_BYTES, agent: caller, maxMs: readMs() })
+        if (!open()) return
+        const first = read.sheetInParentWindow === undefined ? topLines(this.outlineOf(w.window, read), OPENED_LINES) : []
+        if (first.length) entry.lines = first
+      } catch { /* Its number and title stand: it may have closed again, or have no tree to read. */ }
     }
   }
 
@@ -3659,12 +3898,22 @@ export class DesktopSession {
    * of it sent is not lost when a later one is refused, and a refusal that was rebuilt on the way out still says it.
    */
   act(caller: Caller, request: SessionActRequest, batchShot?: { window?: number }): Promise<SessionActResult & { sent: boolean }> {
+    const { changed, changedBytes, changedMs, ...asked } = request
     return countingSent(async said => {
+      let block: Awaited<ReturnType<DesktopSession['watchChanged']>>
       try {
-        return Object.assign(await this.acted(caller, request, batchShot), { sent: said() })
+        block = await this.watchChanged(caller, { changed, changedBytes, changedMs })
+        const result = await this.acted(caller, asked, batchShot)
+        const sent = said()
+        // What changed is read last: after the act's settle and its checks, and after a front the act took has been
+        // handed back. So it changes nothing the act answers, and keeps no app in front. An act that failed and sent
+        // nothing left the window as it found it, and has no block.
+        if (block && (result.ok !== false || sent)) result.changed = await block(request.window)
+        return Object.assign(result, { sent })
       } catch (thrown) {
-        if (thrown instanceof ScreenRefusal) thrown.sent = said() || thrown.sent === true || namesInput(thrown)
-        throw thrown
+        if (!(thrown instanceof ScreenRefusal)) throw thrown
+        thrown.sent = said() || thrown.sent === true || namesInput(thrown)
+        throw block && thrown.sent ? withChanged(thrown, await block(request.window)) : thrown
       }
     })
   }
@@ -4198,12 +4447,14 @@ export class DesktopSession {
    * `ok: false` with `error`, so a caller handles one shape. `afterShot: true` takes a picture of the window once
    * the intent has ended, whatever came of it, provided a route was let through (`lookAfter`).
    */
-  async intent(caller: Caller, intent: Intent & { expect?: Expectation; afterShot?: boolean }, batchShot?: { window?: number }): Promise<IntentResult & { verification?: Verification }> {
+  async intent(caller: Caller, intent: Intent & { expect?: Expectation; afterShot?: boolean; changed?: boolean; changedBytes?: number; changedMs?: number }, batchShot?: { window?: number }): Promise<IntentResult & { verification?: Verification }> {
     const started = this.now()
     const refused = (error: unknown): IntentResult => {
       const refusal = error instanceof ScreenRefusal ? error : new ScreenRefusal('bad_request', error instanceof Error ? error.message : String(error))
       return { ok: false, verb: intent.verb, triedBackends: [], attempts: [], skipped: [], elapsedMs: this.now() - started, sent: false, error: refusal.toJSON() }
     }
+    // What changed, as for an act (`watchChanged`): asked for before a route is looked at, and made once the intent has ended.
+    let block: Awaited<ReturnType<DesktopSession['watchChanged']>>
     let info: WindowInfo
     let lease: Lease
     let routed: Intent
@@ -4222,6 +4473,7 @@ export class DesktopSession {
     const wanted = intent.afterShot === true || this.options.afterShot === true
     let approvedAct = false
     try {
+      block = await this.watchChanged(caller, intent)
       this.refuseStopped(caller)
       info = await this.windowInfo(intent.window)
       // Nothing an intent does is allowed here: say so once instead of once per route.
@@ -4392,6 +4644,9 @@ export class DesktopSession {
       if (batchShot) batchShot.window = intent.window
       if (wanted) result.afterShot = await this.lookAfter(caller, intent.window, approved)
     }
+    // What changed, for an intent that succeeded or sent input: read now that every route has handed back a front
+    // it took. One that failed and sent nothing left the window as it found it.
+    if (block && (result.ok || result.sent)) result.changed = await block(intent.window, approved)
     this.leases.touch(intent.window)
     this.record('intent.result', caller, {
       ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.ok ? 'ok' : 'failed',

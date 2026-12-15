@@ -12727,6 +12727,444 @@ test('a bare point is never read as a pixel of a picture taken after an act: onl
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
+// What changed after an act
+
+/** Mail's window before and after the act these tests send, as a read of it lists it. */
+const OUTLINE_BEFORE = [
+  'e1 AXWindow "Inbox"',
+  '  e3 AXButton "Save" press @10,20 80×24',
+  '  e5 AXTextField "Subject" value="" @10,60 300×24',
+  '  e7 AXScrollArea "Messages" @0,100 800×500',
+  '    e8 AXStaticText "Message 1" @0,100 800×20',
+].join('\n')
+const OUTLINE_AFTER = [
+  'e1 AXWindow "Inbox"',
+  '  e3 AXButton "Save" press @10,40 80×24',
+  '  e5 AXTextField "Subject" value="Sent" focused @10,60 300×24',
+  '  e7 AXScrollArea "Messages" @0,100 800×500',
+  '  e9 AXStaticText "Saved" @10,90 80×20',
+].join('\n')
+/** What differs between the two, as a block says it. */
+const DIFFERS = {
+  appeared: ['e9 AXStaticText "Saved" @10,90 80×20'],
+  gone: ['e8 AXStaticText "Message 1"'],
+  updated: ['e5 AXTextField "Subject" value="Sent" focused @10,60 300×24'],
+  focus: 'e5 AXTextField "Subject"',
+}
+/** The reads a `changed` block asked the helper for: they alone carry a deadline. */
+const blockReads = (desktop: Desktop): Record<string, any>[] => desktop.of('ax_tree').filter(read => read.max_ms !== undefined)
+/** A session over Mail's window, which lists the first outline until the helper is sent an act and the second from then on. */
+function changing(options: Parameters<typeof sessionFor>[0] = {}) {
+  const clock = { now: 1_000 }
+  const made = sessionFor({ now: () => clock.now, ...options })
+  let acted = false
+  made.desktop.tree = () => acted ? OUTLINE_AFTER : OUTLINE_BEFORE
+  made.desktop.onAct = () => { acted = true; return { method_used: 'ax', effect: 'changed', input_sent: true } }
+  return { ...made, clock, press: { window: MAIL, act: 'press', target: { ref: 'e3' } } as const }
+}
+
+test('changed on an act says how the window\'s outline differs from the one its caller was last given: what appeared, what went, what was updated and where the keyboard is', async () => {
+  const { desktop, session, clock, press } = changing()
+  // The caller's own read of the whole window is what the block is compared with.
+  await session.ax(alice, { window: MAIL })
+  clock.now += 250
+  const done = await session.act(alice, { ...press, changed: true })
+  assert.deepEqual(done.changed, { ...DIFFERS, sinceMs: 250, lookedMs: 0 })
+  // One read, after the act, fresh, and told how long it may take. The act goes to the helper as it always did.
+  assert.deepEqual(desktop.calls.map(c => c.op).filter(op => op === 'act' || op === 'ax_tree'), ['ax_tree', 'act', 'ax_tree'])
+  assert.deepEqual(blockReads(desktop).map(read => [read.window, read.fresh, read.max_ms]), [[MAIL, true, 450]])
+  assert.deepEqual(['changed', 'changedBytes', 'changedMs'].filter(key => key in desktop.of('act')[0]!), [])
+  // The next block is compared with that read: nothing differs, which is three empty lists, and the keyboard is where it was.
+  const again = await session.act(alice, { ...press, changed: true })
+  assert.deepEqual(again.changed, { appeared: [], gone: [], updated: [], focus: DIFFERS.focus, sinceMs: 0, lookedMs: 0 })
+  // The act answers what it answers without the block.
+  const plain = await session.act(alice, press)
+  const { changed: _, ...answer } = done
+  assert.deepEqual(answer, plain)
+  // The block's read lists the view its caller last read: past the visible part, the page alone, texts whole, as
+  // many bytes and as deep. The read after it has that view too, since it is compared with this one.
+  desktop.hello = { ...desktop.hello, capabilities: { ...(desktop.hello.capabilities as object), ax_offscreen: true, ax_web_scope: true, ax_full_text: true } }
+  await session.ax(alice, { window: MAIL, offscreen: true, in: 'web', full: true, maxBytes: 4096, maxDepth: 12 })
+  desktop.calls = []
+  for (let i = 0; i < 2; i += 1) await session.act(alice, { ...press, changed: true })
+  const view = { offscreen: true, in: 'web', full: true, max_bytes: 4096, max_depth: 12 }
+  assert.deepEqual(blockReads(desktop).map(read => Object.fromEntries(Object.keys(view).map(key => [key, read[key]]))), [view, view])
+  // A read with no such option takes them back.
+  await session.ax(alice, { window: MAIL })
+  desktop.calls = []
+  await session.act(alice, { ...press, changed: true })
+  assert.deepEqual(Object.keys(view).filter(key => blockReads(desktop)[0]![key] !== undefined), [])
+  await session.close()
+})
+
+test('with no changed an act and an intent cost what they did: no read, no list of windows, no question to policy, no new key', async () => {
+  const run = async (extra: { changed?: boolean }) => {
+    const { desktop, session, audit } = changing()
+    await session.ax(alice, { window: MAIL })
+    const before = { calls: desktop.calls.length, trail: audit.length }
+    const act = await session.act(alice, { window: MAIL, act: 'press', target: { ref: 'e3' }, ...extra })
+    const intent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', ...extra })
+    await session.close()
+    return {
+      asked: desktop.calls.slice(before.calls).map(c => c.op === 'ax_tree' && c.fields.max_ms !== undefined ? 'block read' : c.op),
+      keys: [Object.keys(act).sort(), Object.keys(intent).sort()],
+      trail: audit.slice(before.trail).map(e => [e.event, e.actionClass ?? '', e.effect ?? '', String(e.detail?.targetDescription ?? '')]),
+    }
+  }
+  const plain = await run({}), off = await run({ changed: false }), on = await run({ changed: true })
+  assert.deepEqual(off, plain, 'changed: false is the call it is without the key')
+  assert.equal(plain.asked.includes('block read'), false)
+  assert.equal(plain.keys.flat().includes('changed'), false)
+  assert.equal(plain.trail.some(line => /what changed|which ones opened/.test(line[3]!)), false)
+  // Asked for, each has one read more, after its act, and the list of windows before it; one key more; and on the
+  // trail the two questions to policy, each marked as the block's.
+  assert.deepEqual(on.keys, plain.keys.map(keys => [...keys, 'changed'].sort()))
+  assert.equal(on.asked.filter(op => op === 'block read').length, 2)
+  assert.equal(on.asked.filter(op => op === 'windows').length - plain.asked.filter(op => op === 'windows').length >= 2, true, 'the windows are listed before each call')
+  assert.deepEqual(on.trail.filter(line => /what changed|which ones opened/.test(line[3]!)).map(line => [line[0], line[1], line[2], line[3]]), [
+    ['policy.decision', 'observe.metadata', 'allow', 'List the windows before an act, to say afterwards which ones opened'],
+    ['policy.decision', 'observe.ax', 'allow', 'Read what changed in Mail after an act'],
+    ['policy.decision', 'observe.metadata', 'allow', 'List the windows before an act, to say afterwards which ones opened'],
+    ['policy.decision', 'observe.ax', 'allow', 'Read what changed in Mail after an act'],
+  ])
+})
+
+test('an act that sent nothing has no changed and costs no read, and one that was refused after its input went has it in the refusal\'s detail', async () => {
+  const { desktop, session, press } = changing({ config: { bundles: { 'com.apple.Notes': 'look' } } })
+  await session.ax(alice, { window: MAIL })
+  const refused = (call: Promise<unknown>): Promise<ScreenRefusal> => call.then(() => { throw new Error('the act was not refused') }, (error: unknown) => { assert.ok(error instanceof ScreenRefusal, String(error)); return error })
+  // Refused before the helper was asked: a name nothing has, an app the caller may only look at.
+  for (const call of [
+    () => session.act(alice, { window: MAIL, act: 'press', target: { exactName: 'No such button' }, changed: true }),
+    () => session.act(alice, { window: NOTES, act: 'press', target: { ref: 'e3' }, changed: true }),
+  ]) {
+    const error = await refused(call())
+    assert.deepEqual([error.sent, 'changed' in (error.detail ?? {})], [false, false], error.code)
+  }
+  // Refused by the helper with nothing sent: the window is as it was.
+  desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'user_active', detail: 'The user is using this window', retryable: false, input_sent: false }) }
+  const none = await refused(session.act(alice, { ...press, changed: true }))
+  assert.deepEqual([none.code, none.sent, 'changed' in (none.detail ?? {})], ['user_active', false, false])
+  assert.deepEqual(blockReads(desktop), [], 'nothing was read for any of them')
+
+  // Refused after three characters went: the window may have changed, and the refusal says how, with what it said.
+  let typed = false
+  desktop.tree = () => typed ? OUTLINE_AFTER : OUTLINE_BEFORE
+  desktop.onAct = () => { typed = true; throw refusalFromHelper({ ok: false, error: 'failed', detail: 'keyboard focus left window 11 during input, so the remaining keys were not sent', retryable: false, input_sent: true, typed_chars: 3, reason: 'focus_changed' }) }
+  const partly = await refused(session.act(alice, { window: MAIL, act: 'type', target: { ref: 'e5' }, text: 'Sent', changed: true }))
+  const { changed, ...detail } = partly.detail as { changed?: Record<string, unknown>; typedChars?: number; reason?: string }
+  assert.deepEqual([partly.code, partly.retryable, partly.sent, detail.typedChars, detail.reason], ['unavailable', false, true, 3, 'focus_changed'])
+  assert.match(partly.message, /keyboard focus left window 11 during input/)
+  assert.deepEqual(changed, { ...DIFFERS, sinceMs: 0, lookedMs: 0 })
+  assert.equal(blockReads(desktop).length, 1)
+  // The same refusal without the block is the same refusal.
+  typed = false
+  const bare = await refused(session.act(alice, { window: MAIL, act: 'type', target: { ref: 'e5' }, text: 'Sent' }))
+  assert.deepEqual([bare.code, bare.message, bare.retryable, bare.sent, bare.detail], [partly.code, partly.message, partly.retryable, partly.sent, detail])
+
+  // A caller that a person stopped: the call is refused as it is without the key, and nothing is listed or read for it.
+  desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+  desktop.calls = []
+  const stopped = await refused(session.act(alice, { ...press, changed: true }))
+  assert.deepEqual([stopped.code, stopped.sent, 'changed' in (stopped.detail ?? {}), desktop.calls.map(call => call.op)], ['stopped', false, false, []], 'the helper was asked nothing')
+  // An intent asks the helper what it asks without the key: the look for a prompt that names a refusal's blocker.
+  const asks = async (extra: object): Promise<string[]> => {
+    desktop.calls = []
+    const result = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', ...extra })
+    assert.deepEqual([result.error?.code, result.sent, 'changed' in result], ['stopped', false, false])
+    return desktop.calls.map(call => call.op)
+  }
+  assert.deepEqual(await asks({ changed: true }), await asks({}))
+  await session.close()
+})
+
+test('the read for changed is a read of the tree to policy, and nobody is asked for it: where that read is denied or needs approval the block says so, and the act stands', async () => {
+  const effects = (ax: 'deny' | 'prompt') => ({ 'observe.metadata': 'allow', 'observe.ax': ax, 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt' } as const)
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' }, changed: true } as const
+  const blind = sessionFor({ config: { defaultProfile: 'blind', profiles: { blind: { name: 'blind', effects: effects('deny') } } } })
+  blind.desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', input_sent: true })
+  const unseen = await blind.session.act(alice, press)
+  assert.deepEqual([unseen.methodUsed, unseen.sent, blockReads(blind.desktop)], ['ax', true, []], 'the helper is not asked for a read that policy denies')
+  const denied = (unseen.changed as { error?: { code: string; message: string } }).error
+  assert.deepEqual([Object.keys(unseen.changed ?? {}), denied?.code], [['error'], 'policy_denied'])
+  assert.match(denied?.message ?? '', /denies observe\.ax$/)
+
+  // A read that a person must approve: an act that is done does not wait for an answer about what it changed.
+  const asked: ApprovalRequest[] = []
+  const config = { defaultProfile: 'careful', profiles: { careful: { name: 'careful', effects: effects('prompt') } } }
+  const approvals = { requestApproval: async (request: ApprovalRequest) => { asked.push(request); return { approved: true, by: 'reviewer' } } }
+  const careful = sessionFor({ config, approvals })
+  careful.desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', input_sent: true })
+  const unasked = await careful.session.act(alice, press)
+  assert.deepEqual([asked.length, blockReads(careful.desktop)], [0, []])
+  assert.deepEqual(unasked.changed, { error: { code: 'approval_unavailable', message: 'a read of Mail needs approval, and nobody is asked for what changed after an act. A read of your own asks' } })
+  // A read of the caller's own asks, as it did, and is what the next block is compared with.
+  await careful.session.ax(alice, { window: MAIL })
+  assert.deepEqual(asked.map(r => r.actionClass), ['observe.ax'])
+
+  // An intent whose route a person allowed to read the tree has that answer for its block: one intent, the same
+  // kind of thing, asked once. A window that opened is another thing to read, and nobody is asked about it.
+  asked.length = 0
+  const routed = sessionFor({ config, approvals })
+  routed.desktop.onAct = () => { routed.desktop.windows.push(opened(41, 'Save as')); return { method_used: 'ax', effect: 'changed', input_sent: true } }
+  const click = await routed.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', changed: true })
+  assert.deepEqual([click.ok, click.backendUsed, asked.map(r => r.actionClass)], [true, 'ax', ['observe.ax']])
+  const block = click.changed as { replaced?: true; appeared?: string[]; windows?: unknown[] }
+  assert.deepEqual([block.replaced, block.appeared?.length, block.windows], [true, TREE.split('\n').length, [{ window: 41, reason: 'approval_unavailable' }]])
+  assert.equal(routed.audit.filter(e => e.event === 'policy.decision' && e.actionClass === 'observe.ax' && /what changed/.test(String(e.detail?.targetDescription))).at(-1)?.reason, 'approved earlier in the same intent')
+  await blind.session.close(); await careful.session.close(); await routed.session.close()
+})
+
+test('changed, changedBytes and changedMs are checked before anything is sent, whether or not a block is asked for', async () => {
+  const { desktop, session, press } = changing()
+  const bad: [Record<string, unknown>, RegExp][] = [
+    [{ changed: 'yes' }, /^changed is true or false$/],
+    [{ changed: true, changedBytes: 255 }, /^changedBytes is a whole number from 256 to 8192$/],
+    [{ changedBytes: 8193 }, /^changedBytes is a whole number from 256 to 8192$/],
+    [{ changed: true, changedMs: 49 }, /^changedMs is a whole number from 50 to 5000$/],
+    [{ changed: false, changedMs: 12.5 }, /^changedMs is a whole number from 50 to 5000$/],
+  ]
+  for (const [extra, message] of bad) {
+    const error = await session.act(alice, { ...press, ...extra } as never).then(() => undefined, (e: unknown) => e as ScreenRefusal)
+    assert.deepEqual([error?.code, error?.sent], ['bad_request', false], JSON.stringify(extra))
+    assert.match(error!.message, message)
+    const intent = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', ...extra } as never)
+    assert.deepEqual([intent.ok, intent.sent, intent.error?.code], [false, false, 'bad_request'], JSON.stringify(extra))
+    assert.match(intent.error!.message, message)
+  }
+  assert.deepEqual(desktop.of('act'), [], 'none of them reached the helper')
+  await session.close()
+})
+
+/** Whether a block was compared with an earlier outline, or had none and gives the outline from its top. */
+const comparedWith = (block: unknown): 'earlier' | 'nothing' => {
+  const said = block as { replaced?: true; sinceMs?: number; gone?: string[] }
+  assert.equal(said.replaced === true, said.sinceMs === undefined, JSON.stringify(block))
+  assert.equal(said.replaced === true, said.gone === undefined, JSON.stringify(block))
+  return said.replaced ? 'nothing' : 'earlier'
+}
+
+test('a session keeps the outlines of four windows a caller and of sixteen callers: the one given longest ago goes first, and a block with none to compare with gives the outline from its top', async () => {
+  const { desktop, session } = changing()
+  const frame = { x: 0, y: 0, width: 400, height: 300 }
+  for (let i = 1; i <= 5; i += 1) desktop.windows.push({ window: 20 + i, pid: 9, bundle: 'com.example.ferry', app: 'Ferry', title: `Deck ${i}`, frame, onscreen: true })
+  const press = (caller: Caller, window: number) => session.act(caller, { window, act: 'press', target: { ref: 'e3' }, changed: true })
+  // Five windows read by one caller: the first read is the one that went.
+  for (let i = 1; i <= 5; i += 1) await session.ax(alice, { window: 20 + i })
+  const first = await press(alice, 21)
+  assert.deepEqual(first.changed, { appeared: OUTLINE_AFTER.split('\n').map(line => line.trim()), focus: DIFFERS.focus, lookedMs: 0, replaced: true })
+  // That block's read is kept in its turn, and the window read longest ago is now the second.
+  assert.deepEqual([comparedWith((await press(alice, 25)).changed), comparedWith((await press(alice, 21)).changed), comparedWith((await press(alice, 22)).changed)], ['earlier', 'earlier', 'nothing'])
+
+  // Seventeen more callers read one window: with the sixteenth of them the first caller's outlines went, and with the seventeenth the first of these.
+  const callers = Array.from({ length: 17 }, (_, i): Caller => ({ id: `agent-${i}`, name: `Agent ${i}`, colour: '#777' }))
+  for (const caller of callers) await session.ax(caller, { window: NOTES })
+  const compared: string[] = []
+  for (const caller of [callers[1]!, callers[16]!, callers[0]!, alice, callers[2]!]) {
+    compared.push(comparedWith((await press(caller, caller === alice ? 25 : NOTES)).changed))
+    // The window is given up for the next caller. That takes the outline with it, and a caller with none left is
+    // no longer one of the sixteen: the two that were added since cost the last one here nothing.
+    await session.release(caller, caller === alice ? 25 : NOTES)
+  }
+  assert.deepEqual(compared, ['earlier', 'earlier', 'nothing', 'nothing', 'earlier'])
+  await session.close()
+})
+
+test('an outline goes when its window is found closed, when its caller gives the window up and when its caller ends, and stays when a refused call gives back a lease it took and did not use', async () => {
+  const ask = async (prepare: (made: ReturnType<typeof changing>) => Promise<void>) => {
+    const made = changing()
+    await made.session.ax(alice, { window: MAIL })
+    await prepare(made)
+    const block = (await made.session.act(alice, { ...made.press, changed: true })).changed
+    await made.session.close()
+    return block
+  }
+  // Nothing between the read and the act: compared.
+  assert.equal(comparedWith(await ask(async () => {})), 'earlier')
+  // The caller gives the window up, or ends: what it was given is gone with it.
+  assert.equal(comparedWith(await ask(async ({ session, press }) => { await session.act(alice, press); await session.release(alice, MAIL) })), 'nothing')
+  assert.equal(comparedWith(await ask(async ({ session }) => { await session.end(alice) })), 'nothing')
+  // A call that was refused before anything went took a lease and gives it back: the window is as it was, and so is what the caller has of it.
+  assert.equal(comparedWith(await ask(async ({ session }) => {
+    await assert.rejects(session.act(alice, { window: MAIL, act: 'press', target: { exactName: 'No such button' } }), refusal('stale_ref'))
+    assert.deepEqual(session.leases.heldBy(alice.id), [], 'the lease was given back')
+  })), 'earlier')
+
+  // The read cannot be made, as when the act closed its window: the act's answer stands, the block says why it has
+  // no lists, and the outline of a window that is gone is dropped.
+  const { desktop, session, press } = changing()
+  await session.ax(alice, { window: MAIL })
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields, timeoutMs) => { if (op === 'ax_tree' && fields?.max_ms !== undefined) throw new ScreenRefusal('no_window', `window ${MAIL} is gone`); return request(op, fields, timeoutMs) }
+  const closed = await session.act(alice, { ...press, changed: true })
+  assert.deepEqual([closed.methodUsed, closed.sent, closed.changed], ['ax', true, { error: { code: 'no_window', message: `window ${MAIL} is gone` } }])
+  desktop.request = request
+  assert.equal(comparedWith((await session.act(alice, { ...press, changed: true })).changed), 'nothing')
+  // What fails for another reason is told the same way, never thrown, and costs the caller no outline.
+  desktop.request = async (op, fields, timeoutMs) => { if (op === 'ax_tree' && fields?.max_ms !== undefined) throw new TypeError('the socket closed'); return request(op, fields, timeoutMs) }
+  assert.deepEqual((await session.act(alice, { ...press, changed: true })).changed, { error: { code: 'failed', message: 'the socket closed' } })
+  desktop.request = request
+  assert.equal(comparedWith((await session.act(alice, { ...press, changed: true })).changed), 'earlier')
+  await session.close()
+})
+
+test('changed names the windows of the app that opened during the call, each decided for itself: its title and first lines where this caller may read it, and its number with why not where it may not', async () => {
+  const SAVE = 41
+  const sheet = ['e1 AXWindow "Save as"', '  e2 AXTextField "Name" value="Untitled" @10,10 200×24', '  e4 AXButton "Save" press @10,40 80×24'].join('\n')
+  /** A policy of a host's own, which lets this caller read every window of Mail but the one that opened. */
+  class NotTheNewWindow extends PolicyEngine {
+    override async authorize(request: Parameters<PolicyEngine['authorize']>[0]) {
+      const decision = await super.authorize(request)
+      return request.actionClass === 'observe.ax' && request.targetDescription?.startsWith(`Read window ${SAVE} `)
+        ? { ...decision, effect: 'deny' as const, code: 'policy_denied' as const, reason: 'this window is not read', requireApproval: false } : decision
+    }
+  }
+  const opening = (options: Parameters<typeof sessionFor>[0] = {}) => {
+    const made = changing(options)
+    const outline = made.desktop.tree as (window: number, fields: Record<string, any>) => string
+    made.desktop.tree = (window, fields) => window === SAVE ? sheet : outline(window, fields)
+    const send = made.desktop.onAct
+    made.desktop.onAct = fields => { made.desktop.windows.push(opened(SAVE, 'Save as')); return send(fields) }
+    return made
+  }
+  const { desktop, session, press } = opening()
+  await session.ax(alice, { window: MAIL })
+  const done = await session.act(alice, { ...press, changed: true })
+  assert.deepEqual(done.changed, { ...DIFFERS, windows: [{ window: SAVE, title: 'Save as', lines: sheet.split('\n').map(line => line.trim()) }], sinceMs: 0, lookedMs: 0 })
+  // The new window is read once, briefly, and that read is not the caller's outline of it.
+  assert.deepEqual(blockReads(desktop).map(read => [read.window, read.fresh, read.max_bytes ?? null]), [[MAIL, true, null], [SAVE, true, 1024]])
+  // It is new once: the next call lists the windows again before it starts.
+  assert.equal('windows' in (await session.act(alice, { ...press, changed: true })).changed!, false)
+  await session.close()
+
+  // A window this caller may not read is named by its number and the refusal's code: not its title, not a line of it, and it is not read.
+  const guarded = opening({ policy: new NotTheNewWindow() })
+  await guarded.session.ax(alice, { window: MAIL })
+  const kept = await guarded.session.act(alice, { ...guarded.press, changed: true })
+  assert.deepEqual(kept.changed, { ...DIFFERS, windows: [{ window: SAVE, reason: 'policy_denied' }], sinceMs: 0, lookedMs: 0 })
+  assert.deepEqual(blockReads(guarded.desktop).map(read => read.window), [MAIL])
+  assert.equal(JSON.stringify(kept.changed).includes('Save as'), false)
+  await guarded.session.close()
+
+  // A panel that another process shows for the app is decided as that process's window, with its own bundle, and
+  // not as the app's. A host whose policy does not let that bundle be read gets its number and why, and no read.
+  class NotThePanel extends PolicyEngine {
+    override async authorize(request: Parameters<PolicyEngine['authorize']>[0]) {
+      const decision = await super.authorize(request)
+      return request.actionClass === 'observe.ax' && request.bundle === PANEL
+        ? { ...decision, effect: 'deny' as const, code: 'policy_denied' as const, reason: 'panels are not read', requireApproval: false } : decision
+    }
+  }
+  const shown = changing({ policy: new NotThePanel() })
+  const pressed = shown.desktop.onAct
+  shown.desktop.onAct = fields => {
+    shown.desktop.windows.push({ window: 42, pid: 9, bundle: PANEL, app: 'Open and Save Panel Service', panel_for: 'Mail', title: 'Save', frame: { x: 40, y: 60, width: 480, height: 320 }, onscreen: true })
+    return pressed(fields)
+  }
+  await shown.session.ax(alice, { window: MAIL })
+  const panel = await shown.session.act(alice, { ...shown.press, changed: true })
+  assert.deepEqual(panel.changed, { ...DIFFERS, windows: [{ window: 42, reason: 'policy_denied' }], sinceMs: 0, lookedMs: 0 })
+  assert.deepEqual(blockReads(shown.desktop).map(read => read.window), [MAIL])
+  await shown.session.close()
+})
+
+test('changed takes no longer than changedMs and no more than changedBytes: a read that is not back in time is left, and what does not fit is left out and said', async () => {
+  const { desktop, session, press } = changing()
+  await session.ax(alice, { window: MAIL })
+  // The helper is slow to read the tree. The block is given 50 ms, and tells the helper to stop at half of that.
+  const ask = desktop.request.bind(desktop)
+  let slow = 150
+  desktop.request = async (op, fields, timeoutMs) => { const reply = await ask(op, fields, timeoutMs); if (op === 'ax_tree' && fields?.max_ms !== undefined && slow) await sleep(slow); return reply }
+  const began = Date.now()
+  const late = await session.act(alice, { ...press, changed: true, changedMs: 50 })
+  assert.deepEqual(late.changed, { lookedMs: 0, timedOut: true })
+  assert.ok(Date.now() - began < 140, 'the act did not wait for the read')
+  assert.deepEqual(blockReads(desktop).map(read => read.max_ms), [25])
+  // The read that came back late is not kept: the next block is compared with the caller's own read, as that one was.
+  await sleep(150)
+  slow = 0
+  assert.deepEqual((await session.act(alice, { ...press, changed: true })).changed, { ...DIFFERS, sinceMs: 0, lookedMs: 0 })
+
+  // A helper that stops at its deadline answers with what it had read. What it did not list is not said to be gone,
+  // and that read is not kept either.
+  desktop.request = async (op, fields, timeoutMs) => {
+    const reply = await ask(op, fields, timeoutMs)
+    return op === 'ax_tree' && fields?.max_ms !== undefined ? { ...reply, text: String(reply.text).split('\n').slice(0, 3).join('\n'), timed_out: true } : reply
+  }
+  const partial = await session.act(alice, { ...press, changed: true })
+  assert.deepEqual(partial.changed, { appeared: [], updated: [], focus: DIFFERS.focus, sinceMs: 0, lookedMs: 0, timedOut: true })
+  desktop.request = ask
+  assert.deepEqual((await session.act(alice, { ...press, changed: true })).changed, { appeared: [], gone: [], updated: [], focus: DIFFERS.focus, sinceMs: 0, lookedMs: 0 })
+
+  // A window that changed in a hundred lines, and a block of 256 bytes: the lines that fit, in order, and `more`.
+  const many = Array.from({ length: 100 }, (_, i) => `  e${100 + i} AXStaticText "Sailing ${i + 1} to Harbour Island" @10,${200 + 20 * i} 300×20`)
+  desktop.tree = () => [OUTLINE_AFTER, ...many].join('\n')
+  const small = (await session.act(alice, { ...press, changed: true, changedBytes: 256 })).changed as { appeared: string[]; more?: true }
+  assert.ok(Buffer.byteLength(JSON.stringify(small)) <= 256, JSON.stringify(small))
+  assert.deepEqual([small.more, small.appeared.length > 0, small.appeared], [true, true, many.slice(0, small.appeared.length).map(line => line.trim())])
+  // The read was whole, so the next block has nothing to add: what did not fit is not sent later.
+  assert.deepEqual((await session.act(alice, { ...press, changed: true })).changed, { appeared: [], gone: [], updated: [], focus: DIFFERS.focus, sinceMs: 0, lookedMs: 0 })
+  await session.close()
+})
+
+test('under a foreground this caller holds the read for changed ends where the hold would, and extends nothing: with no time left nothing is read', async () => {
+  const { desktop, session, clock, press } = changing()
+  await session.ax(alice, { window: MAIL })
+  await session.lease(alice, 'foreground')
+  const left = session.leases.remaining('foreground')!
+  // Twenty milliseconds before the hold lapses: the read is given half of them, not half a second.
+  clock.now += left - 20
+  const brief = await session.act(alice, { ...press, changed: true })
+  assert.deepEqual([blockReads(desktop).map(read => read.max_ms), session.leases.remaining('foreground')], [[10], 20])
+  assert.deepEqual(brief.changed, { ...DIFFERS, sinceMs: left - 20, lookedMs: 0 })
+  // At its end: no read, and the block says that it ran out of time.
+  clock.now += 20
+  const none = await session.act(alice, { ...press, changed: true })
+  assert.deepEqual([none.changed, blockReads(desktop).length, session.leases.remaining('foreground')], [{ lookedMs: 0, timedOut: true }, 1, 0])
+  // A caller that does not hold the front is given the whole of the time.
+  const other = await session.act(bob, { window: NOTES, act: 'press', target: { ref: 'e3' }, changed: true })
+  assert.deepEqual([comparedWith(other.changed), blockReads(desktop).at(-1)!.max_ms], ['nothing', 450])
+  await session.close()
+})
+
+test('changed on an intent is made once the intent has ended, of the window it went to, and an intent that failed and sent nothing has none', async () => {
+  const { desktop, session } = changing()
+  await session.ax(alice, { window: MAIL })
+  const done = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', changed: true })
+  assert.deepEqual([done.ok, done.sent, done.changed], [true, true, { ...DIFFERS, sinceMs: 0, lookedMs: 0 }])
+  assert.equal(blockReads(desktop).length, 1)
+  // Refused by policy before any route was tried: no block, and no read for one.
+  const looking = changing({ config: { bundles: { 'com.apple.Mail': 'look' } } })
+  const only = await looking.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', changed: true })
+  assert.deepEqual([only.ok, only.sent, only.error?.code, 'changed' in only, blockReads(looking.desktop)], [false, false, 'look_only', false, []])
+  // Refused by the helper on its route, with nothing sent: the window is as it was. No block, and no read for one.
+  const held = changing()
+  await held.session.ax(alice, { window: MAIL })
+  held.desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'user_active', detail: 'The user is using this window', retryable: false, input_sent: false }) }
+  const none = await held.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', changed: true })
+  assert.deepEqual([none.ok, none.sent, none.error?.code, held.desktop.of('act').length > 0, 'changed' in none, blockReads(held.desktop)], [false, false, 'user_active', true, false, []])
+  // The same route refused after its input went: the block is on the result, beside the error.
+  held.desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'the press was sent and the app did not answer', retryable: false, input_sent: true }) }
+  const partly = await held.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', changed: true })
+  const lists = partly.changed as { appeared?: string[]; gone?: string[]; updated?: string[] } | undefined
+  assert.deepEqual([partly.ok, partly.sent, typeof partly.error?.code, [lists?.appeared, lists?.gone, lists?.updated], blockReads(held.desktop).length], [false, true, 'string', [[], [], []], 1])
+  await session.close(); await looking.session.close(); await held.session.close()
+})
+
+test('changed on a page over DevTools compares what its lines say: a line that says something else is one that went and one that appeared, one that only moved is neither, and no window is named', async () => {
+  const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
+  const { cdp } = fakePage()
+  let outline = 'button "Save" 10,10 80x24\nlink "Help" 10,40 40x16'
+  cdp.evaluate = (async () => outline) as typeof cdp.evaluate
+  const page = registry.attachCdp(cdp)
+  const session = new DesktopSession({ registry, now: () => 1_000 })
+  await session.ax(alice, { window: page })
+  outline = 'button "Saved" 10,10 80x24\nlink "Help" 10,60 40x16\nheading "Done" 10,90 200x24'
+  const done = await session.act(alice, { act: 'click', window: page, target: { point: { x: 300, y: 200 } }, changed: true })
+  assert.deepEqual(done.changed, { appeared: ['button "Saved" 10,10 80x24', 'heading "Done" 10,90 200x24'], gone: ['button "Save"'], sinceMs: 0, lookedMs: 0 })
+  await session.close()
+})
+
 // Whether input went out: `sent` on an act, on an intent and on a refusal
 
 test('an act says whether it put input into the app: at the top of its result, and on its refusal beside retryable', async () => {
