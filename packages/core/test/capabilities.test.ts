@@ -1651,6 +1651,30 @@ test('a read of a browser window without its page carries why, and its closing l
   assert.equal((await new AxBackend(client).find(11, { name: 'Back' }))?.ref, 'e2')
 })
 
+test('a lookup asks a read for the most it gives: a name that many elements hold is listed past sixteen kilobytes of them, to the one that has it whole', async () => {
+  // A window where 300 lines of a list hold the words, and the button of that very name comes after them in the tree.
+  const texts = Array.from({ length: 300 }, (_, i) => `e${i + 2} AXStaticText "Send order ${String(i + 1).padStart(3, '0')} of the morning sailing" @20,${60 + i * 2} 320×18`)
+  const button = 'e400 AXButton "Send order" press @20,700 120×24'
+  const lines = ['e1 AXWindow "Orders"', ...texts, button]
+  const bytes = (text: string) => Buffer.byteLength(text)
+  const whole = lines.join('\n') + '\n'
+  assert.ok(bytes(whole) > 16 * 1024 && bytes(whole) < 64 * 1024, 'the scene: more than sixteen kilobytes of matches, and less than the most a read gives')
+  // A helper that lists whole lines up to the bytes it was asked for, and says when it left some out.
+  const port = new MemoryHelper((op, f) => {
+    if (op !== 'ax_tree') return {}
+    let text = ''
+    for (const line of lines) { if (bytes(text) + bytes(line) + 1 > Number(f.max_bytes)) break; text += line + '\n' }
+    return { text, refs: text.split('\n').length - 1, truncated: text !== whole, window: 11 }
+  })
+  const ax = new AxBackend(new HelperClient(port))
+  // The button is the one element of that very name, and a control: it is what the name means, and it is found.
+  const hit = await ax.only(11, { name: 'Send order' })
+  assert.deepEqual([hit && 'ref' in hit ? hit.ref : hit, port.of('ax_tree').map(t => [t.query, t.max_bytes])], ['e400', [['Send order', 65536]]])
+  // A read of a quarter of that ends among the texts: it lists none of the button, and says that it was cut short.
+  const quarter = await port.request('ax_tree', { window: 11, query: 'Send order', max_bytes: 16 * 1024 })
+  assert.deepEqual([quarter.truncated, String(quarter.text).includes('e400')], [true, false])
+})
+
 test('a search that finds nothing in view looks once past it, for a caller that can act on what is there', async () => {
   const below = 'e9 AXButton "Send order" press offscreen @20,860 120×24\n'
   const note = '… at least 5 elements out of view not searched; scroll, or search with offscreen\n'
@@ -1671,7 +1695,7 @@ test('a search that finds nothing in view looks once past it, for a caller that 
   // Not in view, and the read left elements outside it: one more read, past the visible part.
   port.calls = []
   assert.deepEqual((await ax.findAll(11, { name: 'Send order' }, { offscreen: true })).map(n => [n.ref, n.offscreen]), [['e9', true]])
-  assert.deepEqual(port.of('ax_tree').map(t => [t.query, t.offscreen ?? false, t.maxBytes ?? t.max_bytes]), [['Send order', false, 16384], ['Send order', true, 16384]])
+  assert.deepEqual(port.of('ax_tree').map(t => [t.query, t.offscreen ?? false, t.maxBytes ?? t.max_bytes]), [['Send order', false, 65536], ['Send order', true, 65536]])
   assert.equal((await ax.find(11, { name: 'Send order' }, { offscreen: true }))?.ref, 'e9')
   // A caller that asks what is on screen, such as the check after a scroll step, does not look past it.
   port.calls = []

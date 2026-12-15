@@ -483,9 +483,15 @@ const inputOp = (op: string, fields: Record<string, unknown>): InputOp | undefin
  * AXScrollToVisible, under any spelling the helper takes. The helper names no reason for that action either, and
  * the DevTools backend none for a wheel.
  */
-const isScroll = (op: string, fields: Record<string, unknown>): boolean => {
-  if (op !== 'act') return false
-  if (fields.act === 'scroll') return true
+const isScroll = (op: string, fields: Record<string, unknown>): boolean => op === 'act' && (fields.act === 'scroll' || showsElement(fields))
+
+/**
+ * Whether an act is the action that shows an element, by the name the helper reads it by: the state verb scroll_to
+ * or the element's own AXScrollToVisible, under any spelling the helper takes. One reading for whoever asks: the
+ * port, for a scroll whose answer was lost, and an act by name, which is then itself the scroll that a target found
+ * out of view is given ahead of an act.
+ */
+export function showsElement(fields: { act?: unknown; name?: unknown }): boolean {
   const name = fields.act === 'action' && typeof fields.name === 'string' ? fields.name : ''
   return name.toLowerCase().replace(/[- ]/g, '_') === 'scroll_to' || name === 'AXScrollToVisible' || name.toLowerCase() === 'scrolltovisible'
 }

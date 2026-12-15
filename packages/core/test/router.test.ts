@@ -3896,7 +3896,7 @@ test('an element that stays out of view when asked to scroll there is not acted 
     return { ...rig, router }
   }
   const acts = (rig: ReturnType<typeof far>) => rig.desktop.of('act').map(x => [x.act, x.name, x.target.ref])
-  const said = (name: string, ref: string) => `${JSON.stringify(name)} is ${ref}, which is outside the visible part of the window and stayed there when asked to scroll into view, so nothing was sent to it. A page parks what a person is not meant to see that way, and one that is slow to scroll shows it a moment later: read the window to tell. If it is the one meant, act on it by its ref.`
+  const said = (name: string, ref: string) => `${JSON.stringify(name)} is ${ref}, which is outside the visible part of the window and stayed there when asked to scroll into view. A page parks what a person is not meant to see that way, and one that is slow to scroll shows it a moment later: read the window to tell. That scroll is all that was sent to it, and the act itself was not: if it is the one meant, act on it by its ref.`
   const link = '  e40 AXLink "Skip to fares" press offscreen @-9999,120 160×24'
   const away = (line: string) => ({ reason: 'out_of_view', matches: 1, candidates: [line.trim()], ref: line.trim().split(' ')[0], offscreen: true, scrolledIntoView: false })
 
@@ -3991,6 +3991,163 @@ test('an element that stays out of view when asked to scroll there is not acted 
   assert.deepEqual([guarded.ok, guarded.detail?.offscreen, guarded.detail?.scrolledIntoView], [true, true, false])
   assert.deepEqual(g.desktop.acts(), ['press:ax'])
   await g.session.close()
+})
+
+test('the refusal of a name that stayed out of view names the scroll it was asked to make: that scroll is all that was sent to it, and sent is true beside the words', async () => {
+  const link = '  e40 AXLink "Skip to fares" press offscreen @-9999,120 160×24'
+  // The scroll into view: answered with the element still outside the window and not moved, or not answered at all.
+  const far = (scroll: Record<string, unknown> | ScreenRefusal) => {
+    const rig = sessionFor()
+    rig.desktop.tree = (_window, f) => f.offscreen ? `e1 AXWindow "Orders"\n${link}` : 'e1 AXWindow "Orders"'
+    rig.desktop.outside = 5
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true, act_no_paste: true } }
+    rig.desktop.onAct = f => {
+      if (f.name !== 'scroll_to') return { method_used: f.method ?? 'ax' }
+      if (scroll instanceof ScreenRefusal) throw scroll
+      return { method_used: 'ax', ...scroll }
+    }
+    return rig
+  }
+  const went = (rig: ReturnType<typeof far>) => rig.desktop.of('act').map(x => x.name ?? x.act)
+  const words = /^"[Ss]kip to fares" is e40, which is outside the visible part of the window and stayed there when asked to scroll into view\. .+ That scroll is all that was sent to it, and the act itself was not: if it is the one meant, act on it by its ref\.$/
+  const stayed = { visible: false, effect: 'no_effect' }
+
+  // An act by an exact name and by words: refused, and the words say what `sent` says beside them.
+  for (const target of [{ exactName: 'Skip to fares', role: 'AXLink' }, { name: 'skip to fares' }]) {
+    const a = far(stayed)
+    await assert.rejects(a.session.act(alice, { window: MAIL, act: 'press', target }), (error: unknown) => {
+      assert.ok(error instanceof ScreenRefusal)
+      assert.deepEqual([error.code, error.detail?.reason, error.sent], ['stale_ref', 'out_of_view', true], JSON.stringify(target))
+      assert.match(error.message, words)
+      assert.doesNotMatch(error.message, /nothing was sent/)
+      return true
+    })
+    assert.deepEqual(went(a), ['scroll_to'], JSON.stringify(target))
+    await a.session.close()
+  }
+  // An intent says the same, on its result.
+  const b = far(stayed)
+  const clicked = await b.session.intent(alice, { verb: 'click', window: MAIL, target: 'Skip to fares' })
+  assert.deepEqual([clicked.ok, clicked.sent, clicked.error?.code, clicked.error?.detail?.reason], [false, true, 'not_found', 'out_of_view'])
+  assert.match(clicked.error!.message, words)
+  assert.doesNotMatch(clicked.error!.message, /nothing was sent/)
+  assert.deepEqual(went(b), ['scroll_to'])
+  await b.session.close()
+
+  // It is said only of a scroll that was answered and left the element where it was. One that the app did not
+  // return from is not this refusal: its words are the scroll's own, and nothing here is added to them.
+  const c = far(refusalFromHelper({ ok: false, error: 'timeout', detail: 'scroll to visible did not return within 2 s; read the element before retrying', input_sent: true }))
+  await assert.rejects(c.session.act(alice, { window: MAIL, act: 'press', target: { exactName: 'Skip to fares', role: 'AXLink' } }), (error: unknown) => {
+    assert.ok(error instanceof ScreenRefusal)
+    assert.notEqual(error.detail?.reason, 'out_of_view')
+    assert.match(error.message, /^scroll to visible did not return within 2 s/)
+    assert.doesNotMatch(error.message, /is all that was sent to it/)
+    return true
+  })
+  assert.deepEqual(went(c), ['scroll_to'])
+  await c.session.close()
+})
+
+test('scroll_to by a name is one scroll, the act\'s own: out of view it answers as it does by ref, and is not refused for the scroll it was asked to make', async () => {
+  const below = '  e9 AXButton "Send order" press offscreen @20,860 120×24'
+  const far = (scroll: Record<string, unknown> | ScreenRefusal) => {
+    const rig = sessionFor()
+    rig.desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n${below}` : TREE
+    rig.desktop.outside = 5
+    rig.desktop.hello = { ...rig.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true, act_no_paste: true } }
+    rig.desktop.onAct = f => {
+      if (f.act !== 'action') return { method_used: f.method ?? 'ax' }
+      if (scroll instanceof ScreenRefusal) throw scroll
+      return { method_used: 'ax', ...scroll }
+    }
+    return rig
+  }
+  const went = (rig: ReturnType<typeof far>) => rig.desktop.of('act').map(x => [x.act, x.name, x.target.ref])
+  type Aim = NonNullable<Parameters<DesktopSession['act']>[1]['target']>
+  const scrollTo = (target: Aim, name = 'scroll_to') => ({ window: MAIL, act: 'action' as const, name, target })
+  const names: Aim[] = [{ exactName: 'Send order', role: 'AXButton' }, { name: 'send order' }, { text: 'order', role: 'AXButton' }]
+  const once = [['action', 'scroll_to', 'e9']]
+
+  // It came into view. One scroll went, where there were two, and the answer is the scroll's own, as by ref:
+  // `visible` and `effect`. `scrolledIntoView` says the same as `visible`, on the result and on the trail.
+  for (const target of names) {
+    const a = far({ visible: true, effect: 'changed' })
+    const picture = await a.session.look(alice, { window: MAIL })
+    const shown = await a.session.act(alice, scrollTo(target))
+    assert.deepEqual([shown.sent, shown.offscreen, shown.scrolledIntoView, shown.visible, shown.effect, shown.found?.ref, shown.error], [true, true, true, true, 'changed', 'e9', undefined], JSON.stringify(target))
+    assert.deepEqual(went(a), once, JSON.stringify(target))
+    const line = a.audit.filter(e => e.event === 'screen.act').at(-1)!
+    assert.deepEqual([line.effect, line.detail?.offscreen, line.detail?.scrolledIntoView], ['ok', true, true], JSON.stringify(target))
+    // That scroll moved the view: a picture from before it is stale, as after any scroll.
+    await assert.rejects(a.session.act(alice, { window: MAIL, act: 'click', target: { shot: picture.shot, x: 100, y: 100 } }), refusal('stale_shot'), JSON.stringify(target))
+    await a.session.close()
+  }
+  const r = far({ visible: true, effect: 'changed' })
+  const byRef = await r.session.act(alice, scrollTo({ ref: 'e9' }))
+  assert.deepEqual([byRef.sent, byRef.visible, byRef.effect, 'offscreen' in byRef, 'scrolledIntoView' in byRef], [true, true, 'changed', false, false])
+  assert.deepEqual(went(r), once)
+  await r.session.close()
+
+  // It stayed outside the window. By ref that is an answer, `visible: false`, and by name it is the same answer:
+  // the scroll was what was asked for, so the act is not refused as one whose target no scroll reaches.
+  for (const target of names) {
+    const b = far({ visible: false, effect: 'no_effect' })
+    const stayed = await b.session.act(alice, scrollTo(target))
+    assert.deepEqual([stayed.sent, stayed.offscreen, stayed.scrolledIntoView, stayed.visible, stayed.effect, stayed.found?.ref, stayed.error], [true, true, false, false, 'no_effect', 'e9', undefined], JSON.stringify(target))
+    assert.deepEqual(went(b), once, JSON.stringify(target))
+    await b.session.close()
+  }
+  // Where the frames cannot say, neither does the answer: it is not known to be in view.
+  const u = far({ effect: 'no_effect' })
+  const unsaid = await u.session.act(alice, scrollTo(names[0]!))
+  assert.deepEqual([unsaid.offscreen, unsaid.scrolledIntoView, 'visible' in unsaid, went(u)], [true, false, false, once])
+  await u.session.close()
+
+  // An element that cannot scroll itself is refused once, in the helper's words, as it is by ref. Nothing was sent.
+  const cannot = () => refusalFromHelper({ ok: false, error: 'failed', detail: 'button cannot scroll itself into view (no AXScrollToVisible); scroll its container instead', retryable: false, reason: 'unsupported_action', input_sent: false })
+  for (const target of [...names, { ref: 'e9' }]) {
+    const c = far(cannot())
+    await assert.rejects(c.session.act(alice, scrollTo(target)), (error: unknown) => {
+      assert.ok(error instanceof ScreenRefusal)
+      assert.deepEqual([error.code, error.detail?.reason, error.sent], ['unavailable', 'unsupported_action', false], JSON.stringify(target))
+      assert.equal(error.message, cannot().message, JSON.stringify(target))
+      assert.match(error.message, /button cannot scroll itself into view/)
+      return true
+    })
+    assert.deepEqual(went(c), once, JSON.stringify(target))
+    await c.session.close()
+  }
+
+  // The name of the action is read as the helper reads it: another spelling of the verb, and the element's own
+  // action that shows it, are the same scroll and go once too.
+  for (const name of ['Scroll-To', 'scroll to', 'AXScrollToVisible', 'ScrollToVisible']) {
+    const s = far({ effect: 'changed' })
+    const spelled = await s.session.act(alice, scrollTo(names[0]!, name))
+    assert.deepEqual([spelled.sent, spelled.offscreen, spelled.scrolledIntoView, spelled.error], [true, true, false, undefined], name)
+    assert.deepEqual(went(s), [['action', name, 'e9']], name)
+    await s.session.close()
+  }
+  // Any other act on a name out of view is given its scroll first, as before: another action, and a press, also
+  // one that carries the word in a field it does not read.
+  for (const [request, last] of [[scrollTo(names[0]!, 'check'), ['action', 'check', 'e9']], [{ window: MAIL, act: 'press' as const, target: names[0]!, name: 'scroll_to' }, ['press', 'scroll_to', 'e9']]] as const) {
+    const o = far({ visible: true, effect: 'changed' })
+    const other = await o.session.act(alice, request)
+    assert.deepEqual([other.offscreen, other.scrolledIntoView, other.error], [true, true, undefined], request.act)
+    assert.deepEqual(went(o), [...once, last], request.act)
+    await o.session.close()
+  }
+
+  // A name that is in view is as it was: the one scroll, no look past the view for an exact name, and no word about
+  // where it was found.
+  for (const [i, target] of names.entries()) {
+    const v = far({ visible: true, effect: 'no_effect' })
+    v.desktop.tree = `${TREE}\n${below.replace(' offscreen', '')}`
+    const near = await v.session.act(alice, scrollTo(target))
+    assert.deepEqual([near.sent, 'offscreen' in near, 'scrolledIntoView' in near, near.visible, near.effect, near.found?.ref, near.error], [true, false, false, true, 'no_effect', 'e9', undefined], JSON.stringify(target))
+    assert.deepEqual(went(v), once, JSON.stringify(target))
+    if (i === 0) assert.deepEqual(v.desktop.of('ax_tree').map(t => t.offscreen ?? false), [false])
+    await v.session.close()
+  }
 })
 
 test('a scroll into view that the app took makes earlier pictures of the window stale, whether or not the element is in view now', async () => {
@@ -4611,6 +4768,48 @@ test('a browser window read without its page shows nothing gone: a gone wait goe
   run([{}])
   await assert.rejects(session.ax(alice, { window: MAIL, exactName: 'Send order', waitMs: 0 }), (e: any) =>
     e.message === 'No matching element appeared within the AX wait budget.' && !('noPage' in e.detail))
+  await session.close()
+})
+
+test('a wait for an element to show that ends with none in view says what its last read left outside the view, and names the wait that looks there', async () => {
+  const below = '  e9 AXButton "Send order" press offscreen @20,860 120×24'
+  const { desktop, session } = sessionFor()
+  desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n${below}` : TREE
+  desktop.outside = 5
+  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true, act_no_paste: true } }
+  const plain = 'No matching element appeared within the AX wait budget.'
+  const outside = `${plain} The last read was of the visible part of the window, and elements lie outside it (offscreen: 5): the same wait with offscreen looks there too.`
+
+  // The element is in the window and below the fold. A read is of what is in view, so the wait finds none, and its
+  // refusal carries the count that such a read answers with: none in view is not none in the window.
+  for (const filter of [{ exactName: 'Send order' }, { query: 'send order' }, { role: 'AXButton', query: 'order' }]) {
+    await assert.rejects(session.ax(alice, { window: MAIL, ...filter, waitMs: 0 }), (e: any) => {
+      assert.deepEqual([e.code, e.retryable, e.message], ['timeout', true, outside], JSON.stringify(filter))
+      assert.deepEqual([e.detail.offscreen, e.detail.window, e.detail.reads, e.detail.truncated], [5, MAIL, 1, false], JSON.stringify(filter))
+      return true
+    })
+    // The wait it names is one the tool already takes, and it finds the element.
+    const found = await session.ax(alice, { window: MAIL, ...filter, waitMs: 0, offscreen: true })
+    assert.deepEqual([found.refs, found.reads, 'offscreen' in found, found.text.includes('"Send order" press offscreen')], [1, 1, false, true], JSON.stringify(filter))
+  }
+  // The wait that looks there has no such count to give, so it never names itself: a name that is nowhere in the
+  // window ends it in the words it always had.
+  await assert.rejects(session.ax(alice, { window: MAIL, exactName: 'Cancel order', waitMs: 0, offscreen: true }), (e: any) => {
+    assert.deepEqual([e.code, e.message, 'offscreen' in e.detail], ['timeout', plain, false])
+    return true
+  })
+  // A window with nothing outside its visible part: the refusal is as it was, with no count and no such sentence.
+  desktop.outside = 0
+  await assert.rejects(session.ax(alice, { window: MAIL, exactName: 'Send order', waitMs: 0 }), (e: any) => {
+    assert.deepEqual([e.code, e.message, 'offscreen' in e.detail], ['timeout', plain, false])
+    return true
+  })
+  // A wait for an element to go is not changed: what it says when its time is up names what is still there.
+  desktop.outside = 5
+  await assert.rejects(session.ax(alice, { window: MAIL, exactName: 'Save', gone: true, waitMs: 0 }), (e: any) => {
+    assert.deepEqual([e.code, e.message, e.detail.matches, 'offscreen' in e.detail], ['timeout', 'A matching element was still there when the AX wait budget ended.', 1, false])
+    return true
+  })
   await session.close()
 })
 

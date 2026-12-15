@@ -8843,7 +8843,9 @@ test('act on a named target that is not in view finds it past the visible part, 
   const parked = await refusal(callTool(p.rt, 'desktop_act', press))
   assert.deepEqual([parked.code, parked.retryable], ['stale_ref', false])
   assert.deepEqual(parked.detail, { window: 11, reason: 'out_of_view', matches: 1, candidates: ['e9 AXButton "Send order" press offscreen'], ref: 'e9', offscreen: true, scrolledIntoView: false })
-  assert.equal(parked.message, '"Send order" is e9, which is outside the visible part of the window and stayed there when asked to scroll into view, so nothing was sent to it. A page parks what a person is not meant to see that way, and one that is slow to scroll shows it a moment later: read the window to tell. If it is the one meant, act on it by its ref.')
+  assert.equal(parked.message, '"Send order" is e9, which is outside the visible part of the window and stayed there when asked to scroll into view. A page parks what a person is not meant to see that way, and one that is slow to scroll shows it a moment later: read the window to tell. That scroll is all that was sent to it, and the act itself was not: if it is the one meant, act on it by its ref.')
+  // The scroll went, so `sent` is true, and the words beside it say which input that was.
+  assert.equal(parked.sent, true)
   assert.deepEqual(p.helper.of('act').map(x => [x.act, x.name]), [['action', 'scroll_to']])
   const named = await callTool(p.rt, 'desktop_intent', { verb: 'click', window: 11, target: { exactName: 'Send order', role: 'AXButton' } }) as Record<string, any>
   assert.deepEqual([named.ok, named.error.code, named.error.retryable, named.error.detail.reason, named.error.detail.ref, named.error.message], [false, 'not_found', false, 'out_of_view', 'e9', parked.message])
@@ -8893,6 +8895,42 @@ test('act on a named target that is not in view finds it past the visible part, 
   assert.deepEqual(g.helper.of('act').map(x => [x.act, x.target.ref]), [['action', 'e9'], ['press', 'e9']])
   assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /A named target is looked for once past the visible part of the window unless a control of that very name is in view \(an exactName: unless an element in view has it\); one match from a read that fell short comes back as a candidate, and one that stays out of view when asked to scroll there is refused with its ref \(reason out_of_view\)\./)
   g.rt.session.close()
+})
+
+test('scroll_to on a named target that is not in view is the one scroll, and a wait that ends with none in view says what lies outside it', async () => {
+  const line = 'e9 AXButton "Send order" press offscreen\n'
+  const scrollTo = { act: 'action', name: 'scroll_to', window: 11, target: { exactName: 'Send order', role: 'AXButton' } }
+  const rig = async (scroll: Record<string, unknown>) => {
+    const helper = new WideHelper()
+    helper.tree = f => f.offscreen ? { text: line, refs: 1, unique_ref: 'e9', truncated: false, generation: 1 } : { text: '', refs: 0, truncated: false, generation: 1, offscreen: 5 }
+    helper.act = () => ({ method_used: 'ax', ...scroll })
+    return { helper, rt: await createRuntime({ helper, policyPath: POLICY }) }
+  }
+  // It came into view: one scroll, the act's own, and its answer as by ref, with where the name was found.
+  const a = await rig({ visible: true, effect: 'changed' })
+  const shown = await callTool(a.rt, 'desktop_act', scrollTo) as Record<string, any>
+  assert.deepEqual([shown.sent, shown.offscreen, shown.scrolledIntoView, shown.visible, shown.effect, shown.found.ref], [true, true, true, true, 'changed', 'e9'])
+  assert.deepEqual(a.helper.of('act').map(x => [x.act, x.name, x.target.ref]), [['action', 'scroll_to', 'e9']])
+  const byRef = await callTool(a.rt, 'desktop_act', { ...scrollTo, target: 'ref:e9' }) as Record<string, any>
+  assert.deepEqual([byRef.sent, byRef.visible, byRef.effect, 'offscreen' in byRef], [true, true, 'changed', false])
+  a.rt.session.close()
+  // It stayed outside the window: an answer, as by ref, and no refusal for the scroll that was asked for.
+  const b = await rig({ visible: false, effect: 'no_effect' })
+  const stayed = await callTool(b.rt, 'desktop_act', scrollTo) as Record<string, any>
+  assert.deepEqual([stayed.sent, stayed.offscreen, stayed.scrolledIntoView, stayed.visible, stayed.error], [true, true, false, false, undefined])
+  assert.deepEqual(b.helper.of('act').map(x => x.name), ['scroll_to'])
+
+  // A wait for the same element to show, by a read of what is in view: its refusal has the count a read answers
+  // with, and its words name the wait the tool already takes.
+  const wait = { window: 11, exact_name: 'Send order', role: 'AXButton', wait_ms: 0 }
+  const none = await refusal(callTool(b.rt, 'desktop_ax', wait))
+  assert.deepEqual([none.code, none.retryable, none.detail?.offscreen], ['timeout', true, 5])
+  assert.equal(none.message, 'No matching element appeared within the AX wait budget. The last read was of the visible part of the window, and elements lie outside it (offscreen: 5): the same wait with offscreen looks there too.')
+  const found = await callTool(b.rt, 'desktop_ax', { ...wait, offscreen: true }) as Record<string, any>
+  assert.deepEqual([found.refs, found.text, 'offscreen' in found], [1, line, false])
+  // The words are ones the tool list has: the argument is in its schema, and nothing was added to the list for it.
+  assert.deepEqual(TOOLS.find(t => t.name === 'desktop_ax')!.inputSchema.properties.offscreen, { type: 'boolean' })
+  b.rt.session.close()
 })
 
 test('desktop_ax surfaces a sheet parent without reusing its refs or claiming absence', async () => {
