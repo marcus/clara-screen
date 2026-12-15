@@ -76,6 +76,8 @@ public enum ClickLadder {
     case noPosition = "no_position"
     /// The element's middle is outside the window.
     case outsideWindow = "outside_window"
+    /// The element is out of view: its middle is inside the window, and a scroll area above it does not show it.
+    case offscreen
     /// A password field is under the element's middle.
     case secureField = "secure_field"
     /// Another control is under the element's middle.

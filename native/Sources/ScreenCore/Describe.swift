@@ -66,10 +66,7 @@ extension Runner {
     /// Whether the element is out of view, by the test a read marks a line `offscreen` by (`AXTree.inView`): the
     /// person asked to approve an act cannot look at what it goes to. Said either way, so the act can be held to
     /// it. Not said of a menu bar or a menu, which are not in the window.
-    func away(_ element: P.Element, _ node: NodeInfo) -> Bool? {
-      if Self.menuRoles.contains(node.role) { return nil }
-      return AXTree.inView(node.frame, viewport: w.frame, above: parents(of: element, until: deadline)) == false
-    }
+    func away(_ element: P.Element, _ node: NodeInfo) -> Bool? { outOfView(element, node, in: w, until: deadline) }
     func target(_ t: Target) throws -> JSON {
       try checkTime()
       switch t {

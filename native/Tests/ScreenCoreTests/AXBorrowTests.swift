@@ -3343,6 +3343,30 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertTrue(clicked)
   }
 
+  func testAnOptionItsListHasScrolledAwayIsNotClicked() throws {
+    // The rows of this list take no press and no selection, so a click is what is left, and the page answers for a
+    // row wherever its frame lies. The pane the list is in shows the first row and hides the second: a click at
+    // that row's middle would land on whatever is drawn below the pane, so none goes out.
+    pageDropdown(["None", "Full board"], shows: "None")
+    let draw = mac.onPress
+    mac.onPress = { [unowned self] e in draw?(e); if e == "btn" { for i in 0..<2 { mac.nodes["list.\(i)"]!.actions = [] } } }
+    mac.attrResults["AXSelected"] = .unsupported("not settable")
+    mac.candidates = [(element: "list.1", info: NodeInfo(role: "AXStaticText", label: "Full board"), selectable: false, focusable: false, window: UInt32?.none)]
+    mac.nodes["pane"] = NodeInfo(role: "AXScrollArea", frame: CGRect(x: 150, y: 150, width: 120, height: 55))
+    mac.parents["list"] = "pane"
+    let e = error { try self.choose("btn", "Full board") }
+    XCTAssertEqual(e?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertTrue(e?.detail.contains("takes no press, no selection and no click here") == true, e?.detail ?? "")
+    XCTAssertFalse(clicked)
+
+    // With the row in what the pane shows, the click goes out.
+    mac.nodes["pane"]!.frame = CGRect(x: 150, y: 150, width: 120, height: 100)
+    mac.posted = []
+    let r = try choose("btn", "Full board")
+    XCTAssertEqual(r["delivery"] as? String, "click")
+    XCTAssertTrue(clicked)
+  }
+
   func testARefusalSaysThatAMenuThisCallPutUpTookTheKeyboard() throws {
     func forgetMenu() {
       for e in ["pop.m", "pop.m.0", "pop.m.1"] { mac.nodes[e] = nil; mac.parents[e] = nil }

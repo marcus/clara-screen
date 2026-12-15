@@ -254,8 +254,11 @@ final class FakeMac: Platform {
   /// What the window looks like once `probes` has run out: the same capture every time until a test changes it.
   var picture: (thumb: [UInt8], region: [UInt8])?
   var captures = 0
+  /// The window-local point each capture was taken around.
+  var capturedAround: [CGPoint] = []
   func effectProbe(window: WindowInfo, around local: CGPoint) -> (thumb: [UInt8], region: [UInt8])? {
     captures += 1
+    capturedAround.append(local)
     guard !probes.isEmpty else { return picture }
     let p = probes.removeFirst(); return (p, p)
   }
