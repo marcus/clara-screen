@@ -5425,6 +5425,11 @@ test('a call that is refused before any of its input went out leaves no lease be
       desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'window 57774 still has the keyboard instead of panel 57773. Nothing was sent', retryable: true, reason: 'key_window' }) }
       await session.act(alice, { act: 'type', window: MAIL, text: 'sample', method: 'foreground' })
     }, 'unavailable'],
+    // A shortcut whose menu bar was not read to the end is not sent as key events: a menu may list it.
+    ['a menu bar that was not read to the end', async ({ desktop, session }) => {
+      desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'Timetable did not answer when its menu bar was read, so whether a menu command has cmd+j is not known and the keys were not sent', retryable: true, reason: 'menu_unknown' }) }
+      await session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+j'] })
+    }, 'unavailable'],
     ['a name that nothing in the window has', ({ session }) => session.act(alice, { act: 'press', window: MAIL, target: { exactName: 'No such button' } }), 'stale_ref'],
     ['a scroll that names its point under the wrong key', ({ session }) => session.act(alice, { act: 'scroll', window: MAIL, dy: 3, to: { point: { x: 1, y: 1 } } }), 'bad_request'],
     ['the person says no to the foreground', async ({ desktop, session }) => {
