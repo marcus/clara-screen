@@ -82,11 +82,18 @@ public enum ChangeDetail: Equatable, Sendable {
   /// A role is the app's own text: one line of it, this long at most.
   public static let roleWidth = 40
 
-  /// The count an entry may carry for `count` notifications of a kind on one element. An element that was not read
-  /// may be a password field, where the number of value and selection changes is the length of what was typed: it
-  /// is counted once.
-  public static func count(_ count: Int, kind: ChangeKind, detail: ChangeDetail?) -> Int {
-    detail == nil && (kind == .value || kind == .selection) ? 1 : count
+  /// Whether a notification of `kind` may be logged for an element that was read as `detail`: nil when it was
+  /// not read. Nothing of a password field is logged. A value and a selection change with each character typed
+  /// into a field, so one of those is logged only for an element that was read and is no password field. One
+  /// that was not read may be a password field: an entry for it, with any count or none, would show how much was
+  /// typed and when, since each key pressed is a drain of its own. A drain that meets a notification this says no
+  /// to logs nothing of its app (`ChangeLog.drain`).
+  public static func logs(_ kind: ChangeKind, of detail: ChangeDetail?) -> Bool {
+    switch detail {
+    case .secure?: return false
+    case .element?: return true
+    case nil: return kind != .value && kind != .selection
+    }
   }
 
   /// nil when the element gave no role (it is gone, or the app did not answer in time): the entry then carries
@@ -101,6 +108,41 @@ public enum ChangeDetail: Equatable, Sendable {
     let label = AXTree.displayLabel(NodeInfo(role: role, subrole: subrole, label: named.label))
     return .element(role: AXTree.clean(role, roleWidth), label: AXTree.clean(label, AXTree.labelWidth))
   }
+}
+
+/// Where an app's keyboard is, as one read of it says: the app is asked which element has its keyboard, and that
+/// element for its role, never for a value.
+public enum ChangeKeyboard: Equatable, Sendable {
+  /// In a password field.
+  case secure
+  /// The app answered, and it is in an element that is no password field, or in none.
+  case clear
+  /// Not known: the app did not answer in time, or the element it named could not be read. It may be in a
+  /// password field, so it never counts as clear.
+  case unread
+
+  /// `reading` is what the app answered for its focused element, and `describe` reads the element it named.
+  public static func of<E: Equatable>(_ reading: FocusReading<E>, describe: (E) -> ChangeDetail?) -> ChangeKeyboard {
+    switch reading {
+    case .unread: return .unread
+    case .nothing: return .clear
+    case .named(let element):
+      switch describe(element) {
+      case .secure?: return .secure
+      case .element?: return .clear
+      case nil: return .unread
+      }
+    }
+  }
+}
+
+/// What a drain read of the element a notification named: its role and label, and the window it is in. `detail`
+/// is nil for an element that was not read: it did not answer in time, it is gone, or the time of its drain was up
+/// before it was asked.
+public struct ChangeRead: Equatable, Sendable {
+  public var detail: ChangeDetail?
+  public var placed: UInt32?
+  public init(detail: ChangeDetail? = nil, placed: UInt32? = nil) { self.detail = detail; self.placed = placed }
 }
 
 /// What a source hands the log. `element` tells one element from another for merging and is never sent.
@@ -170,13 +212,23 @@ public final class ChangeLog: @unchecked Sendable {
   /// How long a call waits for an app that is still being subscribed to, so that the cursor it is given is from
   /// when the app is heard.
   public static let settle: TimeInterval = 0.25
+  /// How long an app's keyboard must have been read outside a password field before its notifications are logged
+  /// again, once they were not: what the app still says of a key pressed just before falls inside it. It is far
+  /// longer than the time between two keys, so a run of typing is one stretch.
+  public static let quietFloor: TimeInterval = 2
+  /// Why an app that is observed is not logged for now: its keyboard is in a password field, or a password field
+  /// of it changed (`quietPassword`), or its keyboard or an element whose value or selection changed could not be
+  /// read (`quietUnread`).
+  public static let quietPassword = "password"
+  public static let quietUnread = "unread"
 
   /// Whether an app's notifications feed a window's log.
   public enum Notify: Equatable, Sendable {
     case on
     /// Observed, and the app is a Chromium or Electron app whose web accessibility is off: its page posts nothing.
     case webOff
-    /// Not observed, with why: `pending`, `observer_cap`, `refused`, `own_process`, `no_grant`.
+    /// Not observed, with why: `pending`, `observer_cap`, `refused`, `own_process`, `no_grant`. Or observed and
+    /// not logged for now: `password`, `unread`.
     case off(String)
     public var word: String { switch self { case .on: return "on"; case .webOff: return "web_off"; case .off: return "off" } }
     public var feeds: Bool { self == .on || self == .webOff }
@@ -255,8 +307,20 @@ public final class ChangeLog: @unchecked Sendable {
     func follows(_ cursor: Int) -> Bool { cursor == lost || ring.contains { $0.seq == cursor } }
   }
 
+  /// An app whose notifications are not logged for now.
+  private struct Quiet {
+    var why: String
+    /// When its keyboard was first read as clear since the last read that was not. nil: not since.
+    var clearAt: TimeInterval?
+  }
+
   private let state = NSCondition()
   private var logs: [UInt32: Log] = [:]
+  /// For each app that has a log: what its observer said of it last, whether it is quiet, and the moment it last
+  /// stopped being so. A notification that came before that moment is not logged.
+  private var bases: [Int32: Notify] = [:]
+  private var quiets: [Int32: Quiet] = [:]
+  private var since: [Int32: TimeInterval] = [:]
   private var issued: Int
   private let stride: Int
   private var held = 0
@@ -286,11 +350,12 @@ public final class ChangeLog: @unchecked Sendable {
   func begin(window: UInt32, pid: Int32, notify: Notify? = nil) -> Bool {
     state.withLock {
       guard logs[window] == nil, logs.count < Self.maxWindows else { return false }
-      let known = notify ?? logs.values.first { $0.pid == pid }?.notify ?? .off("pending")
+      let base = notify ?? bases[pid] ?? .off("pending")
+      bases[pid] = base
       // The log begins at a number of its own, handed to nobody before: a cursor from an earlier lease on the
       // window, when nothing was logged for it in between, is not that number.
       issued += stride
-      logs[window] = Log(window: window, pid: pid, floor: issued, notify: known, began: monotonic())
+      logs[window] = Log(window: window, pid: pid, floor: issued, notify: shown(pid, base), began: monotonic())
       return true
     }
   }
@@ -301,6 +366,8 @@ public final class ChangeLog: @unchecked Sendable {
     state.withLock {
       guard let log = logs.removeValue(forKey: window) else { return }
       log.ended = why ?? Self.notWatched(window)
+      // With an app's last log goes what was known of its keyboard: the next log of it begins with a new read.
+      if !logs.values.contains(where: { $0.pid == log.pid }) { bases[log.pid] = nil; quiets[log.pid] = nil; since[log.pid] = nil }
       state.broadcast()
     }
   }
@@ -309,7 +376,7 @@ public final class ChangeLog: @unchecked Sendable {
   func endAll(_ why: ScreenError) {
     state.withLock {
       for log in logs.values { log.ended = why }
-      logs = [:]
+      logs = [:]; bases = [:]; quiets = [:]; since = [:]
       state.broadcast()
     }
   }
@@ -325,21 +392,100 @@ public final class ChangeLog: @unchecked Sendable {
   /// number of its own: a cursor from before is a gap, a call held on one answers, and the connections that wait
   /// to be told are told, so that none waits on a change that was missed.
   public func setNotify(pid: Int32, _ notify: Notify) {
-    var tell: [(clients: [String], window: UInt32, seq: Int)] = []
     state.lock()
+    var tell: [Told] = []
+    if logs.values.contains(where: { $0.pid == pid }) {
+      bases[pid] = notify
+      tell = show(pid)
+    }
+    state.unlock()
+    for t in tell { onDirty(t.clients, t.window, t.seq) }
+  }
+
+  private typealias Told = (clients: [String], window: UInt32, seq: Int)
+
+  /// What the logs of an app's windows say feeds them: what its observer said, unless the app is observed and
+  /// quiet. Under the lock.
+  private func shown(_ pid: Int32, _ base: Notify) -> Notify {
+    guard base.feeds, let quiet = quiets[pid] else { return base }
+    return .off(quiet.why)
+  }
+
+  /// Says in the logs of an app's windows what feeds them now, and begins a log again that hears more than when it
+  /// last handed out a number: in a reply, or in the event of the last time it began again. Under the lock;
+  /// returns whom to tell, outside it.
+  private func show(_ pid: Int32) -> [Told] {
+    guard let base = bases[pid] else { return [] }
+    let notify = shown(pid, base)
+    var tell: [Told] = []
     for log in logs.values where log.pid == pid && log.notify != notify {
       if notify.rank > log.notify.rank, log.answered {
         issued += stride
-        log.ring = []; log.lost = issued; log.sealed = issued; log.answered = false
+        log.ring = []; log.lost = issued; log.sealed = issued
         let armed = log.listeners.filter { $0.value }.map { $0.key }
         for client in armed { log.listeners[client] = false }
         if !armed.isEmpty { tell.append((armed, log.window, issued)) }
+        // The event carries the new number, and a connection may ask with it: that is a cursor handed out.
+        log.answered = !armed.isEmpty
       }
       log.notify = notify
     }
     state.broadcast()
+    return tell
+  }
+
+  // MARK: the keyboard
+
+  /// Where an app's keyboard was just read to be. Its observer reads it before it says that the app is heard, at
+  /// the start of each drain (`drain` asks for it), when a caller asks about the app, and again when this says so:
+  /// it returns how long from now to read again, or nil. While an app is quiet that is `quietFloor` at the most,
+  /// so the state ends without anybody asking.
+  ///
+  /// While the keyboard is in a password field, or cannot be read, the app is quiet: nothing its notifications say
+  /// is logged, in any of its windows, and their replies say `notify` off with why. That is a state the app is in,
+  /// known from where its keyboard is and not from what was typed: no key changes it. It ends once the keyboard
+  /// was read outside a password field and is still so `quietFloor` later. The logs of the app's windows then begin
+  /// again, as they do when more of an app comes to be heard: a cursor from before is a gap, a held call answers,
+  /// and the connections that wait are told.
+  @discardableResult
+  public func keyboard(pid: Int32, _ read: ChangeKeyboard) -> TimeInterval? {
+    state.lock()
+    var again: TimeInterval?
+    var tell: [Told] = []
+    if logs.values.contains(where: { $0.pid == pid }) {
+      switch read {
+      case .secure: tell = hush(pid, Self.quietPassword, clearAt: nil); again = Self.quietFloor
+      case .unread: tell = hush(pid, Self.quietUnread, clearAt: nil); again = Self.quietFloor
+      case .clear:
+        if let quiet = quiets[pid] {
+          let now = monotonic()
+          if let clearAt = quiet.clearAt {
+            let left = clearAt + Self.quietFloor - now
+            if left > 0 { again = left } else { quiets[pid] = nil; since[pid] = now; tell = show(pid) }
+          } else {
+            quiets[pid]?.clearAt = now
+            again = Self.quietFloor
+          }
+        }
+      }
+    }
     state.unlock()
     for t in tell { onDirty(t.clients, t.window, t.seq) }
+    return again
+  }
+
+  /// An app's notifications are not logged from here on, and the wait to log them again starts over: from
+  /// `clearAt` when its keyboard was read as clear then, else from the next such read. An app that is quiet for a
+  /// password field stays so for that reason, whatever is read of it later. Under the lock.
+  private func hush(_ pid: Int32, _ why: String, clearAt: TimeInterval?) -> [Told] {
+    if var quiet = quiets[pid] {
+      if why == Self.quietPassword { quiet.why = why }
+      quiet.clearAt = clearAt
+      quiets[pid] = quiet
+    } else {
+      quiets[pid] = Quiet(why: why, clearAt: clearAt)
+    }
+    return show(pid)
   }
 
   /// A connection ended: it is told nothing more. Returns the windows it was the last to ask about.
@@ -369,7 +515,79 @@ public final class ChangeLog: @unchecked Sendable {
     return (leased.contains(placed) ? [placed] : [], false)
   }
 
+  /// Writes what the observed apps posted since the last drain into the logs of their leased windows. `buckets`
+  /// are an intake's, in the order each first came. For each app, in this order:
+  ///
+  /// 1. `keyboard` reads where the app's keyboard is, before anything of the app is looked at. A notification that
+  ///    says the keyboard moved is so in order with the ones that came after it, in this drain or a later one. An
+  ///    app that is quiet after that read (`keyboard(pid:_:)`) is asked nothing more, and nothing of it is logged.
+  /// 2. `read` asks each element a notification named for its role and label and for the window it is in: the
+  ///    helper asks through accessibility, inside a time limit, and never for a value. It is not called for a
+  ///    notification of a leased window's own element, nor for the notifications that were not told apart by
+  ///    element, which count as not read.
+  /// 3. Nothing is logged of an app before all of that is read. A password field among the elements makes the app
+  ///    quiet as its keyboard in one does: a field that is filled without the keyboard in it, or one the keyboard
+  ///    came to and left between two drains. So does a value or a selection change of an element that was not
+  ///    read (`ChangeDetail.logs`), since that element may be a password field. A drain that makes its app quiet
+  ///    logs nothing of the app: no entry, no count, nothing heard and no event, in any window.
+  ///
+  /// What an app that is not quiet posted is logged, but for what came before the app last stopped being quiet:
+  /// that is left out, and a run on one element that went on past that moment is one change at its last time.
+  ///
+  /// Returns, for each app whose keyboard is to be read again, how long from now (`keyboard(pid:_:)`).
+  @discardableResult
+  public func drain<Element: Hashable>(_ buckets: [ChangeIntake<Element>.Bucket], keyboard: (Int32) -> ChangeKeyboard,
+                                       read: (Element, ChangeKind) -> ChangeRead) -> [Int32: TimeInterval] {
+    var again: [Int32: TimeInterval] = [:]
+    var apps: [Int32] = []
+    for b in buckets where !apps.contains(b.key.pid) { apps.append(b.key.pid) }
+    for pid in apps {
+      let leased = windows(ofPid: pid)
+      if leased.isEmpty { continue }
+      if let wait = self.keyboard(pid: pid, keyboard(pid)) { again[pid] = wait }
+      var (quiet, from) = state.withLock { (quiets[pid] != nil, since[pid]) }
+      if quiet { continue }
+      var notes: [(note: ChangeNote, windows: [UInt32])] = []
+      var why: String?
+      for b in buckets where b.key.pid == pid {
+        if let window = b.key.window {
+          notes.append((ChangeNote(kind: b.key.kind, count: b.count, first: b.first, last: b.last), [window]))
+          continue
+        }
+        var got = ChangeRead()
+        if let element = b.key.element { got = read(element, b.key.kind) }
+        if got.detail == .secure { why = Self.quietPassword; break }
+        if !ChangeDetail.logs(b.key.kind, of: got.detail) { why = Self.quietUnread; break }
+        let route = Self.route(kind: b.key.kind, placed: got.placed, leased: leased)
+        notes.append((ChangeNote(kind: b.key.kind, count: b.count, first: b.first, last: b.last,
+                                 element: b.key.element?.hashValue, detail: got.detail, appWide: route.appWide), route.windows))
+      }
+      if let why {
+        // The keyboard was read as clear a moment ago: the wait to log the app again starts here.
+        state.lock()
+        let tell = hush(pid, why, clearAt: monotonic())
+        state.unlock()
+        for t in tell { onDirty(t.clients, t.window, t.seq) }
+        again[pid] = Self.quietFloor
+        continue
+      }
+      // The reads took time: the app's logs may have ended and begun anew meanwhile, or its keyboard been read.
+      (quiet, from) = state.withLock { (quiets[pid] != nil, since[pid]) }
+      if quiet { continue }
+      for (note, windows) in notes {
+        var note = note
+        if let from, let first = note.first, first < from {
+          guard let last = note.last, last >= from else { continue }
+          note.first = last; note.count = 1
+        }
+        for window in windows { append(note, window: window) }
+      }
+    }
+    return again
+  }
+
   /// Adds a note to a window's log. Nothing is added for a window that has no log, and nothing of a password field.
+  /// What an app's observer heard comes here through `drain`, which leaves out more.
   public func append(_ note: ChangeNote, window: UInt32) {
     if note.detail == .secure { return }
     var tell: [String] = []

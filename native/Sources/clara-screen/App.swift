@@ -245,6 +245,11 @@ final class Helper {
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
                              "set_value_keys": true, "watch_launch": true, "watch_front": true, "watch_front_window": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true,
                              "ax_menubar_dialog": true, "open_url": true, "changes": true,
+                             // The change log logs nothing an app posts while its keyboard is in a password field or
+                             // cannot be read (ChangeLog.keyboard). A helper that says `changes` without this word
+                             // can log what a page says of its root for each key typed into a password field, so a
+                             // client asks for changes only of a helper that says both.
+                             "changes_quiet": true,
                              // An act request's `paste: false` is read: such an act never puts text on the pasteboard.
                              "act_no_paste": true,
                              // An act request's `borrow_focus` is read: a click may send its control's key behind other apps.

@@ -2,8 +2,12 @@
 // change log (ScreenCore/ChangeLog.swift), which decides what is kept and who is told.
 //
 // This file only listens. Of an element it asks its role, subrole, title and description in one call, and which
-// window it is in. It sets nothing on an app, presses nothing, brings nothing forward and never switches an app's
-// web accessibility on: a Chromium or Electron page that was never read posts nothing, and the log says so.
+// window it is in. Of an app it asks which element has its keyboard, and that element the same four. It sets
+// nothing on an app, presses nothing, brings nothing forward and never switches an app's web accessibility on: a
+// Chromium or Electron page that was never read posts nothing, and the log says so.
+//
+// What is kept of all that is not decided here: every notification goes to ChangeLog.drain, and every read of where
+// an app's keyboard is to ChangeLog.keyboard.
 //
 // Three places run code here, and none is the main thread or a request's:
 //   - the observers' own thread, with a run loop of its own (the main run loop has the input tap). A notification
@@ -33,10 +37,17 @@ final class AXWatch: ChangeObserving {
   private final class Observed {
     let observer: AXObserver
     let app: AXUIElement
+    /// The app once more, for the reads of where its keyboard is: an element of its own, with the time limit of
+    /// the log's reads.
+    let keys: AXUIElement
     let appTag: Int
     var windows: [UInt32: (element: AXUIElement, tag: Int)] = [:]
     var checked: TimeInterval = 0
-    init(observer: AXObserver, app: AXUIElement, appTag: Int) { self.observer = observer; self.app = app; self.appTag = appTag }
+    /// When the next read of where its keyboard is was asked for, 0 for none.
+    var again: TimeInterval = 0
+    init(observer: AXObserver, app: AXUIElement, keys: AXUIElement, appTag: Int) {
+      self.observer = observer; self.app = app; self.keys = keys; self.appTag = appTag
+    }
   }
   private var observed: [pid_t: Observed] = [:]
   /// What was asked for, kept so that an app that could not be subscribed to (Accessibility not granted yet, or
@@ -66,8 +77,9 @@ final class AXWatch: ChangeObserving {
   func detach(pid: Int32) { queue.async { [self] in wanted[pid] = nil; tried[pid] = nil; unsubscribe(pid) } }
 
   /// Looks at an app again when a caller asks for its changes, never on the caller's thread. One that is observed:
-  /// whether its page can post now (a read since may have switched its web accessibility on), at most once a
-  /// second. One that could not be subscribed to: it is tried again, at most once in `retryEvery`.
+  /// where its keyboard is, and whether its page can post now (a read since may have switched its web accessibility
+  /// on), at most once a second. One that could not be subscribed to: it is tried again, at most once in
+  /// `retryEvery`.
   func refresh(pid: pid_t) {
     queue.async { [self] in
       let now = ProcessInfo.processInfo.systemUptime
@@ -79,6 +91,7 @@ final class AXWatch: ChangeObserving {
       }
       guard now - o.checked >= 1 else { return }
       o.checked = now
+      sample(pid)
       changes.setNotify(pid: pid, Self.feeds(pid: pid, app: o.app))
     }
   }
@@ -106,9 +119,14 @@ final class AXWatch: ChangeObserving {
     }
     guard accepted > 0 else { dropTag(tag); changes.setNotify(pid: pid, .off("refused")); return }
     CFRunLoopAddSource(runLoop, AXObserverGetRunLoopSource(observer), .defaultMode)
-    let o = Observed(observer: observer, app: app, appTag: tag)
+    let keys = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(keys, Float(ChangeDetail.readTimeout))
+    let o = Observed(observer: observer, app: app, keys: keys, appTag: tag)
     o.checked = ProcessInfo.processInfo.systemUptime
     observed[pid] = o
+    // Where the keyboard is comes first: an app is not said to be heard before that was read. A field that has the
+    // keyboard already posts nothing to say so.
+    sample(pid)
     changes.setNotify(pid: pid, Self.feeds(pid: pid, app: app))
   }
 
@@ -158,35 +176,59 @@ final class AXWatch: ChangeObserving {
   }
   private func dropTag(_ tag: Int) { lock.withLock { tags[tag] = nil } }
 
-  /// Everything counted since the last drain goes to the log. The reads of one drain share one time limit: past
-  /// it, what is left is logged without role and label and for every leased window of its app.
+  /// Everything counted since the last drain goes to the log, which decides what is kept of it (`ChangeLog.drain`):
+  /// it asks where each app's keyboard is, then for each of its elements. The elements of one app share one time
+  /// limit in a drain, from when its keyboard was read. Past it an element is not read.
   private func drain() {
-    let (buckets, began) = lock.withLock { () -> ([ChangeIntake<El>.Bucket], TimeInterval) in
+    let buckets = lock.withLock { () -> [ChangeIntake<El>.Bucket] in
       lastDrain = ProcessInfo.processInfo.systemUptime
-      return (intake.drain(), lastDrain)
+      return intake.drain()
     }
-    let limit = began + ChangeDetail.readTimeout
+    var limit: TimeInterval = 0
     func inTime() -> Bool { ProcessInfo.processInfo.systemUptime < limit }
-    for b in buckets {
-      let leased = changes.windows(ofPid: b.key.pid)
-      if leased.isEmpty { continue }
-      if let window = b.key.window {
-        changes.append(ChangeNote(kind: b.key.kind, count: b.count, first: b.first, last: b.last), window: window)
-        continue
-      }
-      var detail: ChangeDetail?
-      var placed: UInt32?
-      if let element = b.key.element?.e, inTime() {
-        AXUIElementSetMessagingTimeout(element, Float(ChangeDetail.readTimeout))
-        detail = Self.describe(element)
-        // A password field: nothing of it is logged, not even that it changed.
-        if detail == .secure { continue }
-        if !b.key.kind.appWide, inTime() { placed = Self.window(of: element) }
-      }
-      let route = ChangeLog.route(kind: b.key.kind, placed: placed, leased: leased)
-      let note = ChangeNote(kind: b.key.kind, count: ChangeDetail.count(b.count, kind: b.key.kind, detail: detail), first: b.first, last: b.last,
-                            element: b.key.element?.hashValue, detail: detail, appWide: route.appWide)
-      for window in route.windows { changes.append(note, window: window) }
+    let again = changes.drain(buckets, keyboard: { pid in
+      let keyboard = observed[pid].map { Self.keyboard($0.keys) } ?? .unread
+      limit = ProcessInfo.processInfo.systemUptime + ChangeDetail.readTimeout
+      return keyboard
+    }, read: { element, kind in
+      guard inTime() else { return ChangeRead() }
+      AXUIElementSetMessagingTimeout(element.e, Float(ChangeDetail.readTimeout))
+      let detail = Self.describe(element.e)
+      // What is not logged is not looked for either.
+      guard ChangeDetail.logs(kind, of: detail) else { return ChangeRead(detail: detail) }
+      return ChangeRead(detail: detail, placed: !kind.appWide && inTime() ? Self.window(of: element.e) : nil)
+    })
+    for (pid, wait) in again { readAgain(pid, after: wait) }
+  }
+
+  /// Reads where an app's keyboard is and hands that to the log, which says when to read again.
+  private func sample(_ pid: pid_t) {
+    guard let o = observed[pid] else { return }
+    readAgain(pid, after: changes.keyboard(pid: pid, Self.keyboard(o.keys)))
+  }
+
+  /// One read is waited for at a time, for each app. A wait that is asked for while one runs is not lost: the read
+  /// that ends the running one is told how long is left.
+  private func readAgain(_ pid: pid_t, after wait: TimeInterval?) {
+    guard let wait, let o = observed[pid] else { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    guard o.again <= now else { return }
+    o.again = now + wait
+    queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+      guard let self, let o = self.observed[pid] else { return }
+      o.again = 0
+      self.sample(pid)
+    }
+  }
+
+  /// Where an app's keyboard is: which element it names as having it, and that element's role. A value is never
+  /// asked for, and nothing is set.
+  private static func keyboard(_ app: AXUIElement) -> ChangeKeyboard {
+    var value: AnyObject?
+    let code = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value).rawValue
+    return ChangeKeyboard.of(FocusReading.read(code: code, element: AX.element(value).map(El.init))) { element in
+      AXUIElementSetMessagingTimeout(element.e, Float(ChangeDetail.readTimeout))
+      return describe(element.e)
     }
   }
 
