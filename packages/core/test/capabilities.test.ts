@@ -15,10 +15,11 @@ import {
 import type { CaptureRect, VlaObs, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
 import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
 import { identifyBrowser, localProbe, machineProbe } from '../src/capabilities/cdp-browser.ts'
-import { CONNECTION_LOST, neverWritten } from '../src/capabilities/helper-port.ts'
+import { CONNECTION_LOST, FRONT_RENEW_MS, neverWritten } from '../src/capabilities/helper-port.ts'
 import type { BrowserIdentity, BrowserProbe } from '../src/capabilities/cdp-browser.ts'
 import { DesktopSession, IntentRouter } from '../src/router/index.ts'
 import { AX_CANDIDATES, AX_CHOICE_ROLES, bestAxNodes, exactAxTarget } from '../src/capabilities/ax-backend.ts'
+import type { AxUnresolved } from '../src/capabilities/ax-backend.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { WindowInfo } from '../src/types.ts'
 import { matchMenuItems } from '../src/capabilities/ax-backend.ts'
@@ -235,7 +236,7 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   assert.match(JSON.stringify({ error: stuck.toJSON() }), /^\{"error":\{"code":"unavailable","message":"unsupported_action: .*"retryable":false,"detail":\{"reason":"unsupported_action","helper":true/)
   // A sentence that already has the reason's words says them once, and the reason still leads the detail. The words
   // of a reason are its own with spaces: `not_settable` is said by "is not settable".
-  const said = 'the element refused the value (AXValue is not settable); nothing was written. Send key events instead: type or keys'
+  const said = 'the element refused the value (AXValue is not settable); nothing was written. Where it takes typing, send the value with method event, which selects what the field holds and types over it; a type would add to it'
   const readOnly = refusalFromHelper({ error: 'failed', detail: said, retryable: false, reason: 'not_settable' })
   assert.deepEqual([readOnly.code, readOnly.message, readOnly.retryable, Object.keys(readOnly.detail!)[0], readOnly.detail?.reason], ['unavailable', said, false, 'reason', 'not_settable'])
   const greyed = refusalFromHelper({ error: 'failed', detail: 'e3 (button "OK") is disabled; nothing was done', retryable: false, reason: 'disabled' })
@@ -297,6 +298,17 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   // A choose aimed at what holds no options: the role that was found.
   const notOne = refusalFromHelper({ error: 'bad_request', retryable: false, detail: 'e3 is a button "Save"; nothing was sent', reason: 'not_a_dropdown', role: 'AXButton' })
   assert.deepEqual([notOne.code, notOne.retryable, notOne.detail?.reason, notOne.detail?.role], ['bad_request', false, 'not_a_dropdown', 'AXButton'])
+})
+
+test('an act that left its app in front says why beside the false, and a front that was handed back has no reason to give', async () => {
+  const why = 'the user clicked or pressed Return or Enter just before the app came forward, so it was left in front'
+  let reply: Record<string, unknown> = { method_used: 'ax', effect: 'changed', took_focus: true, focus_restored: false, focus_note: why }
+  const client = new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {}))
+  const press = () => client.act({ act: 'press', window: 11, target: { ref: 'e5' } })
+  const left = await press()
+  assert.deepEqual([left.tookFocus, left.focusRestored, left.focusNote], [true, false, why])
+  reply = { method_used: 'ax', effect: 'changed', took_focus: true, focus_restored: true, focus_note: 'not passed on' }
+  assert.equal('focusNote' in await press(), false)
 })
 
 test('what a type did to get the keyboard onto its field is on the result itself, not only in raw', async () => {
@@ -760,6 +772,16 @@ test('a refused click names what is over its target, with a ref to click it on p
     ['unavailable', false, 'covered', { ref: 'e9', role: 'link', label: 'Island route' }, false])
   assert.deepEqual(refusalFromHelper({ error: 'failed', reason: 'covered', cover: { role: 'group' } }).detail?.cover, { role: 'group' }, 'an element of another window has no ref here')
   assert.equal('cover' in refusalFromHelper({ error: 'failed', reason: 'covered', cover: 'e9' }).detail!, false)
+  // The name is the label of an element on the screen, of any length, and the helper sends it whole. The refusal
+  // holds it to 512 bytes and says how many bytes that left out, as an act's answer holds the label of what it
+  // acted on. A megabyte of label is not a megabyte of refusal.
+  const cover = (label: string): unknown => refusalFromHelper({ error: 'failed', reason: 'covered', cover: { ref: 'e9', role: 'staticText', label } }).detail?.cover
+  assert.deepEqual(cover('Harbour '.repeat(131_072)), { ref: 'e9', role: 'staticText', label: 'Harbour '.repeat(64), labelLeft: 1_048_576 - 512 })
+  // One that fits is as it came, with no new key, the empty one included, and one byte over is said as one.
+  assert.deepEqual([cover('x'.repeat(512)), cover(''), cover('x'.repeat(513))],
+    [{ ref: 'e9', role: 'staticText', label: 'x'.repeat(512) }, { ref: 'e9', role: 'staticText', label: '' }, { ref: 'e9', role: 'staticText', label: 'x'.repeat(512), labelLeft: 1 }])
+  // The cut is between characters: one of two bytes that would straddle the limit is left out whole.
+  assert.deepEqual(cover(`x${'\u00e9'.repeat(300)}`), { ref: 'e9', role: 'staticText', label: `x${'\u00e9'.repeat(255)}`, labelLeft: 601 - 511 })
 })
 
 test('an act says what its effect verdict rests on, when the helper names it', async () => {
@@ -834,6 +856,40 @@ test('what the helper says of how an act went has a field of its own, and a valu
   const odd = await act({ method_used: 'ax', raised: 'yes', window_title: 7, title_at_confirm: 7, fallback: null, menu_items: ['Edit > Copy', 3], repaired: false, visible: 'no', paste_withheld: 'yes' })
   assert.deepEqual(Object.keys(odd), ['methodUsed', 'raw'])
   assert.equal(odd.raw.raised, 'yes')
+})
+
+test('where an act\'s time went is passed on whole or not at all, and a helper from before it changes nothing', async () => {
+  const act = (reply: HelperReply) => new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {})).act({ act: 'type', window: 11, lease: 'L1', text: 'Harbour 07:40' })
+  // The six stages in the order they happen, and their sum: 3 + 87 + 2 + 12 + 200 + 5.
+  const timing = { checks: 3, glide: 87, baselines: 2, input: 12, settle: 200, evidence: 5, total: 309 }
+  const said = await act({ method_used: 'ax', effect: 'changed', timing })
+  assert.deepEqual(said.timing, timing)
+  assert.deepEqual(Object.keys(said.timing!), ['checks', 'glide', 'baselines', 'input', 'settle', 'evidence', 'total'])
+  assert.deepEqual(said.raw.timing, timing, 'raw is still the whole reply')
+  // A key this library does not know is not passed on as if it were one of the stages. raw has it.
+  const newer = await act({ method_used: 'ax', timing: { ...timing, passes: 2 } })
+  assert.deepEqual([newer.timing, newer.raw.timing], [timing, { ...timing, passes: 2 }])
+
+  // A helper from before timing: the result is what it was, key for key.
+  assert.deepEqual(await act({ method_used: 'ax', effect: 'changed' }), { methodUsed: 'ax', effect: 'changed', raw: { method_used: 'ax', effect: 'changed' } })
+
+  // Anything but the six stages and their sum, in whole milliseconds, is left out whole: a part of it would say
+  // less than it seems to. Stages that do not add up to the total are not the helper's account of the act either.
+  const { evidence, ...five } = timing
+  const nothing = { checks: 0, glide: 0, baselines: 0, input: 0, settle: 0, evidence: 0, total: 0 }
+  for (const odd of [
+    five, { ...timing, input: '12' }, { ...timing, total: 310 }, { ...timing, total: null }, [3, 87, 2, 12, 200, 5, 309], 'fast', 309, null,
+    // These add up, and still are not whole milliseconds that happened: a half, a time below nothing, a number too large to be exact.
+    { ...timing, settle: 199.5, evidence: 5.5 }, { ...timing, checks: 91, glide: -1 }, { ...nothing, checks: 2 ** 53, total: 2 ** 53 },
+  ]) {
+    const result = await act({ method_used: 'ax', timing: odd })
+    assert.equal('timing' in result, false, JSON.stringify(odd))
+    assert.deepEqual(result.raw.timing, odd, 'and raw says what came')
+  }
+
+  // A refusal has no timing, whatever came with it: the helper sends none, and none would be passed on.
+  const refused = refusalFromHelper({ error: 'failed', detail: 'the press was not answered', retryable: false, reason: 'delivery_unknown', timing })
+  assert.equal(JSON.stringify(refused.toJSON()).includes('timing'), false)
 })
 
 test('lease_clear says whether the front is as it was, and the helper\'s reason for leaving it is kept beside the answer', async () => {
@@ -2434,17 +2490,54 @@ test('an event backend can ask for a field\'s text to be replaced, and a refusal
 
 // The watch on the front for an act that goes past the helper
 
+test('a front watch is asked for by the act\'s window, of a helper that watches the process that owns it, and its client says that the act is running until it reads it', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const port = new MemoryHelper((op, fields) => op === 'watch_front' && fields.window === undefined && fields.renew !== true ? { took_focus: true, focus_restored: false, focus_note: 'left' } : {})
+  const client = new HelperClient(port)
+  const agent = { id: 'agent-a', name: 'Agent A' }
+  const settled = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
+  // A helper that watches by bundle id, as an older one does, is not asked: it would count the person's own browser.
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, watch_front: true } }
+  assert.equal(await client.watchFront(11, agent, () => {}), undefined)
+  assert.deepEqual(port.of('watch_front'), [])
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, watch_front: true, watch_front_window: true } }
+  const watch = await client.watchFront(11, agent, () => {})
+  assert.ok(watch)
+  const sent = (): unknown[] => port.of('watch_front').map(f => [f.window, f.bundle, f.renew, f.by_act])
+  assert.deepEqual(sent(), [[11, undefined, undefined, undefined]])
+  // The act is still running: said every four seconds, so that the helper goes on handing the front back.
+  t.mock.timers.tick(FRONT_RENEW_MS)
+  t.mock.timers.tick(FRONT_RENEW_MS)
+  await settled()
+  assert.deepEqual(sent().slice(1), [[undefined, undefined, true, undefined], [undefined, undefined, true, undefined]])
+  // Read with the act's own word. The helper's reason comes beside a front it left as it is.
+  assert.deepEqual(await watch.read(true), { tookFocus: true, focusRestored: false, focusNote: 'left' })
+  assert.deepEqual(sent().at(-1), [undefined, undefined, undefined, true])
+  // Once read, nothing more is said for it.
+  const said = sent().length
+  t.mock.timers.tick(FRONT_RENEW_MS * 3)
+  await settled()
+  assert.equal(sent().length, said)
+  // A watch that nobody reads, as when its act threw before its reply, is spoken for for two minutes and no longer:
+  // that is how long the helper keeps it.
+  assert.ok(await client.watchFront(11, agent, () => {}))
+  const armed = sent().length
+  for (let i = 0; i < 40; i += 1) t.mock.timers.tick(FRONT_RENEW_MS)
+  await settled()
+  assert.equal(sent().length - armed, 30)
+})
+
 test('a front watch that was read holds nothing up: it hears what the helper finds afterwards on a timer no process waits for, and stops hearing then', async () => {
   const port = new MemoryHelper()
-  port.hello = { ...port.hello, capabilities: { skylight_post: true, watch_front: true } }
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, watch_front: true, watch_front_window: true } }
   let listening = 0
   const listen = port.onEvent.bind(port)
   port.onEvent = listener => { listening += 1; const stop = listen(listener); return () => { listening -= 1; stop() } }
   const client = new HelperClient(port)
   const timers = (): number => process.getActiveResourcesInfo().filter(resource => resource === 'Timeout').length
-  const watch = await client.watchFront('com.example.browser', { id: 'agent-a', name: 'Agent A' }, () => {})
+  const watch = await client.watchFront(11, { id: 'agent-a', name: 'Agent A' }, () => {})
   assert.ok(watch)
-  assert.deepEqual(port.of('watch_front').map(f => [typeof f.watch, f.bundle, f.agent]), [['string', 'com.example.browser', { id: 'agent-a', name: 'Agent A' }]])
+  assert.deepEqual(port.of('watch_front').map(f => [typeof f.watch, f.window, f.agent]), [['string', 11, { id: 'agent-a', name: 'Agent A' }]])
   const before = timers()
   assert.equal(await watch.read(), undefined)
   // It hears the helper's event for two and a half seconds. A one-shot command that has replied does not wait for that.
@@ -3328,8 +3421,10 @@ test('the registry finds a page inside its window from the tree\'s web area that
   assert.deepEqual(await windowWithPage(['e1 AXWebArea "" menu @0,121 1240×469 in Group " - Browser"'], { title: '' }).registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 1 })
 
   // Nothing is placed on a guess: a page that is not showing, a scaled page, no web area of that size, a title that only looks like bounds.
-  await assert.rejects(windowWithPage([toolbar], { visibility: 'hidden' }).registry.pageFrame(42), (error: unknown) => lostAs('page_hidden')(error) && /background tab/.test((error as Error).message) && /covered/.test((error as Error).message))
-  await assert.rejects(windowWithPage([toolbar], { scale: 2 }).registry.pageFrame(42), (error: unknown) => lostAs('page_scaled')(error) && /pinch/.test((error as Error).message) && /emulated/.test((error as Error).message))
+  await assert.rejects(windowWithPage([toolbar], { visibility: 'hidden' }).registry.pageFrame(42), (error: unknown) => lostAs('page_hidden')(error) && /background tab/.test((error as Error).message) && /covered/.test((error as Error).message)
+    // Its advice is a way that works there: window events go to what the window shows, and an element found in the page needs no point.
+    && !/use method event/.test((error as Error).message) && /\. A point by method event goes to what the window shows, which may not be this page: name an element of this page by its text or a selector instead \(an intent with strategy cdp needs no point\), or show the page first$/.test((error as Error).message))
+  await assert.rejects(windowWithPage([toolbar], { scale: 2 }).registry.pageFrame(42), (error: unknown) => lostAs('page_scaled')(error) && /pinch/.test((error as Error).message) && /emulated/.test((error as Error).message) && /; use method event for a point, or name the element$/.test((error as Error).message))
   await assert.rejects(windowWithPage([toolbar], { inner: [390, 844] }).registry.pageFrame(42), lostAs('page_not_found'))
   await assert.rejects(windowWithPage(['e1 AXWebArea "@0,0 1240×469" menu in Group "@0,0 1240×469"']).registry.pageFrame(42), lostAs('page_not_found'))
   await assert.rejects(windowWithPage([]).registry.pageFrame(42), (error: unknown) => lostAs('page_not_found')(error) && /1240x469/.test((error as Error).message) && /method event/.test((error as Error).message))
@@ -4315,11 +4410,11 @@ test('a name is taken for a dropdown only where it fits one: a control that hold
   const twins = ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e2 AXStaticText "Deck"', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'].join('\n')
   assert.deepEqual(aim(twins, { name: 'Deck' }), {
     message: '2 AXPopUpButton elements match "Deck". Aim at one by its ref.',
-    detail: { matches: 2, candidates: ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'] },
+    detail: { reason: 'target_ambiguous', matches: 2, candidates: ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'] },
   })
   assert.deepEqual(aim(twins, { role: 'popupbutton' }), {
     message: '2 elements have role AXPopUpButton. Aim at one by its ref, or add a name.',
-    detail: { matches: 2, candidates: ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'] },
+    detail: { reason: 'target_ambiguous', matches: 2, candidates: ['e1 AXPopUpButton "Deck" value="Main deck" press 10,90 120x24', 'e3 AXPopUpButton "Deck" value="Car deck" press 10,190 120x24'] },
   })
   const many = Array.from({ length: 11 }, (_, i) => `e${i + 1} AXComboBox "Berth"`).join('\n')
   const crowd = aim(many, { name: 'Berth' })
@@ -4527,7 +4622,7 @@ test("a name that only the title bar's button has in view is looked for past it,
   // A control of that very name down there is as good a match, and is the one meant. Where the read that found it
   // was cut it is a candidate, as any one match of a cut look is: another of the name may be in what it left out.
   assert.deepEqual(await rig([below], 5, false).ax.only(11, { name: 'Close' }, { offscreen: true }), {
-    message: '1 or more AXButton elements match "Close". Aim at one by its ref.', detail: { matches: 1, truncated: true, candidates: [below], offscreen: true },
+    message: '1 or more AXButton elements match "Close". Aim at one by its ref.', retryable: false, detail: { reason: 'target_unknown', matches: 1, truncated: true, candidates: [below], offscreen: true },
   })
   assert.deepEqual(await rig([fares.replace('Minimize fares', 'Minimize')], 5, true, minimize).ax.only(11, { name: 'minimize' }, { offscreen: true }), { ref: 'e8', line: fares.replace('Minimize fares', 'Minimize'), offscreen: true })
   // Where the name only partly fits the title bar's own label, what holds the words out of view does not take the
@@ -4538,7 +4633,7 @@ test("a name that only the title bar's button has in view is looked for past it,
   // Two of them out of view are two, and the title bar's is not pressed in their place.
   const twin = below.replace('e9', 'e10')
   assert.deepEqual(await rig([below, twin]).ax.only(11, { name: 'Close' }, { offscreen: true }), {
-    message: '2 AXButton elements match "Close". Aim at one by its ref.', detail: { matches: 2, candidates: [below, twin], offscreen: true },
+    message: '2 AXButton elements match "Close". Aim at one by its ref.', retryable: false, detail: { reason: 'target_ambiguous', matches: 2, candidates: [below, twin], offscreen: true },
   })
   // Nothing else has the name anywhere: the title bar's own button is what it means, as before.
   const b = rig([])
@@ -4663,6 +4758,29 @@ test('scroll areas asked for by role alone are panes, and the biggest of them is
   assert.deepEqual(best('e1 AXScrollArea "" @0,60 220×640 in Group "Lines"\ne2 AXScrollArea "" scroll_to @220,60 680×640 in Group "Lines"', { role: 'AXScrollArea' }), ['e2'])
 })
 
+test('a name looked for in the web page alone asks the helper for that, in view and past it, and a helper that cannot do it is not asked', async () => {
+  const reload = 'e5 AXButton "Reload timetable" press @20,200 120×24', fares = 'e9 AXLink "Fares" press offscreen @20,900 60×18'
+  const helper = new MemoryHelper((op, f) => op !== 'ax_tree' ? {}
+    : f.exact_name ? { text: f.offscreen ? fares : '', refs: f.offscreen ? 1 : 0, ...(f.offscreen ? { unique_ref: 'e9' } : { offscreen: 4 }), window: 11, generation: 2, truncated: false, cached: false }
+      : { text: reload, refs: 1, window: 11, truncated: false })
+  helper.hello = { ...helper.hello, capabilities: { skylight_post: true, ax_offscreen: true, ax_web_scope: true } }
+  const ax = new AxBackend(new HelperClient(helper))
+  assert.deepEqual(await ax.only(11, { name: 'reload' }, { in: 'web' }), { ref: 'e5', line: reload })
+  assert.deepEqual(await ax.named(11, 'Fares', undefined, { offscreen: true, in: 'web' }), { ref: 'e9', line: fares, offscreen: true })
+  assert.deepEqual(helper.of('ax_tree').map(f => [f.query ?? f.exact_name, f.in, f.offscreen]), [['reload', 'web', undefined], ['Fares', 'web', undefined], ['Fares', 'web', true]])
+  // Asked for nowhere in particular, a name is looked for in the whole window, as before.
+  await ax.only(11, { name: 'reload' })
+  await ax.named(11, 'Fares')
+  assert.deepEqual(helper.of('ax_tree').slice(3).map(f => 'in' in f), [false, false])
+  // A helper from before a read of the page alone would read the whole window all the same: it is not asked.
+  const old = new MemoryHelper(() => ({ text: reload, refs: 1, window: 11 }))
+  const before = new AxBackend(new HelperClient(old))
+  for (const look of [() => before.only(11, { name: 'reload' }, { in: 'web' }), () => before.named(11, 'Fares', undefined, { in: 'web' })]) {
+    await assert.rejects(look(), (e: any) => e.code === 'unavailable' && e.detail.reason === 'in_unsupported')
+  }
+  assert.equal(old.of('ax_tree').length, 0)
+})
+
 test('an exact name is one element in a fresh, whole read, and what is not says whether there are none or several', () => {
   const read = { window: 11, generation: 4, truncated: false, cached: false }
   const back = 'e31 AXButton "Go Back" press @20,52 28×28'
@@ -4672,19 +4790,19 @@ test('an exact name is one element in a fresh, whole read, and what is not says 
 
   assert.deepEqual(exactAxTarget({ ...read, text: '', refs: 0 }, { window: 11, exactName: 'Back', role: 'AXButton' }), {
     message: 'No element is named "Back" with role AXButton. An exact name is the whole label, in the same case. Read the window for what is there.',
-    detail: { matches: 0, truncated: false },
+    retryable: false, detail: { reason: 'target_not_found', matches: 0, truncated: false },
   })
   const sailings = Array.from({ length: 12 }, (_, i) => `e${40 + i} AXButton "Book" press @700,${90 + i * 30} 60×22`)
   assert.deepEqual(exactAxTarget({ ...read, text: sailings.join('\n'), refs: 12 }, { window: 11, exactName: 'Book' }), {
     message: '12 elements are named "Book". Aim at one by its ref, or narrow by role.',
-    detail: { matches: 12, truncated: false, candidates: sailings.slice(0, AX_CANDIDATES) },
+    retryable: false, detail: { reason: 'target_ambiguous', matches: 12, truncated: false, candidates: sailings.slice(0, AX_CANDIDATES) },
   })
   assert.equal(AX_CANDIDATES, 8)
   // With a role given there is nothing left to narrow by, and a line that is a note is not a candidate.
   const menu = `${sailings[0]}\nopen menu:\n  e90 AXMenuItem "Book" cancel,press,pick\n… menu truncated; raise maxBytes`
   assert.deepEqual(exactAxTarget({ ...read, text: menu, refs: 2, truncated: true }, { window: 11, exactName: 'Book', role: 'button' }), {
     message: '2 or more elements are named "Book" with role button. Aim at one by its ref.',
-    detail: { matches: 2, truncated: true, candidates: [sailings[0], 'e90 AXMenuItem "Book" cancel,press,pick'] },
+    retryable: false, detail: { reason: 'target_ambiguous', matches: 2, truncated: true, candidates: [sailings[0], 'e90 AXMenuItem "Book" cancel,press,pick'] },
   })
   assert.equal((exactAxTarget({ ...read, text: 'e1 AXButton "Say \'when\'"\ne2 AXButton "Say \'when\'"', refs: 2 }, { window: 11, exactName: 'Say "when"' }) as { message: string }).message, '2 elements are named "Say \\"when\\"". Aim at one by its ref, or narrow by role.')
 
@@ -4698,16 +4816,78 @@ test('an exact name is one element in a fresh, whole read, and what is not says 
     const text = refs ? back : ''
     assert.deepEqual(exactAxTarget({ ...read, text, refs, uniqueRef: 'e31', ...flaw }, { window: 11, exactName: 'Go Back' }), {
       message: 'truncated' in flaw ? short('was cut short') : 'timedOut' in flaw ? short('ran out of time') : unsure,
-      detail: { matches: refs, truncated: 'truncated' in flaw, ...(refs ? { candidates: [back] } : {}) },
+      // Which it is cannot be said, and only a read that ran out of time or came from a cache may say it the next time.
+      retryable: 'timedOut' in flaw || 'cached' in flaw,
+      detail: { reason: 'target_unknown', matches: refs, truncated: 'truncated' in flaw, ...(refs ? { candidates: [back] } : {}) },
     }, JSON.stringify(flaw))
   }
   assert.equal((exactAxTarget({ ...read, text: back, refs: 1, uniqueRef: 'e31', truncated: true, window: 12 }, { window: 11, exactName: 'Go Back' }) as { message: string }).message, unsure, 'a read of another window says nothing of this one')
+  // Nor does it say to ask again: what ran out of time there was not a read of this window.
+  assert.deepEqual(exactAxTarget({ ...read, text: back, refs: 1, uniqueRef: 'e31', timedOut: true, window: 12 }, { window: 11, exactName: 'Go Back' }), { message: unsure, retryable: false, detail: { reason: 'target_unknown', matches: 1, truncated: false, candidates: [back] } })
   // Several in a read that ran out of time are at least that many. Several in another window are not said to be here.
   const two = { text: sailings.slice(0, 2).join('\n'), refs: 2 }
   assert.equal((exactAxTarget({ ...read, ...two, timedOut: true }, { window: 11, exactName: 'Book' }) as { message: string }).message, '2 or more elements are named "Book". Aim at one by its ref, or narrow by role.')
-  assert.deepEqual(exactAxTarget({ ...read, ...two, window: 12 }, { window: 11, exactName: 'Book' }), { message: unsure, detail: { matches: 2, truncated: false, candidates: sailings.slice(0, 2) } })
+  assert.deepEqual(exactAxTarget({ ...read, ...two, window: 12 }, { window: 11, exactName: 'Book' }), { message: unsure, retryable: false, detail: { reason: 'target_unknown', matches: 2, truncated: false, candidates: sailings.slice(0, 2) } })
   // A read that counted no element has no candidates, whatever text it holds.
-  assert.deepEqual(exactAxTarget({ window: 11, truncated: false, refs: 0, text: 'e1 AXButton "Search"\ne2 AXLink "Fares"' }, { window: 11, exactName: 'Book' }), { message: unsure, detail: { matches: 0, truncated: false } })
+  assert.deepEqual(exactAxTarget({ window: 11, truncated: false, refs: 0, text: 'e1 AXButton "Search"\ne2 AXLink "Fares"' }, { window: 11, exactName: 'Book' }), { message: unsure, retryable: false, detail: { reason: 'target_unknown', matches: 0, truncated: false } })
+})
+
+test("an exact name in a read of a browser's window without its page is neither none nor one, and the refusal says why the page is not there", async () => {
+  const read = { window: 11, generation: 4, truncated: false, cached: false }
+  const asked = { reason: 'page_asked', retryable: true }, hidden = { reason: 'page_hidden', retryable: false, occludedBy: [12, 14] }
+  const whyAsked = 'the app had stopped giving its pages to accessibility and was asked for them again, and the page had not come into the tree when the read ended'
+  const whyHidden = 'the window is not showing (covered by windows 12, 14), and the app builds no accessibility tree for a page then: show part of the window, or read the page over DevTools'
+  // Nothing in what was read has the name: it may be an element of the page.
+  assert.deepEqual(exactAxTarget({ ...read, text: '', refs: 0, noPage: asked }, { window: 11, exactName: 'Send order' }), {
+    message: `No element is named "Send order" in what was read, and the window's page was not in it: ${whyAsked}. The same call may find it.`,
+    detail: { matches: 0, truncated: false, reason: 'page_asked', noPage: asked },
+    retryable: true,
+  })
+  assert.deepEqual(exactAxTarget({ ...read, text: '', refs: 0, noPage: hidden }, { window: 11, exactName: 'Send order', role: 'button' }), {
+    message: `No element is named "Send order" with role button in what was read, and the window's page was not in it: ${whyHidden}.`,
+    detail: { matches: 0, truncated: false, reason: 'page_hidden', noPage: hidden },
+    retryable: false,
+  })
+  // One has it, in the toolbar. A link of the page may have it too, and the act would go to the wrong one of the two.
+  const back = 'e31 AXButton "Back" press @6,46 34×34'
+  assert.deepEqual(exactAxTarget({ ...read, text: back, refs: 1, uniqueRef: 'e31', noPage: hidden }, { window: 11, exactName: 'Back' }), {
+    message: `One element is named "Back" in what was read, and the window's page was not in it, where another may have the name: ${whyHidden}. If this one is meant, aim at it by its ref.`,
+    detail: { matches: 1, truncated: false, candidates: [back], reason: 'page_hidden', noPage: hidden },
+    retryable: false,
+  })
+  // A reason a newer helper gives is named as it came, and a page with nothing over it names no window.
+  assert.match((exactAxTarget({ ...read, text: '', refs: 0, noPage: { reason: 'page_asleep', retryable: false } }, { window: 11, exactName: 'Back' }) as { message: string }).message, /was not in it: the helper gives page_asleep as the reason\.$/)
+  assert.match((exactAxTarget({ ...read, text: '', refs: 0, noPage: { reason: 'page_hidden', retryable: false } }, { window: 11, exactName: 'Back' }) as { message: string }).message, /was not in it: the window is not showing, and the app builds/)
+  // Several are several with the page or without it, and a read that fell short for another reason says that
+  // reason, in the words there always were: neither is refused for the page.
+  const twins = 'e31 AXButton "Back" press @6,46 34×34\ne40 AXButton "Back" press @6,86 34×34'
+  assert.deepEqual(exactAxTarget({ ...read, text: twins, refs: 2, noPage: asked }, { window: 11, exactName: 'Back' }), {
+    message: '2 elements are named "Back". Aim at one by its ref, or narrow by role.',
+    retryable: false, detail: { reason: 'target_ambiguous', matches: 2, truncated: false, candidates: twins.split('\n') },
+  })
+  assert.deepEqual(exactAxTarget({ ...read, text: '', refs: 0, truncated: true, noPage: asked }, { window: 11, exactName: 'Back' }), {
+    message: 'No unique AX target: the read was cut short and may not list every match. Read the window and narrow by role or use a ref.',
+    retryable: false, detail: { reason: 'target_unknown', matches: 0, truncated: true },
+  })
+
+  // The backend's lookup passes on what the helper said of the page.
+  const port = new MemoryHelper((op, fields) => op !== 'ax_tree' ? { method_used: 'ax' }
+    : { text: fields.exact_name === 'Back' ? back : '', refs: fields.exact_name === 'Back' ? 1 : 0, ...(fields.exact_name === 'Back' ? { unique_ref: 'e31' } : {}), generation: 4, truncated: false, window: 11, cached: false, no_page: { reason: 'page_asked', retryable: true } })
+  const ax = new AxBackend(new HelperClient(port))
+  const none = await ax.named(11, 'Send order') as AxUnresolved
+  assert.deepEqual([none.detail.matches, none.detail.reason, none.detail.noPage, none.retryable], [0, 'page_asked', asked, true])
+  const one = await ax.named(11, 'Back') as AxUnresolved
+  assert.deepEqual(['ref' in one, one.detail.matches, one.detail.candidates, one.retryable], [false, 1, [back], true])
+
+  // Text that named no element, which the helper did not send for the same reason: its refusal carries the same words.
+  const unseen = refusalFromHelper({
+    error: 'failed', retryable: false, input_sent: false, reason: 'page_hidden', no_page: { reason: 'page_hidden', retryable: false },
+    detail: "other windows cover window 7, and Ferry Desk does not build a page's accessibility tree while its window is not showing, so the field that has the keyboard cannot be read, and it may be a password field; nothing was typed. Show part of the window, or act on the page over DevTools",
+  })
+  assert.deepEqual([unseen.code, unseen.retryable, unseen.sent, unseen.detail?.reason, unseen.detail?.noPage], ['unavailable', false, false, 'page_hidden', { reason: 'page_hidden', retryable: false }])
+  assert.match(unseen.message, /^page_hidden: other windows cover window 7, /)
+  // A refusal that says nothing of a page has no such field.
+  assert.equal('noPage' in refusalFromHelper({ error: 'failed', detail: 'e3 (button "OK") is disabled; nothing was done', retryable: false, reason: 'disabled' }).detail!, false)
 })
 
 test('the backend reads an exact name fresh, and takes words or a role to an element only when one is best', async () => {
@@ -4726,12 +4906,12 @@ test('the backend reads an exact name fresh, and takes words or a role to an ele
 
   assert.deepEqual(await ax.only(11, { name: 'all tabs' }), { ref: 'e20', line: 'e20 AXButton "Close all tabs" press @700,6 90×16' })
   assert.deepEqual(await ax.only(11, { name: 'Close' }), {
-    message: '2 AXButton elements match "Close". Aim at one by its ref.',
-    detail: { matches: 2, candidates: ['e10 AXButton "Close" press @328,6 16×16 in Group "Harbour line"', 'e11 AXButton "Close" press @566,6 16×16 in Group "Island line"'] },
+    message: '2 AXButton elements match "Close". Aim at one by its ref.', retryable: false,
+    detail: { reason: 'target_ambiguous', matches: 2, candidates: ['e10 AXButton "Close" press @328,6 16×16 in Group "Harbour line"', 'e11 AXButton "Close" press @566,6 16×16 in Group "Island line"'] },
   })
   assert.deepEqual(await ax.only(11, { role: 'button' }), {
-    message: '3 elements have role AXButton. Aim at one by its ref, or add a name.',
-    detail: { matches: 3, candidates: TABS.split('\n').slice(1).filter(line => !line.includes('"close"')) },
+    message: '3 elements have role AXButton. Aim at one by its ref, or add a name.', retryable: false,
+    detail: { reason: 'target_ambiguous', matches: 3, candidates: TABS.split('\n').slice(1).filter(line => !line.includes('"close"')) },
   })
   assert.equal(await ax.only(11, { name: 'Sailings' }), undefined)
   assert.deepEqual(await ax.only(11, { ref: 'e9', name: 'whatever' }), { ref: 'e9' }, 'a ref is taken as given')
@@ -4741,16 +4921,29 @@ test('the backend reads an exact name fresh, and takes words or a role to an ele
   const sailings = Array.from({ length: 3 }, (_, i) => `e${40 + i} AXButton "Book" press @700,${90 + i * 30} 60×22`)
   for (const flaw of [{ truncated: true }, { truncated: false, timed_out: true }]) {
     const cut = new AxBackend(new HelperClient(new MemoryHelper(op => op === 'ax_tree' ? { text: sailings.join('\n'), refs: 3, window: 11, ...flaw } : {})))
-    assert.deepEqual(await cut.only(11, { name: 'Book' }), { message: '3 or more AXButton elements match "Book". Aim at one by its ref.', detail: { matches: 3, truncated: true, candidates: sailings } }, JSON.stringify(flaw))
+    assert.deepEqual(await cut.only(11, { name: 'Book' }), { message: '3 or more AXButton elements match "Book". Aim at one by its ref.', retryable: false, detail: { reason: 'target_ambiguous', matches: 3, truncated: true, candidates: sailings } }, JSON.stringify(flaw))
     assert.equal((await cut.only(11, { role: 'button' }) as { message: string }).message, '3 or more elements have role AXButton. Aim at one by its ref, or add a name.')
   }
+  // No match in a read that fell short is not none. A caller with no other way to the element asks to be told
+  // (`unsure`): the answer is unresolved, and only a read that ran out of time may tell the next time. Without
+  // it the answer is nothing, as it was, and a whole read with no match is none either way.
+  for (const [flaw, how, retryable] of [[{ truncated: true }, 'was cut short', false], [{ truncated: false, timed_out: true }, 'ran out of time', true]] as const) {
+    const short = new AxBackend(new HelperClient(new MemoryHelper(op => op === 'ax_tree' ? { text: '', refs: 0, window: 11, ...flaw } : {})))
+    assert.equal(await short.only(11, { name: 'Book' }), undefined, JSON.stringify(flaw))
+    assert.deepEqual(await short.only(11, { name: 'Book' }, { unsure: true }), {
+      message: `No unique AX target: the read ${how} and may not list every match. Read the window and narrow by role or use a ref.`,
+      retryable, detail: { reason: 'target_unknown', matches: 0, truncated: true },
+    }, JSON.stringify(flaw))
+  }
+  const whole = new AxBackend(new HelperClient(new MemoryHelper(op => op === 'ax_tree' ? { text: '', refs: 0, window: 11, truncated: false } : {})))
+  assert.equal(await whole.only(11, { name: 'Book' }, { unsure: true }), undefined)
   // The read that listed them is the one that says so: whole in view and cut past it, and the other way round.
   const below = sailings.map(line => line.replace(' @', ' offscreen @'))
   for (const [cutInView, cutPast, floor] of [[false, true, true], [true, false, false]] as const) {
     const far = new MemoryHelper((op, f) => op === 'ax_tree' ? { text: f.offscreen ? below.join('\n') : '', refs: f.offscreen ? 3 : 0, window: 11, truncated: f.offscreen ? cutPast : cutInView, ...(f.offscreen ? {} : { offscreen: 5 }) } : {})
     far.hello = { ...far.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
     assert.deepEqual(await new AxBackend(new HelperClient(far)).only(11, { name: 'Book' }, { offscreen: true }), {
-      message: `3${floor ? ' or more' : ''} AXButton elements match "Book". Aim at one by its ref.`, detail: { matches: 3, ...(floor ? { truncated: true } : {}), candidates: below, offscreen: true },
+      message: `3${floor ? ' or more' : ''} AXButton elements match "Book". Aim at one by its ref.`, retryable: false, detail: { reason: 'target_ambiguous', matches: 3, ...(floor ? { truncated: true } : {}), candidates: below, offscreen: true },
     }, JSON.stringify({ cutInView, cutPast }))
   }
 

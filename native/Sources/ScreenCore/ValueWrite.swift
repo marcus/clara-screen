@@ -136,6 +136,20 @@ public enum ValueLadder {
     }
     return "read the element before trying another way"
   }
+
+  /// What the refusal of a set_value names in place of a write the control refuses outright: its value is
+  /// read-only, and nothing was written. A `type` adds to what a field holds and `keys` carry no value, so neither
+  /// replaces one. A control that takes typed text gets the same call by the keyboard, which selects what it
+  /// holds and types over it, with the condition that it takes typing: an editor that keeps its value from
+  /// accessibility does, and a field that is read-only for the person does not. A password field is never typed
+  /// into by a set_value, so for it the sentence names a `type` and says what that does. Any other control gets
+  /// what `hint` names for it.
+  public static func insteadOfWrite(role: String, subrole: String = "", actions: [String], secure: Bool) -> String {
+    if secure { return "Type it by the field's ref instead: keys add to what the field holds" }
+    if takesKeys(role: role, secure: false) { return "Where it takes typing, send the value with method event, which selects what the field holds and types over it; a type would add to it" }
+    let words = hint(role: role, subrole: subrole, actions: actions, method: .auto)
+    return words.prefix(1).uppercased() + words.dropFirst()
+  }
 }
 
 // MARK: the runner's refusals
@@ -224,7 +238,10 @@ extension Runner {
   /// nothing else (SelectionDoubt). What follows a Select All replaces everything in whatever has the keyboard,
   /// so nothing followed. The same call would end the same way, so it is not one to send again, and each case
   /// names what to do: the field's other actions, a click on it, or a read of the window once a Select All went.
-  static func selectionUnconfirmed(_ w: WindowInfo, _ info: NodeInfo, _ doubt: SelectionDoubt, by how: FieldSelection = .selectAll) -> ScreenError {
+  /// `appNamesIt`: the app names the field as its keyboard focus, for a field that is asked for its own selection
+  /// all the same (a stepper's), so that the sentence does not say the app is silent about it.
+  static func selectionUnconfirmed(_ w: WindowInfo, _ info: NodeInfo, _ doubt: SelectionDoubt, by how: FieldSelection = .selectAll,
+                                   appNamesIt: Bool = false) -> ScreenError {
     let field = called(info)
     let what: String
     switch doubt {
@@ -240,6 +257,11 @@ extension Runner {
       what = "\(w.app) does not say that \(field) has the keyboard, and \(field) reports no text selection that would show it, so no Select All was pressed and nothing was typed; click \(field) and send the value again"
     case .kept:
       what = "\(field) reported its text selected before any Select All and kept that when its caret was moved, so a Select All could not be shown to reach it; none was pressed and nothing was typed; click \(field) and send the value again"
+    // A stepper's field is asked for its own selection whatever the app names, since the app naming it does not
+    // show that it edits text. Where the app does name it the Select All went to it and selected nothing it
+    // reports, so a click would change nothing: the way on is what the control offers besides typing.
+    case .unshown where appNamesIt:
+      what = "\(w.app) names \(field) as its keyboard focus, and \(field) did not show its text selected after Select All, so nothing was typed over it; read the window, then \(ValueLadder.hint(role: info.role, subrole: info.subrole, actions: info.actions, method: .auto))"
     case .unshown:
       what = "\(w.app) does not say that \(field) has the keyboard, and \(field) did not show its text selected after Select All, so nothing was typed over it; click \(field) and send the value again"
     case .unnamed:
@@ -302,6 +324,23 @@ extension Runner {
   static func focusOnAnotherField(_ w: WindowInfo, field: NodeInfo, other: NodeInfo) -> ScreenError {
     ScreenError(.failed, "\(w.app) has its keyboard focus on \(called(other)), where a value written to \(called(field)) in a web page would go; nothing was written. Click \(called(field)) first, then send the value again",
                 retryable: false, extra: ["reason": "focus_elsewhere"])
+  }
+
+  /// The refusal for the keys of a set_value into a web page when a password field keeps the keyboard: the app
+  /// goes on naming one as its focus after the field was focused, and clicked where a click could go. No key
+  /// went, since keys go to what has the keyboard. It does not name method foreground, as the refusal for any
+  /// other element that keeps the keyboard does: that way writes the value first, and the write is stopped for
+  /// the same password field before anything is sent (focusOnPassword), with the window in front too. So it is
+  /// that stop's refusal, by its reason and its click. `clicked`: a click went for the keyboard and changed
+  /// nothing, which is input, so the window is read before anything else.
+  static func keysBesidePassword(_ w: WindowInfo, _ info: NodeInfo, clicked: Bool) -> ScreenError {
+    var extra: JSON = ["reason": "secure_field"]
+    if clicked { extra["focus_click"] = true }
+    let field = called(info)
+    let next = clicked ? "\(field) was clicked once for the keyboard, so read the window before sending anything more"
+                       : "Click \(field) first, then send the value again"
+    return ScreenError(.failed, "\(w.app) kept its keyboard focus in a password field, where the keys of a value for \(field) would go; nothing was typed. \(next)",
+                       retryable: false, extra: extra)
   }
 
   /// The refusal for a field that turned into a password field when the keyboard, or the page's focus, was put on

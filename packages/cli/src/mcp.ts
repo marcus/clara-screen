@@ -16,14 +16,14 @@ import {
   ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
   SocketHelperPort, VlaBackend, callerColour, countingSent, hexColour, listedAs, parsePolicyConfig, refuseUnknownKeys, strayKeys,
 } from '../../core/src/index.ts'
-import { InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, borrowRefused, validateExpectation, waitBudget, waitsOnPage } from '../../core/src/router/session.ts'
+import { DIALOG_KINDS, InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, borrowRefused, validateExpectation, waitBudget, waitsOnPage } from '../../core/src/router/session.ts'
 import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.ts'
 import { chooses, optionText } from '../../core/src/router/target-facts.ts'
 import { ELSEWHERE, HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
 import type { ExitDialog, ExitDialogs, Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
 import type { ActKind, ActionClass, AddressProbe, AfterShot, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
-export const VERSION = '0.4.0'
+export const VERSION = '0.5.0'
 /**
  * The revisions of the protocol the server speaks, the latest first. A client that asks for one of them is answered
  * with it, and one that asks for any other with the first. Beyond 2025-06-18, 2025-11-25 asks this of a server that
@@ -230,7 +230,7 @@ const STEP = {
 export const TOOLS: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
-    description: `Do something to a window and let the engine pick how. Verbs: ${INTENT_VERBS.join(', ')}. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Use {exactName, role?} for a whole label. Ambiguous matches return error.detail.candidates before any route is tried. A named target is looked for once past the visible part of the window unless a control of that very name is in view (an exactName: unless an element in view has it); a match from a look there that was cut short comes back as a candidate, and one that stays out of view when asked to scroll there is refused with its ref (reason out_of_view). choose (not set_field) brings a dropdown to the option text names: exact, then ignoring case, then one unique part. One approval per route covers its focus, keys, presses, click and Escape. detail has chosen, valueAfter, verified, already (nothing was sent); no match, or several, is not_found with error.detail.options or candidates. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
+    description: `Do something to a window and let the engine pick how. Verbs: ${INTENT_VERBS.join(', ')}. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Use {exactName, role?} for a whole label. Ambiguous matches return error.detail.candidates (reason target_ambiguous) before any route is tried. A named target is looked for once past the visible part of the window unless a control of that very name is in view (an exactName: unless an element in view has it); a match from a look there that was cut short comes back as a candidate, and one that stays out of view when asked to scroll there is refused with its ref (reason out_of_view). choose (not set_field) brings a dropdown to the option text names: exact, then ignoring case, then one unique part. One approval per route covers its focus, keys, presses, click and Escape. detail has chosen, valueAfter, verified, already (nothing was sent); no match, or several, is not_found with error.detail.options or candidates. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['window'],
       properties: {
@@ -288,7 +288,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_look',
-    description: 'Screenshot a window. Returns a shot id and the image path. When occluded is true, the windows in occludedBy cover the entire image region. Pixels may be stale, so prefer desktop_ax. Shot pixels can be used as targets in this process or a later one. edge sets the longest side in pixels, and the result\'s edge says when the image came back smaller (clamped). crop takes only part of the window, and the result\'s crop says whether it was applied.',
+    description: 'Screenshot a window. Returns a shot id and the image path. When occluded is true, the windows in occludedBy cover the entire image region. Pixels may be stale, so prefer desktop_ax. Shot pixels can be used as targets in this process or a later one. edge sets the longest side in pixels, and the result\'s edge says when the image came back smaller (clamped). crop takes only part of the window, and the result\'s crop says whether it was applied. ms and bytes say what the picture cost: the helper\'s time and the file\'s size.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side of the image in pixels (default 1280; the helper has a ceiling).' }, crop: { description: 'Part of the window in window points from its top left: {x, y, width, height} or "x,y,w,h". Or a rectangle seen in an earlier look, in that image\'s pixels, whatever its crop and scale: {shot, x, y, width, height} or "shot:<id>:x,y,w,h". Past that image\'s edge it is cut, and the result\'s crop says cut.', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image.' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
   },
   {
@@ -298,21 +298,22 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_ax',
-    description: 'Read a window as text with element refs. A line says the state the app reports: selected, checked (a menu item), expanded or collapsed, level=N (an outline row), running (a Dock item). A line cuts a long label or value, and clipped counts those: read one by ref (element has its label and value whole, line breaks and quotes kept), or pass full to fit as much of each as maxBytes leaves (no element is dropped; a text still cut is followed by its size, valueBytes=N). Only the visible part of the window is read, and offscreen counts what lies outside it (a page below the fold, rows scrolled away): offscreen: true reads and searches there too, each such line marked offscreen, within maxBytes. in: "web" keeps a read to the page in a browser window, without its toolbar and tabs. ' + MENUBAR + ' A menubar read names in blockedBy the dialog of the app that holds its menu commands back from the window, while one is open: act in that window first. If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. A page attached over DevTools is read as an outline that takes query, role, exactName and maxBytes, in waits too. Its lines have no ref (refs counts them) and say offscreen outside the viewport. When it leaves elements out, truncated is true, omitted counts them and its last line says how many.',
+    description: 'Read a window as text with element refs. A line says the state the app reports: selected, checked (a menu item), expanded or collapsed, level=N (an outline row), running (a Dock item). titlebar marks the close, minimize, zoom and full screen buttons of the window itself. A line cuts a long label or value, and clipped counts those: read one by ref (element has its label and value whole, line breaks and quotes kept), or pass full to fit as much of each as maxBytes leaves (no element is dropped; a text still cut is followed by its size, valueBytes=N). Only the visible part of the window is read, and offscreen counts what lies outside it (a page below the fold, rows scrolled away): offscreen: true reads and searches there too, each such line marked offscreen, within maxBytes. in: "web" keeps a read to the page in a browser window, without its toolbar and tabs. ' + MENUBAR + ' A menubar read names in blockedBy the dialog of the app that holds its menu commands back from the window, while one is open: act in that window first. If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. A page attached over DevTools is read as an outline that takes query, role, exactName and maxBytes, in waits too. Its lines have no ref (refs counts them) and say offscreen outside the viewport. When it leaves elements out, truncated is true, omitted counts them and its last line says how many. ms is the helper\'s time and visited the elements it walked; a cached read has neither.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, full: { type: 'boolean' }, offscreen: { type: 'boolean' }, in: { type: 'string', enum: ['web'] }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' },
       gone: { type: 'boolean', description: 'With waitMs: wait until a fresh, complete read of what is in view has no match, or the window closes. neverSeen: no look matched. offscreen, omitted: elements and rows out of view that were not read, so what went may only have moved there.' } } },
   },
   {
     name: 'desktop_act',
-    description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. Native scroll with no target scrolls at the middle of the window. Page scroll takes a point and optional mods. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". A shot target is refused as stale_shot once its window changed, you scrolled it or its owner was seen using it. The owner is seen only while you hold the window, so no refusal does not prove the image is current. The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. targetAlreadyFront flags a background action on an app already in front during user activity. A refusal names a blocker on the desktop in error.detail.blocker. A page act that had sent all its input when a JavaScript dialog opened returns it as dialog. One cut short is refused as dialog_open, with what went out in error.detail. Nothing else reaches that page until act dialog answers it with name accept or dismiss and optional text for a prompt.',
+    description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. Native scroll with no target scrolls at the middle of the window. Page scroll takes a point and optional mods. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". A shot target is refused as stale_shot once its window changed, you scrolled it or its owner was seen using it. The owner is seen only while you hold the window, so no refusal does not prove the image is current. The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. targetAlreadyFront flags a background action on an app already in front during user activity. A refusal names a blocker on the desktop in error.detail.blocker. A page act that had sent all its input when a JavaScript dialog opened returns it as dialog. One cut short is refused as dialog_open, with what went out in error.detail. Nothing else reaches that page until act dialog answers it with name accept or dismiss and optional text for a prompt. timing says where the time went, in ms: the helper\'s stages, their sum total, and call, the whole call. A refusal has none.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['act', 'window'],
       properties: {
-        expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match.' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
+        expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match, and "text:back" or {name|text, role?} for the one element those words fit, as on desktop_intent. Either takes in:"web".' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
         method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
         mods: { type: 'array', items: { type: 'string' } },
         borrowFocus: { type: 'boolean', description: 'For click or press on a ref, method auto or ax. A control in a page that a press leaves closed can need keyboard focus and its key. Behind other apps that way is left out (tried says ax_focus_key not_in_front), since the focus write can bring the app forward. true allows it: the app may come forward for the key, the front is handed back, and tookFocus and focusRestored say what was taken.' },
         text: { type: 'string' }, keys: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Keys in order, such as ["cmd+a","delete"]. A string is a list of one. Commas and spaces separate combinations. Write space for the space bar.' }, name: { type: 'string', description: 'For dialog: accept or dismiss. For act "action": choose with text for a dropdown option, an action the element lists, or a state verb that reaches a state and reads it back (already: true when it was so): check, uncheck, expand, collapse, clear, scroll_to, select (the element\'s own selected state: a row, a tab, a cell through its row; not a dropdown\'s option).' },
+        dialog: { type: 'string', enum: [...DIALOG_KINDS], description: 'For dialog: the kind the answer is for. With another kind open nothing is answered (dialog_changed).' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
         generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since. Refused over DevTools (method cdp, or a headless page), where no act is held to one.' },
         settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Ms to wait before the effect is read (default 200). Raise it when a window that is slow to show a change, such as a browser window, reads no_effect. Over DevTools (method cdp, or a headless page) no effect is read, so a wait is refused there: use expect with waitMs.' },
@@ -337,13 +338,13 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_batch',
-    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default, and so does a click by point, or one sent to an element as a pointer event, that only moved keyboard focus: the keys would go wherever the keyboard is. It stops too when the click says stillClosed, whatever effect stands beside it: the control still reads closed, so nothing shows where those keys would go. One that says already passes when it says focused too (the field had the keyboard), and stops when it says selected: nothing read says where the keys would go. Each of these stops names detail.reason click_unseen. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures, except after a step whose input went out and is not known to have done what was asked (delivery_unknown, wrong_field, focus_changed, a count in typedChars or combosSent, or inconclusive) or that a password field stopped (secure_field). ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify: steps with no observed change, and clicks that said stillClosed. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
+    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default, and so does a click by point, or one sent to an element as a pointer event, that only moved keyboard focus: the keys would go wherever the keyboard is. It stops too when the click says stillClosed, whatever effect stands beside it: the control still reads closed, so nothing shows where those keys would go. One that says already passes when it says focused too (the field had the keyboard), and stops when it says selected: nothing read says where the keys would go. Each of these stops names detail.reason click_unseen. A step between the click and those keys changes nothing of this unless it places the keyboard itself: a click or a press, or a focus, type or keys with a target. A scroll, a set_value, a set_field, an action, a drag or a menu command leaves the keyboard where it was. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures, except after a step whose input went out and is not known to have done what was asked (delivery_unknown, wrong_field, focus_changed, a count in typedChars or combosSent, or inconclusive) or that a password field stopped (secure_field), and after a failed click or press that untargeted keys or type follow, unless its error says sent false: those keys are held back with or without continueOnError. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify: steps with no observed change, and clicks that said stillClosed. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['steps'],
       properties: {
         steps: { type: 'array', minItems: 1, items: STEP },
         holdForeground: { type: 'boolean', description: 'Focus the first native target before step one and hold through reads and input. Keys and type on that target default to foreground. Hand back once at the end unless already held.' },
-        expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data from successful acts.' }, continueOnError: { type: 'boolean', description: 'A step whose input went out and is not known to have done what was asked still ends the batch: delivery unknown (detail.reason delivery_unknown), a value that went into another field (detail.reason wrong_field), a check that could not be made (code inconclusive), or keys that stopped part-way (detail.reason focus_changed, or a count in detail.typedChars or detail.combosSent). A step that a password field stopped (detail.reason secure_field) ends it too. Read the window first.' },
+        expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data and timing from successful acts.' }, continueOnError: { type: 'boolean', description: 'A step whose input went out and is not known to have done what was asked still ends the batch: delivery unknown (detail.reason delivery_unknown), a value that went into another field (detail.reason wrong_field), a check that could not be made (code inconclusive), or keys that stopped part-way (detail.reason focus_changed, or a count in detail.typedChars or detail.combosSent). A step that a password field stopped (detail.reason secure_field) ends it too. So does a failed click or press that keys or type with no target follow in its window, unless its error says sent false: those keys are not sent. Read the window first.' },
         afterShot: { type: 'boolean', description: 'One picture when the batch ends or stops, of the window its last act or intent step went to: afterShot on the result, as on desktop_act. Where the last step that ran took one for itself, it is that one. A step asks for its own in args.' },
       },
     },
@@ -444,11 +445,20 @@ const isMutation = (tool: string) => tool === 'desktop_act' || tool === 'desktop
  * it. A step that a password field stopped (`secure_field`) ends the batch as well: the keyboard is where the
  * steps after it were not planned to find it. These are the marks that end an intent before it tries another
  * route. A tool throws its refusal, an act or an intent returns it in its result.
+ *
+ * `keysNext`: the step is a click or a press that keys naming no target follow in its window. Those keys were
+ * planned for what it was to do and go wherever the keyboard is, so such a step counts however it failed, unless
+ * its failure says that nothing was sent (`sent: false`, a promise: capabilities/sent.ts). That is this batch's
+ * own stop for it (`click_unseen`, whose sentence says that the keys were not sent), and the step's own refusal
+ * after input went: a press that was delivered and then found its ref covered.
  */
 const READ_FIRST: ReadonlySet<unknown> = new Set(['delivery_unknown', 'wrong_field', 'focus_changed', 'secure_field'])
-const inputWent = (entry: BatchStepResult): boolean =>
-  [entry.error, isObject(entry.result) ? entry.result.error : undefined].some(e => isObject(e) && (e.code === 'inconclusive'
-    || (isObject(e.detail) && (READ_FIRST.has(e.detail.reason) || Number(e.detail.typedChars) > 0 || Number(e.detail.combosSent) > 0))))
+const inputWent = (entry: BatchStepResult, keysNext = false): boolean => {
+  const result = isObject(entry.result) ? entry.result : undefined
+  if ([entry.error, result?.error].some(e => isObject(e) && (e.code === 'inconclusive'
+    || (isObject(e.detail) && (READ_FIRST.has(e.detail.reason) || Number(e.detail.typedChars) > 0 || Number(e.detail.combosSent) > 0))))) return true
+  return keysNext && (entry.error ? entry.error.sent : result?.sent) !== false
+}
 const isOpened = (window: unknown) => window === '$new' || window === '$opened'
 
 function intentArgs(input: Args, prefix = ''): Args {
@@ -529,7 +539,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     const args = !isOpened(call.args.window) ? call.args : { ...(call.tool === 'desktop_ax' && (own.exactName || own.query || own.role) ? call.args : own), window: 1 }
     await rehearse(runtime, call.tool, args, `steps[${i}]: `)
   }
-  // A read or a step in another window does not remove the dependency. The next input in this window decides.
+  // A read or a step in another window does not remove the dependency, and neither does a step in this window
+  // that leaves the keyboard where it is. The next step in this window that places the keyboard decides.
   const keyboardNext = new Set<number | '$new'>()
   // The clicks and presses that keys naming no target follow in their window, with how each is aimed: by a point,
   // or by an element. Those keys go wherever the keyboard is, so such a step meets its requirement, this rule's or
@@ -546,7 +557,9 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       if (!call.args.expect && call.requireEffect === undefined) call.requireEffect = true
     }
     if ((action === 'type' || action === 'keys') && call.args.target === undefined) keyboardNext.add(window)
-    else keyboardNext.delete(window)
+    // Keys that name no target go where the last step that placed the keyboard put it. A scroll or a value written
+    // between the click and the keys places nothing, so the keys are still the click's to answer for.
+    else if (placesKeyboard(action, call.args)) keyboardNext.delete(window)
   }
   const unverified: number[] = []
   const results: BatchStepResult[] = []
@@ -625,7 +638,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           // that the click did what it was sent for.
           else if (!verified && (state ? !state.reached : leftClosed(result) || (effectOf(result) !== 'changed' && !saidAlready(result)))) unverified.push(i)
           if (entry.ok && args.compact === true && call.tool === 'desktop_act' && isObject(result)) {
-            const { raw, ...receipt } = result
+            // Where the time went goes with the raw data: the step says how long it took (ms) either way.
+            const { raw, timing, ...receipt } = result
             entry.result = saidOnce(receipt)
           }
         }
@@ -647,9 +661,10 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       if (pictured) own = isMutation(call.tool) ? ownAfterShot(entry) : undefined
       // continueOnError is for a step that did nothing. One whose reply was lost may have run, and one whose check
       // could not be made, whose value went into another field, or that names keys it sent before it was refused,
-      // did run: the steps after it were planned for a window it may have changed, so the batch ends there. The
-      // step's error says what to read.
-      if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true || inputWent(entry)) break }
+      // did run: the steps after it were planned for a window it may have changed, so the batch ends there. So it
+      // does at a click or a press that keys naming no target follow, unless it sent nothing: those keys are held
+      // back for it in this mode as in the other. The step's error says what to read.
+      if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true || inputWent(entry, beforeKeys.has(call))) break }
     }
     // The one picture asked of the batch, of the window its last act or intent went to, taken before a foreground
     // the batch holds is given back. Where the last step that ran took one for itself, that is this picture already
@@ -762,6 +777,16 @@ function basisOf(result: unknown): string[] | undefined {
 }
 /** The ways of a click that the app answers itself: a press through accessibility, and the key of a control in a page. */
 const PRESSED: ReadonlySet<string> = new Set(['ax', 'ax_focus_key'])
+/**
+ * Whether a step of a batch puts the keyboard somewhere itself: a click or a press, and a focus, text or keys that
+ * name the element they go to. Keys with no target after such a step go where it put them, so a click before it
+ * no longer answers for them. Every other act and intent leaves the keyboard where it was: a scroll, a drag, an
+ * action, a value written through accessibility (`set_value`, and `set_field`, whose first route is that write), a
+ * menu command, a choice in a dropdown, the answer to a page's dialog, and a focus that names no element, which
+ * brings the window forward and moves nothing in it. `action` is the act's kind or the intent's verb.
+ */
+const placesKeyboard = (action: unknown, args: Args): boolean =>
+  action === 'click' || action === 'press' || ((action === 'focus' || action === 'type' || action === 'keys') && args.target !== undefined)
 /** Whether a click or press step is aimed by a point (a window point, or a pixel of a picture) and not by an element. */
 function aimsByPoint(tool: string, args: Args): boolean {
   try {
@@ -943,9 +968,12 @@ const pointOf = (value: unknown, what: string): { x: number; y: number } => {
 // The keys an object takes in each place one is read. The schemas say them in prose: listing them there too would
 // cost every client the bytes on every connection.
 const POINT_AIM = ['ref', 'point', 'shot', 'x', 'y', 'shotPoint']
-const ACT_TARGET = [...POINT_AIM, 'exactName', 'role']
-/** The keys of each way to aim an act, in the order actTargetOf reads them: the first a target has is its aim. */
-const ACT_AIMS = [['exactName', 'role'], ['ref'], ['point'], ['shotPoint'], ['shot', 'x', 'y'], ['x', 'y']]
+const ACT_TARGET = [...POINT_AIM, 'exactName', 'name', 'text', 'role', 'in']
+/**
+ * The keys of each way to aim an act, in the order actTargetOf reads them: the first a target has is its aim. A
+ * role alone is an aim only where nothing else is, so it comes last.
+ */
+const ACT_AIMS = [['exactName', 'role', 'in'], ['name', 'role', 'in'], ['text', 'role', 'in'], ['ref'], ['point'], ['shotPoint'], ['shot', 'x', 'y'], ['x', 'y'], ['role', 'in']]
 const INTENT_TARGET = ['ref', 'role', 'name', 'exactName', 'text', 'selector', 'point', 'shotPoint', 'description', 'shot', 'x', 'y']
 const REGION = ['x', 'y', 'width', 'height', 'w', 'h']
 const CROP = [...REGION, 'shot']
@@ -953,13 +981,13 @@ const NO_PROGRESS = Object.keys(VLA_CONTROLS.noProgress.properties)
 
 /**
  * Refuses a key a target does not take, in it and in the point or shot point it holds. A suggestion is made only
- * where taking it gives a target: beside an aim, only that aim's own keys. An act's exactName is offered for a name.
- * An intent takes both, and they differ: its name also fits a label that only holds the words.
+ * where taking it gives a target: beside an aim, only that aim's own keys. An act and an intent take a name in the
+ * same two ways, and they differ: exactName is the whole label, and name also fits a label that only holds the words.
  */
 function targetKeys(value: unknown, what: string, accepted: readonly string[]): void {
   if (!isObject(value)) return
   const aim = accepted === INTENT_TARGET ? undefined : ACT_AIMS.find(keys => accepted.includes(keys[0]!) && value[keys[0]!] !== undefined)
-  refuseUnknownKeys(what, value, accepted, accepted === ACT_TARGET && !aim ? { name: 'exactName' } : {}, aim ?? accepted)
+  refuseUnknownKeys(what, value, accepted, {}, aim ?? accepted)
   if (isObject(value.point)) refuseUnknownKeys(`${what}.point`, value.point, ['x', 'y'])
   if (isObject(value.shotPoint)) refuseUnknownKeys(`${what}.shotPoint`, value.shotPoint, ['shot', 'x', 'y'])
 }
@@ -967,24 +995,48 @@ function targetKeys(value: unknown, what: string, accepted: readonly string[]): 
 /**
  * A desktop_act target in either spelling, as the session takes it: `{ref}`, `{point: {x, y}}` or `{shot, x, y}`.
  * Strings are `ref:e12` (or a bare ref), `point:120,40` (or a bare `120,40`) and `shot:<id>:x,y`.
+ *
+ * A target (never `to` or a point of a path) is also an element by its name. `{exactName, role?}` or the string
+ * `name:Go Back` is the whole label in the same case, as it always was here. `{name, role?}`, `{text, role?}`,
+ * `{role}` or the string `text:back` are the words of a desktop_intent target, which fit a label or a value that
+ * holds them. Either takes `in: "web"`. So the string `name:` is the exact name on an act and the words on an
+ * intent: that spelling is older than the object, and what it presses is left as it was.
  */
 export function actTargetOf(value: unknown, what = 'target'): Record<string, unknown> {
   const wrong = (): ScreenRefusal => bad(`${what} is {ref}, {point: {x, y}} or {shot, x, y}, or a string: "ref:e12", "point:120,40", "shot:<id>:x,y"`)
   targetKeys(value, what, what === 'target' ? ACT_TARGET : POINT_AIM)
   if (what === 'target' && (typeof value === 'string' && value.startsWith('name:') || isObject(value) && 'exactName' in value)) {
     const named = typeof value === 'string' ? { exactName: value.slice(5).trim() } : value
-    if (typeof named.exactName !== 'string' || !named.exactName.trim() || Object.keys(named).some(k => k !== 'exactName' && k !== 'role')) throw wrong()
+    if (typeof named.exactName !== 'string' || !named.exactName.trim() || Object.keys(named).some(k => k !== 'exactName' && k !== 'role' && k !== 'in')) throw wrong()
+    if (isObject(value) && value.in !== undefined && value.in !== 'web') throw bad(`${what}.in takes "web": only what is inside the window's web page`)
     return named
   }
+  // The first aim a target has is its aim (ACT_AIMS): a role beside a ref or a point is not a name, as it never was.
+  const aim = what === 'target' && isObject(value) ? ACT_AIMS.find(keys => value[keys[0]!] !== undefined) : undefined
+  if (isObject(value) && aim && ['name', 'text', 'role'].includes(aim[0]!)) {
+    const beside = Object.keys(value).filter(key => !aim.includes(key))
+    if (beside.length) throw bad(`${what}: ${aim[0]} goes with ${aim.slice(1).join(' and ')} and nothing else, and ${beside.join(', ')} was given beside it`)
+    const { name, text, role } = value
+    if ([name, text, role].some(v => v !== undefined && (typeof v !== 'string' || !v.trim()))) throw bad(`${what}: name, text and role are each a nonempty string`)
+    if (value.in !== undefined && value.in !== 'web') throw bad(`${what}.in takes "web": only what is inside the window's web page`)
+    return Object.fromEntries(Object.entries({ name, text, role, in: value.in }).filter(([, v]) => v !== undefined))
+  }
+  if (isObject(value) && value.in !== undefined) throw bad(`${what}.in narrows where a name is looked for: it goes with exactName, name, text or role`)
   if (typeof value === 'string') {
     const text = value.trim()
-    // An intent's spelling. Any other string here is a ref, and this one would be sent to the helper as one.
-    if (text.startsWith('exactName:')) {
+    // An intent's spelling, in any case. Any other string here is a ref, and this one would be sent to the helper as one.
+    if (/^exactname:/i.test(text)) {
       const name = text.slice(10).trim()
       if (what !== 'target' || !name) throw wrong()
       // The name is said back in the spelling that works, unless that takes the refusal past 200 bytes.
       const say = (shown: string): string => `${what}: "exactName:" is how desktop_intent spells an exact name. Here it is ${JSON.stringify(`name:${shown}`)} or ${JSON.stringify({ exactName: shown })}`
       throw bad(Buffer.byteLength(say(name)) > 200 ? say('...') : say(name))
+    }
+    // The words of an intent's target. Only an act's target is an element by its name.
+    if (text.startsWith('text:')) {
+      const words = text.slice(5).trim()
+      if (what !== 'target' || !words) throw wrong()
+      return { text: words }
     }
     if (text.startsWith('point:')) return { point: pointOf(text.slice(6), what) }
     if (text.startsWith('shot:')) { const s = shotXy(text.slice(5)); if (!s) throw bad(`${what}: a shot point is "shot:<id>:x,y"`); return s }
@@ -1168,7 +1220,7 @@ export const KINDS: Readonly<Record<string, { by: string; takes: Readonly<Record
   desktop_act: {
     by: 'act',
     takes: {
-      press: ['target', 'button', 'count', 'mods', 'borrowFocus'], action: ['target', 'name'], dialog: ['name', 'text'], click: ['target', 'button', 'count', 'mods', 'borrowFocus'],
+      press: ['target', 'button', 'count', 'mods', 'borrowFocus'], action: ['target', 'name'], dialog: ['name', 'text', 'dialog'], click: ['target', 'button', 'count', 'mods', 'borrowFocus'],
       drag: ['target', 'to', 'path', 'button', 'mods'], scroll: ['target', 'dx', 'dy', 'unit'], type: ['target', 'text', 'confirm'],
       keys: ['target', 'keys', 'text', 'mods'], set_value: ['target', 'text', 'confirm'], focus: ['target'],
     } satisfies Record<ActKind, readonly string[]>,
@@ -1588,7 +1640,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
     }
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
-      const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'confirm', 'sensitive', 'afterShot', 'borrowFocus'])
+      const picked = pick(args, ['expect', 'generation', 'act', 'target', 'to', 'path', 'method', 'button', 'count', 'mods', 'text', 'keys', 'name', 'dialog', 'dx', 'dy', 'unit', 'confirm', 'sensitive', 'afterShot', 'borrowFocus'])
       // One string is a list of one, for the helper and a page alike. The helper reads a string itself and a page
       // pressed it letter by letter. It is not split here: how a written sequence divides is the helper's to say.
       if (args.act === 'keys' && typeof picked.keys === 'string') picked.keys = [picked.keys]
@@ -1650,7 +1702,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       if (typeof args.method !== 'string') throw bad('method is a DevTools method name such as Page.navigate')
       const window = windowOf(args)
       // The browser may come forward for what the call did (a dialog, a window): the helper hands the front back and says so.
-      let front: { tookFocus: true; focusRestored: boolean } | undefined
+      let front: { tookFocus: true; focusRestored: boolean; focusNote?: string } | undefined
       const result = await session.cdp(caller, { window, method: args.method, ...(args.params && typeof args.params === 'object' ? { params: args.params as Args } : {}) }, taken => { front = taken })
       // A call whose reply a JavaScript dialog took has none to give: the dialog is what there is to say.
       const dialog = registry.cdpFor(window)?.dialog
@@ -1708,17 +1760,24 @@ const camel = (key: string): string => key.replace(/_([a-z0-9])/g, (_, letter: s
 
 /**
  * An act result as a caller reads it. `raw` is the helper's reply as it came, and nearly all of it is said again by
- * a field beside it. A key stays in `raw` unless the field of its name in camelCase holds the same value, so one a
- * newer helper adds, or one a field says differently, still arrives. The request id and `ok: true` are the socket's
- * and say nothing of the act. With nothing left there is no `raw`.
+ * a field beside it. A key stays in `raw` unless the field of its name in camelCase says all of it: it holds the
+ * same value, or it is an object that holds each of the key's entries (`timing`, to which the session adds the
+ * whole call). So a key a newer helper adds, or one a field says differently or in part, still arrives. The
+ * request id and `ok: true` are the socket's and say nothing of the act. With nothing left there is no `raw`.
  */
 function actReceipt<T extends { raw: Record<string, unknown> }>(result: T): Omit<T, 'raw'> & { raw?: Record<string, unknown> } {
   const { raw, ...named } = result
   const said: Record<string, unknown> = named
   // `sent` is `input_sent` on the wire, where a refused key sequence has a count called `sent` already.
   const field = (key: string): string => key === 'input_sent' ? 'sent' : camel(key)
-  const left = Object.entries(raw).filter(([key, value]) => key !== 'id' && !(key === 'ok' && value === true) && !isDeepStrictEqual(said[field(key)], value))
+  const left = Object.entries(raw).filter(([key, value]) => key !== 'id' && !(key === 'ok' && value === true) && !saysAll(said[field(key)], value))
   return left.length ? { ...named, raw: Object.fromEntries(left) } : named
+}
+
+/** Whether a field says all that the helper's value does: the same value, or an object holding each of its entries as they are. */
+function saysAll(field: unknown, value: unknown): boolean {
+  if (isDeepStrictEqual(field, value)) return true
+  return isObject(field) && isObject(value) && Object.entries(value).every(([key, entry]) => isDeepStrictEqual(field[key], entry))
 }
 
 /**

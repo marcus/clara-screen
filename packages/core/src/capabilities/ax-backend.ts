@@ -6,6 +6,8 @@ import { ScreenRefusal } from '../types.ts'
 import type { Frame } from '../types.ts'
 import type { ScreenErrorCode } from '../types.ts'
 import type { AxTreeOptions, AxTreeReply, HelperClient } from './helper-port.ts'
+import { withoutPage } from './helper-port.ts'
+import type { NoPage } from './helper-port.ts'
 import type { ActResult, BackendHealth, BlockedBy, CapabilityBackend, SurfaceTarget } from './types.ts'
 
 /** What is open over a window. A menu is on top of a popover, which is on top of a sheet or a dialog. */
@@ -37,6 +39,14 @@ export interface AxFindOptions {
   fresh?: boolean
   /** When nothing in view matches, look once past the visible part of the window. */
   offscreen?: boolean
+  /** `web`: look only inside the window's web page, and not among the browser's own controls. */
+  in?: 'web'
+  /**
+   * For `only`: say when no match is not known to be none. With it, a search that matched nothing in a read that
+   * was cut short or ran out of time answers as unresolved (`target_unknown`), and not as nothing. For a caller
+   * that has no other way to the element and would else report it missing.
+   */
+  unsure?: boolean
 }
 
 /**
@@ -241,14 +251,24 @@ export function awayFromView(found: AxFound, named: { name?: string; role?: stri
 }
 
 /**
- * Why a name is not one element: what to say, how many it fits, and up to AX_CANDIDATES of their lines.
+ * Which way a name is not one element. `target_ambiguous`: it fits several. `target_not_found`: a whole read found
+ * none. `target_unknown`: the read fell short of saying which, so it says neither.
+ */
+export type AxUnresolvedReason = 'target_ambiguous' | 'target_not_found' | 'target_unknown'
+/**
+ * Why a name is not one element: what to say, which way (`reason`), how many it fits, and up to AX_CANDIDATES of
+ * their lines. Nothing was sent. `retryable`: the same lookup may answer the next time, which only a read that ran
+ * out of time or came from a cache leaves open. Several and none stay so until the name or the window changes.
  * `offscreen`: nothing in view matched, and these are what a look past the visible part of the window found.
  */
-export interface AxUnresolved { message: string; detail: { matches: number; truncated?: boolean; candidates?: string[]; offscreen?: true } }
-/** The matches of a search, best first. `truncated`: the read that listed them was cut short, so there may be more. */
-interface AxSearch { found: AxNode[]; truncated: boolean }
+export interface AxUnresolved { message: string; retryable: boolean; detail: { reason: AxUnresolvedReason | NoPage['reason']; noPage?: NoPage; matches: number; truncated?: boolean; candidates?: string[]; offscreen?: true } }
+/**
+ * The matches of a search, best first. `truncated`: the read that listed them was cut short or ran out of time, so
+ * there may be more. `timedOut`: it ran out of time, which the next read may not.
+ */
+interface AxSearch { noPage?: NoPage; found: AxNode[]; truncated: boolean; timedOut: boolean }
 /** A read by exact name, as the helper answered it. */
-export interface AxNamedRead { window: number; text: string; refs: number; truncated: boolean; uniqueRef?: string; generation?: number; cached?: boolean; timedOut?: boolean; offscreen?: number }
+export interface AxNamedRead { window: number; text: string; refs: number; truncated: boolean; uniqueRef?: string; generation?: number; cached?: boolean; timedOut?: boolean; offscreen?: number; noPage?: NoPage }
 
 /**
  * Whether a read by exact name found nothing in view and left elements outside the visible part of the window: the
@@ -265,21 +285,35 @@ export function leftOutOfView(read: AxNamedRead, window: number): boolean {
  * A read that falls short of that says neither "none" nor "one" and is refused in the words it always was, with
  * what it fell short by when it was cut or ran out of time. A whole read says which: no element has the name, or
  * this many do. The lines of the ones it counted come back with it.
+ *
+ * A read of a browser's window that has no page in it (`noPage`) is whole and lists nothing of the page. It says
+ * neither "none" nor "one" either: the name may be an element of the page, and the one element it found outside
+ * the page may share the name with one in it. Such a read is refused with why the page is not there, as `reason`
+ * and `noPage` in the detail, and `retryable` says whether the same call may find the element.
  */
 export function exactAxTarget(read: AxNamedRead, query: { window: number; exactName: string; role?: string }): AxFound | AxUnresolved {
   const nodes = parseAxText(read.text), lines = nodes.map(axLine)
   const here = read.window === query.window
   const whole = here && !read.truncated && !read.timedOut && !read.cached && Number.isInteger(read.generation)
-  if (whole && read.refs === 1 && read.uniqueRef) {
+  // What a whole read without its page leaves open: that none has the name, or that the one found is the only one.
+  const noPage = whole && read.refs <= 1 ? read.noPage : undefined
+  if (whole && !noPage && read.refs === 1 && read.uniqueRef) {
     const at = nodes.findIndex(n => n.ref === read.uniqueRef)
     return { ref: read.uniqueRef, ...(at >= 0 ? { line: lines[at]! } : {}), ...(nodes[at]?.offscreen ? { offscreen: true as const } : {}) }
   }
   const named = `named ${JSON.stringify(query.exactName)}${query.role ? ` with role ${query.role}` : ''}`
+  const reason: AxUnresolvedReason = here && read.refs > 1 ? 'target_ambiguous' : whole && read.refs === 0 ? 'target_not_found' : 'target_unknown'
+  const pageless = (): string => read.refs === 0
+    ? `No element is ${named} in what was read, and the window's page was not in it: ${withoutPage(noPage!)}.${noPage!.retryable ? ' The same call may find it.' : ''}`
+    : `One element is ${named} in what was read, and the window's page was not in it, where another may have the name: ${withoutPage(noPage!)}. If this one is meant, aim at it by its ref.`
   const message = here && read.refs > 1 ? `${read.refs}${read.truncated || read.timedOut ? ' or more' : ''} elements are ${named}. Aim at one by its ref${query.role ? '' : ', or narrow by role'}.`
+    : noPage ? pageless()
     : whole && read.refs === 0 ? `No element is ${named}. An exact name is the whole label, in the same case. Read the window for what is there.`
     : `No unique AX target${here && (read.truncated || read.timedOut) ? `: the read ${read.truncated ? 'was cut short' : 'ran out of time'} and may not list every match` : ''}. Read the window and narrow by role or use a ref.`
+  // A read that ran out of time or was answered from a cache may be whole the next time. One that was cut is cut again.
+  const retryable = reason === 'target_unknown' && here && (read.timedOut === true || read.cached === true)
   // A read that counted nothing has no candidates, whatever its text is.
-  return { message, detail: { matches: read.refs, truncated: read.truncated, ...(read.refs > 0 && lines.length ? { candidates: lines.slice(0, AX_CANDIDATES) } : {}) } }
+  return { message, retryable: noPage?.retryable ?? retryable, detail: { reason: noPage?.reason ?? reason, ...(noPage ? { noPage } : {}), matches: read.refs, truncated: read.truncated, ...(read.refs > 0 && lines.length ? { candidates: lines.slice(0, AX_CANDIDATES) } : {}) } }
 }
 
 /** Whether a label or a value of the node satisfies `test`, each compared as a name is (`fold`). */
@@ -505,8 +539,11 @@ function disabledInFront(stop: unknown, trail: readonly AxNode[]): { stop: MenuS
  * holds a ref to the same rule, and there a text field counts too where it names a list of its own.
  */
 export const AX_CHOICE_ROLES: ReadonlySet<string> = new Set(['popupbutton', 'menubutton', 'combobox', 'list', 'table', 'outline'])
-/** Why a name is not one dropdown: what to say, how many elements it fits, and up to eight of their lines. */
-export interface AxChoiceUnresolved { message: string; detail: { matches: number; candidates: string[] } }
+/**
+ * Why a name is not one dropdown: what to say, how many elements it fits, and up to eight of their lines. `reason`
+ * is `target_ambiguous` where several dropdowns are alike, as for any other name that fits several elements.
+ */
+export interface AxChoiceUnresolved { message: string; detail: { reason?: 'target_ambiguous'; matches: number; candidates: string[] } }
 
 /**
  * The dropdown a query means, among its matches, best first (see matchAxNodes). It is the first match that holds
@@ -534,7 +571,7 @@ export function choiceTarget(matches: readonly AxNode[], query: AxQuery): { ref:
   if (alike.length === 1) return { ref: best.ref }
   return {
     message: words ? `${alike.length} ${best.role} elements match ${JSON.stringify(words)}. Aim at one by its ref.` : `${alike.length} elements have role ${best.role}. Aim at one by its ref, or add a name.`,
-    detail: { matches: alike.length, candidates: lines(alike) },
+    detail: { reason: 'target_ambiguous', matches: alike.length, candidates: lines(alike) },
   }
 }
 
@@ -572,15 +609,16 @@ export class AxBackend implements CapabilityBackend {
    */
   private async search(window: number, query: AxQuery, options: AxFindOptions & Pick<AxMatchOptions, 'prefer'>): Promise<AxSearch & { past?: () => Promise<AxSearch> }> {
     const words = query.name ?? query.text
-    if (!words && !query.role) return { found: [], truncated: false }
+    if (!words && !query.role) return { found: [], truncated: false, timedOut: false }
     const read = (offscreen: boolean) => this.helper.axTree({
       window, ...(words ? { query: words } : {}), ...(query.role ? { role: query.role } : {}),
-      ...(options.menubar ? { menubar: true } : {}), ...(options.fresh ? { fresh: true } : {}), ...(offscreen ? { offscreen: true } : {}), maxBytes: 16 * 1024,
+      ...(options.menubar ? { menubar: true } : {}), ...(options.fresh ? { fresh: true } : {}), ...(offscreen ? { offscreen: true } : {}),
+      ...(options.in ? { in: options.in } : {}), maxBytes: 16 * 1024,
     })
     // What a write prefers is told to the order here too: it leaves out what only holds the words beside an exact
     // match, and the title bar's button must not be that exact match where a field holds them.
     const how: AxMatchOptions = { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}) }
-    const match = (reply: AxTreeReply): AxSearch => ({ found: matchAxNodes(parseAxText(reply.text), query, how), truncated: reply.truncated || reply.raw.timed_out === true })
+    const match = (reply: AxTreeReply): AxSearch => ({ ...(reply.noPage ? { noPage: reply.noPage } : {}), found: matchAxNodes(parseAxText(reply.text), query, how), truncated: reply.truncated || reply.raw.timed_out === true, timedOut: reply.raw.timed_out === true })
     const reply = await read(false)
     return { ...match(reply), ...(reply.offscreen ? { past: async () => match(await read(true)) } : {}) }
   }
@@ -606,10 +644,10 @@ export class AxBackend implements CapabilityBackend {
    * `offscreen`, a name that nothing in view has is looked for once past the visible part of the window, by the same
    * rule: one element there is found and marked `offscreen`, several are not one element.
    */
-  async named(window: number, exactName: string, role?: string, options: Pick<AxFindOptions, 'offscreen'> = {}): Promise<AxFound | AxUnresolved> {
+  async named(window: number, exactName: string, role?: string, options: Pick<AxFindOptions, 'offscreen' | 'in'> = {}): Promise<AxFound | AxUnresolved> {
     const query = { window, exactName, ...(role ? { role } : {}) }
     const read = async (offscreen: boolean): Promise<AxNamedRead> => {
-      const reply = await this.helper.axTree({ ...query, fresh: true, ...(offscreen ? { offscreen: true } : {}) })
+      const reply = await this.helper.axTree({ ...query, fresh: true, ...(offscreen ? { offscreen: true } : {}), ...(options.in ? { in: options.in } : {}) })
       return { ...reply, cached: reply.raw.cached === true, timedOut: reply.raw.timed_out === true }
     }
     const inView = await read(false)
@@ -644,8 +682,11 @@ export class AxBackend implements CapabilityBackend {
    *
    * A read that was cut at its byte budget, or ran out of time, lists some of what matches: the count of several
    * alike says `or more`, and `truncated` is set. A second read that was cut short may have lost a match, so one
-   * match taken from it is not one element either: it comes back as a candidate, with `truncated`. The title bar's
-   * own button is no such match: it was found in view, and stands where the second read brought nothing as good.
+   * match taken from it is not one element either: it comes back as a candidate, with `truncated` and the reason
+   * `target_unknown`, since the read fell short of saying whether it is the only one. The title bar's own button is
+   * no such match: it was found in view, and stands where the second read brought nothing as good. No match in a
+   * read that fell short is nothing all the same, unless the caller asked to be told (`unsure`): then it is
+   * unresolved, with reason `target_unknown`.
    */
   async only(window: number, query: AxQuery, options: AxFindOptions & Pick<AxMatchOptions, 'prefer'> = {}): Promise<AxFound | AxUnresolved | undefined> {
     if (query.ref) return { ref: query.ref }
@@ -657,7 +698,7 @@ export class AxBackend implements CapabilityBackend {
     // A role alone names nothing more exactly than the element in view that has it.
     const settled = (nodes: readonly AxNode[]) => exact(nodes) && (!words || tier(nodes[0]!) === 0)
     const inView = await this.search(window, query, options)
-    let alike = best(inView.found), truncated = inView.truncated, cut = false
+    let noPage = inView.noPage, alike = best(inView.found), truncated = inView.truncated, timedOut = inView.timedOut, cut = false
     const titleBar = alike.length > 0 && alike.every(n => n.titleBar)
     if (options.offscreen && inView.past && (!settled(alike) || titleBar)) {
       const past = await inView.past()
@@ -668,17 +709,38 @@ export class AxBackend implements CapabilityBackend {
         // What a cut read brought may be one of several. Where its best is what matched in view already (the title
         // bar's own button), it brought nothing, and that answer stands as the whole read in view gave it.
         cut = past.truncated && there.some(n => !alike.some(seen => seen.ref === n.ref))
-        alike = there; truncated = past.truncated
+        noPage = past.noPage; alike = there; truncated = past.truncated; timedOut = past.timedOut
       }
     }
     const first = alike[0]
-    if (!first) return undefined
+    // A named target needs one definite match. A toolbar match can have a namesake on the missing page.
+    if (noPage && alike.length <= 1) {
+      return {
+        message: `The window's page was missing from the read: ${withoutPage(noPage)}. ${first ? 'Use the ref if you meant the visible match.' : 'Read the page before choosing a target.'}`,
+        retryable: noPage.retryable,
+        detail: { reason: noPage.reason, noPage, matches: alike.length, truncated, ...(first ? { candidates: [axLine(first)] } : {}) },
+      }
+    }
+    if (!first) {
+      // No match in a whole read is none. In one that fell short it is not known, and a caller that asked is told
+      // so, in the words an exact name gets (exactAxTarget). Only a read that ran out of time may be whole the next time.
+      if (!truncated || !options.unsure) return undefined
+      return {
+        message: `No unique AX target: the read ${timedOut ? 'ran out of time' : 'was cut short'} and may not list every match. Read the window and narrow by role or use a ref.`,
+        retryable: timedOut,
+        detail: { reason: 'target_unknown', matches: 0, truncated: true },
+      }
+    }
     // Out of view is said of the one element found there, and of candidates when every one of them is there.
     if (alike.length === 1 && !cut) return { ref: first.ref, line: axLine(first), ...(first.offscreen ? { offscreen: true as const } : {}) }
     const count = `${alike.length}${truncated ? ' or more' : ''}`
+    // Several are several. One that a cut read brought is not known to be the only one: the read fell short of
+    // saying so, and only one that ran out of time may be whole the next time.
+    const several = alike.length > 1
     return {
       message: words ? `${count} ${first.role} elements match ${JSON.stringify(words)}. Aim at one by its ref.` : `${count} elements have role ${first.role}. Aim at one by its ref, or add a name.`,
-      detail: { matches: alike.length, ...(truncated ? { truncated } : {}), candidates: alike.slice(0, AX_CANDIDATES).map(axLine), ...(alike.every(n => n.offscreen) ? { offscreen: true as const } : {}) },
+      retryable: !several && timedOut,
+      detail: { reason: several ? 'target_ambiguous' : 'target_unknown', matches: alike.length, ...(truncated ? { truncated } : {}), candidates: alike.slice(0, AX_CANDIDATES).map(axLine), ...(alike.every(n => n.offscreen) ? { offscreen: true as const } : {}) },
     }
   }
 
@@ -693,13 +755,15 @@ export class AxBackend implements CapabilityBackend {
    * elements outside the visible part, one more past it. `ref`: exactly one element is that, under this ref now.
    * `gone`: a whole read found none, from a helper that says what a read left out of view. Nothing when the reads
    * do not settle it: several such elements, or a read that fell short (cut at its size limit, out of time, from a
-   * cache, of another window, with rows it did not list).
+   * cache, of another window, with rows it did not list, or of a browser's window without its page: `noPage`, where
+   * the element may be in the page that the read does not hold).
    */
   async again(window: number, role: string, label: string): Promise<{ ref: string } | { gone: true } | undefined> {
     const like = normaliseRole(role)
     const read = async (offscreen: boolean): Promise<{ refs: string[]; outside: boolean } | undefined> => {
       const reply = await this.helper.axTree({ window, role, ...(label ? { exactName: label } : {}), fresh: true, maxBytes: 65536, ...(offscreen ? { offscreen: true } : {}) })
       if (reply.window !== window || reply.truncated || reply.raw.cached || reply.raw.timed_out || Number(reply.raw.omitted) > 0 || !Number.isInteger(reply.raw.refs)) return undefined
+      if (reply.noPage) return undefined
       const nodes = parseAxText(reply.text)
       if (nodes.length < reply.refs) return undefined
       // By name the helper keeps the elements whose whole label it is. A read for a role alone lists every element
