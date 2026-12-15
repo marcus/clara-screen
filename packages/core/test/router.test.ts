@@ -5317,6 +5317,36 @@ test('an act says where its time went: the helper\'s stages as they came, and th
   assert.deepEqual([intent.ok, JSON.stringify(intent).includes('timing')], [true, false])
 })
 
+test('the whole call of a foreground act is read after the front is handed back, and a hand-back the helper made is passed on beside the stages', async () => {
+  let clock = 50_000
+  const stages = { checks: 3, glide: 87, baselines: 2, input: 12, settle: 200, evidence: 5, total: 309 }
+  const { desktop, session } = sessionFor({ now: () => clock })
+  desktop.onAct = f => { clock += 320; return { method_used: f.method ?? 'ax', effect: 'changed', timing: stages } }
+  // The helper asks the person at its own prompt as the foreground lease is set, three seconds here, and hands
+  // the front back as that lease is cleared, 150 ms here.
+  const request = desktop.request.bind(desktop)
+  const asked: string[] = []
+  desktop.request = async (op, fields, timeoutMs) => {
+    if (op === 'lease_set' && fields?.foreground === true) { clock += 3000; asked.push('foreground') }
+    if (op === 'lease_clear') { clock += 150; asked.push('clear') }
+    if (op === 'act') asked.push('act')
+    return request(op, fields, timeoutMs)
+  }
+  const front = await session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 40, y: 30 } }, method: 'foreground' })
+  assert.deepEqual(asked, ['foreground', 'act', 'clear'])
+  // The hand-back comes after the helper's reply, so no stage can hold it. The call does: it is read last.
+  assert.deepEqual(front.timing, { ...stages, call: 3000 + 320 + 150 })
+
+  // The helper handed the front back for an earlier act before this one read its baselines: 150 ms that no stage
+  // holds. It is in the helper's total, and so in the call.
+  desktop.request = request
+  desktop.onAct = f => { clock += 470; return { method_used: f.method ?? 'ax', effect: 'changed', timing: { ...stages, handback: 150, total: 459 } } }
+  const after = await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  assert.deepEqual(after.timing, { ...stages, handback: 150, total: 459, call: 470 })
+  assert.deepEqual(Object.keys(after.timing!), ['checks', 'glide', 'handback', 'baselines', 'input', 'settle', 'evidence', 'total', 'call'])
+  await session.close()
+})
+
 test('an act whose helper says no stages has no timing, and neither has one over DevTools or one that is refused', async () => {
   let clock = 50_000
   const { desktop, session } = sessionFor({ now: () => clock })

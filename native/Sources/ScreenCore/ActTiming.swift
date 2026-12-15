@@ -7,6 +7,10 @@ import Foundation
 /// sum, `total`. Every stage is always there, and one with nothing to do reads 0. A mark is kept as whole
 /// milliseconds since the act began and a stage is the difference of two marks, so the stages add up to `total`
 /// exactly, whatever the rounding.
+///
+/// One thing an act does is none of its stages: before it reads its baselines it settles what earlier acts left
+/// (`handingBack`). Where that took time the reply says it as `handback`, a number of its own beside the six, and
+/// `total` is then the six and that number.
 public struct ActTiming {
   public enum Stage: String, CaseIterable {
     /// From the first check to the moment the cursor is about to move: the window, the lease, the target, the method,
@@ -24,13 +28,15 @@ public struct ActTiming {
     /// it where the act took it.
     case settle
     /// From the end of that pause to the reply: the effect read, the later looks at a picture that reads the same,
-    /// the submit of a confirm, and the front handed back where a background act took it.
+    /// the submit of a confirm, the write that puts typed text right where the field changed it on the way, and the
+    /// front handed back where a background act took it.
     case evidence
   }
 
   private let clock: () -> TimeInterval
   private let start: TimeInterval
   private var waited: TimeInterval = 0
+  private var handed: TimeInterval = 0
   private var ends: [Stage: Int] = [:]
 
   /// `clock` is in seconds and only moves forward. The act begins now.
@@ -47,12 +53,22 @@ public struct ActTiming {
     waited += clock() - from
   }
 
-  /// Ends `stage` now.
-  public mutating func mark(_ stage: Stage) {
-    ends[stage] = Int(((clock() - start - waited) * 1000).rounded())
+  /// Runs `body` on the clock and in no stage: the look at what earlier acts left in front, this agent's or
+  /// another's, and the front handed back to where the person was. That is this act's time and none of its work,
+  /// so no stage holds it. It has a number of its own, `handback`, and is in `total`.
+  public mutating func handingBack(_ body: () -> Void) {
+    let from = clock()
+    body()
+    handed += clock() - from
   }
 
-  /// The six stages in whole milliseconds and `total`, their sum. A stage that was never marked reads 0.
+  /// Ends `stage` now.
+  public mutating func mark(_ stage: Stage) {
+    ends[stage] = Int(((clock() - start - waited - handed) * 1000).rounded())
+  }
+
+  /// The six stages in whole milliseconds and `total`. A stage that was never marked reads 0. `handback` is there
+  /// only when it took a millisecond or more, and `total` is the six stages and it.
   public var json: JSON {
     var out: JSON = [:]
     var last = 0
@@ -61,7 +77,9 @@ public struct ActTiming {
       out[stage.rawValue] = end - last
       last = end
     }
-    out["total"] = last
+    let handback = Int((handed * 1000).rounded())
+    if handback > 0 { out["handback"] = handback }
+    out["total"] = last + handback
     return out
   }
 }

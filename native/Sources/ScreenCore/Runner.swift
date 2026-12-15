@@ -815,7 +815,7 @@ public final class Runner<P: Platform> {
     }
     var watchPid = owner(element)
     // Check for a previous steal before taking this action's baseline.
-    settleWatches(replacing: watchPid)
+    settleWatches(replacing: watchPid, timing: &timing)
     if foreground {
       watchLock.withLock { foregroundActs += 1; watches = [:] }
     }
@@ -2395,6 +2395,14 @@ public final class Runner<P: Platform> {
       _ = checkWatch(watch.id, last: replace)
       if replace { watchLock.withLock { watches[watch.id] = nil } }
     }
+  }
+
+  /// The same for an act that says where its time went. A look here can hand the front back for an earlier act,
+  /// which takes 0.15 s and up to `handbackWait`. That is the new act's time and none of its stages, so it is
+  /// timed apart (`ActTiming.handingBack`). With no watch to look at, nothing is timed and the clock is not read.
+  private func settleWatches(replacing pid: Int32?, timing: inout ActTiming) {
+    guard watchLock.withLock({ !watches.isEmpty }) else { return }
+    timing.handingBack { settleWatches(replacing: pid) }
   }
 
   // MARK: pieces

@@ -7187,6 +7187,14 @@ test('an act\'s reply says where its time went once, a compact step leaves it ou
   says.act = { ...answer, timing: { ...stages, passes: 2 } }
   const newer = await callTool(rt, 'desktop_act', press) as any
   assert.deepEqual([Object.keys(newer.timing).length, newer.raw], [8, { timing: { ...stages, passes: 2 } }])
+  // The front handed back for an earlier act is one more number, in the order it happened. It is said once: the
+  // field holds all of the helper's timing, so raw has nothing left. Such an act's reply grows by 15 bytes more
+  // as JSON and 17 in the text, and never by more than nine whole numbers.
+  says.act = { ...answer, timing: { ...stages, handback: 150, total: 459 } }
+  const handed = await callTool(rt, 'desktop_act', press) as any
+  assert.deepEqual([Object.keys(handed.timing), 'raw' in handed], [['checks', 'glide', 'handback', 'baselines', 'input', 'settle', 'evidence', 'total', 'call'], false])
+  assert.deepEqual(grows({ ...handed.timing, call: 470 }), [122, 142])
+  assert.deepEqual(grows(Object.fromEntries(Object.keys(handed.timing).map(key => [key, Number.MAX_SAFE_INTEGER]))), [247, 267])
   // Stage times that are not whole: no field, and raw says what came.
   says.act = { ...answer, timing: { ...stages, settle: 199.5 } }
   assert.deepEqual(await callTool(rt, 'desktop_act', press), { ...receipt, raw: { timing: { ...stages, settle: 199.5 } } })
