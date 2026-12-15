@@ -963,6 +963,15 @@ test('open with a url opens a page in a browser window of the caller\'s own, fro
   assert.deepEqual(await said({ app: 'Safari', reuse: false }), ['bad_request', 'reuse goes with url: it says whether a page may go into a window the caller has already'])
   assert.deepEqual(await said({ url: null }), ['bad_request', 'app is an app name such as "Numbers"'], 'null is not given: this is an open with no app')
   assert.deepEqual([helper.of('open_url').length, launcher.started], [before, []])
+  // A browser that takes a person's yes: this runtime sets up nothing to ask, so nobody can approve the call, and
+  // policy refuses it before the name of its host is asked for.
+  const lookups = resolved.length
+  const asking = join(scratch, 'asking-policy.json')
+  writeFileSync(asking, JSON.stringify({ version: 1, bundles: { 'com.apple.Safari': 'prompt' } }))
+  const unasked = await createRuntime({ helper: new PageHelper(), policyPath: asking, caller: 'tester', launcher, addressProbe })
+  assert.equal((await refusal(callTool(unasked, 'desktop_open', { url: 'https://www.example.com/' }))).code, 'approval_unavailable')
+  assert.deepEqual(resolved.slice(lookups), [])
+  await unasked.session.close()
 
   // The hosts the file protects are shown with the rules, and a file that protects none says nothing of them.
   const rules = await callTool(rt, 'desktop_policy', {}) as { protectedHosts?: string[] }
