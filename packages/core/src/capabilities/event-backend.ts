@@ -88,4 +88,29 @@ export class EventBackend implements CapabilityBackend {
   keys(window: number, keys: string[], options: EventOptions & { target?: ActTarget } = {}): Promise<ActResult> {
     return this.send({ ...this.base(window, options), act: 'keys', keys, ...(options.target ? { target: options.target } : {}) })
   }
+
+  /**
+   * Whether keys sent to the window from behind would be held back as things stand, asked of the helper with nothing
+   * sent (`keys_reach`). Keys from behind go to the app's key window, and the helper asks which that is when the
+   * keys come, which for a caller that clicks first is after its click. So such a caller asks here before it
+   * clicks. The answer is the refusal those keys would get, as the helper gives it: `needs_foreground`, with the
+   * window that has the keyboard where the helper names one, `reason: "key_window"`, or `reason: "blocked"` for a
+   * dialog of the app, where the keys would not go in front either. Nothing where the keys would go.
+   *
+   * Nothing either where this is not known: in front, where the window comes forward for its keys; from a helper
+   * whose hello lacks `capabilities.keys_reach`; and where the question itself failed, since a window that is gone
+   * or locked is answered for by the act that follows. It says how things stand, not what a click would change: a
+   * click sent to a window can bring its app's keyboard to it, and nothing read before the click tells whether
+   * this app does that. So a caller that clicks for the keyboard asks again once its click was answered.
+   */
+  async keysHeld(window: number): Promise<ScreenRefusal | undefined> {
+    if (this.mode !== 'window') return undefined
+    try {
+      if ((await this.helper.hello()).capabilities?.keys_reach !== true) return undefined
+      await this.helper.request('keys_reach', { window })
+      return undefined
+    } catch (thrown) {
+      return thrown instanceof ScreenRefusal && thrown.code === 'needs_foreground' && thrown.detail?.helper === true ? thrown : undefined
+    }
+  }
 }

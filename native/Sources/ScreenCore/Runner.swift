@@ -4609,3 +4609,31 @@ public final class Runner<P: Platform> {
 private extension Double {
   func sign() -> Double { self > 0 ? 1 : self < 0 ? -1 : 0 }
 }
+
+extension Runner {
+  /// Whether keys sent to a window from behind would reach it as things stand: what a `type` or `keys` act asks of
+  /// the app before any key (checkKeyWindow), asked here with nothing sent. It is for a caller that clicks first
+  /// and types after, as a fill at a point does: the keys are refused when they come, which is after the click, so
+  /// the caller asks before it clicks, and keeps the click where it could not bring the keyboard.
+  ///
+  /// The answer is `keys_reach: true`, or the refusal those keys would get, as they would get it: the same code,
+  /// sentence and flag, the window that has the keyboard in `blocked_by` where the check names one, and `blocked`
+  /// for a dialog of the app, which keeps the keyboard whatever is clicked behind it and in front as well. A
+  /// refusal that names no reason gets `key_window`, as a dropdown's keys and a menu command have it, so a caller
+  /// has a word to go by: the window is not its app's key window, or the app does not say that it is.
+  ///
+  /// It says how things stand and not what a click would change: a click sent to a window can bring its app's
+  /// keyboard to it, and nothing read before the click tells whether this app does that. So a caller that clicks
+  /// for the keyboard asks again when its click was answered.
+  public func keysReach(window id: UInt32, systemChrome: Bool = false) throws -> JSON {
+    guard !platform.isLocked() else { throw ScreenError(.locked) }
+    guard let w = platform.window(id), !w.systemChrome || systemChrome else { throw ScreenError(.noWindow) }
+    guard !w.minimized else { throw ScreenError(.minimized) }
+    guard !platform.isHidden(bundle: w.bundle) else { throw ScreenError(.hiddenApp) }
+    do { try checkKeyWindow(w) } catch var refused as ScreenError {
+      if refused.extra["reason"] == nil { refused.extra["reason"] = "key_window" }
+      throw refused
+    }
+    return ["keys_reach": true]
+  }
+}
