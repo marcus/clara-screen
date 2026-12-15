@@ -244,11 +244,24 @@ export const ELSEWHERE: ReadonlySet<string> = new Set(['chrome', 'window_pixels'
  * above the app layer that came or went. A helper that says what its verdict rests on (`basis`) is taken at its
  * word, so the verdict stands when anything at the target changed too (the picture around the point, the element's
  * own state, keyboard focus). One that says nothing is doubted as before.
+ *
+ * The title the helper names in `basis` is elsewhere too for a click that went as pointer events: a window can
+ * change its title with no click arriving, so a verdict that rests on a new title alone shows nothing of the click.
+ * A helper up to 0.5.0 calls such a click `changed`, and leaves the title out of the reply where it was new only
+ * at its last look. A later one calls it `unknown`. Each comes out as `unknown` with `incidentalChange`. An
+ * element pressed through accessibility (`methodUsed` `ax` or `ax_focus_key`) was answered by the app, so a title
+ * that is new after the press stands as the change it is.
  */
 export function clickEvidence(result: ActResult, button?: string, systemChrome?: boolean): ActResult & { incidentalChange?: true } {
-  if (button === 'right' || systemChrome || result.effect !== 'changed') return result
-  if (result.raw.window_title === undefined && !result.chromeOpened && !result.chromeClosed) return result
-  if (result.basis?.some(kind => !ELSEWHERE.has(kind))) return result
+  if (button === 'right' || systemChrome) return result
+  const pressed = result.methodUsed === 'ax' || result.methodUsed === 'ax_focus_key'
+  const elsewhere = (kind: string): boolean => ELSEWHERE.has(kind) || (kind === 'title' && !pressed)
+  const basis = result.basis ?? []
+  const titled = !pressed && basis.includes('title')
+  if (result.effect === 'unknown') return titled && basis.every(elsewhere) ? { ...result, incidentalChange: true } : result
+  if (result.effect !== 'changed') return result
+  if (result.raw.window_title === undefined && !result.chromeOpened && !result.chromeClosed && !titled) return result
+  if (basis.some(kind => !elsewhere(kind))) return result
   return { ...result, effect: 'unknown', incidentalChange: true }
 }
 
@@ -932,6 +945,8 @@ export class IntentRouter {
       ...(result.confirmOption ? { confirmOption: result.confirmOption } : {}),
       ...(result.chromeOpened ? { chromeOpened: result.chromeOpened } : {}),
       ...(result.chromeClosed ? { chromeClosed: result.chromeClosed } : {}),
+      ...(result.contextMenu !== undefined ? { contextMenu: result.contextMenu } : {}),
+      ...(result.keyboard ? { keyboard: result.keyboard } : {}),
       ...extra,
     })
     // The title a submit's confirm went out under goes beside the receipt, for the look that follows (submitSeen).

@@ -42,7 +42,8 @@ public struct Evidence: Equatable {
   /// Kinds that changed and show the act did something.
   public private(set) var changed: [Basis] = []
   /// Kinds that changed without showing the act did what it was for: the picture after a drag sent as window
-  /// events, which a drag that started and never dropped changes too.
+  /// events, which a drag that started and never dropped changes too, and a window's new title after a click sent
+  /// as pointer events whose picture read the same, which a window can change with no click arriving.
   public private(set) var unsettled: [Basis] = []
   /// Kinds that stayed the same where a change was due, and so speak for no effect: the picture around a pointer
   /// click, the state an act was aimed at. What stayed the same without saying anything is not kept.

@@ -287,8 +287,13 @@ Commands
                                         an action before such keys (not scroll_to), a choose or a menu command is held to the rule as well:
                                         it stops with that reason when it read back the other state, or changed nothing
                                         a step between the click and those keys changes nothing of it unless it places the keyboard:
-                                        a click, a press, or a focus, type or keys on an element. A scroll or a set_value takes none over
+                                        a focus, type or keys on an element. A scroll or a set_value takes none over
                                         type with method ax takes none over either, unless it says confirm: it writes no keyboard focus
+                                        a click or a press between takes them over only by what it answers: keyboard target, or, with no
+                                        word on the keyboard, a pointer click or a focus write (methodUsed other than ax). Where none
+                                        does, a step before it that was not seen still holds the keys: the steps between are sent, the
+                                        keys are not, and their own step says so (detail.keysHeld, detail.plannedOn names that step)
+                                        a click that answers keyboard target passes: the app names its field as the one with the keyboard
                                         keys/type with a point in a window are untargeted too: the point is not clicked for them
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too

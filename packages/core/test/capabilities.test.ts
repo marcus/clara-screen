@@ -777,6 +777,28 @@ test('a click whose control still reads closed says so, with what else was seen 
   assert.equal('basis' in await click(), false)
 })
 
+test('where the app says its keyboard is after a click, and whether a context click opened a menu, are on the result itself', async () => {
+  let reply: HelperReply = {}
+  const client = new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {}))
+  const click = () => client.act({ act: 'click', window: 11, lease: 'L1', target: { ref: 'e4' } })
+  for (const keyboard of ['target', 'elsewhere', 'none']) {
+    reply = { method_used: 'event', effect: 'changed', basis: ['focus'], keyboard }
+    assert.equal((await click()).keyboard, keyboard)
+  }
+  for (const context_menu of [true, false]) {
+    reply = { method_used: 'event', effect: 'changed', basis: ['chrome'], chrome_opened: [92], context_menu }
+    assert.equal((await click()).contextMenu, context_menu)
+  }
+  // A helper that says neither: nothing is made up for it, so its reply is read as it was.
+  reply = { method_used: 'event', effect: 'changed', basis: ['focus'] }
+  const silent = await click()
+  assert.deepEqual(['keyboard' in silent, 'contextMenu' in silent], [false, false])
+  // Only a word of the closed set is taken, and only the helper's own boolean. What else it said stays in raw.
+  reply = { method_used: 'event', effect: 'changed', keyboard: 'nearby', context_menu: 'yes' }
+  const odd = await click()
+  assert.deepEqual(['keyboard' in odd, 'contextMenu' in odd, odd.raw.keyboard, odd.raw.context_menu], [false, false, 'nearby', 'yes'])
+})
+
 test('a refused click names what is over its target, with a ref to click it on purpose', () => {
   const covered = refusalFromHelper({
     error: 'failed', detail: 'link "Island route" (e9) is over the middle of staticText "Two sailings a day"', retryable: false, reason: 'covered',

@@ -245,7 +245,27 @@ test('a changed title or a window above the app only unsettles a click whose ver
   assert.deepEqual(told(await click({ chrome_opened: [92], basis: ['pixels', 'chrome'] })), ['changed', false, ['pixels', 'chrome']])
   assert.deepEqual(told(await click({ window_title: '* Timetable', basis: ['pixels'] })), ['changed', false, ['pixels']])
   assert.deepEqual(told(await click({ chrome_closed: [92], basis: ['chrome', 'focus'] })), ['changed', false, ['chrome', 'focus']])
-  assert.deepEqual(told(await click({ window_title: '* Timetable', basis: ['title'] })), ['changed', false, ['title']])
+  // A new title and nothing else, after a click that went as pointer events: a window can change its title with no
+  // click arriving, so that is elsewhere as well. A helper up to 0.5.0 calls the click changed, and its reply need
+  // not carry a title that was new only at its last look. A later one calls the click unknown.
+  assert.deepEqual(told(await click({ window_title: '* Timetable', basis: ['title'] })), ['unknown', true, ['title']])
+  assert.deepEqual(told(await click({ basis: ['title'] })), ['unknown', true, ['title']])
+  assert.deepEqual(told(await click({ effect: 'unknown', window_title: '* Timetable', basis: ['title'] })), ['unknown', true, ['title']])
+  assert.deepEqual(told(await click({ effect: 'unknown', basis: ['title'] })), ['unknown', true, ['title']])
+  // Beside a window above the app it is as far from the click.
+  assert.deepEqual(told(await click({ window_title: '* Timetable', chrome_opened: [92], basis: ['chrome', 'title'] })), ['unknown', true, ['chrome', 'title']])
+  assert.deepEqual(told(await click({ effect: 'unknown', window_title: '* Timetable', basis: ['title', 'chrome'] })), ['unknown', true, ['title', 'chrome']])
+  // Anything nearer keeps a changed click changed, and marks nothing on one the helper left unsettled.
+  assert.deepEqual(told(await click({ window_title: '* Timetable', basis: ['focus', 'title'] })), ['changed', false, ['focus', 'title']])
+  assert.deepEqual(told(await click({ effect: 'unknown', window_title: '* Timetable', basis: ['title', 'focus'] })), ['unknown', false, ['title', 'focus']])
+  assert.deepEqual(told(await click({ effect: 'unknown', basis: ['focus'] })), ['unknown', false, ['focus']])
+  assert.deepEqual(told(await click({ effect: 'unknown', chrome_opened: [92], basis: ['chrome'] })), ['unknown', false, ['chrome']])
+  assert.deepEqual(told(await click({ effect: 'no_effect', window_title: '* Timetable', basis: ['pixels'] })), ['no_effect', false, ['pixels']])
+  // An element pressed through accessibility was answered by the app: a title that is new after it is the change.
+  for (const method_used of ['ax', 'ax_focus_key']) {
+    assert.deepEqual(told(await click({ method_used, window_title: '* Timetable', basis: ['title'] })), ['changed', false, ['title']], method_used)
+    assert.deepEqual(told(await click({ method_used, basis: ['title'] })), ['changed', false, ['title']], method_used)
+  }
   // A dialog of the app's own is a window above the app layer and one of its windows: the click raised it.
   assert.deepEqual(told(await click({ chrome_opened: [92], basis: ['chrome', 'windows'] })), ['changed', false, ['chrome', 'windows']])
   // Only a window above the app, or only the picture away from the point beside a new title: still elsewhere.
@@ -266,6 +286,37 @@ test('a changed title or a window above the app only unsettles a click whose ver
   d.onAct = () => ({ method_used: 'ax', effect: 'changed', chrome_opened: [92], basis: ['chrome'] })
   const elsewhere = await router.click(MAIL, { name: 'Save', role: 'button' })
   assert.deepEqual([elsewhere.detail?.effect, elsewhere.detail?.basis, elsewhere.detail?.incidentalChange], ['unknown', ['chrome'], true])
+  // A new title alone: the change it is after a press through accessibility, and no click seen after a pointer event.
+  d.onAct = () => ({ method_used: 'ax', effect: 'changed', window_title: 'Fares (edited)', basis: ['title'] })
+  const retitled = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([retitled.ok, retitled.detail?.effect, retitled.detail?.basis, retitled.detail?.incidentalChange], [true, 'changed', ['title'], undefined])
+  for (const effect of ['changed', 'unknown']) {
+    d.onAct = () => ({ method_used: 'event', effect, window_title: 'Fares (edited)', basis: ['title'] })
+    const sent = await router.click(MAIL, { name: 'Save', role: 'button' }, { strategy: 'event' })
+    assert.deepEqual([sent.ok, sent.detail?.methodUsed, sent.detail?.effect, sent.detail?.basis, sent.detail?.incidentalChange], [true, 'event', 'unknown', ['title'], true], effect)
+  }
+})
+
+test('an intent carries in its detail where the app says its keyboard is after the click, and whether a context click opened a menu', async () => {
+  const { desktop, router } = setup()
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', basis: ['focus'], keyboard: 'target' })
+  const pressed = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([pressed.ok, pressed.backendUsed, pressed.detail?.keyboard, 'contextMenu' in (pressed.detail ?? {})], [true, 'ax', 'target', false])
+  for (const keyboard of ['elsewhere', 'none']) {
+    desktop.onAct = () => ({ method_used: 'event', effect: 'changed', basis: ['pixels'], keyboard })
+    const sent = await router.click(MAIL, { name: 'Save', role: 'button' }, { strategy: 'event' })
+    assert.deepEqual([sent.ok, sent.backendUsed, sent.detail?.keyboard], [true, 'window_event', keyboard])
+  }
+  // A context click: what the app said of its menu, a false as much as a true.
+  for (const context_menu of [true, false]) {
+    desktop.onAct = () => ({ method_used: 'event', effect: 'changed', basis: context_menu ? ['chrome', 'menu'] : ['chrome'], chrome_opened: [92], context_menu })
+    const right = await router.click(MAIL, { name: 'Save', role: 'button' }, { strategy: 'event', button: 'right' })
+    assert.deepEqual([right.ok, right.detail?.contextMenu, right.detail?.effect, 'keyboard' in (right.detail ?? {})], [true, context_menu, 'changed', false])
+  }
+  // A reply that says neither adds neither.
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', basis: ['state'] })
+  const silent = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual(['keyboard' in (silent.detail ?? {}), 'contextMenu' in (silent.detail ?? {})], [false, false])
 })
 
 test('borrowFocus requires foreground permission even when the key goes through AX', async () => {

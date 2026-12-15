@@ -243,30 +243,66 @@ final class EffectEvidenceRunnerTests: XCTestCase {
     XCTAssertEqual(mac.probes.count, 1)
   }
 
-  func testANewTitleIsNotLookedPastForAPictureThatReadsTheSame() throws {
+  func testANewTitleBesideAPictureThatReadsTheSameSettlesNothing() throws {
     // An order board that counts its clicks in the window's title and paints nothing for a loaf that is marked
-    // already. The picture reads the same at every look, and the reply itself carries the new title.
+    // already. The picture reads the same at every look, and the reply itself carries the new title. That is not no
+    // effect, which asks for the click again. It is no change either: nothing shows that the click is what the
+    // title answered.
     mac.probes = [still, still, still, still]
     onUp { [unowned self] in mac.windows[7]!.title = "Orders: 9 clicks" }
     let counted = try act(.click, at)
-    XCTAssertEqual(verdict(counted), "changed title")
+    XCTAssertEqual(counted["method_used"] as? String, "event")
+    XCTAssertEqual(verdict(counted), "unknown title")
     XCTAssertEqual(counted["window_title"] as? String, "Orders: 9 clicks")
     // The same for a click by ref that goes as a pointer event, since a text offers no press.
     mac.probes = [still, still, still, still]
     onUp { [unowned self] in mac.windows[7]!.title = "Orders: 10 clicks" }
-    XCTAssertEqual(verdict(try act(.click, ref("loaf"))), "changed title")
+    XCTAssertEqual(verdict(try act(.click, ref("loaf"))), "unknown title")
+    // A title needs no click to change. One that is new before the first event went out, while the cursor was on
+    // its way, reads afterwards as one that the click brought.
+    mac.onPost = nil
+    mac.probes = [still, still, still, still]
+    mac.elapse = { [unowned self] _ in mac.windows[7]!.title = "Orders (loading)" }
+    let early = try act(.click, at)
+    mac.elapse = nil
+    XCTAssertEqual(verdict(early), "unknown title")
+    XCTAssertEqual(early["window_title"] as? String, "Orders (loading)")
+    // So does one that ticks while the picture is looked at again, and the reply carries that one too.
+    mac.probes = [still, still, still, still]
+    mac.onPause = { [unowned self] in if mac.paused.last == Effect.lateLookGap { mac.windows[7]!.title = "Orders 12:01" } }
+    let late = try act(.click, at)
+    mac.onPause = nil
+    XCTAssertEqual(verdict(late), "unknown title")
+    XCTAssertEqual(late["window_title"] as? String, "Orders 12:01")
     // Nothing that was looked at changed: no effect, as before, and no title in the reply.
     mac.probes = [still, still, still, still]
-    mac.onPost = nil
     let none = try act(.click, at)
     XCTAssertEqual(verdict(none), "no_effect pixels")
     XCTAssertNil(none["window_title"])
     // A picture that changed says so itself. The new title is in the reply and adds nothing to the verdict.
     mac.probes = [still, painted]
-    onUp { [unowned self] in mac.windows[7]!.title = "Orders: 11 clicks" }
+    onUp { [unowned self] in mac.windows[7]!.title = "Orders: 12 clicks" }
     let both = try act(.click, at)
     XCTAssertEqual(verdict(both), "changed pixels")
-    XCTAssertEqual(both["window_title"] as? String, "Orders: 11 clicks")
+    XCTAssertEqual(both["window_title"] as? String, "Orders: 12 clicks")
+    // A click at a point that accessibility pressed was answered by the app, as a press by ref is: there a new
+    // title is the change.
+    mac.onPost = nil
+    mac.candidates = [("bake", mac.nodes["bake"]!, false, false, 7)]
+    mac.onPress = { [unowned self] _ in mac.windows[7]!.title = "Orders: baking" }
+    let pressed = try act(.click, at)
+    XCTAssertEqual(pressed["method_used"] as? String, "ax")
+    XCTAssertEqual(verdict(pressed), "changed title")
+    XCTAssertEqual(pressed["window_title"] as? String, "Orders: baking")
+    // The real pointer's click is a pointer event too: a new title beside its picture settles as little.
+    mac.candidates = []; mac.onPress = nil
+    mac.probes = [still, still, still, still]
+    onUp { [unowned self] in mac.windows[7]!.title = "Orders: 13 clicks" }
+    try foregroundLease()
+    let front = try act(.click, ref("loaf"), lease: "F") { $0.method = .foreground }
+    XCTAssertEqual(front["method_used"] as? String, "foreground")
+    XCTAssertEqual(verdict(front), "unknown title")
+    XCTAssertEqual(front["window_title"] as? String, "Orders: 13 clicks")
   }
 
   func testAPointClickAccessibilityPressedIsReadAtWhatItPressed() throws {
