@@ -5177,6 +5177,13 @@ test('a batch told to go on still holds keys with no target back for a click tha
   clicked = () => ({ method_used: 'event', effect: 'no_effect' })
   const aimed = await onward([{ ...act({ act: 'click', target: 'point:98,182' }), requireEffect: true }, act({ act: 'type', target: 'ref:e5', text: 'Aft cabin' })])
   assert.deepEqual([aimed.batch.failedAt, aimed.batch.stopped, oks(aimed.batch), aimed.step.error.detail.reason], [0, undefined, [false, true], undefined])
+  // One refusal that sent nothing ends the batch all the same, as it does at any step: a password field stopped the
+  // click, and the keyboard is where the steps after it were not planned to find it. That nothing was sent does not
+  // let the keys through there.
+  clicked = () => { throw refusalFromHelper({ error: 'failed', retryable: false, reason: 'secure_field', input_sent: false, detail: 'a password field is under that point; nothing was clicked. Name the field by its ref to act on it' }) }
+  const secret = await onward([act({ act: 'click', target: 'point:98,182' }), keys])
+  assert.deepEqual([secret.batch.ok, secret.batch.failedAt, secret.batch.stopped, oks(secret.batch), secret.followed, secret.step.error.detail.reason, secret.step.error.sent],
+    [false, 0, true, [false], 0, 'secure_field', false])
   // And where a batch is written: the description, the help and the skill say that the stop holds in either mode.
   assert.match(TOOLS.find(t => t.name === 'desktop_batch')!.description, /and after a failed click or press that untargeted keys or type follow, unless its error says sent false: those keys are held back with or without continueOnError\./)
   assert.match((await run('help')).out, /\(secure_field\) ends it too\n\s+so does a failed click or press that untargeted keys\/type follow, unless its error says\n\s+sent false: those keys are held back with or without it/)
