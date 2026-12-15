@@ -892,6 +892,12 @@ enum AX {
         return kids.answered ? kids.elements : nil
       })
     }
+    /// The second look, for a tree the first could not see all of: whether a web area lies under one point of the
+    /// window, through only what covers that point (WebContent.pageCovers).
+    func page(in w: WindowInfo, covers point: CGPoint) -> Bool {
+      guard let root = AX.root(window: w) else { return false }
+      return WebContent.pageCovers(point, under: root, box: { AX.box($0) }, children: { AX.children($0) })
+    }
   }
 
   static let webContent = WebContentGate(host: LiveWebContent())
@@ -912,15 +918,17 @@ enum AX {
     return look
   }
 
-  /// Why the page of `w` is not in its tree now, for an act that would send text to wherever the keyboard is: the
-  /// same answer a whole read of the window gives (WebContent.missing), from one bounded look through the tree.
-  /// The act asked the app before it looked its target up, and `settling` is what that ask answered. Nothing is
-  /// written here and nothing is waited for.
+  /// Why the page of `w` is not in its tree now, or may not be, for an act that would send text to wherever the
+  /// keyboard is: the answer a whole read of the window gives, from one bounded look through the tree, and where
+  /// that look could not see all of the tree a second one for a web area under the middle of the window
+  /// (WebContentGate.missingBeforeText). What the gate remembers of the window counts as well: a page that a read
+  /// or an act just found out of the tree is awaited here as it is there. The act asked the app before it looked
+  /// its target up, and `settling` is what that ask answered. Nothing is written here and nothing is waited for.
   static func missingPage(_ w: WindowInfo, settling: Bool) -> WebContent.Missing? {
     guard !w.systemChrome, webContent.host.buildsPagesOnRequest(pid: w.pid) else { return nil }
-    return WebContent.missing(look: WebContent.Look(applies: true, settling: settling), metPage: false, onscreen: w.onscreen,
-                              probe: { webContent.host.page(in: w) },
-                              covered: { !Windows.occludedBy(w.id, region: w.frame).isEmpty })
+    return webContent.missingBeforeText(in: w, look: WebContent.Look(applies: true, settling: settling),
+                                        middle: { webContent.host.page(in: w, covers: CGPoint(x: w.frame.midX, y: w.frame.midY)) },
+                                        covered: { !Windows.occludedBy(w.id, region: w.frame).isEmpty })
   }
 
   /// AXPress and friends can block until the target app answers (or until an opened menu closes),

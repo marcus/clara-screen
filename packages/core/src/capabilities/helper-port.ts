@@ -707,10 +707,17 @@ export interface AxTreeOptions {
  * showing.
  *
  * `page_asked`, `retryable: true`: the app had stopped giving its pages. The helper asked it again and waited, and
- * the page had not come when the wait ended: the same read may find it.
+ * the page had not come when the wait ended: the same read may find it. The helper says the same of a window that
+ * an earlier look found without its page and that is showing now: a page takes seconds to come into the tree then,
+ * and until it is there, or has had eight seconds to come, a read that lists none says that one may be on its way.
  * `page_hidden`, `retryable: false`: the app is giving its pages and the window is not showing, covered by the
  * windows in `occludedBy` or not on screen at all. The same read would find the same: show part of the window, for
  * which a move is enough, or read the page over DevTools.
+ *
+ * A read says no other. The refusal of text that names no element (`detail.noPage`) has one more:
+ * `page_unknown`, `retryable: false`: the window is not showing, and the helper's look for a page could not see
+ * all of the window's tree and found no page under the middle of the window, so it does not know whether the page
+ * is in the tree. Show part of the window, or read the window and send the text to the field by its ref.
  */
 export interface NoPage { reason: string; retryable: boolean; occludedBy?: number[] }
 /**
@@ -719,7 +726,7 @@ export interface NoPage { reason: string; retryable: boolean; occludedBy?: numbe
  * it came.
  */
 export function withoutPage(noPage: NoPage): string {
-  if (noPage.reason === 'page_asked') return 'the app had stopped giving its pages to accessibility and was asked for them again, and the page had not come into the tree when the read ended'
+  if (noPage.reason === 'page_asked') return 'the app had stopped giving its pages to accessibility and was asked for them again, or the window is showing after an earlier look found it without its page, and the page had not come into the tree when the read ended'
   if (noPage.reason !== 'page_hidden') return `the helper gives ${noPage.reason} as the reason`
   const covers = noPage.occludedBy?.length ? ` (covered by window${noPage.occludedBy.length > 1 ? 's' : ''} ${noPage.occludedBy.join(', ')})` : ''
   return `the window is not showing${covers}, and the app builds no accessibility tree for a page then: show part of the window, or read the page over DevTools`

@@ -594,8 +594,9 @@ export interface AxResult {
   offscreen?: number
   /**
    * The window is a Chromium browser's or an Electron app's, and its page is not in this read. `reason` says why:
-   * `page_asked` (`retryable: true`): the app had stopped giving its pages to accessibility and was asked again, so
-   * read again. `page_hidden`: the window is covered by the windows in `occludedBy`, or not on screen, and such an
+   * `page_asked` (`retryable: true`): the app had stopped giving its pages to accessibility and was asked again, or
+   * the window is showing after an earlier look found it without its page, and a page may be on its way, so read
+   * again. `page_hidden`: the window is covered by the windows in `occludedBy`, or not on screen, and such an
    * app builds no page for a window that is not showing, so show part of it (a `window` move is enough) or read
    * the page over DevTools. The text ends with a line that says the same, where it fits in `maxBytes`. Not
    * `truncated`: what the read lists is all the tree has, and a name on the page that it does not find is not
@@ -1291,7 +1292,7 @@ function heldByAnotherClient(error: unknown): ScreenRefusal | undefined {
  */
 const MAY_BE_SENT_AGAIN: ReadonlySet<unknown> = new Set([undefined, 'settable_unknown', 'state_unknown', 'focus_unknown', 'menu_unknown', 'key_window', 'page_asked'])
 /** Its reasons for one it refused with nothing sent and would refuse again (kind 3). `selection_unconfirmed` is of that kind and is not here: a Select All may have gone before it. Nor is `blocked`, which comes with `needs_foreground`. */
-const REFUSED_AGAIN: ReadonlySet<unknown> = new Set(['disabled', 'not_settable', 'unsupported_action', 'secure_field', 'covered', 'focus_refused', 'page_hidden'])
+const REFUSED_AGAIN: ReadonlySet<unknown> = new Set(['disabled', 'not_settable', 'unsupported_action', 'secure_field', 'covered', 'focus_refused', 'page_hidden', 'page_unknown'])
 /**
  * Whether a refusal of the helper says that nothing of the call was sent to the window, as docs/architecture.md
  * reads one ("Read a refusal"): a reason of kind 3, or `retryable: true` with no reason or one of kind 1, and in

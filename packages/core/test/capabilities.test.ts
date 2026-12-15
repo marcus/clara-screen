@@ -4897,7 +4897,7 @@ test('an exact name is one element in a fresh, whole read, and what is not says 
 test("an exact name in a read of a browser's window without its page is neither none nor one, and the refusal says why the page is not there", async () => {
   const read = { window: 11, generation: 4, truncated: false, cached: false }
   const asked = { reason: 'page_asked', retryable: true }, hidden = { reason: 'page_hidden', retryable: false, occludedBy: [12, 14] }
-  const whyAsked = 'the app had stopped giving its pages to accessibility and was asked for them again, and the page had not come into the tree when the read ended'
+  const whyAsked = 'the app had stopped giving its pages to accessibility and was asked for them again, or the window is showing after an earlier look found it without its page, and the page had not come into the tree when the read ended'
   const whyHidden = 'the window is not showing (covered by windows 12, 14), and the app builds no accessibility tree for a page then: show part of the window, or read the page over DevTools'
   // Nothing in what was read has the name: it may be an element of the page.
   assert.deepEqual(exactAxTarget({ ...read, text: '', refs: 0, noPage: asked }, { window: 11, exactName: 'Send order' }), {
@@ -4948,6 +4948,14 @@ test("an exact name in a read of a browser's window without its page is neither 
   })
   assert.deepEqual([unseen.code, unseen.retryable, unseen.sent, unseen.detail?.reason, unseen.detail?.noPage], ['unavailable', false, false, 'page_hidden', { reason: 'page_hidden', retryable: false }])
   assert.match(unseen.message, /^page_hidden: other windows cover window 7, /)
+  // The same for a covered window where its look for the page could not finish: a third reason, and the same call
+  // would be refused again.
+  const unknown = refusalFromHelper({
+    error: 'failed', retryable: false, input_sent: false, reason: 'page_unknown', no_page: { reason: 'page_unknown', retryable: false },
+    detail: "other windows cover window 7, and whether its page is in the accessibility tree is not known: Ferry Desk builds no page's tree while a window is not showing, and the look for a page could not see all of this window's tree (too many elements beside the page, or one that did not answer) and found none under the middle of it. So the field that has the keyboard may be out of the tree, and it may be a password field; nothing was typed. Show part of the window, or read the window and send the text to the field by its ref",
+  })
+  assert.deepEqual([unknown.code, unknown.retryable, unknown.sent, unknown.detail?.reason, unknown.detail?.noPage], ['unavailable', false, false, 'page_unknown', { reason: 'page_unknown', retryable: false }])
+  assert.match(unknown.message, /^page_unknown: other windows cover window 7, and whether its page is in the accessibility tree is not known: /)
   // A refusal that says nothing of a page has no such field.
   assert.equal('noPage' in refusalFromHelper({ error: 'failed', detail: 'e3 (button "OK") is disabled; nothing was done', retryable: false, reason: 'disabled' }).detail!, false)
 })
