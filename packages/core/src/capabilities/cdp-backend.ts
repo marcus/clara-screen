@@ -196,6 +196,8 @@ const pause = (ms: number): Promise<void> => new Promise(resolve => { const time
 
 /** How long a browser lookup that could not tell, or could not ask the browser, stands before a call makes it again. */
 const ASK_AGAIN_MS = 3_000
+/** How long input that goes to a page's window by another way waits for the page's events to come on (listen). */
+const LISTEN_MS = 250
 /**
  * How long a call that policy has to decide waits for a browser lookup that is still running. A call that goes on
  * without the answer is refused, which costs its caller a turn, so it waits for as long as a lookup can well take.
@@ -662,6 +664,8 @@ export class CdpBackend implements CapabilityBackend {
   /** Settles when the page has answered Page.enable: until then nothing says its own thread is running. */
   private answering?: Promise<void>
   private answers = false
+  /** Until when listen() does not wait again for a page that could not be reached, or did not answer, last time. */
+  private listenAgainAt = 0
   private askedAt = 0
   private stalled = false
   private lastView?: { width: number; height: number; scale: number }
@@ -705,7 +709,7 @@ export class CdpBackend implements CapabilityBackend {
       socket.addEventListener('open', () => {
         clearTimeout(timer); this.socket = socket; this.opening = undefined; this.lastError = undefined
         // The browser's own target has no page to watch, and nothing holds it.
-        this.answers = BROWSER_TARGET.test(this.wsUrl); this.answering = undefined; this.stalled = false
+        this.answers = BROWSER_TARGET.test(this.wsUrl); this.answering = undefined; this.stalled = false; this.listenAgainAt = 0
         resolve()
       })
       socket.addEventListener('error', event => { if (this.socket !== socket) failed(String(event?.message ?? 'socket error')) })
@@ -748,6 +752,28 @@ export class CdpBackend implements CapabilityBackend {
       this.pending.set(id, { resolve: done, reject: done, own: true })
     })
     socket.send(JSON.stringify({ id, method: 'Page.enable', params: {} }))
+  }
+
+  /**
+   * Turns the page's events on for input that is about to go to the page's window by another way: window events,
+   * accessibility. A dialog that such input raises is heard, and can be answered, only by a connection that was
+   * watching when it opened, and a connection that has sent the page nothing is not watching. This connects where
+   * there is no connection and asks for the events as the first call on a connection does. Nothing else is
+   * written. It waits for the page's answer only briefly and never refuses: the input does not go through the
+   * page, so a page that cannot be reached, or is held and does not answer, does not hold the input back, and is
+   * not waited for again for a few seconds.
+   */
+  async listen(): Promise<void> {
+    if (this.answers || this.openDialog || Date.now() < this.listenAgainAt) return
+    const patience = pause(Math.min(this.stallMs, LISTEN_MS))
+    try {
+      await Promise.race([this.connect(), patience])
+      if (this.socket && !this.answers) {
+        if (!this.answering) this.watch(this.socket)
+        await Promise.race([this.answering, patience])
+      }
+    } catch { /* not reachable now: a call that goes to the page says so */ }
+    if (!this.answers) this.listenAgainAt = Date.now() + ASK_AGAIN_MS
   }
 
   /** The JavaScript dialog the page is waiting on, if this connection saw one open. */

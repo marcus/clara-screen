@@ -334,10 +334,15 @@ function mayHaveLanded(refusal: ScreenRefusal): boolean {
  * instead of clicking the same control again by another route, and names the strategy to send it with once the
  * window shows that it did not. `known` is what the route knew about its target, as a confirmed click reports it.
  * Nothing for a refusal that says what happened: those go on as before.
+ *
+ * A click that a dialog on the page ended part-way is not one of these, though some of it went out and it ends the
+ * intent as well. Its refusal says what went out and what comes next, which is to answer the dialog, and the click
+ * is not one to send again: the intent says what the act says, with what the route knew of its target.
  */
 function unconfirmedClick(thrown: unknown, step: RouteStep, strategy: string, known: Record<string, unknown>): Outcome | undefined {
   const refusal = thrown instanceof ScreenRefusal ? thrown : undefined
   if (refusal && !mayHaveLanded(refusal)) return undefined
+  if (refusal?.code === 'dialog_open') return { ok: false, code: refusal.code, terminal: true, retryable: false, message: refusal.message, detail: { ...known, ...refusal.detail } }
   return {
     ok: false, code: refusal?.code ?? 'failed', terminal: true, retryable: false,
     message: `The click may have happened: ${step} sent it once and it was not confirmed. No other route was tried. Read the window again before sending more input. If it shows that nothing happened, send the click again with strategy "${strategy}". (${thrown instanceof Error ? thrown.message : String(thrown)})`,

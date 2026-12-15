@@ -1958,7 +1958,7 @@ test('an act that went to a window says the dialog it raised on the page that sh
   const registry = new CapabilityRegistry({ helper: desk })
   registry.attachCdp(bound.page, { window: 7 })
   const session = new DesktopSession({ registry, userActive: () => false })
-  // One read over DevTools, so that the connection is watching when the dialog opens.
+  // One read over DevTools first: this connection has asked for the page's events by the time the act begins.
   await session.cdp(agent, { window: 7, method: 'Runtime.evaluate', params: { expression: '1' } })
   const click = await session.act(agent, { act: 'click', window: 7, target: { point: { x: 60, y: 22 } }, method: 'event' })
   assert.deepEqual(click.dialog, dialog)
@@ -1966,6 +1966,89 @@ test('an act that went to a window says the dialog it raised on the page that sh
   // It came of this session's own act, so a caller that leaves with it open dismisses it, as it does one a click over DevTools raised.
   assert.deepEqual((await session.act(agent, { act: 'click', window: 7, target: { point: { x: 60, y: 22 } }, method: 'event' })).dialog, dialog)
   assert.deepEqual(await session.leaveDialogs(agent), { dismissed: [{ window: 7, ...dialog }], left: [] })
+})
+
+test('the first act of a session that goes to a window is heard by the page that shows there, which is asked for its events and nothing else', async () => {
+  const dialog = { type: 'alert', message: 'Tide is in' }
+  // A window with a page attached, whose button raises an alert when it is pressed, by window events as by any
+  // other way. As a browser does, the page tells of it only to a connection that has asked for its events.
+  const desk = (options: Partial<SessionOptions> = {}) => {
+    const bound = dialogPage()
+    const helper = new OneWindow()
+    let watching = false
+    const send = bound.socket.send.bind(bound.socket)
+    bound.socket.send = data => { if ((JSON.parse(data) as Sent).method === 'Page.enable') watching = true; send(data) }
+    const request = helper.request.bind(helper)
+    helper.request = async op => { if (op === 'act' && watching) bound.socket.event('Page.javascriptDialogOpening', dialog); return request(op) }
+    const registry = new CapabilityRegistry({ helper })
+    registry.attachCdp(bound.page, { window: 7 })
+    return { ...bound, session: new DesktopSession({ registry, userActive: () => false, ...options }) }
+  }
+  const click = { act: 'click', window: 7, target: { point: { x: 60, y: 22 } }, method: 'event' } as const
+  // Nothing has been said to the page. The act says the dialog, and the answer that comes next reaches it.
+  const first = desk()
+  assert.equal(first.page.connected, false)
+  assert.deepEqual([(await first.session.act(agent, click)).dialog, first.socket.calls()], [dialog, ['Page.enable']])
+  assert.deepEqual([(await first.session.act(agent, { act: 'dialog', window: 7, name: 'accept' })).answered, first.socket.calls()[0]], [{ ...dialog, accepted: true }, 'Page.handleJavaScriptDialog'])
+  // The events are asked for once: the next act writes nothing to the page.
+  assert.deepEqual([(await first.session.act(agent, click)).dialog, first.socket.calls()], [dialog, []])
+  // A caller that leaves with it open dismisses it: it came of this session's own act.
+  assert.deepEqual(await first.session.leaveDialogs(agent), { dismissed: [{ window: 7, ...dialog }], left: [] })
+  // An intent that goes to the window is heard the same way.
+  const meant = desk()
+  const result = await meant.session.intent(agent, { verb: 'click', window: 7, target: { point: { x: 60, y: 22 } }, strategy: 'event' })
+  assert.deepEqual([result.dialog, meant.socket.calls()], [dialog, ['Page.enable']])
+  assert.deepEqual(await meant.session.leaveDialogs(agent), { dismissed: [{ window: 7, ...dialog }], left: [] })
+  // The page is asked once the rules have let the input through, and not before. Where a person is asked first,
+  // nothing has been said to the page by the time they are, for an act and for an intent, and after a no the input
+  // does not go. (What a session reads of a page after a refusal, to name what a person must clear, comes later.)
+  for (const how of ['act', 'intent'] as const) {
+    const asked: unknown[] = []
+    let pageNow = (): unknown => undefined
+    const kept = desk({ policy: { bundles: { 'com.example.harbor': 'prompt' } }, approvals: { requestApproval: async () => { asked.push(pageNow()); return { approved: false } } } })
+    pageNow = () => [kept.page.connected, kept.socket.sent.length]
+    const refused = how === 'act' ? await code(kept.session.act(agent, click))
+      : (await kept.session.intent(agent, { verb: 'click', window: 7, target: { point: { x: 60, y: 22 } }, strategy: 'event' })).error?.code
+    assert.deepEqual([refused, asked], ['approval_denied', [[false, 0]]], how)
+  }
+  // A page that does not answer, as one held by a dialog from before this connection does not, holds no act back:
+  // it is asked once and waited for a moment, and the act goes to the window.
+  const mute = new DialogSocket()
+  mute.respond = () => undefined
+  const held = new CapabilityRegistry({ helper: new OneWindow() })
+  held.attachCdp(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.harbor', title: 'Ferry booking', webSocket: () => mute, stallMs: 20 }), { window: 7 })
+  const patient = new DesktopSession({ registry: held, userActive: () => false })
+  assert.deepEqual([(await patient.act(agent, click)).dialog, (await patient.act(agent, click)).dialog, mute.calls()], [undefined, undefined, ['Page.enable']])
+  // A call over DevTools after it finds the page as it is: it is refused as a page that is not answering, by the
+  // request for the events that the act made, and nothing more is written.
+  const asked = await held.cdpFor(7)!.send('Runtime.evaluate', { expression: '1' }).then(() => undefined, (error: unknown) => error as ScreenRefusal)
+  assert.deepEqual([asked?.code, asked?.detail?.reason, mute.calls()], ['timeout', 'page_not_answering', []])
+  // A page that cannot be reached holds none back either.
+  const away = new CapabilityRegistry({ helper: new OneWindow() })
+  away.attachCdp(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.harbor', title: 'Ferry booking', webSocket: () => { throw new Error('refused') } }), { window: 7 })
+  assert.equal((await new DesktopSession({ registry: away, userActive: () => false }).act(agent, click)).dialog, undefined)
+})
+
+test('an intent click that a dialog ends part-way says what the act says, and nothing about sending the click again', async () => {
+  // A click of two whose first release raises the dialog: a press and a release are out, and the second click is not.
+  const acted = watched(dialogAt(mouseEvent('mouseReleased')))
+  const refused = await acted.session.act(agent, { act: 'click', window: acted.window, target: { point: { x: 60, y: 22 } }, count: 2 }).then(() => undefined, (error: unknown) => error as ScreenRefusal)
+  assert.ok(endedPartWay({ pressesSent: 1, releasesSent: 1 })(refused))
+  assert.equal(refused!.sent, true)
+  const meant = watched(dialogAt(mouseEvent('mouseReleased')))
+  const result = await meant.session.intent(agent, { verb: 'click', window: meant.window, target: { selector: '#book' }, count: 2, strategy: 'cdp' })
+  assert.deepEqual([result.ok, result.sent, result.error?.code, result.error?.retryable, result.error?.message, result.dialog], [false, true, 'dialog_open', false, refused!.message, SAVED])
+  // The act's detail, with where the route found its target.
+  assert.deepEqual(result.error?.detail, { point: { x: 60, y: 22 }, ...refused!.detail })
+  assert.doesNotMatch(result.error!.message, /send the click again|may have happened|No other route/)
+  assert.deepEqual(inputTo(meant.socket), ['mouseMoved', 'mousePressed', 'mouseReleased'])
+  // The same where the press raised it and the button never came up.
+  const down = watched(dialogAt(mouseEvent('mousePressed')))
+  const pressed = await down.session.intent(agent, { verb: 'click', window: down.window, target: { selector: '#book' }, strategy: 'cdp' })
+  assert.deepEqual([pressed.sent, pressed.error?.code, pressed.error?.retryable, pressed.error?.detail], [true, 'dialog_open', false, { point: { x: 60, y: 22 }, reason: 'delivery_unknown', dialog: SAVED, pressesSent: 1, releasesSent: 0 }])
+  assert.match(pressed.error!.message, /not one to send again whole: detail says what went out before it, and the rest was not sent\. Answer the dialog, then read the page$/)
+  // It came of this session's input: a caller that leaves dismisses it.
+  assert.deepEqual(await meant.session.leaveDialogs(agent), { dismissed: [{ window: meant.window, ...SAVED }], left: [] })
 })
 
 const DIALOG_PAGE = `<!doctype html><title>Ferry booking</title>

@@ -3757,6 +3757,8 @@ export class DesktopSession {
     // Where the element was, for the trail: found out of view by its name, or described so.
     const away = () => ({ ...unseen, ...found })
     try {
+      // An act that goes to the window can raise a dialog on the page that shows in it: the page is listened to first.
+      if (method !== 'cdp' && request.act !== 'dialog') await this.hearPage(request.window)
       // A person may have been asked, and the lease may have been waited for. After an answer the window is read
       // again whatever was read before. Else a reading that is still fresh is used as it is.
       if (pictures && !guarded) current = await (asked ? this.windowAgain(request.window) : this.windowInfo(request.window))
@@ -4038,6 +4040,22 @@ export class DesktopSession {
     return late
   }
 
+  /**
+   * Before input goes to a window by its events or by accessibility: has the events of the page that shows there
+   * turned on (CdpBackend.listen). Such input can raise a JavaScript dialog on the page, and only a connection
+   * that was watching as it opened can say so or answer it. A connection that has sent the page nothing is not
+   * watching, so without this the first act of a session, which is every single command, raised a dialog that
+   * nothing reported and no answer reached. Nothing but the request for the events is written to the page, and the
+   * input is never refused or held back for it. It is asked once the rules have let the input through, an act's
+   * after its approval and an intent's in the gate of each route that goes to the window, and before the front is
+   * taken, so the short wait for the page is not time spent in front. Not under a target policy, where nothing
+   * goes over DevTools, and not for a page with no window, which every call reaches over DevTools.
+   */
+  private async hearPage(window: number): Promise<void> {
+    if (window < 0 || this.policy.requiresFacts) return
+    await this.registry.cdpFor(window)?.listen()
+  }
+
   private async actOnPage(caller: Caller, info: WindowInfo, request: Omit<ActRequest, 'lease' | 'method'>): Promise<ActResult> {
     const window = info.window
     const page = this.registry.cdpFor(window)
@@ -4305,6 +4323,9 @@ export class DesktopSession {
           stillGood()
         }
         await this.announce(lease)
+        // A route that goes to the window can raise a dialog on the page that shows in it: the page is listened to
+        // first, as for an act. The rules have let the route through by now, and the front is not taken yet.
+        if (step !== 'cdp' && step !== 'vla+cdp') await this.hearPage(intent.window)
         if (!foreground) {
           // A route to the page goes past the helper, so the helper watches the front for it (keepFront).
           if (step !== 'cdp' && step !== 'vla+cdp') return undefined
