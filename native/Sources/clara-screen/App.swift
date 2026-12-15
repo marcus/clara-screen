@@ -16,8 +16,9 @@ final class Helper {
     leases.lease(forWindow: w)?.agent.id
   }
   var server: Server!
-  /// What changed in each window under a lease, in memory only (ScreenCore/ChangeLog.swift): a helper that
-  /// restarts begins every number anew, with other random bits in them.
+  /// What changed in each window under a lease that a caller asked about, in memory only (ScreenCore/ChangeLog.swift).
+  /// Nothing is logged and no app is observed until a `changes` request is answered. A helper that restarts begins
+  /// every number anew, with other random bits in them.
   let changes = ChangeLog(firstSeq: ChangeLog.firstSeq(startedAt: Date(), run: Int.random(in: 0..<(1 << ChangeLog.runBits))))
   lazy var axWatch = AXWatch(changes: changes)
   lazy var changeWatch = ChangeWatch(log: changes, source: axWatch, own: selfPid)
@@ -47,7 +48,7 @@ final class Helper {
     Session.shared.onChange = { [unowned self] locked in
       if locked {
         streams.stopAll(ScreenError(.locked, "the screen is locked or asleep"))
-        // Nothing is heard of any app while the screen is locked. The lease tick asks again once it is not.
+        // Nothing is heard of any app while the screen is locked. A log begins anew with the next `changes` request.
         changeWatch.unwatchAll(ScreenError(.locked, "the screen is locked or asleep"))
       }
       server.broadcast(["event": locked ? "locked" : "unlocked"])
@@ -470,6 +471,11 @@ final class Helper {
   /// Judged as a read of the window is (`axTree`): the screen is not locked, the window is there, and its app is
   /// not hidden under the rules this request states. Once answered, the connection that asked is told the next
   /// time the window changes (`window_dirty`), once; one that is refused here is told nothing.
+  ///
+  /// The first answered request for a window under a lease is what begins its log and its app's observer
+  /// (`ChangeWatch.answer`): a lease alone begins neither, so a client that never sends `changes` has no app
+  /// observed for it. The lease is looked at again once the log is begun: one that a stop, a lock or a client that
+  /// went away ended meanwhile leaves no log and no observer behind it.
   func changesSince(_ r: Request, client: String?) throws -> JSON {
     if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
     let asked = try r.changesOptions()
@@ -478,18 +484,10 @@ final class Helper {
       if let client { changes.forget(client: client, window: asked.window) }
       throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents")
     }
-    // A window under a lease has its log by the time it is asked for (after an unlock the tick may not have run yet).
-    if leases.lease(forWindow: asked.window) != nil { logChanges(of: asked.window, pid: w.pid) }
     axWatch.refresh(pid: w.pid)
-    return try changes.wait(window: asked.window, after: asked.after, timeout: asked.timeout, client: client).json
-  }
-
-  /// Begins the change log of a window that is under a lease, and its app's observer. Nothing is heard while the
-  /// screen is locked. The lease is looked at again once the log is begun: one that a stop, a lock or a client
-  /// that went away ended meanwhile leaves no log and no observer behind it.
-  private func logChanges(of window: UInt32, pid: pid_t) {
-    if Session.shared.locked { return }
-    changeWatch.watch(window: window, pid: pid) { [self] in !Session.shared.locked && leases.lease(forWindow: window) != nil }
+    return try changeWatch.answer(window: asked.window, pid: w.pid, after: asked.after, timeout: asked.timeout, client: client) { [self] in
+      !Session.shared.locked && leases.lease(forWindow: asked.window) != nil
+    }.json
   }
 
   static func axViewport(clip: CGRect?, ref: String?, systemChrome: Bool, scoped: () -> CGRect) -> CGRect? {
@@ -821,8 +819,6 @@ final class Helper {
       overlay.outline(lease: id, agent: agent, window: info)
       let gen = refs.observe(info.id, size: info.frame.size).generation
       trackLock.withLock { tracked[id] = info.frame; announced[info.id] = announced[info.id] ?? gen }
-      // The window's changes are logged from here to the end of its lease. Asked again at a renewal, nothing happens.
-      logChanges(of: info.id, pid: info.pid)
     }
     if fg { overlay.foregroundBorder(agent) }
     reply["armed"] = leases.armed
@@ -871,7 +867,8 @@ final class Helper {
   /// A client's connection ended: what it held ends with it now, not when another client next asks for it. The
   /// input it has in flight ends with its lease, at the next key or pointer event.
   func clientGone(_ client: String) {
-    changes.forget(client: client)
+    // What it asked the change log about: a window it was the last to ask about is observed no longer.
+    changeWatch.gone(client: client)
     let gone = leases.clear(client: client)
     guard !gone.isEmpty else { return }
     log("a client went away; ended \(gone.count) leases")
@@ -911,9 +908,8 @@ final class Helper {
       if let last, last != gen { server.broadcast(["event": "window_changed", "window": Int(wid), "generation": gen]) }
       let moved = trackLock.withLock { () -> Bool in let m = tracked[l.id] != w.frame; tracked[l.id] = w.frame; return m }
       if moved || changed { overlay.outline(lease: l.id, agent: l.agent, window: w) }
-      // What the tick saw of the window goes into its change log, for an app that posts nothing: the log leaves
-      // out what a notification said already. A lease held through a lock gets its log back here.
-      logChanges(of: wid, pid: w.pid)
+      // What the tick saw of the window goes into its change log, when a caller asked for one, for an app that
+      // posts nothing: the log leaves out what a notification said already.
       if changed { changes.append(ChangeNote(kind: .resized, source: .poll), window: wid) } else if moved { changes.append(ChangeNote(kind: .moved, source: .poll), window: wid) }
     }
     // An app that quit takes its observer with it at once; its windows' leases end as the windows go. Signal 0

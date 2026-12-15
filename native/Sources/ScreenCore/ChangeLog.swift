@@ -2,6 +2,9 @@
 // tick, read with a cursor. Pure: the ring, merging, sequence numbers and gaps, what an entry may carry, who is told
 // that a window changed, and when an app is observed. The live observers are the helper's (AXWatch.swift).
 //
+// A window's log begins with the first answered call that asks for its changes (ChangeWatch.answer), and its app is
+// observed from then. Until somebody asks, nothing is observed and nothing is logged.
+//
 // The log only wakes a reader early. It is never the proof that nothing changed: an app may post no notification
 // for a change, so a reply names what feeds the log and never says that a window is unchanged.
 import Foundation
@@ -164,6 +167,9 @@ public final class ChangeLog: @unchecked Sendable {
   public static let pollCovers: TimeInterval = 1
   /// Connections told of one window's changes.
   public static let maxListeners = 32
+  /// How long a call waits for an app that is still being subscribed to, so that the cursor it is given is from
+  /// when the app is heard.
+  public static let settle: TimeInterval = 0.25
 
   /// Whether an app's notifications feed a window's log.
   public enum Notify: Equatable, Sendable {
@@ -174,6 +180,8 @@ public final class ChangeLog: @unchecked Sendable {
     case off(String)
     public var word: String { switch self { case .on: return "on"; case .webOff: return "web_off"; case .off: return "off" } }
     public var feeds: Bool { self == .on || self == .webOff }
+    /// How much of the app is heard: nothing, all but its page, everything it posts.
+    var rank: Int { switch self { case .off: return 0; case .webOff: return 1; case .on: return 2 } }
   }
 
   /// The low bits of every sequence number: random bits drawn when the helper starts, the same in every number of
@@ -234,6 +242,8 @@ public final class ChangeLog: @unchecked Sendable {
     /// The connections to tell, and whether each is armed: it was answered and has not been told since.
     var listeners: [String: Bool] = [:]
     var ended: ScreenError?
+    /// A cursor was handed out since the log began, or began again.
+    var answered = false
     init(window: UInt32, pid: Int32, floor: Int, notify: Notify, began: TimeInterval) {
       self.began = began
       self.window = window; self.pid = pid; lost = floor; sealed = floor; self.notify = notify
@@ -251,6 +261,7 @@ public final class ChangeLog: @unchecked Sendable {
   private let stride: Int
   private var held = 0
   private let ringSize: Int
+  private let settle: TimeInterval
   private let monotonic: () -> TimeInterval
   private let wall: () -> Date
 
@@ -259,18 +270,20 @@ public final class ChangeLog: @unchecked Sendable {
 
   /// `firstSeq` is the number before the first one handed out, and `stride` what each log and each entry adds: one
   /// above the run's bits (`firstSeq(startedAt:run:)`), so every number of the run ends in them.
-  public init(firstSeq: Int, stride: Int = 1 << ChangeLog.runBits, ringSize: Int = ChangeLog.ringSize,
+  public init(firstSeq: Int, stride: Int = 1 << ChangeLog.runBits, ringSize: Int = ChangeLog.ringSize, settle: TimeInterval = ChangeLog.settle,
               monotonic: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
               wall: @escaping () -> Date = { Date() }) {
-    issued = max(0, firstSeq); self.stride = max(1, stride); self.ringSize = max(1, ringSize); self.monotonic = monotonic; self.wall = wall
+    issued = max(0, firstSeq); self.stride = max(1, stride); self.ringSize = max(1, ringSize); self.settle = max(0, settle)
+    self.monotonic = monotonic; self.wall = wall
   }
 
   // MARK: which windows have a log
 
-  /// Starts a log for a window that came under a lease. False when it has one already, or `maxWindows` do.
+  /// Starts a log for a window under a lease. False when it has one already, or `maxWindows` do.
   /// `notify` nil: as the logs of the app's other windows stand, else not yet known.
+  /// Not public, like `end` and `endAll`: a log begins through `ChangeWatch.answer` and in no other way.
   @discardableResult
-  public func begin(window: UInt32, pid: Int32, notify: Notify? = nil) -> Bool {
+  func begin(window: UInt32, pid: Int32, notify: Notify? = nil) -> Bool {
     state.withLock {
       guard logs[window] == nil, logs.count < Self.maxWindows else { return false }
       let known = notify ?? logs.values.first { $0.pid == pid }?.notify ?? .off("pending")
@@ -282,9 +295,9 @@ public final class ChangeLog: @unchecked Sendable {
     }
   }
 
-  /// The lease on a window is gone: its log goes, and nothing is logged for it from here on. A call that is held on
-  /// it answers with what it has not read, else with `why`.
-  public func end(window: UInt32, _ why: ScreenError? = nil) {
+  /// The lease on a window is gone, or nobody asks about it any more: its log goes, and nothing is logged for it
+  /// from here on. A call that is held on it answers with what it has not read, else with `why`.
+  func end(window: UInt32, _ why: ScreenError? = nil) {
     state.withLock {
       guard let log = logs.removeValue(forKey: window) else { return }
       log.ended = why ?? Self.notWatched(window)
@@ -293,7 +306,7 @@ public final class ChangeLog: @unchecked Sendable {
   }
 
   /// Stop, or the screen locked: every log goes.
-  public func endAll(_ why: ScreenError) {
+  func endAll(_ why: ScreenError) {
     state.withLock {
       for log in logs.values { log.ended = why }
       logs = [:]
@@ -306,13 +319,35 @@ public final class ChangeLog: @unchecked Sendable {
   public func pid(ofWindow window: UInt32) -> Int32? { state.withLock { logs[window]?.pid } }
 
   /// How an app's notifications feed the logs of its windows, as the observer found it.
+  ///
+  /// When more of the app is heard than when a log last handed out a cursor (its subscription finished after the
+  /// answer, its page began to post), what the app did in between was not heard. The log then begins again at a
+  /// number of its own: a cursor from before is a gap, a call held on one answers, and the connections that wait
+  /// to be told are told, so that none waits on a change that was missed.
   public func setNotify(pid: Int32, _ notify: Notify) {
-    state.withLock { for log in logs.values where log.pid == pid { log.notify = notify } }
+    var tell: [(clients: [String], window: UInt32, seq: Int)] = []
+    state.lock()
+    for log in logs.values where log.pid == pid && log.notify != notify {
+      if notify.rank > log.notify.rank, log.answered {
+        issued += stride
+        log.ring = []; log.lost = issued; log.sealed = issued; log.answered = false
+        let armed = log.listeners.filter { $0.value }.map { $0.key }
+        for client in armed { log.listeners[client] = false }
+        if !armed.isEmpty { tell.append((armed, log.window, issued)) }
+      }
+      log.notify = notify
+    }
+    state.broadcast()
+    state.unlock()
+    for t in tell { onDirty(t.clients, t.window, t.seq) }
   }
 
-  /// A connection ended: it is told nothing more.
-  public func forget(client: String) {
-    state.withLock { for log in logs.values { log.listeners[client] = nil } }
+  /// A connection ended: it is told nothing more. Returns the windows it was the last to ask about.
+  @discardableResult
+  public func forget(client: String) -> [UInt32] {
+    state.withLock {
+      logs.values.filter { $0.listeners.removeValue(forKey: client) != nil && $0.listeners.isEmpty }.map(\.window)
+    }
   }
 
   /// A connection that may not see the window (its request was refused) is not told of it.
@@ -385,8 +420,18 @@ public final class ChangeLog: @unchecked Sendable {
     state.lock()
     defer { state.unlock() }
     guard let log = logs[window] else { throw logs.count >= Self.maxWindows ? Self.full : Self.notWatched(window) }
-    let cursor = after ?? log.newest
+    // The connection counts as asking from here on, also while its call is held: a window's log is kept for as
+    // long as a connection asks about it.
+    if let client, log.listeners[client] == nil, log.listeners.count < Self.maxListeners { log.listeners[client] = false }
     let began = ProcessInfo.processInfo.systemUptime
+    // An app that is still being subscribed to has not been heard yet. A call waits that out, briefly, so that the
+    // cursor it is given is from when the app is heard, and not from before.
+    while log.notify == .off("pending"), log.ended == nil {
+      let left = began + settle - ProcessInfo.processInfo.systemUptime
+      if left <= 0 { break }
+      _ = state.wait(until: Date().addingTimeInterval(left))
+    }
+    let cursor = after ?? log.newest
     func pending() -> Bool { log.ring.last.map { $0.seq > cursor } ?? false }
     let hold = min(Self.maxHold, max(0, timeout))
     if hold > 0, log.follows(cursor), !pending(), log.ended == nil {
@@ -411,9 +456,8 @@ public final class ChangeLog: @unchecked Sendable {
     // Every entry up to the cursor this reply hands out counts as read, listed or not: a repeat that joined one of
     // them would never be shown to the caller that holds the cursor.
     log.sealed = max(log.sealed, seq)
-    if let client, log.ended == nil, !more, log.listeners[client] != nil || log.listeners.count < Self.maxListeners {
-      log.listeners[client] = true
-    }
+    if let client, log.ended == nil, !more, log.listeners[client] != nil { log.listeners[client] = true }
+    log.answered = true
     return Reply(window: window, seq: seq, entries: entries, gap: gap, more: more, notify: log.notify, heard: log.heard,
                  waited: ProcessInfo.processInfo.systemUptime - began, mono: monotonic())
   }
@@ -485,8 +529,8 @@ public protocol ChangeObserving: AnyObject {
   func detach(pid: Int32)
 }
 
-/// Which apps are observed: one observer for each app that has a leased window, up to a cap, never the helper's own
-/// process, and none once its last leased window is gone.
+/// Which apps are observed: one observer for each app with a leased window that a caller asked about, up to a cap,
+/// never the helper's own process, and none once the last such window is gone.
 public final class ChangeWatch: @unchecked Sendable {
   /// Apps observed at one time. A window of an app past it has a log that the tick alone feeds.
   public static let maxObservers = 16
@@ -507,12 +551,29 @@ public final class ChangeWatch: @unchecked Sendable {
 
   public var observed: [Int32] { lock.withLock { Array(apps.keys) } }
 
-  /// A window came under a lease, or still is: it gets a log, and its app an observer. Asked again, nothing
-  /// happens, but for a window whose app was past the cap: it is observed once an observer is free.
+  /// Answers a call that asks what changed in a window. Nothing is observed and nothing is logged for a window
+  /// until such a call is answered: the first one, for a window whose lease `held` says holds, begins its log and
+  /// its app's observer and lists nothing (from now). So a client that never asks costs an app nothing. A window
+  /// whose lease does not hold has no log, and the call is refused as `ChangeLog.wait` refuses it.
+  public func answer(window: UInt32, pid: Int32, after: Int?, timeout: TimeInterval, client: String? = nil,
+                     held: () -> Bool) throws -> ChangeLog.Reply {
+    if held() { watch(window: window, pid: pid, held: held) }
+    return try log.wait(window: window, after: after, timeout: timeout, client: client)
+  }
+
+  /// A connection ended. It is told nothing more, and a window it was the last to ask about is observed no longer:
+  /// its log ends as it began, with the asking. The next call for it begins anew, and a cursor from before is a gap.
+  public func gone(client: String) {
+    for window in log.forget(client: client) { unwatch(window: window) }
+  }
+
+  /// A window under a lease is asked about: it gets a log, and its app an observer. Asked again, nothing happens,
+  /// but for a window whose app was past the cap: it is observed once an observer is free. Not public: `answer`
+  /// is the one way in.
   ///
   /// `held` is asked once the log is begun: whether the lease still holds. One that ended meanwhile (a stop, a
   /// locked screen, a client that went away) had its log ended before this one began, and must leave none behind.
-  public func watch(window: UInt32, pid: Int32, held: () -> Bool = { true }) {
+  func watch(window: UInt32, pid: Int32, held: () -> Bool = { true }) {
     lock.withLock { begin(window: window, pid: pid) }
     if !held() { unwatch(window: window) }
   }
