@@ -13,7 +13,7 @@ import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
-import { CdpVlaSurface, clickRefusal, pagePoint, replyTaken, sentPartWay, untilStopped } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, clickRefusal, dialogChanged, pagePoint, replyTaken, sentPartWay, untilStopped } from '../capabilities/cdp-backend.ts'
 import { modifierFlags, parseKeys, typedTextLimit } from '../capabilities/cdp-keys.ts'
 import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
@@ -1444,7 +1444,9 @@ export class DesktopSession {
    * session sent, to the page or to its window: one that the page or a person raised there can be answered there,
    * by the person it may be meant for. A page that opens another dialog as it goes on from the answer has that one
    * dismissed too, up to MOST_EXIT_DIALOGS. Each dismissal is on the audit trail as the act it is, marked `onExit`,
-   * and so is one that failed.
+   * and so is one that failed. The dialog that is dismissed, and said, is the one that was judged: where a person
+   * answers it in the window while the window is asked about, and the page shows its next, that one is judged for
+   * itself.
    *
    * Every other dialog stays open, and `left` says why in a word: the refusal an answer would have met
    * (`look_only`, `policy_denied`, `stopped`, `busy`), `needs_approval` where a person would have been asked,
@@ -1458,24 +1460,32 @@ export class DesktopSession {
     for (const window of this.registry.cdpWindows()) {
       const page = this.registry.cdpFor(window)
       for (let sent = 0; page?.dialog && !this.leftOpen.get(page.dialog)?.has(caller.id); ) {
-        const dialog = page.dialog
-        const looked = (): void => { this.leftOpen.set(dialog, (this.leftOpen.get(dialog) ?? new Set<string>()).add(caller.id)) }
+        // The window and the stop are asked about first. Either can take a round trip to the helper, and a person
+        // may answer the dialog in its window meanwhile, with the page showing its next: the dialog that is judged,
+        // said and dismissed is the one the page shows after that.
         const info = await this.readablePage(window, page)
-        if (!info) { looked(); break }
-        const actionClass = this.actClass(info, false)
-        let reason = await this.exitRefusal(caller, info, actionClass)
+        const actionClass = info && this.actClass(info, false)
+        const refused = info && actionClass ? await this.exitRefusal(caller, info, actionClass) : undefined
+        const dialog = page.dialog
+        if (!dialog || this.leftOpen.get(dialog)?.has(caller.id)) break
+        const looked = (): void => { this.leftOpen.set(dialog, (this.leftOpen.get(dialog) ?? new Set<string>()).add(caller.id)) }
+        if (!info || !actionClass) { looked(); break }
+        let reason = refused
           // An answer went out for it already and was not seen to arrive: it is not answered a second time.
           ?? (page.dialogAnswerUnseen ? 'delivery_unknown'
             : window >= 0 && !page.dialogRaisedHere && !this.raisedByAct.has(dialog) ? 'not_raised_here' : sent >= MOST_EXIT_DIALOGS ? 'more_dialogs' : undefined)
         if (!reason) {
           const line = { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}) }, what = { answer: 'dismiss', dialog: dialog.type, onExit: true }
           try {
-            await page.answerDialog(false)
+            await page.answerDialog(false, undefined, dialog)
             sent += 1
             out.dismissed.push({ window, ...dialog })
             this.record('screen.act', caller, { ...line, effect: 'ok', detail: { window, act: 'dialog', methodUsed: 'cdp', ...what } })
             continue
           } catch (error) {
+            // Another dialog took its place as the dismissal went to be written, so nothing was written. That one is
+            // judged for itself, as one more of the dialogs this takes on.
+            if (error instanceof ScreenRefusal && error.detail?.reason === 'dialog_changed' && page.dialog !== dialog) { sent += 1; continue }
             const said = error instanceof ScreenRefusal ? error.detail?.reason ?? error.code : undefined
             reason = typeof said === 'string' && /^[a-z_]{1,48}$/.test(said) ? said : 'failed'
             // It was tried, and where its reply was lost it may have landed: the trail has the attempt either way.
@@ -3878,11 +3888,10 @@ export class DesktopSession {
       // What the page was showing before the act. A dialog that is open after it and is not this one opened under it.
       const openBefore = page?.dialog
       // An answer goes to the dialog it was asked for. While a person was asked, or the window was waited for, the
-      // page may have been answered in its window and have opened another: that one is not answered unseen.
-      if (request.act === 'dialog' && page && page.dialog !== answering) {
-        const was = answering ? 'the dialog this answer was for is no longer the one the page shows' : 'the page showed no dialog when this answer was asked for'
-        throw new ScreenRefusal('bad_request', `${was}${page.dialog ? `: it shows a JavaScript ${page.dialog.type} now` : ''}. Nothing was answered. Read what the page shows (windows lists a dialog), then answer that`, { retryable: false, detail: { reason: 'dialog_changed', ...(page.dialog ? { dialog: page.dialog } : {}) } })
-      }
+      // page may have been answered in its window and have opened another: that one is not answered unseen. More is
+      // waited for before the answer is written (the helper arms its watch on the front), so the page is handed the
+      // dialog this was decided by and compares once more as it writes (CdpBackend.answerDialog).
+      if (request.act === 'dialog' && page && page.dialog !== answering) throw dialogChanged(answering, page.dialog)
       // It is the dialog the answer was asked for. An answer that names another kind is not for it.
       const other = otherKind(answering)
       if (other) throw other
@@ -3891,7 +3900,7 @@ export class DesktopSession {
       handed = true
       try {
         result = method === 'cdp' || (page && request.window < 0) || request.act === 'dialog'
-          ? await this.keepingFront(caller, info, () => untilStopped(() => this.whyEnded(caller, [lease]), () => this.actOnPage(caller, info, { ...rest, ...points })), (done, taken) => { Object.assign(done, taken) })
+          ? await this.keepingFront(caller, info, () => untilStopped(() => this.whyEnded(caller, [lease]), () => this.actOnPage(caller, info, { ...rest, ...points }, answering)), (done, taken) => { Object.assign(done, taken) })
           : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}), ...(request.act === 'type' || request.act === 'set_value' ? this.pasteRule(caller) : {}) })
       } catch (error) {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
@@ -4038,7 +4047,7 @@ export class DesktopSession {
     return late
   }
 
-  private async actOnPage(caller: Caller, info: WindowInfo, request: Omit<ActRequest, 'lease' | 'method'>): Promise<ActResult> {
+  private async actOnPage(caller: Caller, info: WindowInfo, request: Omit<ActRequest, 'lease' | 'method'>, answering?: PageDialog): Promise<ActResult> {
     const window = info.window
     const page = this.registry.cdpFor(window)
     if (!page) throw new ScreenRefusal('unavailable', `no DevTools target is attached to window ${window}`)
@@ -4071,7 +4080,8 @@ export class DesktopSession {
     let answered: SessionActResult['answered']
     let unlooked: SessionActResult['unlooked']
     switch (request.act) {
-      case 'dialog': answered = { ...await page.answerDialog(request.name === 'accept', request.text), accepted: request.name === 'accept' }; break
+      // The dialog the answer was decided by, or none: the page answers that one only.
+      case 'dialog': answered = { ...await page.answerDialog(request.name === 'accept', request.text, answering ?? null), accepted: request.name === 'accept' }; break
       case 'click': case 'press': {
         const p = await point(request.target, 'target')
         // The page says what it has at the point before anything is pressed there. A password field is not clicked
