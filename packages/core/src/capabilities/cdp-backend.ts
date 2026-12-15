@@ -57,15 +57,22 @@ export interface CdpLocated {
   secure?: true
   /** Asked for with `look`: what the page has at the point, as a click there would find it. */
   under?: PageUnder
+  /**
+   * The element's middle was outside the part of the page that shows, so the page was asked to scroll it into view
+   * (LOCATE). What the page shows has moved: a picture of it from before is a picture of the page as it was.
+   */
+  scrolled?: true
 }
 /**
  * What a page has at a point, looked at before a click is pressed there (LOOK). `covered`: what is on top there is
  * neither the element the click is meant for nor inside it, and `cover` names it by its role and its label. A
  * credential field is never named: `secure` says that one is at the point, as the cover or inside the element.
  * `unread`: the point lies in a frame of another origin, which a page cannot look into, so what a click lands on
- * in there is not known. `name` is the element the click is meant for, in the words of a refusal.
+ * in there is not known. `away`: the point is outside the part of the page that shows, where the page has nothing
+ * and a press does not reach the element it is meant for: a real page gives it to its root. `name` is the element
+ * the click is meant for, in the words of a refusal.
  */
-export interface PageUnder { covered?: true; cover?: { role: string; label: string }; secure?: true; unread?: 'frame'; name?: string }
+export interface PageUnder { covered?: true; cover?: { role: string; label: string }; secure?: true; unread?: 'frame'; away?: true; name?: string }
 /** What a page says of its own viewport: its size in CSS pixels, scroll bars included, and how it is shown. */
 export interface PageLayout {
   width: number; height: number
@@ -123,6 +130,11 @@ const COVER_LABEL_BYTES = 512
  * reasons and the words are the helper's for a pointer click on a ref that something covers (`covered`, with the
  * cover's role and label) and for a click at a point that is on a password field (`secure_field`, which names no
  * field). The code is the page route's for a point that DevTools must not click (`bad_point`, as `under_surface`).
+ * A point outside the part of the page that shows is refused too (`out_of_view`, the reason a route by the tree
+ * gives for an element that stayed out of view): a press there does not reach the element, since a real page gives
+ * it to its root, so a click that went would be answered as done with the element never pressed. The point of an
+ * element is its middle, and one that is outside is still outside after the page was asked to scroll it in
+ * (LOCATE): no scroll reaches it.
  * What the page said is held to its limits again here: a page answers a look with its own script.
  * Undefined when the click may go.
  */
@@ -130,6 +142,12 @@ export function clickRefusal(under: PageUnder | undefined): ScreenRefusal | unde
   if (!under || typeof under !== 'object') return undefined
   const name = typeof under.name === 'string' && under.name.trim() ? heldTo(under.name, 120) : undefined
   const field = 'To act on the field, name it: an intent with a selector or its label, and strategy cdp'
+  if (under.away === true) {
+    const where = name
+      ? `the middle of ${name} is outside the part of the page that shows and stayed there when the page was asked to scroll it into view, so a click there would not reach it; nothing was clicked. A page parks what a person is not meant to see that way. Read the page to tell, and where part of it shows, click that part at a point`
+      : 'that point is outside the part of the page that shows, so a click there would not reach anything the page shows; nothing was clicked. Aim at a point inside the page'
+    return new ScreenRefusal('bad_point', where, { retryable: false, detail: { reason: 'out_of_view' } })
+  }
   if (under.covered === true) {
     const secure = under.secure === true
     const cover = !secure && under.cover && typeof under.cover === 'object' && typeof under.cover.role === 'string'
@@ -144,6 +162,22 @@ export function clickRefusal(under: PageUnder | undefined): ScreenRefusal | unde
     return new ScreenRefusal('bad_point', `a password field is ${name ? `at the middle of ${name}, so a click there would go to it` : 'under that point'}; nothing was clicked. ${field}`, { retryable: false, detail: { reason: 'secure_field' } })
   }
   return undefined
+}
+
+/**
+ * The refusal of text for a field that did not take the keyboard when it was clicked for it (TOOK): a field that is
+ * disabled, or a page that keeps the keyboard where it is. Nothing was selected and nothing typed, since the text
+ * would have gone to whatever has the keyboard. The click went out, so input was sent: `focusClick` is the
+ * helper's word for a click that went for the keyboard, and the press and the release are counted as a page act
+ * counts them. The reason is the helper's for a keyboard that another element kept (`focus_elsewhere`), and the code
+ * is the one for input that was seen not to do what it was sent for. `name` is the field in the words of a refusal
+ * (PageUnder.name), and nothing for a click at a bare point.
+ */
+export function keyboardElsewhere(name?: string): ScreenRefusal {
+  const what = typeof name === 'string' && name.trim() ? `the click on ${heldTo(name, 120)} went out and it` : 'the click at that point went out and what is there'
+  return new ScreenRefusal('no_effect', `${what} did not take the keyboard, so nothing was selected and nothing was typed: the text would have gone to whatever has the keyboard. A field that is disabled takes none, and a page can keep the keyboard where it is. Read the page before sending anything else`, {
+    retryable: false, detail: { reason: 'focus_elsewhere', focusClick: true, pressesSent: 1, releasesSent: 1 },
+  })
 }
 
 /** A call that waits for its reply. `input`: what it does to the page once it arrives (sentInput). `moves`: it is input of any kind, a pointer's move included. */
@@ -458,6 +492,14 @@ const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type
  * named it. A value is never part of a label. `name` is `el` in the words of a refusal. Inside a frame or a shadow
  * root a credential field is known by what it is now (its type, its autocomplete), since what is kept of a box that
  * was one is kept with the top document.
+ *
+ * A label that lies over its own control is not a cover of it: a press on the label itself, or on plain content of
+ * it, goes on to the control, as a person's click on a label drawn over its field does. What takes a press itself
+ * inside the label is a cover as before (a link, a button, another control, anything the page made focusable or
+ * gave a pressable role), and so is the label of another element.
+ *
+ * `away`: the page has nothing at the point because the point is outside the viewport, where a press reaches
+ * nothing the page shows. Nothing at a point inside it (a scroll bar of the page) says nothing, as before.
  */
 const LOOK = `(secret => {
   const held = (s, most) => { let n = 0, out = ''; for (const ch of String(s)) { const c = ch.codePointAt(0); n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4; if (n > most) break; out += ch; } return out; };
@@ -468,6 +510,13 @@ const LOOK = `(secret => {
     label: held(words(attr(e, 'aria-label') || e.innerText || attr(e, 'alt') || attr(e, 'title') || attr(e, 'placeholder') || (e.innerText === undefined ? e.textContent : '')), 512),
   });
   const hidden = e => { try { return !!secret(e); } catch (_) { return e.type === 'password'; } };
+  const takes = 'a[href],button,input,select,textarea,summary,details,embed,iframe,object,audio[controls],video[controls],img[usemap],[tabindex],[contenteditable],[onclick],[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],[role=tab],[role=menuitem],[role=option],[role=textbox],[role=combobox],[role=slider],[role=spinbutton]';
+  const ownLabel = (top, el) => {
+    const label = typeof top.closest === 'function' ? top.closest('label') : null;
+    if (!label || label.control !== el) return false;
+    for (let e = top; e && e !== label; e = e.parentElement) if (typeof e.matches !== 'function' || e.matches(takes)) return false;
+    return true;
+  };
   return (x, y, el) => {
     const top = document.elementFromPoint(x, y), out = {};
     let deep = top;
@@ -486,8 +535,10 @@ const LOOK = `(secret => {
       if (!within2) break;
       deep = within2;
     }
-    if (!top) return out;
-    if (el && el !== top && !el.contains(top)) {
+    if (!top) {
+      if (!(x < 0 || y < 0 || x >= innerWidth || y >= innerHeight)) return out;
+      out.away = true;
+    } else if (el && el !== top && !el.contains(top) && !(deep === top && ownLabel(top, el))) {
       out.covered = true;
       if (hidden(deep) || hidden(top)) out.secure = true; else out.cover = said(deep);
     } else if (deep !== el && hidden(deep)) out.secure = true;
@@ -499,6 +550,15 @@ const LOOK = `(secret => {
 /**
  * Finds an element in the page and returns the centre of its box in viewport CSS pixels, scrolled into view. With
  * `look` it also says what the page has at that centre (LOOK), in the same turn of the page, for a click.
+ *
+ * The centre is where a press goes, so it is the centre that is brought into view: an element whose box the edge
+ * of the viewport cuts with its centre outside is scrolled as one that is wholly outside is. The scroll is made at
+ * once, whatever `scroll-behavior` the page sets: one that glides has moved nothing by the time the centre is
+ * taken. `scrolled` says that the page was asked to scroll. A centre that is outside the viewport all the same is
+ * what the look calls `away`.
+ *
+ * With `find` it evaluates to the element itself and scrolls nothing: for a page script that asks about the
+ * element a search found (TOOK). No caller of the backend can ask for that.
  */
 const LOCATE = `(q => {
   const secret = ${SECRET_FIELD};
@@ -522,11 +582,75 @@ const LOCATE = `(q => {
     }
   }
   if (!el) return null;
+  if (q.find) return el;
   let r = el.getBoundingClientRect();
-  if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) { el.scrollIntoView({ block: 'center', inline: 'center' }); r = el.getBoundingClientRect(); }
-  const found = { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : valueText(el.value)) || '').slice(0, 120), ...(secret(el) ? { secure: true } : {}) };
+  const away = b => { const x = b.left + b.width / 2, y = b.top + b.height / 2; return x < 0 || y < 0 || x >= innerWidth || y >= innerHeight; };
+  const scrolled = away(r);
+  if (scrolled) { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); r = el.getBoundingClientRect(); }
+  const found = { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : valueText(el.value)) || '').slice(0, 120), ...(secret(el) ? { secure: true } : {}), ...(scrolled ? { scrolled: true } : {}) };
   if (q.look) found.under = ${LOOK}(secret)(found.x, found.y, el);
   return found;
+})`
+
+/** How long a field that was clicked for the keyboard has to take it, and how often the page is asked meanwhile. */
+const KEYBOARD_WAIT_MS = 250, KEYBOARD_STEP_MS = 50
+
+/**
+ * Whether the click that was to take the keyboard to a field did, asked right after the click and before anything
+ * is selected or typed. Evaluates to a function of the search that found the field (as LOCATE takes it; null for a
+ * click at a bare point) and of the click's point. It answers true, with what the field holds selected so that
+ * inserted text replaces it, or false, with nothing selected.
+ *
+ * The field has the keyboard when the page's active element is the element the search found, or is inside it. With
+ * no search the field is what the page has at the point. Three more count, because a click there puts the keyboard
+ * nowhere else: the element at the point, where the search found something around it; the editing host that the
+ * element at the point is part of; and the control of a label that either of them is, or is in.
+ *
+ * The page is asked as a click's look asks it (LOOK): where the element at the point and the active element are one
+ * and the same shadow host, or frame of the page's own origin, the same is asked inside it. So a field in there that
+ * is disabled does not pass for the one beside it that has the keyboard. A frame of another origin shows a page
+ * nothing of its inside: the keyboard is in the frame, and no more can be told.
+ *
+ * A page with nothing active, or with a body active that is not edited as a whole, has the keyboard nowhere. A
+ * field that is disabled leaves it there, or leaves it where it was. A page can hand the keyboard on a moment
+ * after the click, as one does that builds the field when it is clicked: the page is asked again at short steps
+ * (KEYBOARD_STEP_MS) until the field has the keyboard, and the answer is no once KEYBOARD_WAIT_MS have gone by.
+ */
+const TOOK = `((q, x, y) => {
+  const el = q ? ${LOCATE}(Object.assign({}, q, { find: true })) : null;
+  const took = () => {
+    let at = document.elementFromPoint(x, y), has = document.activeElement, px = x, py = y;
+    for (let i = 0; at && has && at === has && i < 32; i++) {
+      const root = at.shadowRoot;
+      if (root) {
+        const within = root.elementFromPoint(px, py), active = root.activeElement;
+        if (!within || !active || within === at || within.getRootNode() !== root) break;
+        at = within; has = active; continue;
+      }
+      if (!/^i?frame$/i.test(at.tagName || '')) break;
+      let inside = null;
+      try { inside = at.contentDocument; } catch (_) { inside = null; }
+      if (!inside) break;
+      const box = at.getBoundingClientRect(), style = getComputedStyle(at);
+      px -= box.left + at.clientLeft + (parseFloat(style.paddingLeft) || 0);
+      py -= box.top + at.clientTop + (parseFloat(style.paddingTop) || 0);
+      const within = inside.elementFromPoint(px, py), active = inside.activeElement;
+      if (!within || !active) break;
+      at = within; has = active;
+    }
+    const page = has && has.ownerDocument;
+    if (!has || (page && (has === page.body || has === page.documentElement) && has.isContentEditable !== true)) return false;
+    const holds = e => !!e && (e === has || e.contains(has));
+    const control = e => { const l = e && typeof e.closest === 'function' ? e.closest('label') : null; return l ? l.control : null; };
+    return holds(el) || holds(at) || (has.isContentEditable === true && !!at && has.contains(at)) || holds(control(el)) || holds(control(at));
+  };
+  const select = () => { const e = document.activeElement; if (e && typeof e.select === "function") e.select(); else if (e && e.isContentEditable) document.execCommand("selectAll"); return true; };
+  if (took()) return select();
+  return new Promise(done => {
+    let waited = 0;
+    const again = () => { if (took()) return done(select()); waited += ${KEYBOARD_STEP_MS}; if (waited >= ${KEYBOARD_WAIT_MS}) return done(false); setTimeout(again, ${KEYBOARD_STEP_MS}); };
+    setTimeout(again, ${KEYBOARD_STEP_MS});
+  });
 })`
 
 /**
@@ -1342,16 +1466,39 @@ export class CdpBackend implements CapabilityBackend {
 
   /**
    * Focuses an element by a click and selects what it holds, so inserted text replaces it. False when there is no
-   * such element. True once the click has gone out whole: one press and one release. A page that shows a dialog by
-   * then takes no selection, and whoever asked hears of the dialog with the next thing it sends.
+   * such element. The click is looked at first, as every click on a page is (LOOK): one that would land on
+   * something else, on a password field that is not the element named, or outside the part of the page that shows
+   * is refused with nothing sent (clickRefusal), so that text meant for the element is not typed into whatever
+   * took its click. True once the click has gone out whole and the element has the keyboard (focusAt). Where it
+   * does not have it after the click, nothing is selected and the refusal says so (keyboardElsewhere): text that
+   * followed would go to whatever has the keyboard.
    */
   async focus(query: CdpQuery): Promise<boolean> {
-    const at = await this.locate(query)
+    const at = await this.locate(query, { look: true })
     if (!at) return false
-    await this.click(at.x, at.y)
+    const elsewhere = clickRefusal(at.under)
+    if (elsewhere) throw elsewhere
+    if (!await this.focusAt(at, query)) throw keyboardElsewhere(at.under?.name)
+    return true
+  }
+
+  /**
+   * The click and the selection of focus(), at a point whose look its caller has read: the keyboard goes to what
+   * is there, and what that holds is selected, so inserted text replaces it. `query` is the search that found the
+   * element the click is meant for, and nothing for a click at a bare point.
+   *
+   * Resolves once the click has gone out whole, one press and one release, with whether the field has the keyboard
+   * after it (TOOK). False: it does not, nothing was selected, and text that followed would go to whatever has the
+   * keyboard, so none is to follow. A page that answers with anything but that no is taken to have said nothing
+   * against it. A page that shows a dialog by then takes no selection and is asked nothing, and whoever asked hears
+   * of the dialog with the next thing it sends.
+   */
+  async focusAt(point: Point, query: CdpQuery = {}): Promise<boolean> {
+    await this.click(point.x, point.y)
     if (this.openDialog) return true
+    const found = query.selector || query.text || query.name ? { selector: query.selector, text: query.text, name: query.name, role: query.role } : null
     try {
-      await this.evaluate('(() => { const e = document.activeElement; if (e && typeof e.select === "function") e.select(); else if (e && e.isContentEditable) document.execCommand("selectAll"); return true })()')
+      return await this.evaluate<unknown>(`${TOOK}(${JSON.stringify(found)}, ${Number(point.x)}, ${Number(point.y)})`) !== false
     } catch (error) { if (!(error instanceof ScreenRefusal) || error.code !== 'dialog_open') throw error }
     return true
   }

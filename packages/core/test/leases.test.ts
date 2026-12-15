@@ -417,6 +417,29 @@ test('a scroll mark reaches the shots file from the process that holds the pictu
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
+test('a mark says when it is of a DevTools method and not of a scroll: in the file, and to a process that already holds the picture', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'shots-'))
+  const store = () => new Shots({ path: join(dir, 'shots.json'), now: () => 1_000 })
+  try {
+    const server = store()
+    server.add(shot({ id: 'mine' }))
+    // Another process sends a method to the window's page. The one that holds the picture has the mark, and what it is of.
+    assert.deepEqual(store().noteScroll(7, 'b', true), ['mine'])
+    assert.deepEqual([server.get('mine').scrolled, server.get('mine').byMethod, store().get('mine').byMethod], ['b', true, true])
+    // A scroll's mark says nothing of the kind. The first mark on a picture stays what it was, whatever comes after.
+    server.add(shot({ id: 'next' }))
+    assert.deepEqual(server.noteScroll(7, 'a'), ['next'])
+    assert.deepEqual(store().noteScroll(7, 'b', true), [])
+    assert.deepEqual([server.get('next').scrolled, server.get('next').byMethod, store().get('next').byMethod], ['a', undefined, undefined])
+    assert.deepEqual(server.noteScroll(7, 'a'), [])
+    assert.deepEqual([server.get('mine').scrolled, server.get('mine').byMethod], ['b', true])
+    // In memory alone the same.
+    const lone = new Shots({ now: () => 1_000 })
+    lone.add(shot({ id: 'mine' }))
+    assert.deepEqual([lone.noteScroll(7, 'a', true), lone.get('mine').scrolled, lone.get('mine').byMethod], [['mine'], 'a', true])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
 /** Counts every stat and read of the file system until `restore`, and gives one moment right after the next read. */
 function watchFiles() {
   const io = { stat: 0, read: 0, afterRead: undefined as (() => void) | undefined }

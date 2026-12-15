@@ -4590,6 +4590,18 @@ test('an act takes the words of an intent target: one element by a name, a text 
     const unsure = await refusal(press({ name: 'Print' }))
     assert.deepEqual([unsure.code, unsure.retryable, unsure.detail], ['stale_ref', retryable, { window: 11, reason: 'target_unknown', matches: 0, truncated: true }], JSON.stringify(flaw))
   }
+  // One match in a read that fell short is not known to be the only one either: nothing is pressed, and the refusal
+  // has its line and its ref, by a name, by a text beside a role and by a role alone.
+  for (const [flaw, fell, retryable] of [[{ truncated: true }, 'was cut short', false], [{ timed_out: true }, 'ran out of time', true]] as const) {
+    helper.tree = f => ({ ...whole(f), ...flaw })
+    const one = await refusal(press({ name: 'save as' }))
+    assert.deepEqual([one.code, one.retryable, one.message], ['stale_ref', retryable, `One AXButton matches "save as" in a read that ${fell}, so it is not known to be the only one: aim at it by its ref (e6) if it is the one meant, or narrow the name, add a role, or read that part of the window.`], JSON.stringify(flaw))
+    assert.deepEqual(one.detail, { window: 11, reason: 'target_unknown', matches: 1, truncated: true, candidates: [saveAs], ref: 'e6' }, JSON.stringify(flaw))
+    const beside = await refusal(press({ text: 'as', role: 'AXButton' }))
+    assert.deepEqual([beside.message, beside.detail?.ref], [`One AXButton matches "as" in a read that ${fell}, so it is not known to be the only one: aim at it by its ref (e6) if it is the one meant, or narrow the name, or read that part of the window.`, 'e6'], JSON.stringify(flaw))
+    const alone = await refusal(press({ role: 'AXSlider' }))
+    assert.deepEqual([alone.message, alone.detail], [`One element has role AXSlider in a read that ${fell}, so it is not known to be the only one: aim at it by its ref (e9) if it is the one meant, or add a name, or read that part of the window.`, { window: 11, reason: 'target_unknown', matches: 1, truncated: true, candidates: [volume], ref: 'e9' }], JSON.stringify(flaw))
+  }
   helper.tree = whole
   assert.equal(helper.of('act').length, acts)
   // In a batch the step fails with the same error, and the steps after it are not run.
@@ -4628,8 +4640,39 @@ test('an act takes the words of an intent target: one element by a name, a text 
     'An act also takes the words of a name, as T does: --target text:back, or \'{"name":"back"}\'',
     'One element is acted on. Several, or none, are stale_ref\nwith detail.reason target_ambiguous or target_not_found.',
     'A name by any of these takes "in":"web"',
-    'full screen buttons (a read marks their lines titlebar)',
+    'full screen buttons (a read marks their lines titlebar)\nanswer to their whole label only.',
+    'They win no tie with another element of that whole name: both are listed, nothing is sent.',
+    'scroll_until never takes one for its text.',
   ]) assert.ok(help.includes(words), words)
+})
+
+test("a title bar button answers to its whole label alone on an act by words, and wins no tie", async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const notice = 'e1 AXStaticText "Sailings today" @40,80 160×18', heading = 'e2 AXHeading "Close" @40,120 60×18'
+  const close = 'e3 AXButton "close" press titlebar @8,8 14×14', minimize = 'e4 AXButton "minimize" press titlebar @28,8 14×14'
+  let lines = [notice, close, minimize]
+  // Like the helper: a query keeps the lines that hold it.
+  helper.tree = f => {
+    const kept = lines.filter(l => !f.query || l.toLowerCase().includes(String(f.query).toLowerCase()))
+    return { text: kept.join('\n'), refs: kept.length, truncated: false, cached: false, window: 11, generation: 7 }
+  }
+  const press = (target: unknown) => callTool(rt, 'desktop_act', { act: 'press', window: 11, target }) as Promise<any>
+  const pressed = () => helper.of('act').map(f => f.target.ref)
+  // `Min` is in `minimize` and in nothing else: no element has it. The refusal names the button and lists its line.
+  const part = await refusal(press({ name: 'Min' }))
+  assert.deepEqual([part.code, part.retryable, part.message], ['stale_ref', false, `No element matches "Min". The title bar's own button "minimize" (e4) only holds those letters, and it answers to its whole label: aim at it by that label or by its ref if it is the one meant.`])
+  assert.deepEqual(part.detail, { window: 11, reason: 'target_not_found', matches: 0, candidates: [minimize] })
+  // Its whole label, in any case, presses it.
+  assert.deepEqual((await press({ name: 'Minimize' })).found, { ref: 'e4', line: minimize })
+  // Beside a heading of that whole name the close button wins no tie, and a role says which is meant.
+  lines = [heading, close, minimize]
+  const tie = await refusal(press({ text: 'Close' }))
+  assert.deepEqual([tie.code, tie.message], ['stale_ref', `2 elements have the whole name "Close", the title bar's own button among them, and that button wins no tie. Aim at one by its ref, or add a role.`])
+  assert.deepEqual(tie.detail, { window: 11, reason: 'target_ambiguous', matches: 2, candidates: [close, heading] })
+  assert.deepEqual((await press({ name: 'close', role: 'AXButton' })).found, { ref: 'e3', line: close })
+  assert.deepEqual(pressed(), ['e4', 'e3'])
+  rt.session.close()
 })
 
 test('a name is looked for in the web page alone where the caller says so, on an act by either kind of name, and a helper that cannot do that is not asked', async () => {
@@ -8772,7 +8815,7 @@ test('act on a named target that is not in view finds it past the visible part, 
   assert.deepEqual([taken.ok, taken.backendUsed, taken.detail?.ref, taken.detail?.offscreen, taken.detail?.scrolledIntoView], [true, 'ax', 'e9', true, true])
   assert.deepEqual(g.helper.of('ax_tree').map(t => t.offscreen ?? false), [false, true])
   assert.deepEqual(g.helper.of('act').map(x => [x.act, x.target.ref]), [['action', 'e9'], ['press', 'e9']])
-  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /A named target is looked for once past the visible part of the window unless a control of that very name is in view \(an exactName: unless an element in view has it\); a match from a look there that was cut short comes back as a candidate, and one that stays out of view when asked to scroll there is refused with its ref \(reason out_of_view\)\./)
+  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /A named target is looked for once past the visible part of the window unless a control of that very name is in view \(an exactName: unless an element in view has it\); one match from a read that fell short comes back as a candidate, and one that stays out of view when asked to scroll there is refused with its ref \(reason out_of_view\)\./)
   g.rt.session.close()
 })
 
@@ -9824,6 +9867,59 @@ test('a batch gives the generation of a window that opened to the helper\'s act 
   ] }))
   assert.deepEqual([refused.code, refused.message, scripted.of('act').length], ['bad_request', 'steps[1]: an act on a page over DevTools (method cdp, or a headless page) is not held to a read of the window, so it takes no generation', 2])
   await rt.session.close()
+})
+
+test('a DevTools method the caller sent by its name makes its pictures of that window stale: over MCP, in a batch, and from one command to the next, and a method that only reads leaves them good', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const sent: unknown[] = []
+  recordingPage(rt, sent, 11)
+  const server = new McpServer(rt)
+  const call = async (name: string, args: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!.result as { isError: boolean; structuredContent: any }
+  const look = async (): Promise<string> => (await call('desktop_look', { window: 11, image: false })).structuredContent.shot
+  const click = (shot: string) => ({ act: 'click', window: 11, target: `shot:${shot}:400,300`, method: 'event' })
+  const raw = (method: string, params: object = {}) => ({ window: 11, method, params })
+  // A method that only reads: the picture is as good as it was.
+  const first = await look()
+  assert.equal((await call('desktop_cdp', raw('Page.getLayoutMetrics'))).isError, false)
+  assert.equal((await call('desktop_act', click(first))).isError, false)
+  // A script: whatever it says, the picture is not taken to show the page as it is.
+  assert.equal((await call('desktop_cdp', raw('Runtime.evaluate', { expression: 'scrollTo(0, 5000)' }))).isError, false)
+  const refused = await call('desktop_act', click(first))
+  assert.equal(refused.isError, true, 'the click by the picture from before the script is refused')
+  const stale = refused.structuredContent.error
+  assert.deepEqual([stale.code, stale.retryable, stale.detail], ['stale_shot', true, { window: 11, reason: 'cdp_method' }])
+  assert.match(stale.message, /^a DevTools method that you called on the page of window 11 after shot shot_[\w-]+ may have moved or changed what it shows; look again$/)
+  // A batch that sends a method and then clicks by a picture from before it stops at the click.
+  const second = await look()
+  const batch = await call('desktop_batch', { steps: [{ tool: 'desktop_cdp', args: raw('Page.reload') }, { tool: 'desktop_act', args: click(second) }, { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }] })
+  assert.deepEqual([batch.isError, batch.structuredContent.failedAt, batch.structuredContent.results.length, batch.structuredContent.results[1]?.error?.code, batch.structuredContent.results[1]?.error?.detail?.reason], [true, 1, 2, 'stale_shot', 'cdp_method'])
+  // The method, a look, the click is the order that works.
+  const third = await look()
+  assert.equal((await call('desktop_act', click(third))).isError, false)
+  assert.deepEqual((sent as [string, unknown][]).map(([method]) => method), ['Page.getLayoutMetrics', 'Runtime.evaluate', 'Page.reload'])
+  await rt.session.close()
+
+  // The command line: the look, the method and the click are three processes. The mark is in the shots file, and
+  // says there that it is of a method.
+  const file = join(mkdtempSync(join(scratch, 'method-')), 'shots.json')
+  const run = async (argv: string[], options: Record<string, string>) => {
+    const scripted = new ScriptedHelper()
+    const runtime = await createRuntime({ helper: scripted, policyPath: POLICY, caller: 'tester', shotsPath: file })
+    recordingPage(runtime, [], 11)
+    const { name, args } = toolCall(argv, options)
+    try { return { result: await callTool(runtime, name, args) as any, sent: scripted.of('act').length } } finally { await runtime.session.close() }
+  }
+  const seen = (await run(['look'], { window: '11' })).result.shot as string
+  const target = `shot:${seen}:400,300`
+  assert.equal((await run(['act', 'click'], { window: '11', target, method: 'event' })).sent, 1)
+  await run(['cdp'], { window: '11', method: 'Page.reload' })
+  await assert.rejects(run(['act', 'click'], { window: '11', target, method: 'event' }), (e: unknown) => refusedAs('stale_shot')(e) && /^a DevTools method that you called on the page of window 11/.test((e as Error).message))
+  const marked = (JSON.parse(readFileSync(file, 'utf8')) as { shots: { id: string; scrolled?: string; byMethod?: boolean }[] }).shots
+  assert.deepEqual(marked.map(s => [s.id, s.scrolled, s.byMethod]), [[seen, 'tester', true]])
+  // A look after the method is good in the next process too.
+  const again = (await run(['look'], { window: '11' })).result.shot as string
+  assert.equal((await run(['act', 'click'], { window: '11', target: `shot:${again}:400,300`, method: 'event' })).sent, 1)
 })
 
 test('the reported case is refused on every surface: a name beside a type is not an aim, and nothing is typed', async () => {

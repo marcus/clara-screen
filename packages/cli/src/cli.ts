@@ -325,9 +325,9 @@ A target T is a name ("Save"), or ref:e12, point:120,40, shot:<id>:x,y, selector
 A name fits a label that holds the words. exactName:Go Back, or '{"exactName":"Go Back","role":"button"}', is the whole
 label of one element. A name that fits several elements of one kind acts on none, by any route: the error lists them,
 each with its ref. The title bar's own close, minimize, zoom and full screen buttons (a read marks their lines titlebar)
-give way to a control of that very name, and to a control that holds the words in a sheet or dialog on top. A name that
-is only part of their label means whatever else matches it, and set_field and choose take a field or a dropdown that
-matches before them.
+answer to their whole label only. They give way to a control of that very name, and to a control that holds the words
+in a sheet or dialog on top. They win no tie with another element of that whole name: both are listed, nothing is sent.
+set_field and choose take a field or a dropdown that matches before them, and scroll_until never takes one for its text.
 An act target P is ref:e12 (or e12), point:120,40 (or 120,40), shot:<id>:x,y, or JSON.
 For a unique fresh AX match use --target "name:Go Back" or --target '{"exactName":"Go Back","role":"button"}'.
 An act also takes the words of a name, as T does: --target text:back, or '{"name":"back"}',
