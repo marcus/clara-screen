@@ -9,7 +9,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
@@ -93,6 +93,13 @@ export interface SessionOptions {
    * is written.
    */
   afterShot?: boolean
+  /**
+   * How long the picture after an act may take while its caller holds the foreground. Default 2,000. The foreground
+   * is the person's, and it is not kept for a picture: one that is not there by then is given up (`noShot: timeout`),
+   * and what held the foreground goes on without it. A picture taken with no foreground held waits as a look does,
+   * and so does every picture of a session that sets `Infinity` here.
+   */
+  afterShotFrontMs?: number
   /** How `open` and `quit` find, start and stop apps. Default: `macLauncher`, Launch Services on this Mac (`osascript`, `/usr/bin/open`). */
   launcher?: AppLauncher
   /**
@@ -804,6 +811,10 @@ const NOT_READY: readonly unknown[] = ['browser_settling', 'browser_not_running'
 /** Beside `occluded` on a page opened in a Chromium-family browser: why a read of it comes back without the page. */
 const COVERED_CHROMIUM = 'This window is wholly covered by other windows, and a Chromium-family browser gives accessibility no page for a window nobody can see: ax would list its toolbar and no web area. Move or resize this window so that part of it shows, or open the page with activate, and read it then'
 const QUIT_TIMEOUT_MS = 3_000
+/** How long the picture after an act may take while its caller holds the foreground (`SessionOptions.afterShotFrontMs`). */
+const AFTER_SHOT_FRONT_MS = 2_000
+/** The longest time a timer takes. Given a longer one, or one without end, it would run out at once. */
+const TIMER_MAX_MS = 2 ** 31 - 1
 const APP_POLL_MS = 150
 /** AppKit's out-of-process Open and Save panels: windows of this service, shown under the name of the app that asked. */
 const PANEL_SERVICE_BUNDLE = 'com.apple.appkit.xpc.openandsavepanelservice'
@@ -3086,18 +3097,38 @@ export class DesktopSession {
    * intent (`approved`) still holds. And it is not a picture the caller chose to look at, so no bare point is read
    * as a pixel of it (`Shot.after`). It takes no lease and never the foreground, so it waits for no other caller.
    * Whatever goes wrong comes back as `error`, never as a refusal: the answer of the act it follows stands.
+   *
+   * While its caller holds the foreground the picture has a short time of its own (`afterShotFrontMs`): an act
+   * that took the foreground gives it back after its picture, and a batch that holds it goes on to its next step,
+   * so a picture that does not come would keep the foreground from the person for as long as a capture can take.
+   * One that is not there in time is given up as `timeout`, and it is not kept when it comes: no shot, no line of
+   * its own, and for a page no file. What the helper wrote of it by then is removed by age, like every file there.
    */
   async lookAfter(caller: Caller, window: number, approved?: Set<ActionClass>): Promise<AfterShot> {
+    const inFront = this.leases.holds('foreground', caller.id)
+    const limit = Math.min(Math.max(0, this.options.afterShotFrontMs ?? AFTER_SHOT_FRONT_MS), TIMER_MAX_MS)
+    let late = false, timer: ReturnType<typeof setTimeout> | undefined
     try {
-      const { shot, path, size, scale } = await this.takeLook(caller, { window }, { approved })
+      const look = this.takeLook(caller, { window }, { approved, ...(inFront ? { late: () => late } : {}) })
+      // A look that loses against its time ends by itself, later. The race goes on listening to it, so that end
+      // is nobody's error.
+      const { shot, path, size, scale } = !inFront ? await look : await Promise.race([look, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          late = true
+          reject(new ScreenRefusal('timeout', `the picture after the act was not there in ${limit / 1000} s, and its caller holds the foreground, which is not kept for a picture. A look of your own waits for it`))
+        }, limit)
+      })])
       return { shot, path, size, scale }
     } catch (error) {
       return { error: error instanceof ScreenRefusal ? { code: error.code, message: error.message } : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
-    }
+    } finally { clearTimeout(timer) }
   }
 
-  /** `after` is set for the picture after an act (lookAfter), with what a person approved earlier in the same intent. */
-  private async takeLook(caller: Caller, options: LookOptions, after?: { approved?: Set<ActionClass> }): Promise<LookResult> {
+  /**
+   * `after` is set for the picture after an act (lookAfter), with what a person approved earlier in the same intent,
+   * and with `late` where the picture has a time of its own: once that says so, the picture is not kept.
+   */
+  private async takeLook(caller: Caller, options: LookOptions, after?: { approved?: Set<ActionClass>; late?: () => boolean }): Promise<LookResult> {
     const info = await this.windowInfo(options.window)
     // A page is looked at whole: its look takes no crop, and says so (`applied: false`). The same test as below.
     const whole = this.registry.cdpFor(options.window) !== undefined && (options.window < 0 || !this.registry.helper)
@@ -3108,6 +3139,10 @@ export class DesktopSession {
       if (!after?.approved?.has('observe.pixels')) throw new ScreenRefusal('approval_unavailable', 'a look at this window needs approval, and nobody is asked for the picture after an act. A look of your own asks')
     }
     await this.authorize(caller, 'observe.pixels', info, undefined, undefined, after?.approved, after ? unasked : region)
+    // The picture after an act may have a time of its own (lookAfter). Once that is over, whoever waited for it has
+    // gone on, so the look ends where it is: it asks for no picture, keeps none that came, and leaves no file.
+    const inTime = (): void => { if (after?.late?.()) throw new ScreenRefusal('timeout', 'the picture came after its time') }
+    inTime()
     const crop = region()
     const id = `shot_${randomUUID().slice(0, 12)}`
     const page = this.registry.cdpFor(options.window)
@@ -3117,10 +3152,13 @@ export class DesktopSession {
     const at = this.now()
     if (page && (options.window < 0 || !this.registry.helper)) {
       const [jpeg, view] = await Promise.all([page.screenshot({ format: 'jpeg', quality: Math.round((options.quality ?? 0.85) * 100) }), page.viewport()])
+      inTime()
       const dir = this.options.shotDir ?? join(tmpdir(), 'clara-screen-shots')
       const path = options.out ?? join(dir, `${id}.jpg`)
       if (!options.out) await mkdir(dir, { recursive: true })
       await writeFile(path, jpeg)
+      // Its time ran out while its file was written: the file goes with it.
+      if (after?.late?.()) { await rm(path, { force: true }); inTime() }
       const size = { width: Math.round(view.width * view.scale), height: Math.round(view.height * view.scale) }
       const frame = { x: 0, y: 0, width: view.width, height: view.height }
       shot = { id, caller: caller.id, kind: 'window', window: options.window, frame, scale: view.scale, size, at, path, page: true }
@@ -3128,6 +3166,7 @@ export class DesktopSession {
     } else {
       const helper = this.requireHelper()
       const reply = await helper.capture({ window: options.window, agent: caller, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}), ...(crop ? { rect: crop.rect } : {}) })
+      inTime()
       if (reply.edge !== undefined) edgeMax = reply.edge
       if (reply.clamped !== undefined) clamped = reply.clamped
       if (reply.rect) cropped = reply.rect
