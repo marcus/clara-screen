@@ -58,8 +58,8 @@ public enum ClickLadder {
 
   /// Why a rung could not be tried. Nothing that activates the control was sent for it. The raw value is the reply's.
   public enum Skip: String, Equatable {
-    /// The app is not in front, and keyboard focus is never written into an app in the background: the write can
-    /// bring it forward.
+    /// The app is not in front, and keyboard focus is written into an app behind others only when the request
+    /// allows it (`borrow_focus`): the write can bring it forward.
     case notInFront = "not_in_front"
     /// The control refused keyboard focus.
     case focusRefused = "focus_refused"

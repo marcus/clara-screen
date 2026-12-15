@@ -11,6 +11,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HARNESSES, installSkill } from './install-skill.ts'
 import { ACTION_AS_KEY, OptionError, RUNTIME_OPTIONS, SERVER_OPTIONS, TOOLS, VERSION, actTargetOf, callTool, closeRuntime, createRuntime, cropOf, exitDialogs, menuPathOf, intentTargetOf, optionAsValue, runtimeOptionsFromArgv, serveStdio, toolFailed, vlaControls } from './mcp.ts'
+import { MAX_ORIENT_REPLY_BYTES } from './mcp.ts'
 
 const USAGE = `clara-screen ${VERSION}: see and drive desktop windows
 
@@ -28,6 +29,7 @@ Commands
                                         check takes --class, --bundle, --user-active|--user-idle
   clipboard read [--types] | write --text TEXT | copy --window N [--types]
   windows [--app Numbers] [--title-contains text] [--on-screen-only] [--wait-ms n] [--gone] [--lines] [--no-system-chrome]
+          [--orient [--look]]
                                         filter by app name or bundle id, or by part of the title. Skip off-screen windows
                                         for a faster list. --wait-ms 5000 waits for a window that fits to exist, or with
                                         --gone for none to be left. A timeout fails, and says which windows are still there
@@ -38,6 +40,17 @@ Commands
                                         system, display N (only when the list spans several displays), panel for
                                         "App", held by "caller" and own (a browser window this caller opened with
                                         open --url). No bundle id or pid
+                                        --orient with --app or --title-contains also reads the best window in the same
+                                        call: the one in front when it fits, else the first on screen and not minimized,
+                                        an app's own window before a status item. The listing is lines, and orient has
+                                        window, rule (front or first), others (the rest on screen that fit), any blocker
+                                        in full, down (the backends that are not available, each with why), policy (the
+                                        profile, and may: allow, prompt or deny for each action class in that app with
+                                        the person idle; idleOnlyForeground when the foreground is given only then) and
+                                        ax, the first read. --look adds look, an annotated picture. A part that could
+                                        not be read has error in its place. No window on screen: reason says no_window
+                                        or none_on_screen and nothing is read. The reply is at most ${MAX_ORIENT_REPLY_BYTES} bytes: lines
+                                        past half of that are counted in linesOmitted, and the read gets what is left
   window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]
                                         move or resize in the background with global points (negative x allowed)
                                         --display centers omitted axes and fits placement inside the usable display area
@@ -63,8 +76,9 @@ Commands
                                         without --activate the browser is not asked to come forward. a new window can bring a
                                         Chromium-family browser forward all the same, so it waits for five idle seconds
                                         (user_active), and unexpectedActivation says when it happened. while an agent holds the
-                                        foreground that browser is asked for no window either (busy, reason foreground_held):
-                                        again once the foreground is free, or with --activate under this caller's own hold.
+                                        foreground a new window waits the same way (busy, reason foreground_held; the Safari
+                                        family while that browser is in front): again once the foreground is free, or with
+                                        --activate under this caller's own hold.
                                         frontRestored: false: the new window is in front of the browser's others, as in a
                                         browser that is behind
                                         occluded: the window is wholly covered, and a Chromium-family browser then has no page
@@ -155,7 +169,7 @@ Commands
          focus goes to the foreground route too. One approval per route covers what the route
          sends: a focus, the keys, the presses, a click and the Escape
   act <press|action|click|drag|scroll|type|keys|set_value|focus|dialog> --window N [--method auto|ax|event|foreground|cdp] [--sensitive]
-         press, click --target P [--button right] [--count 2] [--mods cmd,shift]
+         press, click --target P [--button right] [--count 2] [--mods cmd,shift] [--borrow-focus]
          action --target P --name action
          drag --target P --to P [--button right] [--mods shift]
          scroll --target P [--dx n] [--dy n] [--unit line|pixel]
@@ -181,6 +195,11 @@ Commands
          --keys takes combinations separated by commas or spaces. A comma straight after a plus is the comma key: "cmd+,"
          use space for the space bar. Page scroll requires a point and accepts --mods shift
          native scroll with no --target scrolls at the middle of the window
+         --borrow-focus on a click or press by ref (method auto or ax) allows the way that takes the keyboard while
+         the app is behind others: focus on a control that a press left closed, then its key. Without it that way
+         is left out there (tried says ax_focus_key not_in_front), since the focus write can bring the app forward.
+         With it the app may come forward for the key, the front is handed back, and tookFocus and focusRestored
+         say what was taken
          --settle-ms n waits that long before the effect is read (0 to 2000, default 200), for a window that is slow
          to show a change, such as a browser window. Over DevTools (--method cdp, or a headless page) no effect is
          read, so a wait is refused there: wait with --expect and its waitMs, or with ax --wait-ms afterwards
@@ -243,7 +262,8 @@ Commands
                                         a state verb goes by the state it read back instead: the one it names passes both (already: true,
                                         or visible: true after scroll_to, which always asks), the other (checked: false after check) fails both
                                         --continue-on-error runs the steps after a failed one, except after input that went out and is not
-                                        known to have done what was asked: delivery_unknown, wrong_field, or error inconclusive
+                                        known to have done what was asked: delivery_unknown, wrong_field, focus_changed, a count in typedChars
+                                        or combosSent, or error inconclusive. A step that a password field stopped (secure_field) ends it too
                                         ok covers delivery and checks. unverified lists steps without observed changes,
                                         and clicks that said stillClosed
                                         a gone wait that never saw what it waited for is listed there too
@@ -255,6 +275,9 @@ Commands
                                         --compact-steps omits raw data from successful acts. Failures keep their evidence
                                         use desktop_intent with verb and e.g. path "File>Export"
   lease list|hold|release [--window N|foreground]
+                                        release with no --window gives back everything the caller holds and answers
+                                        released with how many that was. The caller's cursor then comes down at once,
+                                        where a release of one window leaves it up for a while
   tools                                 the tool table shared with the MCP server
   call <tool> [--args '{...}']          run any tool with JSON arguments
   mcp [--structured-content off]        serve MCP on stdio (same as clara-screen-mcp). A result goes as a text block
@@ -299,7 +322,7 @@ A value follows its option or is joined to it with =. The name of an option the 
 joined, as in --query=--offscreen: after a space it is that option, and the one before it is refused for want of a value.
 `
 
-const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'no-reuse', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground'])
+const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'orient', 'look', 'no-reuse', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground', 'borrow-focus'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
 const EVERYWHERE = [...RUNTIME_OPTIONS, 'pretty', 'compact', 'help']
@@ -319,12 +342,12 @@ const WORDS: Readonly<Record<string, string>> = {
 export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: ['structured-content'],
   health: ['force'], policy: ['class', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
-  windows: ['app', 'title-contains', 'on-screen-only', 'wait-ms', 'gone', 'lines', 'no-system-chrome'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
+  windows: ['app', 'title-contains', 'on-screen-only', 'wait-ms', 'gone', 'lines', 'no-system-chrome', 'orient', 'look'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
   open: ['app', 'url', 'no-reuse', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
   ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone'],
   intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'expect', ...POINTER_MODEL],
-  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms'],
+  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms', 'borrow-focus'],
   vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
   cdp: ['window', 'method', 'params'], batch: ['steps', 'expect', 'continue-on-error', 'hold-foreground', 'compact-steps'],
   lease: ['window'], call: ['args'], clipboard: ['window', 'text', 'types'],
@@ -498,7 +521,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         display: display === 'main' || display === 'secondary' ? display : number(flags, 'display'), action: text(flags, 'action') }) }
     }
     case 'clipboard': return { name: 'desktop_clipboard', args: defined({ action: sub, window, text: text(flags, 'text'), includeTypes: flags.types }) }
-    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), titleContains: text(flags, 'title-contains'), lines: flags.lines, systemChrome: flags['no-system-chrome'] ? false : undefined, onScreenOnly: flags['on-screen-only'], waitMs: number(flags, 'wait-ms'), gone: flags.gone }) }
+    case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), titleContains: text(flags, 'title-contains'), lines: flags.lines, systemChrome: flags['no-system-chrome'] ? false : undefined, onScreenOnly: flags['on-screen-only'], waitMs: number(flags, 'wait-ms'), gone: flags.gone, orient: flags.orient, look: flags.look }) }
     case 'policy': {
       const action = sub ?? 'show'
       const userActive = flags['user-active'] ? true : flags['user-idle'] ? false : undefined
@@ -538,7 +561,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
           // `--from` is what intent drag calls the start, so act takes it too.
           act: sub.replace(/-/g, '_'), window, expect, target: actTarget(text(flags, 'target') ?? text(flags, 'from'), text(flags, 'target') !== undefined ? 'target' : 'from'), to: actTarget(text(flags, 'to'), 'to'), method: text(flags, 'method'),
           text: text(flags, 'text'), keys: keySequence(text(flags, 'keys')), name: text(flags, 'name'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
-          unit: text(flags, 'unit'), button: text(flags, 'button'), count: number(flags, 'count'), confirm: flags.confirm, sensitive: flags.sensitive,
+          unit: text(flags, 'unit'), button: text(flags, 'button'), count: number(flags, 'count'), confirm: flags.confirm, sensitive: flags.sensitive, borrowFocus: flags['borrow-focus'],
           mods: text(flags, 'mods')?.split(',').map(s => s.trim()).filter(Boolean),
           settleMs: settleFlag(flags),
         }),

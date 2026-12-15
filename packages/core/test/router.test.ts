@@ -19,6 +19,7 @@ import { refusalFromHelper } from '../src/capabilities/index.ts'
 import { CONNECTION_LOST } from '../src/capabilities/helper-port.ts'
 import { actRefusal, readsLikeAddressOrPath } from '../src/router/act-audit.ts'
 import { AUTO_ROUTES, DesktopSession, IntentRouter, describeIntent, describeTarget } from '../src/router/index.ts'
+import { borrowRefused } from '../src/router/session.ts'
 import type { SessionOptions } from '../src/router/index.ts'
 import type { CheckedRoute } from '../src/router/router.ts'
 import { ScreenRefusal, nearestKey, refuseUnknownKeys } from '../src/types.ts'
@@ -261,6 +262,82 @@ test('a changed title or a window above the app only unsettles a click whose ver
   d.onAct = () => ({ method_used: 'ax', effect: 'changed', chrome_opened: [92], basis: ['chrome'] })
   const elsewhere = await router.click(MAIL, { name: 'Save', role: 'button' })
   assert.deepEqual([elsewhere.detail?.effect, elsewhere.detail?.basis, elsewhere.detail?.incidentalChange], ['unknown', ['chrome'], true])
+})
+
+test('borrowFocus requires foreground permission even when the key goes through AX', async () => {
+  const press = { act: 'press', window: MAIL, target: { ref: 'e3' }, method: 'ax', borrowFocus: true } as const
+  const busy = sessionFor({ config: { defaultProfile: 'concurrent' }, userActive: () => true })
+  const asked: string[] = []
+  const supervised = sessionFor({ config: { defaultProfile: 'supervised' }, approvals: {
+    requestApproval: async request => { asked.push(request.actionClass); return { approved: false } },
+  } })
+  for (const s of [busy, supervised]) {
+    s.desktop.hello = { ...s.desktop.hello, capabilities: { ...(s.desktop.hello.capabilities as object), borrow_focus: true } }
+  }
+  await assert.rejects(busy.session.act(alice, press), refusal('user_active'))
+  await assert.rejects(busy.session.act(alice, { ...press, sensitive: true }), refusal('user_active'))
+  await assert.rejects(supervised.session.act(alice, press), refusal('approval_denied'))
+  assert.deepEqual(asked, ['act.foreground'])
+  for (const s of [busy, supervised]) assert.equal(s.desktop.of('act').length, 0)
+})
+
+test('an act is told the word that sends the key a click left out behind other apps, and an intent, which takes no such word, is not', async () => {
+  // Focus plus the control's key is left out while the app is behind others, and `tried` says so. Only an act can
+  // allow it (borrowFocus), so the session adds the word to an act's refusal. The helper's sentence has none, and
+  // an intent reads that sentence as it is: its way on is its foreground route.
+  const word = 'borrowFocus: true on the same call allows the key that tried lists as not_in_front, and the app may come forward for it'
+  const closed = 'a press was delivered to button "Save" and nothing in the window changed: it still reads closed. Read the window before sending more; the way not tried is focus plus its key, which was left out because Mail was not in front'
+  const leftOut = [{ method: 'ax', result: 'no_change', delivered: true }, { method: 'ax_focus_key', result: 'not_in_front', delivered: false }]
+  const said = (call: Promise<unknown>): Promise<ScreenRefusal> => call.then(() => assert.fail('the act was not refused'), (e: unknown) => e as ScreenRefusal)
+  const a = sessionFor()
+  a.desktop.hello = { ...a.desktop.hello, capabilities: { ...(a.desktop.hello.capabilities as object), borrow_focus: true } }
+  a.desktop.onAct = () => { throw refusalFromHelper({ error: 'needs_foreground', detail: closed, retryable: false, reason: 'still_closed', took_focus: false, tried: leftOut }) }
+  const press = { act: 'press' as const, window: MAIL, target: { ref: 'e3' }, method: 'ax' as const }
+  const told = await said(a.session.act(alice, press))
+  assert.deepEqual([told.code, told.retryable, told.detail?.reason, told.detail?.tried, told.message], ['needs_foreground', false, 'still_closed', leftOut, `${closed}. ${word}`])
+  // The refusal is built again for the word, and still says that a press went out.
+  assert.equal(told.sent, true)
+  // An act that said the word is not told to say it.
+  assert.equal((await said(a.session.act(alice, { ...press, borrowFocus: true }))).message, closed)
+  // The same refusal through an intent pinned to that route: the helper's sentence, and no word of an act.
+  const pinned = await a.session.intent(alice, { window: MAIL, verb: 'click', target: 'Save', strategy: 'ax' })
+  assert.deepEqual([pinned.ok, pinned.error?.code, pinned.error?.message.startsWith(closed), pinned.error?.message.includes('borrowFocus')], [false, 'needs_foreground', true, false])
+
+  // The word goes by what `tried` says was left out, whatever ended the click and whether its sentence names the
+  // key: here something is over the ref, which stops a pointer and not a key.
+  const covered = 'a press was delivered to button "Save" and nothing in the window changed: it still reads closed. link "Island route" (e9) is over the middle of button "Save", so a pointer click there would go to it, in the background or in front: none was sent. Read the window first. Click that instead if it is what you mean, or scroll button "Save" clear of it'
+  a.desktop.onAct = () => {
+    throw refusalFromHelper({
+      error: 'failed', detail: covered, retryable: false, reason: 'covered', cover: { ref: 'e9', role: 'link', label: 'Island route' }, took_focus: false,
+      tried: [...leftOut, { method: 'event', result: 'covered', delivered: false }],
+    })
+  }
+  const over = await said(a.session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' } }))
+  assert.deepEqual([over.code, over.detail?.reason, over.message], ['unavailable', 'covered', `covered: ${covered}. ${word}`])
+  // Not said where the key was not left out for the front: nothing would be allowed by it.
+  const both = 'a press and a pointer event were delivered to button "Save" and nothing in the window changed: it still reads closed. Read the window before sending more; a click with method foreground is the way not tried'
+  a.desktop.onAct = () => {
+    throw refusalFromHelper({
+      error: 'needs_foreground', detail: both, retryable: false, reason: 'still_closed', took_focus: false,
+      tried: [{ method: 'ax', result: 'no_change', delivered: true }, { method: 'ax_focus_key', result: 'focus_elsewhere', delivered: false }, { method: 'event', result: 'no_change', delivered: true }],
+    })
+  }
+  assert.equal((await said(a.session.act(alice, { act: 'click', window: MAIL, target: { ref: 'e3' } }))).message, both)
+  await a.session.close()
+
+  // Nor where the running helper would not read the word: it would be refused as one that the helper drops.
+  const old = sessionFor()
+  old.desktop.onAct = () => { throw refusalFromHelper({ error: 'needs_foreground', detail: closed, retryable: false, reason: 'still_closed', took_focus: false, tried: leftOut }) }
+  assert.equal((await said(old.session.act(alice, press))).message, closed)
+  await old.session.close()
+
+  // Where the word would allow nothing, an act that says it is refused: one rule for the tool table and the session.
+  const click = { act: 'click', window: MAIL, target: { ref: 'e3' } }
+  assert.deepEqual([click, { ...click, act: 'press', method: 'ax' }, { ...click, method: 'auto' }, { ...click, target: { exactName: 'Save', role: 'button' } }].map(borrowRefused), [undefined, undefined, undefined, undefined])
+  for (const no of [{ method: 'event' }, { method: 'foreground' }, { target: { point: { x: 4, y: 5 } } }, { target: { shot: 's1', x: 4, y: 5 } }, { target: undefined }, { act: 'type' }, { act: 'focus' }]) {
+    assert.match(borrowRefused({ ...click, ...no }) ?? '', /^borrowFocus goes with a click or press on an element, under method auto or ax: /, JSON.stringify(no))
+  }
+  for (const page of [{ method: 'cdp' }, { window: -1 }, { act: 'dialog' }]) assert.match(borrowRefused({ ...click, ...page }) ?? '', /^an act on a page over DevTools /, JSON.stringify(page))
 })
 
 /** A page whose Filters button shows and hides a panel on every activation and never updates aria-expanded. */
@@ -1517,18 +1594,34 @@ test('set_field replaces by keys where the helper can, and stops when a value we
   await clicked.session.close()
 
   // A typing route that sent none of the text goes on in the same way: with the window in front the app can name
-  // the field, which the route behind it could not show.
-  const f = setup()
-  f.desktop.hello = { ...f.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }
-  f.desktop.onAct = act => {
-    if (act.method === 'foreground') return { method_used: 'foreground', effect: 'changed' }
-    const reason = act.method === 'event' ? 'selection_unconfirmed' : 'write_ignored'
-    throw new ScreenRefusal('unavailable', act.method === 'event' ? 'Mail does not say that textField "Subject" has the keyboard, and textField "Subject" did not show its text selected after Select All, so nothing was typed over it' : unwritten,
-      { retryable: false, detail: { helper: true, helperCode: 'failed', reason } })
+  // the field, which the route behind it could not show. No Select All was pressed for it.
+  const typing = (refusal: () => ScreenRefusal) => {
+    const made = setup()
+    made.desktop.hello = { ...made.desktop.hello, capabilities: { skylight_post: true, set_value_keys: true } }
+    made.desktop.onAct = act => {
+      if (act.method === 'foreground') return { method_used: 'foreground', effect: 'changed' }
+      if (act.method === 'event') throw refusal()
+      throw new ScreenRefusal('unavailable', unwritten, { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'write_ignored' } })
+    }
+    return made
   }
-  let checks = 0
-  const wentOn = await f.router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Ada Harbour' }, { verify: async () => { checks++; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } } })
-  assert.deepEqual([wentOn.ok, wentOn.backendUsed, wentOn.triedBackends, f.desktop.acts(), checks], [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:auto', 'set_value:event', 'set_value:foreground'], 1])
+  const tried = async (made: ReturnType<typeof setup>) => {
+    let checks = 0
+    const result = await made.router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Ada Harbour' }, { verify: async () => { checks++; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } } })
+    return { result, checks }
+  }
+  const f = typing(() => new ScreenRefusal('unavailable', 'Mail does not say that textField "Subject" has the keyboard, and textField "Subject" reports no text selection that would show it, so no Select All was pressed and nothing was typed; click textField "Subject" and send the value again',
+    { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'selection_unconfirmed' } }))
+  const wentOn = await tried(f)
+  assert.deepEqual([wentOn.result.ok, wentOn.result.backendUsed, wentOn.result.triedBackends, f.desktop.acts(), wentOn.checks], [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:auto', 'set_value:event', 'set_value:foreground'], 1])
+  // One that pressed Select All and could not show that the field's text was what it selected names the key that
+  // went (`combosSent`). What it selected is selected wherever the keyboard was, and the keys of the route in front
+  // would replace that, so the intent ends there.
+  const g = typing(() => new ScreenRefusal('unavailable', 'Mail does not say that textField "Subject" has the keyboard, and textField "Subject" did not show its text selected after Select All, so nothing was typed over it; click textField "Subject" and send the value again',
+    { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'selection_unconfirmed', combosSent: 1 } }))
+  const selected = await tried(g)
+  assert.deepEqual([selected.result.ok, selected.result.error?.retryable, selected.result.error?.detail?.reason, selected.result.error?.detail?.combosSent, selected.result.triedBackends, g.desktop.acts()],
+    [false, false, 'selection_unconfirmed', 1, ['ax', 'window_event'], ['set_value:auto', 'set_value:event']])
 })
 
 test('set_field empties a field, and types over one that kept its text, on the typing routes of a helper that replaces by keys', async () => {
@@ -1573,6 +1666,42 @@ test('set_field empties a field, and types over one that kept its text, on the t
   const left = await old.router.setField(MAIL, 'Subject', 'Ferry Borealis', { submit: true })
   assert.deepEqual([left.ok, left.triedBackends, old.desktop.acts(), old.state.value], [false, ['ax'], ['set_value:ax'], 'Ferry Aurora'])
   assert.deepEqual(left.skipped.slice(-2).map(s => s.backend), ['window_event', 'foreground'])
+
+  // A stepper's field is one the router never reads, so there the helper's refusal stands as it is. An older helper
+  // names no reason for it, which with a check reads as input that may have arrived: the intent ends. One
+  // that says nothing but the write went, and that the field reads as before, lets the next route type it.
+  const stepper = (act: (method: string) => HelperReply) => {
+    const made = able()
+    const request = made.desktop.request.bind(made.desktop)
+    made.desktop.request = async (op, fields) => {
+      const reply = await request(op, fields)
+      return op === 'ax_tree' && fields?.ref === 'e5' ? { ...reply, element: { ref: 'e5', role: 'AXIncrementor', value: '3', valueTruncated: false } } : reply
+    }
+    made.desktop.onAct = f => act(f.method)
+    return { ...made, router: new IntentRouter(made.registry, { scrollSettleMs: 0, focusSettleMs: 0, sleep: async () => {} }) }
+  }
+  const checked = async (made: ReturnType<typeof stepper>) => {
+    let checks = 0
+    const result = await made.router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: '12', submit: true }, { verify: async () => { checks++; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } } })
+    return { result, checks }
+  }
+  const refusedSubmit = 'the field did not accept the text; nothing was submitted'
+  const byKeys = { method_used: 'event', effect: 'unknown', confirmed: 'return' }
+  const writeIgnored = () => new ScreenRefusal('unavailable', `write_ignored: ${refusedSubmit}: incrementor "Seats" reads as it did before the write, and nothing else was sent`,
+    { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'write_ignored' } })
+  const bare = stepper(method => { if (method !== 'event') throw new ScreenRefusal('unavailable', refusedSubmit, { retryable: false, detail: { helper: true, helperCode: 'failed' } }); return byKeys })
+  const ended = await checked(bare)
+  assert.deepEqual([ended.result.ok, ended.result.error?.detail?.reason, ended.result.triedBackends, bare.desktop.acts(), ended.checks], [false, undefined, ['ax'], ['set_value:ax'], 1])
+  const named = stepper(method => { if (method !== 'event') throw writeIgnored(); return byKeys })
+  const went = await checked(named)
+  assert.deepEqual([went.result.ok, went.result.backendUsed, went.result.triedBackends, named.desktop.acts(), went.checks], [true, 'window_event', ['ax', 'window_event'], ['set_value:ax', 'set_value:event'], 1])
+  // Keys that went and do not show end the intent by their reason, where an older helper was read by its words.
+  const typed = stepper(method => {
+    throw method !== 'event' ? writeIgnored() : new ScreenRefusal('unavailable', `delivery_unknown: ${refusedSubmit}: keys or a paste were sent for it and do not show, so read the window before sending anything more`,
+      { retryable: false, detail: { helper: true, helperCode: 'failed', reason: 'delivery_unknown', typedChars: 2 } })
+  })
+  const unseen = await checked(typed)
+  assert.deepEqual([unseen.result.ok, unseen.result.error?.retryable, unseen.result.error?.detail?.reason, unseen.result.triedBackends, typed.desktop.acts()], [false, false, 'delivery_unknown', ['ax', 'window_event'], ['set_value:ax', 'set_value:event']])
 })
 
 test('set_field does not type after a write that may have happened: the text would be in the field twice', async () => {
@@ -5373,6 +5502,11 @@ test('a call that is refused before any of its input went out leaves no lease be
       desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'window 57774 still has the keyboard instead of panel 57773. Nothing was sent', retryable: true, reason: 'key_window' }) }
       await session.act(alice, { act: 'type', window: MAIL, text: 'sample', method: 'foreground' })
     }, 'unavailable'],
+    // A shortcut whose menu bar was not read to the end is not sent as key events: a menu may list it.
+    ['a menu bar that was not read to the end', async ({ desktop, session }) => {
+      desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'Timetable did not answer when its menu bar was read, so whether a menu command has cmd+j is not known and the keys were not sent', retryable: true, reason: 'menu_unknown' }) }
+      await session.act(alice, { act: 'keys', window: MAIL, keys: ['cmd+j'] })
+    }, 'unavailable'],
     ['a name that nothing in the window has', ({ session }) => session.act(alice, { act: 'press', window: MAIL, target: { exactName: 'No such button' } }), 'stale_ref'],
     ['a scroll that names its point under the wrong key', ({ session }) => session.act(alice, { act: 'scroll', window: MAIL, dy: 3, to: { point: { x: 1, y: 1 } } }), 'bad_request'],
     ['the person says no to the foreground', async ({ desktop, session }) => {
@@ -6468,6 +6602,126 @@ test('a stop that ended a lease and is over since is said as the stop it was: an
   await session.withForegroundHold(alice, async beforeStep => { await beforeStep(); steps += 1 }, undefined, MAIL)
   assert.equal(steps, 1)
   await session.close()
+})
+
+test('a step of a held batch whose lease the helper refuses to be told of again at the stop key says that stop, as an act does: with its reason, and not as a step to make again', async () => {
+  // What the helper says of a lease it is told of while everything is stopped: `stopped` in its own words, with no
+  // reason and no word on whether to ask again.
+  const WORDS = 'Screen control is stopped. The user can re-arm it'
+  const helperStopped = (): ScreenRefusal => refusalFromHelper({ ok: false, error: 'stopped', detail: WORDS })
+  // A step of a batch that holds the foreground tells the helper of its leases again once two thirds of the minute
+  // the helper was given have passed. `renewal` is what the helper does when it is told.
+  const step = async (renewal: (made: ReturnType<typeof sessionFor>, clock: { now: number }) => HelperReply) => {
+    const clock = { now: 1_000_000 }
+    const made = sessionFor({ now: () => clock.now, config: { defaultProfile: 'unattended' } })
+    made.desktop.onAct = f => ({ method_used: f.method ?? 'auto', ...(f.method === 'foreground' ? { took_focus: true } : {}) })
+    const ended: string[] = []
+    made.session.leases.onEnd((lease, reason) => { ended.push(`${lease.key} ${reason}`) })
+    const { told, asked } = await made.session.withForegroundHold(alice, async beforeStep => {
+      await beforeStep()
+      clock.now += 45_000
+      const before = made.desktop.of('lease_set').length
+      made.desktop.onLease = () => renewal(made, clock)
+      const told: unknown = await beforeStep().then(() => 'the step went on', (e: unknown) => e)
+      made.desktop.onLease = () => ({})
+      return { told, asked: made.desktop.of('lease_set').length - before }
+    }, undefined, MAIL)
+    await made.session.close()
+    const refused = told instanceof ScreenRefusal ? [told.code, told.detail?.reason, told.retryable, told.message] : [String(told)]
+    return { refused, asked, foreground: ended.find(end => end.startsWith('foreground ')) }
+  }
+  // The helper tells its clients of the stop key before it ends their leases, so this client has heard of the stop
+  // by the time the helper's refusal comes: the step says that stop.
+  const heard = await step(({ desktop }) => { desktop.hello = { ...desktop.hello, armed: false }; desktop.emit({ event: 'stop_key', reason: 'key' }); throw helperStopped() })
+  assert.deepEqual(heard, { refused: ['stopped', 'all_stopped', false, WORDS], asked: 1, foreground: 'foreground stopped' })
+  // The helper may also take the lease and the stop key come right behind it: by the time it answers, the lease has
+  // ended here. The step would say that the lease ended, and says why instead.
+  const behind = await step(({ desktop }) => { desktop.hello = { ...desktop.hello, armed: false }; desktop.emit({ event: 'stop_key', reason: 'key' }); return {} })
+  assert.deepEqual(behind, { refused: ['stopped', 'all_stopped', false, WORDS], asked: 1, foreground: 'foreground stopped' })
+  // A client that has not heard of a stop passes on what the helper said: it does not know which stop it was.
+  const unheard = await step(() => { throw helperStopped() })
+  assert.deepEqual([unheard.refused, unheard.asked], [['stopped', undefined, undefined, WORDS], 1])
+  // The foreground limit is not what the helper said: a refusal that is a stop is explained by a stop only.
+  const limited = await step(({ session }, clock) => {
+    // The leases are in use to the end, so none is idle: the foreground runs into its limit of two minutes.
+    clock.now += 121_000
+    session.leases.touch('foreground')
+    session.leases.touch(MAIL)
+    session.sweep()
+    throw helperStopped()
+  })
+  assert.deepEqual(limited, { refused: ['stopped', undefined, undefined, WORDS], asked: 1, foreground: 'foreground expired' })
+})
+
+test('a hold that a stop on its agent ended is told that everything is stopped while it is: armed again and then stopped by the stop key, its next step does not read that screen control has been re-armed', async () => {
+  const { desktop, session } = sessionFor({ config: { defaultProfile: 'unattended' } })
+  desktop.onAct = f => ({ method_used: f.method ?? 'auto', ...(f.method === 'foreground' ? { took_focus: true } : {}) })
+  const stopKey = (): void => { desktop.hello = { ...desktop.hello, armed: false }; desktop.emit({ event: 'stop_key', reason: 'key' }) }
+  const rearm = (): void => { desktop.hello = { ...desktop.hello, armed: true }; desktop.emit({ event: 'armed', armed: true }) }
+  // The code, the reason, whether it may be made again, and whether the sentence says that the stop is over.
+  const said = (e: unknown) => e instanceof ScreenRefusal ? [e.code, e.detail?.reason, e.retryable, e.message.includes('re-armed since')] : [String(e)]
+  const refusedAs = (run: Promise<unknown>) => run.then(() => ['no refusal'], said)
+  const told: unknown[][] = []
+  await session.withForegroundHold(alice, async beforeStep => {
+    await beforeStep()
+    // Stop on the agent ends the hold, and the person arms the helper again: that stop is over, the hold stays ended.
+    desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+    rearm()
+    told.push(await refusedAs(beforeStep()))
+    // Then the stop key. Everything is stopped, and a hold taken again would be refused: the step says so, in the
+    // words a new act hears at that moment.
+    stopKey()
+    told.push(await refusedAs(beforeStep()), await refusedAs(session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })))
+    await assert.rejects(beforeStep(), (e: unknown) => (e as ScreenRefusal).message === 'Screen control is stopped. The user can re-arm it')
+    // Armed once more, the step is told again which stop ended its hold.
+    rearm()
+    told.push(await refusedAs(beforeStep()))
+  }, undefined, MAIL)
+  assert.deepEqual(told, [
+    ['stopped', 'agent_stopped', false, true],
+    ['stopped', 'all_stopped', false, false],
+    ['stopped', 'all_stopped', false, false],
+    ['stopped', 'agent_stopped', false, true],
+  ])
+  await session.close()
+})
+
+test('a call that its client cancelled after some of its input went into a window is not one to make again whole, as on a page: the act and the intent say so, with what had gone out', async () => {
+  // The helper ends input in flight when the lease of a cancelled call is dropped, and its refusal says how far the
+  // input got. `sent` is what that refusal counts or marks.
+  const type = (s: DesktopSession): Promise<unknown> => s.act(alice, { act: 'type', window: MAIL, text: 'north pier' })
+  const cancelledAfter = async (sent: Record<string, unknown>, call: (s: DesktopSession) => Promise<unknown> = type) => {
+    const made = sessionFor({ config: { defaultProfile: 'unattended' } })
+    const stop = new AbortController()
+    made.desktop.onAct = f => {
+      // What an intent sends ahead of its text goes through.
+      if (typeof f.text !== 'string') return { method_used: f.method ?? 'auto' }
+      stop.abort()
+      throw new ScreenRefusal('not_leased', 'window 11 is not leased to this caller', { retryable: false, detail: { helper: true, helperCode: 'not_leased', ...sent } })
+    }
+    const ended: any = await made.session.during(() => call(made.session), stop.signal).then((r: any) => r?.error, (e: unknown) => e instanceof ScreenRefusal ? e.toJSON() : e)
+    await made.session.close()
+    return [ended?.code, ended?.detail?.reason, ended?.retryable, ended?.detail?.typedChars]
+  }
+  // Nothing had gone out: a cancelled call says that it can be made again, as before.
+  for (const sent of [{}, { typedChars: 0 }, { combosSent: 0 }, { tried: [{ method: 'ax_press', result: 'unsupported', delivered: false }] }] as Record<string, unknown>[]) {
+    assert.deepEqual(await cancelledAfter(sent), ['stopped', 'cancelled', true, sent.typedChars], JSON.stringify(sent))
+  }
+  // Some of it had: characters, key combinations, the click or press that put the keyboard in the field, part of a
+  // pointer gesture, or a way of clicking that was delivered. The same call would send that a second time.
+  for (const sent of [{ typedChars: 3 }, { combosSent: 1 }, { focusClick: true }, { focusPress: true }, { partialDelivery: true }, { tried: [{ method: 'ax_press', result: 'no_effect', delivered: true }] }] as Record<string, unknown>[]) {
+    assert.deepEqual(await cancelledAfter(sent), ['stopped', 'cancelled', false, sent.typedChars], JSON.stringify(sent))
+  }
+  // An intent answers with its refusal and throws none: its end says the same.
+  const field = (s: DesktopSession): Promise<unknown> => s.intent(alice, { verb: 'set_field', window: MAIL, target: 'Subject', text: 'north pier', strategy: 'event' })
+  assert.deepEqual(await cancelledAfter({ typedChars: 3 }, field), ['stopped', 'cancelled', false, 3])
+  // Only a cancel is read this way. What the helper says of other input reaches the caller of an intent as it came:
+  // whether that may be made again is the helper's to say.
+  const passed = sessionFor({ config: { defaultProfile: 'unattended' } })
+  passed.desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'stopped', detail: 'Screen control is stopped. The user can re-arm it', retryable: true, focus_click: true }) }
+  const click = await passed.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([click.ok, click.error?.code, click.error?.retryable, click.error?.detail?.reason, click.error?.detail?.focusClick], [false, 'stopped', true, undefined, true])
+  await passed.session.close()
 })
 
 test('the helper\'s own refusal while everything is stopped is said as that stop by a client that has heard of it, with what had been delivered', async () => {
@@ -10181,6 +10435,75 @@ test('a lease that ends during approval cannot authorize a late action', async (
   assert.deepEqual(desktop.acts(), [])
   assert.equal(desktop.of('lease_clear').length, 2)
   assert.equal(session.leases.get('foreground'), undefined)
+})
+
+test('a caller that is done gives back everything it holds and its cursor comes down at once: a release of one window leaves the cursor up', async () => {
+  const { session, desktop } = sessionFor()
+  // The helper says what became of focus when the foreground is given back.
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => {
+    const reply = await request(op, fields)
+    return op === 'lease_clear' && desktop.of('lease_set').some(l => l.lease === fields?.lease && l.foreground) ? { ...reply, focus_restored: true } : reply
+  }
+  const told = (): string[] => desktop.calls.filter(c => c.op === 'lease_clear' || c.op === 'cursor').map(c => c.op === 'cursor' ? `cursor ${c.fields.agent} visible: ${c.fields.visible}` : c.op)
+  const down = (who: Caller): string => `cursor ${who.id} visible: false`
+  const held = (): string[] => session.leases.all().map(l => `${l.key}:${l.caller.id}`)
+  await session.lease(alice, MAIL)
+  await session.lease(alice, NOTES)
+  await session.lease(bob, 'foreground')
+
+  // One window, by name: the helper is told of the lease and nothing about the cursor, which it leaves up a while.
+  assert.equal(await session.release(alice, MAIL), undefined)
+  assert.deepEqual(told(), ['lease_clear'])
+
+  // Everything: each lease is ended and told to the helper, then the cursor is taken down by the caller's id. The
+  // answer is how many leases that was, and what another caller holds is not touched.
+  await session.lease(alice, MAIL)
+  assert.deepEqual(await session.end(alice, 'released'), { released: 2 })
+  assert.deepEqual([told().slice(1), held()], [['lease_clear', 'lease_clear', down(alice)], ['foreground:agent-b']])
+  // With nothing held the answer is none, and a cursor that a release by name left up comes down all the same.
+  assert.deepEqual([await session.end(alice, 'released'), told().slice(4)], [{ released: 0 }, [down(alice)]])
+  // The foreground is one of the things a caller holds: what the helper said became of focus is in the answer.
+  await session.lease(bob, MAIL)
+  assert.deepEqual([await session.end(bob), held(), told().at(-1)], [{ released: 2, focusRestored: true }, [], down(bob)])
+})
+
+test('the cursor of a caller that gave everything back stays up while a window is still held under its id, and no helper keeps the answer waiting', async () => {
+  const { session, desktop } = sessionFor()
+  const downs = (): number => desktop.of('cursor').length
+  const heldBy = (id: string): void => { desktop.windows = desktop.windows.map(w => w.window === NOTES ? { ...w, held_by: id } : w) }
+  const done = async (): Promise<unknown> => { await session.lease(alice, MAIL); return session.end(alice, 'released') }
+  // Another client that was given the same name holds Notes. The helper keeps one cursor for the id, and that client
+  // is using it: the helper's list of windows says who holds each.
+  heldBy('agent-a')
+  assert.deepEqual([await done(), downs(), session.leases.all()], [{ released: 1 }, 0, []])
+  // Held by another caller, the window is no reason to leave this one's cursor up.
+  heldBy('agent-b')
+  assert.deepEqual([await done(), downs()], [{ released: 1 }, 1])
+  // A helper that does not know the request, as an older one may not: the leases are given back all the same.
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => { if (op === 'cursor') throw new ScreenRefusal('bad_request', 'unknown op cursor'); return request(op, fields) }
+  assert.deepEqual([await done(), session.leases.all()], [{ released: 1 }, []])
+  desktop.request = request
+  // One that cannot list its windows now, since the screen is locked, is not asked to take the cursor down: who
+  // else holds a window under the id is not known.
+  await session.lease(alice, MAIL)
+  desktop.hello = { ...desktop.hello, locked: true }
+  assert.deepEqual([await session.end(alice, 'released'), downs(), session.leases.all()], [{ released: 1 }, 1, []])
+})
+
+test('a hold on the foreground that ends after its caller gave everything back says nothing more of focus: the release said it', async () => {
+  const { session, desktop } = sessionFor()
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields) => op === 'lease_clear' ? { focus_restored: true } : request(op, fields)
+  const front = { act: 'focus', window: MAIL, method: 'foreground' } as const
+  const told: boolean[] = []
+  // The first step in front takes the foreground for the hold, which would give it back as the hold ends.
+  const released = await session.withForegroundHold(alice, async () => { await session.act(alice, front); return session.end(alice, 'released') }, restored => { told.push(restored) })
+  assert.deepEqual([released, told], [{ released: 2, focusRestored: true }, []])
+  // A caller whose session ended has nobody else to say it to, so the hold does.
+  const ended = await session.withForegroundHold(alice, async () => { await session.act(alice, front); return session.end(alice) }, restored => { told.push(restored) })
+  assert.deepEqual([ended, told], [{ released: 2, focusRestored: true }, [true]])
 })
 
 test('launch polls restrict helper reads by bundle and still reject panels owned by other apps', async () => {
