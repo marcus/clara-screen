@@ -1794,6 +1794,61 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(steps(), 8)
   }
 
+  func testAListDrawnAgainAsANewElementKeepsTheReadBackWaiting() throws {
+    // The option's whole name was typed into the field, the option was pressed, and the page took its list away and
+    // drew it again at once as a new element, as a page does that renders its list anew on every change. The list
+    // that was read is gone and its row with it, and the field shows the name this call typed. A list that offers
+    // the option stands all the same, so that one look is not the answer: the options are read again before the
+    // wait ends, and it goes on while they hold the option.
+    let cabins = ["Inside cabin", "Outside cabin", "Suite"]
+    let list = slot.offsetBy(dx: 0, dy: 30), suite = slot.offsetBy(dx: 0, dy: 90)
+    /// One choice of "Suite" by its whole name in such a page, where the list drawn again goes `goneAfter` pauses
+    /// after the press (never, when nil): the reply, and the read-back's steps of a tenth of a second.
+    func chooseSuite(goneAfter: Int?) throws -> (reply: JSON, steps: Int) {
+      let drawnAgain = ["relist", "relist.2"]
+      for old in drawnAgain { mac.nodes[old] = nil; mac.parents[old] = nil }
+      comboPage(cabins, listAfter: 4)
+      mac.posted = []
+      mac.log = []
+      var at: Int?
+      let page = mac.onPress, tick = mac.onPause
+      mac.onPress = { [unowned self] e in
+        page?(e)
+        guard e.hasPrefix("menu."), at == nil else { return }
+        mac.nodes["relist"] = NodeInfo(role: "AXList", frame: list)
+        mac.parents["relist"] = "page"
+        mac.nodes["relist.2"] = NodeInfo(role: "AXStaticText", label: "Suite", actions: ["AXPress"], frame: suite)
+        mac.parents["relist.2"] = "relist"
+        at = mac.paused.count
+      }
+      mac.onPause = { [unowned self] in
+        tick?()
+        guard let at, let goneAfter, mac.paused.count - at == goneAfter else { return }
+        for gone in drawnAgain { mac.nodes[gone] = nil; mac.parents[gone] = nil }
+      }
+      let reply = try choose("combo", "Suite") { $0.method = .foreground }
+      return (reply, mac.paused[(at ?? mac.paused.count)...].filter { $0 == 0.1 }.count)
+    }
+    try inFront()
+    // The new list goes three pauses later: it was slow to close. The wait ends there, and the reply says that the
+    // choice was not read back and that something changed.
+    var (f, steps) = try chooseSuite(goneAfter: 3)
+    XCTAssertEqual(performed("menu.2"), 1)
+    XCTAssertEqual(performed("relist.2"), 0, "the option is sent once")
+    XCTAssertEqual(f["chosen"] as? String, "Suite")
+    XCTAssertEqual(f["verified"] as? Bool, false)
+    XCTAssertEqual(f["effect"] as? String, "changed", "the list went away")
+    XCTAssertEqual(f["value_after"] as? String, "Suite")
+    XCTAssertEqual(steps, 3)
+
+    // The new list stands for the whole wait: only then does the reply say that nothing was seen to change.
+    (f, steps) = try chooseSuite(goneAfter: nil)
+    XCTAssertEqual(performed("relist.2"), 0)
+    XCTAssertEqual(f["verified"] as? Bool, false)
+    XCTAssertEqual(f["effect"] as? String, "no_effect")
+    XCTAssertEqual(steps, 8)
+  }
+
   func testAFieldOfAWebKitPageGetsNoWriteThroughItsSelection() throws {
     // A browser on WebKit answers a write through the selection of a field of its page and leaves the field as it
     // was. So the text is not sent that way there. Behind, a field that takes no press then had nothing at all

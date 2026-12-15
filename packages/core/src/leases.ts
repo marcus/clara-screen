@@ -57,17 +57,30 @@ export class Leases {
   private held = new Map<LeaseKey, Lease>()
   private queues = new Map<LeaseKey, Waiter[]>()
   private options: LeaseOptions
-  private endings = new Set<(lease: Lease, reason: EndReason) => void>()
+  private endings = new Set<(lease: Lease, reason: EndReason, unused: boolean) => void>()
+  private departures = new Set<(callerId: string, reason: EndReason) => void>()
   // One claim per acquisition, including joins before either caller resumes after await.
   // Successful calls keep their claims until explicit release or expiry.
   private claims = new WeakMap<Lease, number>()
   private count = 0
   constructor(options: LeaseOptions = {}) { this.options = options }
 
-  /** Sessions also need lease endings, and why, when a host supplies its own lease table. */
-  onEnd(listener: (lease: Lease, reason: EndReason) => void): () => void {
+  /**
+   * Sessions also need lease endings, and why, when a host supplies its own lease table. `unused`: the lease was
+   * taken by a call that then sent nothing and is given back by it (`returnUnused`), so its window is as it was.
+   */
+  onEnd(listener: (lease: Lease, reason: EndReason, unused: boolean) => void): () => void {
     this.endings.add(listener)
     return () => { this.endings.delete(listener) }
+  }
+
+  /**
+   * Hears of every caller whose leases are ended together (`endCaller`), whether it held one or not: what a session
+   * keeps for a caller beside its leases goes when the caller does.
+   */
+  onCallerEnd(listener: (callerId: string, reason: EndReason) => void): () => void {
+    this.departures.add(listener)
+    return () => { this.departures.delete(listener) }
   }
 
   get(key: LeaseKey): Lease | undefined { return this.held.get(key) }
@@ -111,6 +124,19 @@ export class Leases {
     })
   }
 
+  /**
+   * How long the lease on `key` has before a sweep ends it, by whichever of its two limits comes first: the time
+   * without input, or its whole term. Undefined when nobody holds it. For work under a lease that must end where
+   * the lease would, and that neither counts as input nor renews anything.
+   */
+  remaining(key: LeaseKey): number | undefined {
+    const lease = this.held.get(key)
+    if (!lease) return undefined
+    const now = this.now()
+    const max = key === 'foreground' ? this.options.foregroundMaxMs ?? FOREGROUND_MAX_MS : this.options.maxMs ?? LEASE_MAX_MS
+    return Math.max(0, Math.min(lease.lastInput + (this.options.idleMs ?? LEASE_IDLE_MS), lease.renewed + max) - now)
+  }
+
   /** Input happened under this lease: the idle clock starts again. */
   touch(key: LeaseKey): void { const lease = this.held.get(key); if (lease) lease.lastInput = this.now() }
 
@@ -132,7 +158,7 @@ export class Leases {
       this.claims.set(lease, remaining)
       return false
     }
-    this.end(lease.key, 'released')
+    this.end(lease.key, 'released', true)
     return true
   }
 
@@ -142,13 +168,13 @@ export class Leases {
     return this.end(key, 'released')!
   }
 
-  /** Ends whatever lease is on `key`, whoever holds it, and grants it to the next in line. */
-  end(key: LeaseKey, reason: EndReason): Lease | undefined {
+  /** Ends whatever lease is on `key`, whoever holds it, and grants it to the next in line. `unused` is told to whoever listens (`onEnd`). */
+  end(key: LeaseKey, reason: EndReason, unused = false): Lease | undefined {
     const lease = this.held.get(key)
     if (!lease) return undefined
     this.held.delete(key)
     this.options.onEnd?.(lease, reason)
-    for (const listener of this.endings) listener(lease, reason)
+    for (const listener of this.endings) listener(lease, reason, unused)
     this.next(key)
     return lease
   }
@@ -159,7 +185,9 @@ export class Leases {
       this.drop(key, w)
       w.reject(reason === 'stopped' ? new ScreenRefusal('stopped', 'screen control was stopped for this caller') : new ScreenRefusal('busy', 'the caller ended while waiting'))
     }
-    return this.heldBy(callerId).map(l => this.end(l.key, reason)).filter(l => l !== undefined)
+    const ended = this.heldBy(callerId).map(l => this.end(l.key, reason)).filter(l => l !== undefined)
+    for (const listener of this.departures) listener(callerId, reason)
+    return ended
   }
 
   /** Stop everything: every waiter is refused as `stopped` first, so no ended lease is handed on. */

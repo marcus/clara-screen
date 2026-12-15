@@ -249,6 +249,23 @@ final class MacPlatform: Platform {
     return out
   }
 
+  /// Whether `e` is part of the selection of `container`: it says so itself (AXSelected), or the container lists it
+  /// among its selected rows, cells or children. Every read keeps its error, so that one that failed is not taken
+  /// for an element that is not selected (SelectionReading.unheld). One read where the element says it is selected,
+  /// up to three more where it does not.
+  func selectionReading(of e: El, in container: El) -> SelectionReading {
+    var own: AnyObject?
+    var codes = [AXUIElementCopyAttributeValue(e.e, kAXSelectedAttribute as CFString, &own).rawValue]
+    if codes[0] == AXCode.success, (own as? Bool) == true { return .selected }
+    for attribute in [kAXSelectedRowsAttribute, kAXSelectedCellsAttribute, kAXSelectedChildrenAttribute] {
+      var listed: AnyObject?
+      let code = AXUIElementCopyAttributeValue(container.e, attribute as CFString, &listed).rawValue
+      if code == AXCode.success, (listed as? [AXUIElement])?.contains(where: { CFEqual($0, e.e) }) == true { return .selected }
+      codes.append(code)
+    }
+    return SelectionReading.unheld(codes: codes)
+  }
+
   func setFocused(_ e: El) -> Bool { AXUIElementSetAttributeValue(e.e, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success }
   func setSelected(_ e: El) -> Bool { AXUIElementSetAttributeValue(e.e, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success }
   func value(_ e: El) -> String? { AX.isSecure(e.e) ? nil : AX.string(AX.attr(e.e, kAXValueAttribute)) }

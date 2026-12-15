@@ -430,7 +430,7 @@ const foldPunctuation = (text: string): string => FOLDS.reduce((t, [from, to]) =
 const PAGE_FOLD = `s => s${FOLDS.map(([from, to]) => `.replace(/[${from}]/g, ${JSON.stringify(to)})`).join('')}`
 
 /** Where a line of a page read says its element is: its last words, with `offscreen` before them when it lies outside the viewport. */
-const PLACE_AND_SIZE = /(?: offscreen)? -?\d+,-?\d+ \d+x\d+$/
+export const PLACE_AND_SIZE = /(?: offscreen)? -?\d+,-?\d+ \d+x\d+$/
 
 /** A role as a caller writes it, as the helper reads one: in any case, with or without its AX prefix. */
 const PAGE_ROLE = `role => String(role).toLowerCase().replace(/^ax/, '')`

@@ -170,6 +170,72 @@ test('endCaller with stopped refuses its waits as stopped', async () => {
   assert.ok(leases.holds(1, 'a'))
 })
 
+test('a caller that ends is told to whoever listens, whether it held a lease or not', async () => {
+  const { leases } = setup()
+  const left: [string, EndReason][] = []
+  const stop = leases.onCallerEnd((id, reason) => left.push([id, reason]))
+  await leases.acquire(1, ana)
+  // Ana's lease has ended by the time her going is told.
+  leases.onCallerEnd(id => { if (id === 'a') assert.deepEqual(leases.heldBy('a'), []) })
+  leases.endCaller('a')
+  leases.endCaller('b', 'stopped')
+  assert.deepEqual(left, [['a', 'caller_ended'], ['b', 'stopped']])
+  stop()
+  leases.endCaller('c')
+  assert.equal(left.length, 2)
+})
+
+test('a lease that is given back unused says so to whoever listens, and no other ending does', async () => {
+  const { leases, clock } = setup({ idleMs: 1_000 })
+  const told: [number | 'foreground', EndReason, boolean][] = []
+  leases.onEnd((lease, reason, unused) => told.push([lease.key, reason, unused]))
+  // Taken by a call that then sent nothing, and given back by it: the window is as it was.
+  assert.equal(leases.returnUnused(await leases.acquire(1, ana)), true)
+  // Given back by its holder, ended with its caller, and ended by time: each may have been used.
+  await leases.acquire(2, ana)
+  leases.release(2, 'a')
+  await leases.acquire(3, ana)
+  leases.endCaller('a')
+  await leases.acquire(4, ana)
+  clock.now += 1_000
+  leases.sweep()
+  assert.deepEqual(told, [[1, 'released', true], [2, 'released', false], [3, 'caller_ended', false], [4, 'idle', false]])
+  // One that an earlier call of the caller still uses stays: nothing ended, so nothing is told.
+  const held = await leases.acquire(5, ana)
+  assert.equal(leases.returnUnused(await leases.acquire(5, ana)), false)
+  assert.deepEqual([leases.get(5), told.length], [held, 4])
+  // The last use given back ends it, with someone waiting too: that is told as unused, and the next in line has it.
+  const waiting = leases.acquire(5, ben)
+  assert.equal(leases.returnUnused(held), true)
+  assert.deepEqual([(await waiting).caller.id, told.at(-1)], ['b', [5, 'released', true]])
+})
+
+test('what is left of a lease is the sooner of its time without input and its term', async () => {
+  const { leases, clock } = setup({ idleMs: 1_000, maxMs: 5_000, foregroundMaxMs: 1_500 })
+  assert.equal(leases.remaining(1), undefined)
+  await leases.acquire(1, ana)
+  await leases.acquire('foreground', ana)
+  assert.deepEqual([leases.remaining(1), leases.remaining('foreground')], [1_000, 1_000])
+  clock.now += 400
+  assert.deepEqual([leases.remaining(1), leases.remaining('foreground')], [600, 600])
+  // Input starts the idle time again, and the term goes on: the front has 1,100 of its 1,500 left.
+  leases.touch(1)
+  leases.touch('foreground')
+  clock.now += 300
+  assert.deepEqual([leases.remaining(1), leases.remaining('foreground')], [700, 700])
+  clock.now += 300
+  leases.touch('foreground')
+  assert.equal(leases.remaining('foreground'), 500)
+  // Asking takes nothing and gives nothing: the sweep ends the lease where it said it would.
+  clock.now += 499
+  assert.equal(leases.remaining('foreground'), 1)
+  assert.deepEqual(leases.sweep().map(l => l.key), [1])
+  clock.now += 1
+  assert.equal(leases.remaining('foreground'), 0)
+  assert.deepEqual(leases.sweep().map(l => l.key), ['foreground'])
+  assert.equal(leases.remaining('foreground'), undefined)
+})
+
 test('a wait that is cancelled leaves the line at once, and the line goes on without it', async () => {
   const { leases } = setup()
   const held = await leases.acquire(1, ana)

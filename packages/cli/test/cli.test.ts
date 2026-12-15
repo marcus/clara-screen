@@ -721,13 +721,14 @@ test('batch runs tool calls in order on one session and one lease, and stops at 
 
   // The second step is refused (the fake helper has no background events): the third never runs.
   helper.calls = []
-  const steps = [{ tool: 'desktop_act', args: { act: 'press', window: 11, target: { ref: 'e3' } } }, { tool: 'desktop_act', args: { act: 'click', window: 11, target: { ref: 'e3' }, method: 'event' } }, { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'after' } }]
+  const steps = [{ tool: 'desktop_act', args: { act: 'press', window: 11, target: { ref: 'e3' } } }, { tool: 'desktop_act', args: { act: 'click', window: 11, target: { ref: 'e3' }, method: 'event' } }, { tool: 'desktop_act', args: { act: 'type', window: 11, target: { ref: 'e3' }, text: 'after' } }]
   const halted = await callTool(rt, 'desktop_batch', { steps }) as { ok: boolean; completed: number; failedAt: number; stopped: boolean; results: { ok: boolean; error?: { code: string; retryable?: boolean } }[] }
   assert.deepEqual([halted.ok, halted.completed, halted.failedAt, halted.stopped, halted.results.length], [false, 1, 1, true, 2])
   assert.deepEqual([halted.results[1]!.error!.code, halted.results[1]!.error!.retryable], ['needs_foreground', true])
   assert.equal(toolFailed('desktop_batch', halted), true)
   assert.deepEqual(helper.of('act').map(a => a.act), ['press', 'click'])
-  // Told to go on, it runs the rest and still reports the batch as failed, naming the first failure.
+  // Told to go on, it runs the rest and still reports the batch as failed, naming the first failure. The text
+  // names its element: text that names none is held back for a click that failed, whatever the batch was told.
   const through = await callTool(rt, 'desktop_batch', { steps: [...steps, { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Nowhere', strategy: 'ax' } }], continueOnError: true }) as { ok: boolean; completed: number; failedAt: number; stopped?: boolean; results: { ok: boolean; result?: { ok: boolean } }[] }
   assert.deepEqual([through.ok, through.completed, through.failedAt, through.stopped, through.results.map(r => r.ok)], [false, 2, 1, undefined, [true, false, true, false]])
   assert.equal(through.results[3]!.result!.ok, false, 'an intent that did not succeed fails its step without throwing')
@@ -1548,11 +1549,13 @@ test('a batch told to go on ends at a step that names the keys it sent before it
   const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
   type Batch = { ok: boolean; completed: number; failedAt?: number; stopped?: boolean; results: { ok: boolean; result?: any; error?: { code: string; retryable?: boolean; detail?: any } }[] }
   const set = { tool: 'desktop_act', args: { act: 'set_value', window: 11, text: 'Pier 9', target: { ref: 'e3' } } }
-  const after = { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'after' } }
+  // The step after it names its own element. Text that names none is held back for a set_value that failed,
+  // whatever it sent and whatever the batch was told: that is another rule, with tests of its own.
+  const after = { tool: 'desktop_act', args: { act: 'type', window: 11, target: { ref: 'e5' }, text: 'after' } }
   const sent = (): string[] => helper.of('act').map(a => a.text)
   const go = async (first: object, refused: Record<string, unknown>, continueOnError = true) => {
     helper.calls = []
-    helper.act = f => { if (f.target) throw refusalFromHelper(refused); return { method_used: 'event', effect: 'changed' } }
+    helper.act = f => { if (f.act === 'set_value') throw refusalFromHelper(refused); return { method_used: 'event', effect: 'changed' } }
     return await callTool(rt, 'desktop_batch', { steps: [first, after], ...(continueOnError ? { continueOnError } : {}) }) as Batch
   }
 
@@ -5188,6 +5191,38 @@ test('choose reaches the helper from an intent and from an act, a compact receip
   await rt.session.close()
 })
 
+test('a batch lists a choice that its control did not read back, whatever was seen to change', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  helper.tree = () => ({ text: 'e1 AXStaticText "Cabin"\ne2 AXComboBox "Cabin class" value="Suite"', refs: 2 })
+  // The list went away on the press and the field shows the name the call typed there: something was seen to
+  // change, and the control did not read the option as chosen.
+  let said: HelperReply = { effect: 'changed', verified: false, filtered: true }
+  helper.act = () => ({ method_used: 'ax', took_focus: false, chosen: 'Suite', value_after: 'Suite', delivery: 'ax_press', ...said })
+  const intent = { tool: 'desktop_intent', args: { verb: 'choose', window: 11, target: 'ref:e2', text: 'Suite' } }
+  const act = { tool: 'desktop_act', args: { act: 'action', name: 'choose', window: 11, target: 'ref:e2', text: 'Suite' } }
+  /** What a batch of these steps lists as unverified, once every step of it passed. */
+  const unverified = async (steps: unknown[]): Promise<number[] | undefined> => {
+    const batch = await callTool(rt, 'desktop_batch', { steps }) as any
+    assert.deepEqual([batch.ok, batch.completed], [true, steps.length], JSON.stringify(batch.results))
+    return batch.unverified
+  }
+  const alone = await callTool(rt, 'desktop_batch', { steps: [intent, act] }) as any
+  assert.deepEqual([alone.ok, alone.unverified], [true, [0, 1]])
+  assert.deepEqual([alone.results[0].result.detail.verified, alone.results[0].result.detail.effect, alone.results[1].result.choice.verified, alone.results[1].result.effect], [false, 'changed', false, 'changed'])
+  // A step that requires an effect has one, and is listed all the same: what changed is the list that went away.
+  assert.deepEqual(await unverified([{ ...intent, requireEffect: 'changed' }, { ...act, requireEffect: true }]), [0, 1])
+  // A step's own check is the caller's proof: one that passed is not listed.
+  const expect = { ax: { exactName: 'Cabin class', exists: true }, waitMs: 0 }
+  assert.deepEqual(await unverified([{ ...intent, expect }, { ...act, expect }]), undefined)
+  // A choice that its control read back is not listed. Neither is an option that was found chosen, with nothing sent.
+  said = { effect: 'changed', verified: true }
+  assert.deepEqual(await unverified([intent, act]), undefined)
+  said = { effect: 'no_effect', verified: true, already: true, delivery: 'none' }
+  assert.deepEqual(await unverified([intent, act]), undefined)
+  await rt.session.close()
+})
+
 test('incidental title or chrome changes cannot carry a click or double click through a guarded batch', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })
@@ -5430,6 +5465,16 @@ test('keys with no target stay the click\'s to answer for past a step that leave
     ['a menu command', intent({ verb: 'menu', path: 'File > Export', strategy: 'ax' })],
     ['a choice', intent({ verb: 'choose', target: 'Deck', text: 'Upper deck' })],
     ['scroll_until', intent({ verb: 'scroll_until', container: 'point:400,300', targetText: 'Sailing 40' })],
+    // Text for an element by method ax is inserted through accessibility: the helper writes no keyboard focus for it.
+    ['text for an element through accessibility', act({ act: 'type', target: 'ref:e5', text: 'Aft cabin', method: 'ax' })],
+    // A point in the window names no element, and the helper clicks none for text, keys or a focus.
+    ['text at a point', act({ act: 'type', target: 'point:10,20', text: 'Aft cabin' })],
+    ['keys at a point', act({ act: 'keys', target: 'point:10,20', keys: ['tab'] })],
+    ['a focus at a point', act({ act: 'focus', target: 'point:10,20' })],
+    // A target of null is none, as it is to the call itself.
+    ['a focus with a target of null', act({ act: 'focus', method: 'foreground', target: null })],
+    // A step that opens or selects moves no keyboard. It answers for the keys itself, beside the click before it.
+    ['an action that opens', act({ act: 'action', target: 'ref:e5', name: 'expand' })],
   ]
   const closed = { step: 0, effect: 'changed', reason: 'click_unseen', required: 'not_no_effect', stillClosed: true, methodUsed: 'ax' }
   for (const [name, between] of leaves) {
@@ -5470,6 +5515,9 @@ test('keys with no target stay the click\'s to answer for past a step that leave
     ['a focus on an element', act({ act: 'focus', target: 'ref:e5' })],
     ['text for an element', act({ act: 'type', target: 'ref:e5', text: 'Aft cabin' })],
     ['keys for an element', act({ act: 'keys', target: 'ref:e5', keys: ['tab'] })],
+    ['text for an element by events', act({ act: 'type', target: 'ref:e5', text: 'Aft cabin', method: 'event' })],
+    // Confirmed, text by method ax has its field focused for the confirmation.
+    ['text for an element through accessibility that is confirmed', act({ act: 'type', target: 'ref:e5', text: 'Aft cabin', method: 'ax', confirm: true })],
   ]
   for (const [name, between] of places) {
     const { batch, sent, followed } = await go([click, between, keys])
@@ -5486,13 +5534,17 @@ test('keys with no target stay the click\'s to answer for past a step that leave
   assert.deepEqual([selected.batch.failedAt, selected.batch.results.length, selected.sent, selected.followed, selected.error.detail],
     [0, 1, ['press'], 0, { step: 0, effect: 'no_effect', reason: 'click_unseen', required: 'not_no_effect', already: true, methodUsed: 'ax' }])
   // And where a batch is written: the tool's description, the help and the skill say what takes the keys over.
-  assert.match(TOOLS.find(t => t.name === 'desktop_batch')!.description, /A step between the click and those keys changes nothing of this unless it places the keyboard itself: a click or a press, or a focus, type or keys with a target\./)
-  assert.match((await run('help')).out, /a step between the click and those keys changes nothing of it unless it places the keyboard:/)
-  assert.match(skillSource, /only a step that places the keyboard itself \(a click, a press, or a `focus`, `type` or `keys` with a target\) takes the keys over/)
+  assert.match(TOOLS.find(t => t.name === 'desktop_batch')!.description, /A step between the click and those keys changes nothing of this unless it places the keyboard itself: a click or a press, or a focus, type or keys on an element\. A type with method ax places none unless it says confirm: its text goes in through accessibility and no keyboard focus is written\./)
+  assert.match((await run('help')).out, /a step between the click and those keys changes nothing of it unless it places the keyboard:\n\s+a click, a press, or a focus, type or keys on an element\. A scroll or a set_value takes none over\n\s+type with method ax takes none over either, unless it says confirm: it writes no keyboard focus/)
+  assert.match(skillSource, /only a step that places the keyboard itself \(a click, a press, or a `focus`, `type` or `keys` on an element\) takes the keys over, and a `type` with `method: "ax"` is none unless it says `confirm`/)
   await rt.session.close()
 })
 
-test('a batch told to go on still holds keys with no target back for a click that failed after its input went out', async () => {
+/** What a failed step ends with in a batch told to go on, where the keys after it were held back for it. */
+const KEYS_HELD = (said = 'name no target', step = 0): string =>
+  `The keys after steps[${step}] ${said}, so they go wherever the keyboard is. They were planned for what this step was to do, and it failed: they were not sent, and the batch ended here, with continueOnError too. Give those keys the element they belong to as their target. Where they belong to none (a shortcut for the whole window, a view with nothing to name), send this step in a call of its own.`
+
+test('a batch told to go on still holds keys with no target back for a click that failed, whatever it sent', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })
   // What the helper does with a click or a press: answers it, or refuses it. Here it was delivered and its list
@@ -5541,17 +5593,26 @@ test('a batch told to go on still holds keys with no target back for a click tha
   const routed = await onward([{ tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'ref:e3', strategy: 'ax' } }, keys])
   assert.deepEqual([routed.batch.ok, routed.batch.failedAt, routed.batch.stopped, oks(routed.batch), routed.followed, routed.step.result.ok, routed.step.result.sent, routed.step.result.error.detail.reason],
     [false, 0, true, [false], 0, false, true, 'covered'])
+  // The step's error then ends with what became of the keys, and with the two ways to write the batch so that
+  // they go. An intent's own error is in its result as it was, and the step carries the one that says it.
+  for (const failed of [pressed.step, routed.step]) {
+    assert.equal(failed.error.detail.keysHeld, true)
+    assert.ok(failed.error.message.endsWith(`Read the window first. ${KEYS_HELD()}`), failed.error.message)
+  }
+  assert.equal(routed.step.result.error.detail.keysHeld, undefined)
 
-  // What stays as it was: a click that was refused before anything was sent did nothing, and a batch told to go on
-  // goes on past it. Its refusal says that nothing was sent, and nothing of the keys.
+  // A click that was refused before anything was sent holds them as well. Nothing moved the keyboard, so it is not
+  // where those keys were written to go. Its refusal says that nothing was sent, as before, and ends the same way.
   clicked = () => { throw covered({ detail: 'link "Island route" (e9) is over the middle of comboBox "Port", so a click there would go to it; nothing was clicked', input_sent: false }) }
   const unsent = await onward([click, keys])
-  assert.deepEqual([unsent.batch.ok, unsent.batch.failedAt, unsent.batch.stopped, oks(unsent.batch), unsent.followed, unsent.step.error.detail.reason, unsent.step.error.sent],
-    [false, 0, undefined, [false, true], 1, 'covered', false])
-  // So does a failed click that no such keys follow: the text after it names its own field.
+  assert.deepEqual([unsent.batch.ok, unsent.batch.failedAt, unsent.batch.stopped, oks(unsent.batch), unsent.followed, unsent.step.error.detail.reason, unsent.step.error.sent, unsent.step.error.detail.keysHeld],
+    [false, 0, true, [false], 0, 'covered', false, true])
+  assert.ok(unsent.step.error.message.endsWith(`nothing was clicked. ${KEYS_HELD()}`), unsent.step.error.message)
+  // A batch told to go on does go on past a failed click that no such keys follow: the text after it names its own
+  // field, and the click's error says nothing of keys.
   clicked = () => ({ method_used: 'event', effect: 'no_effect' })
   const aimed = await onward([{ ...act({ act: 'click', target: 'point:98,182' }), requireEffect: true }, act({ act: 'type', target: 'ref:e5', text: 'Aft cabin' })])
-  assert.deepEqual([aimed.batch.failedAt, aimed.batch.stopped, oks(aimed.batch), aimed.step.error.detail.reason], [0, undefined, [false, true], undefined])
+  assert.deepEqual([aimed.batch.failedAt, aimed.batch.stopped, oks(aimed.batch), aimed.step.error.detail.reason, aimed.step.error.detail.keysHeld], [0, undefined, [false, true], undefined, undefined])
   // One refusal that sent nothing ends the batch all the same, as it does at any step: a password field stopped the
   // click, and the keyboard is where the steps after it were not planned to find it. That nothing was sent does not
   // let the keys through there.
@@ -5559,10 +5620,367 @@ test('a batch told to go on still holds keys with no target back for a click tha
   const secret = await onward([act({ act: 'click', target: 'point:98,182' }), keys])
   assert.deepEqual([secret.batch.ok, secret.batch.failedAt, secret.batch.stopped, oks(secret.batch), secret.followed, secret.step.error.detail.reason, secret.step.error.sent],
     [false, 0, true, [false], 0, 'secure_field', false])
+  // That stop is the batch's own for any step, and it says what it says: nothing of the keys is added to it.
+  assert.deepEqual([secret.step.error.detail.keysHeld, secret.step.error.message.includes('The keys after')], [undefined, false])
   // And where a batch is written: the description, the help and the skill say that the stop holds in either mode.
-  assert.match(TOOLS.find(t => t.name === 'desktop_batch')!.description, /and after a failed click or press that untargeted keys or type follow, unless its error says sent false: those keys are held back with or without continueOnError\./)
-  assert.match((await run('help')).out, /\(secure_field\) ends it too\n\s+so does a failed click or press that untargeted keys\/type follow, unless its error says\n\s+sent false: those keys are held back with or without it/)
+  assert.match(TOOLS.find(t => t.name === 'desktop_batch')!.description, /and after a failed step that untargeted keys or type after it were planned on, whatever it sent: a click or a press, a focus, type or keys on an element, a set_value or a set_field, an action other than scroll_to, a choose or a menu command\. Those keys are held back with or without continueOnError, and the step's error says so \(detail\.keysHeld\): give them an element as target, or send that step in a call of its own\./)
+  assert.match((await run('help')).out, /\(secure_field\) ends it too\n\s+so does a failed step that untargeted keys\/type after it were planned on \(a click, a press,\n\s+a focus, type or keys on an element, a set_value, a set_field, an action but scroll_to, a choose,\n\s+a menu command\), whatever it sent: those keys are held back with or without it, and its error\n\s+says so \(detail\.keysHeld\)\. Give them an element as target, or send that step in a call of its own/)
   assert.match(skillSource, /The batch stops before the keys, with `continueOnError` too/)
+  assert.match(skillSource, /A batch told to go on \(`continueOnError`\) stops before such keys as well when a step they were planned on failed, whatever it sent: a click or a press, a `focus`, `type` or `keys` on an element, a `set_value` or a `set_field`, an `action` other than `scroll_to`, a `choose` or a `menu` command\./)
+  await rt.session.close()
+})
+
+test('a batch told to go on holds keys that name no element back after any failed step that they were planned on', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  // The helper refuses every act before anything is sent, except keys and text that name no target: those it
+  // answers as sent. So each step under test fails having done nothing, and the keys after it go out wherever the
+  // batch sends them. The refusal says why, as the helper's do: one that names no reason is read as a press that
+  // may have landed, which ends a batch by another rule.
+  const nothing = { error: 'failed', retryable: false, reason: 'disabled', input_sent: false, detail: 'textField "Cabin note" is disabled; nothing was sent' }
+  // The window holds what the steps name, and the app has a menu bar, so that every step reaches the helper.
+  helper.tree = fields => fields.menubar ? readMenuBar('e1 AXMenuBarItem "File"\n  e2 AXMenuItem "Export"', fields)
+    : { text: 'e1 AXWindow "Booking"\n  e2 AXPopUpButton "Deck" value="Main deck"\n  e3 AXButton "Save" press\n  e5 AXTextField "Cabin note"', refs: 4, truncated: false, window: fields.window, generation: 1 }
+  let refusal: Record<string, unknown> = nothing
+  // How many of the keys and text that name no target are refused as well, from the next one on.
+  let spare = 0
+  helper.act = f => {
+    const bare = (f.act === 'keys' || f.act === 'type') && f.target === undefined
+    if (bare && spare === 0) return { method_used: 'event', effect: 'unknown' }
+    if (bare) spare -= 1
+    throw refusalFromHelper(refusal)
+  }
+  const act = (args: object) => ({ tool: 'desktop_act', args: { window: 11, ...args } })
+  const intent = (args: object) => ({ tool: 'desktop_intent', args: { window: 11, ...args } })
+  const ret = act({ act: 'keys', keys: ['return'] })
+  const text = act({ act: 'type', target: 'ref:e5', text: 'Harbour' })
+  const blind = (): number => helper.of('act').filter(a => (a.act === 'keys' || a.act === 'type') && a.target === undefined).length
+  const onward = async (steps: object[], extra: object = { continueOnError: true }) => {
+    const acts = helper.of('act').length, before = blind()
+    const batch = await callTool(rt, 'desktop_batch', { steps, ...extra }) as any
+    return { batch, sent: helper.of('act').slice(acts).map(a => a.act as string), followed: blind() - before, step: batch.results[0] }
+  }
+  const oks = (batch: { results: { ok: boolean }[] }): boolean[] => batch.results.map(r => r.ok)
+
+  // A Return after a field that was never typed into. The text names its field, and the field took nothing. The
+  // Return names no element, so it would be pressed wherever the keyboard happens to be. The batch was told to go
+  // on past a step that failed, and it ends here all the same: the Return is not sent, and the step's error ends
+  // with that and with the two ways to write the batch so that it is.
+  const typed = await onward([text, ret])
+  assert.deepEqual([typed.batch.ok, typed.batch.completed, typed.batch.failedAt, typed.batch.stopped, oks(typed.batch), typed.sent, typed.followed],
+    [false, 0, 0, true, [false], ['type'], 0])
+  assert.deepEqual([typed.step.error.sent, typed.step.error.detail.keysHeld], [false, true])
+  assert.ok(typed.step.error.message.endsWith(`nothing was sent. ${KEYS_HELD()}`), typed.step.error.message)
+
+  // Every step that the keys after it were planned on. One that was to place the keyboard for them: a click or a
+  // press however it is aimed, a focus, text or keys with a target of their own, and a value written to a field, as
+  // an act and as an intent. And one that was to open or select something: an action, whatever its name but
+  // scroll_to, a choice in a dropdown and a menu command.
+  const planned: [name: string, step: object][] = [
+    ['a click', act({ act: 'click', target: 'ref:e3' })],
+    ['a press', act({ act: 'press', target: 'ref:e3' })],
+    ['a click at a point', act({ act: 'click', target: 'point:10,20' })],
+    ['a focus on an element', act({ act: 'focus', target: 'ref:e5' })],
+    ['a focus at a point', act({ act: 'focus', target: 'point:10,20' })],
+    ['text for an element', text],
+    ['text for an element through accessibility', act({ act: 'type', target: 'ref:e5', text: 'Harbour', method: 'ax' })],
+    ['keys for an element', act({ act: 'keys', target: 'ref:e5', keys: ['tab'] })],
+    ['set_value', act({ act: 'set_value', target: 'ref:e5', text: 'Harbour' })],
+    ['a click through an intent', intent({ verb: 'click', target: 'ref:e3', strategy: 'ax' })],
+    ['set_field', intent({ verb: 'set_field', target: { ref: 'e3' }, text: 'Harbour', strategy: 'ax' })],
+    ['an action that opens', act({ act: 'action', target: 'ref:e2', name: 'expand' })],
+    ['an action that selects', act({ act: 'action', target: 'ref:e3', name: 'select' })],
+    ['an action of the element\'s own', act({ act: 'action', target: 'ref:e3', name: 'AXPress' })],
+    ['a choice through an act', act({ act: 'action', target: 'ref:e2', name: 'choose', text: 'Upper deck' })],
+    ['a choice', intent({ verb: 'choose', target: 'Deck', text: 'Upper deck' })],
+    ['a menu command', intent({ verb: 'menu', path: 'File > Export', strategy: 'ax' })],
+  ]
+  for (const [name, step] of planned) {
+    for (const [what, last] of [['keys', ret], ['text', act({ act: 'type', text: 'Harbour' })]] as const) {
+      const { batch, followed, step: failed } = await onward([step, last])
+      assert.deepEqual([batch.ok, batch.completed, batch.failedAt, batch.stopped, oks(batch), followed], [false, 0, 0, true, [false], 0], `${name}, then ${what}`)
+      assert.equal(failed.error?.detail?.keysHeld, true, `${name}, then ${what}`)
+      assert.ok(failed.error.message.endsWith(KEYS_HELD()), `${name}, then ${what}: ${failed.error.message}`)
+    }
+  }
+  // The keys after it name a point in the window, which the helper clicks for no keys, or a target of null, which
+  // is none: both go wherever the keyboard is, and both are held. The error says how they are written.
+  const pointed = await onward([text, act({ act: 'keys', target: 'point:10,20', keys: ['return'] })])
+  assert.deepEqual([oks(pointed.batch), pointed.batch.stopped, pointed.sent, pointed.step.error.detail.keysHeld], [[false], true, ['type'], true])
+  assert.ok(pointed.step.error.message.endsWith(KEYS_HELD('name a point and no element')), pointed.step.error.message)
+  const nulled = await onward([text, act({ act: 'type', target: null, text: 'Harbour' })])
+  assert.deepEqual([oks(nulled.batch), nulled.batch.stopped, nulled.sent, nulled.step.error.detail.keysHeld], [[false], true, ['type'], true])
+  assert.ok(nulled.step.error.message.endsWith(KEYS_HELD()), nulled.step.error.message)
+  // A step between that places no keyboard changes nothing of it, and is not sent either.
+  const past = await onward([text, act({ act: 'scroll', target: 'point:400,300', dy: 5 }), ret])
+  assert.deepEqual([oks(past.batch), past.batch.stopped, past.sent, past.followed, past.step.error.detail.keysHeld], [[false], true, ['type'], 0, true])
+  // The keys are held for the step they follow. A click between takes them over from the text before it, so the
+  // batch goes on past the text that failed, and ends at the click that failed.
+  const taken = await onward([text, act({ act: 'click', target: 'ref:e3' }), ret])
+  assert.deepEqual([oks(taken.batch), taken.batch.failedAt, taken.batch.stopped, taken.sent, taken.followed, taken.step.error.detail.keysHeld, taken.batch.results[1].error.detail.keysHeld],
+    [[false, false], 0, true, ['type', 'click'], 0, undefined, true])
+  assert.ok(taken.batch.results[1].error.message.endsWith(KEYS_HELD('name no target', 1)), taken.batch.results[1].error.message)
+
+  // The way on that a batch has: keys that name their element go to it whatever became of the step before, so
+  // nothing holds them. The batch goes on, and the failed step says nothing of keys.
+  const named = await onward([text, act({ act: 'keys', target: 'ref:e5', keys: ['return'] })])
+  assert.deepEqual([named.batch.failedAt, named.batch.stopped, named.batch.results.length, named.sent, named.step.error.detail.keysHeld, named.step.error.message.includes('The keys after')],
+    [0, undefined, 2, ['type', 'keys'], undefined, false])
+
+  // Steps that the keys were not planned on: they were to place no keyboard and to open or select nothing. Where
+  // one of them fails, the window is as the steps before it left it, and a batch told to go on goes on: the keys
+  // are sent, as they were before this rule.
+  const others: [name: string, step: object][] = [
+    ['a scroll', act({ act: 'scroll', target: 'point:400,300', dy: 5 })],
+    // The one action that is a scroll: it brings an element into view.
+    ['a scroll_to', act({ act: 'action', target: 'ref:e5', name: 'scroll_to' })],
+    ['a drag', act({ act: 'drag', target: 'ref:e5', to: { point: { x: 1, y: 2 } } })],
+    ['a focus that names no element', act({ act: 'focus', method: 'foreground' })],
+    // Text that names a point in the window is such keys itself, and so are keys with no target.
+    ['text at a point', act({ act: 'type', target: 'point:10,20', text: 'Aft cabin' })],
+    ['keys with no target', act({ act: 'keys', keys: ['tab'] })],
+  ]
+  for (const [name, step] of others) {
+    spare = name === 'keys with no target' ? 1 : 0
+    const { batch, step: failed } = await onward([step, ret])
+    assert.deepEqual([batch.ok, batch.failedAt, batch.stopped, oks(batch)], [false, 0, undefined, [false, true]], name)
+    assert.equal((failed.error ?? failed.result?.error)?.detail?.keysHeld, undefined, name)
+  }
+
+  // A stop that ends a batch at any step comes first and says what it says: a password field stopped the text,
+  // and nothing of the keys is added to that.
+  refusal = { error: 'failed', retryable: false, reason: 'secure_field', input_sent: false, detail: 'keyboard focus is in a password field; nothing was typed' }
+  const secret = await onward([text, ret])
+  assert.deepEqual([oks(secret.batch), secret.batch.stopped, secret.followed, secret.step.error.detail.reason, secret.step.error.detail.keysHeld, secret.step.error.message.includes('The keys after')],
+    [[false], true, 0, 'secure_field', undefined, false])
+  refusal = nothing
+  // A batch that was not told to go on ends at any failed step, and the step's error is its own.
+  const plain = await onward([text, ret], {})
+  assert.deepEqual([oks(plain.batch), plain.batch.stopped, plain.followed, plain.step.error.detail.keysHeld, plain.step.error.message.includes('The keys after')],
+    [[false], true, 0, undefined, false])
+  await rt.session.close()
+})
+
+test('keys or text with a point in a window or a target of null are keys with no target to a batch, text by method ax takes none over, and on a page a point is where they go', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', shotsPath: 'off' })
+  // A click that was delivered and left its list closed. Everything after it is answered as done.
+  helper.act = f => f.act === 'click' ? { method_used: 'ax', effect: 'changed', basis: ['window_pixels'], still_closed: true } : { method_used: 'event', effect: 'unknown' }
+  const act = (args: object) => ({ tool: 'desktop_act', args: { window: 11, ...args } })
+  const click = act({ act: 'click', target: 'ref:e3' })
+  const go = async (steps: object[], extra: object = {}) => {
+    const acts = helper.of('act').length
+    const batch = await callTool(rt, 'desktop_batch', { steps, ...extra }) as any
+    return { batch, sent: helper.of('act').slice(acts).map(a => a.act as string), error: batch.results[0].error }
+  }
+  const closed = { step: 0, effect: 'changed', reason: 'click_unseen', required: 'not_no_effect', stillClosed: true, methodUsed: 'ax' }
+  const modes = [{}, { continueOnError: true }]
+
+  // Keys and text with a point in the window. The helper clicks no point for them, so they go wherever the
+  // keyboard is, and the click before them answers for them as for keys with no target, in either mode. Its
+  // refusal says how they are written.
+  for (const last of [act({ act: 'keys', target: 'point:10,20', keys: ['return'] }), act({ act: 'type', target: { point: { x: 10, y: 20 } }, text: 'Harbour' })]) {
+    for (const mode of modes) {
+      const { batch, sent, error } = await go([click, last], mode)
+      assert.deepEqual([batch.ok, batch.failedAt, batch.stopped, batch.results.length, sent, error.detail], [false, 0, true, 1, ['click'], closed])
+      assert.equal(error.message, 'steps[0] was delivered by ax and its control still reads closed: what else was seen to change does not show that it opened. The keys after it name a point and no element and would go wherever the keyboard is. Look at the window first, or set requireEffect false on this step to let them follow.')
+    }
+  }
+  // A target of null is none, as it is to the call itself, which sends the keys with no target. A client that
+  // writes out every key of a tool sends exactly this.
+  for (const last of [act({ act: 'keys', target: null, keys: ['return'] }), act({ act: 'type', target: null, text: 'Harbour' })]) {
+    for (const mode of modes) {
+      const { batch, sent, error } = await go([click, last], mode)
+      assert.deepEqual([batch.ok, batch.failedAt, batch.stopped, batch.results.length, sent, error.detail], [false, 0, true, 1, ['click'], closed])
+      assert.match(error.message, /The keys after it name no target and would go wherever the keyboard is\./)
+    }
+  }
+  // Text that names its element and goes by method ax is inserted through accessibility. No keyboard focus is
+  // written for it, so it does not take the keys over: the click still answers for the Return after it.
+  for (const mode of modes) {
+    const { batch, sent, error } = await go([click, act({ act: 'type', target: 'ref:e5', text: 'Harbour', method: 'ax' }), act({ act: 'keys', keys: ['return'] })], mode)
+    assert.deepEqual([batch.ok, batch.failedAt, batch.stopped, batch.results.length, sent, error.detail], [false, 0, true, 1, ['click'], closed])
+  }
+  // The caller's own word still lets them follow, and then they are sent as they were written.
+  const let_ = await go([{ ...click, requireEffect: false }, act({ act: 'keys', target: 'point:10,20', keys: ['return'] })])
+  assert.deepEqual([let_.batch.ok, let_.sent, let_.batch.unverified?.includes(0)], [true, ['click', 'keys'], true])
+
+  // On a page over DevTools a point is clicked first, as part of the act. Text and keys with a point go where they
+  // were aimed there, so they are no keys without a target: a click that failed before them holds nothing back.
+  const presses: string[] = []
+  let keyEvents = 0
+  const listeners: Record<string, ((event: any) => void)[]> = {}
+  const emit = (type: string, event: unknown) => { for (const l of listeners[type] ?? []) l(event) }
+  const socket = {
+    addEventListener(type: string, listener: (event: any) => void) { (listeners[type] ??= []).push(listener); if (type === 'open') queueMicrotask(() => emit('open', {})) },
+    send(data: string) {
+      const m = JSON.parse(data) as { id: number; method: string; params: Record<string, any> }
+      if (m.method === 'Input.dispatchMouseEvent' && m.params.type === 'mousePressed') presses.push(`${m.params.x},${m.params.y}`)
+      if (m.method === 'Input.dispatchKeyEvent' || m.method === 'Input.insertText') keyEvents += 1
+      const result = m.method === 'Page.getLayoutMetrics' ? { cssVisualViewport: { scale: 1, zoom: 1 } }
+        : m.method === 'Runtime.evaluate' ? { result: { value: [800, 479, 'visible', 'Tide table'] } } : {}
+      queueMicrotask(() => emit('message', { data: JSON.stringify({ id: m.id, result }) }))
+    },
+    close() { queueMicrotask(() => emit('close', {})) },
+  }
+  // The browser's window, 800 by 600: tabs and toolbar take 121 points.
+  helper.extraWindows = [{ window: 40, bundle: 'org.chromium.Chromium', app: 'Chromium', title: 'Tide table', frame: { x: 50, y: 60, width: 800, height: 600 }, onscreen: true, generation: 1 }]
+  helper.tree = fields => ({ text: 'e1 AXWebArea "Tide table" menu @0,121 800×479 in Group "Tide table - Chromium"', refs: 1, truncated: false, window: fields.window, generation: 1 })
+  rt.registry.attachCdp(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'org.chromium.Chromium', webSocket: () => socket }), { window: 40 })
+  const page = (args: object) => ({ tool: 'desktop_act', args: { window: 40, method: 'cdp', ...args } })
+  const ran = (batch: { results: { ok: boolean }[] }): boolean[] => batch.results.map(r => r.ok)
+  // The click's point is over the toolbar, so it is refused before anything is sent. The text after it names its
+  // own point in the page, is clicked there and typed.
+  const aimed = await callTool(rt, 'desktop_batch', { steps: [page({ act: 'click', target: 'point:300,40' }), page({ act: 'type', target: 'point:300,300', text: 'Harbour' })], continueOnError: true }) as any
+  assert.deepEqual([aimed.failedAt, aimed.stopped, ran(aimed), aimed.results[0].error.detail.reason, aimed.results[0].error.detail.keysHeld, presses],
+    [0, undefined, [false, true], 'outside_page', undefined, ['300,179']])
+  assert.ok(keyEvents > 0, 'the text went to the page')
+  // Such text is a step that was to place the keyboard. Where its point cannot be placed nothing is clicked, and a
+  // Return with no target after it is held back.
+  const before = keyEvents
+  const unplaced = await callTool(rt, 'desktop_batch', { steps: [page({ act: 'type', target: 'point:300,40', text: 'Harbour' }), page({ act: 'keys', keys: ['return'] })], continueOnError: true }) as any
+  assert.deepEqual([unplaced.failedAt, unplaced.stopped, ran(unplaced), unplaced.results[0].error.code, unplaced.results[0].error.detail.keysHeld, keyEvents - before, presses.length],
+    [0, true, [false], 'bad_point', true, 0, 1])
+  assert.ok(unplaced.results[0].error.message.endsWith(KEYS_HELD()), unplaced.results[0].error.message)
+  await rt.session.close()
+})
+
+test('an action, a choice or a menu command before keys with no target is held to the rule as a click is, and a scroll_to is not', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  // What the helper answers a step that is not keys or text. Keys and text are answered as seen to arrive, so that
+  // a list of unverified steps speaks of the step before them alone.
+  let said: HelperReply = { effect: 'unknown', expanded: false }
+  const scripted = (): typeof helper.act => f => f.act === 'keys' || f.act === 'type' ? { method_used: 'event', effect: 'changed' } : { method_used: 'ax', ...said }
+  helper.act = scripted()
+  // A window with a dropdown and a combo box, and an app with a menu bar.
+  helper.tree = fields => fields.menubar ? readMenuBar('e1 AXMenuBarItem "Edit"\n  e2 AXMenuItem "Find"', fields)
+    : { text: 'e1 AXWindow "Booking"\n  e2 AXPopUpButton "Deck" value="Main deck"\n  e3 AXComboBox "Port"\n  e5 AXTextField "Cabin note"', refs: 4, truncated: false, window: fields.window, generation: 1 }
+  const act = (args: object) => ({ tool: 'desktop_act', args: { window: 11, ...args } })
+  const intent = (args: object) => ({ tool: 'desktop_intent', args: { window: 11, ...args } })
+  const verb = (name: string) => act({ act: 'action', target: 'ref:e3', name })
+  const keys = act({ act: 'keys', keys: ['down', 'return'] })
+  const type = act({ act: 'type', text: 'Harbour' })
+  // The keys and text the helper was sent with no target: what goes wherever the keyboard is.
+  const blind = (): number => helper.of('act').filter(a => (a.act === 'keys' || a.act === 'type') && a.target === undefined).length
+  const go = async (steps: object[], extra: object = {}) => {
+    const acts = helper.of('act').length, before = blind()
+    const batch = await callTool(rt, 'desktop_batch', { steps, ...extra }) as any
+    return { batch, sent: helper.of('act').slice(acts).map(a => a.act as string), followed: blind() - before, error: batch.results[0].error }
+  }
+  const modes = [{}, { continueOnError: true }]
+
+  // The written way to open a list before arrow keys and a Return: expand, then the keys. The helper answered the
+  // expand, and the list still reads closed. The keys were written for the open list and go wherever the keyboard
+  // is: the batch ends at the expand, told to go on or not, the keys are not sent, and the refusal says so.
+  for (const mode of modes) {
+    for (const last of [keys, type]) {
+      const { batch, sent, followed, error } = await go([verb('expand'), last], mode)
+      assert.deepEqual([batch.ok, batch.completed, batch.failedAt, batch.stopped, batch.results.length, batch.unverified, sent, followed],
+        [false, 0, 0, true, 1, undefined, ['action'], 0])
+      assert.deepEqual([error.code, error.retryable, error.detail], ['no_effect', false, { step: 0, effect: 'unknown', reason: 'click_unseen', required: 'not_no_effect', expanded: false, methodUsed: 'ax' }])
+      assert.equal(error.message, 'steps[0] ran expand and read back expanded: false. It did not reach the state it is for: look before sending it again. The keys after it name no target and were not sent: they would go wherever the keyboard is. Set requireEffect false on this step to let them follow.')
+    }
+  }
+
+  // Every verb that puts a control in a state is held to the state it names, with no word of the caller's and
+  // whatever was seen to move.
+  const states: [name: string, field: string, want: boolean][] = [['check', 'checked', true], ['uncheck', 'checked', false],
+    ['expand', 'expanded', true], ['collapse', 'expanded', false], ['select', 'selected', true]]
+  for (const [name, field, want] of states) {
+    said = { effect: 'changed', [field]: !want }
+    const missed = await go([verb(name), keys])
+    assert.deepEqual([missed.batch.failedAt, missed.batch.stopped, missed.sent, missed.followed, missed.error.detail.reason, missed.error.detail[field]],
+      [0, true, ['action'], 0, 'click_unseen', !want], name)
+    // The state it names, read back, is what the step was for, also where nothing needed doing: the keys follow,
+    // and the step is not listed.
+    for (const reached of [{ effect: 'changed', [field]: want }, { effect: 'no_effect', already: true, [field]: want }]) {
+      said = reached
+      const done = await go([verb(name), keys])
+      assert.deepEqual([done.batch.ok, done.batch.completed, done.batch.unverified, done.sent, done.followed], [true, 2, undefined, ['action', 'keys'], 1], `${name} ${JSON.stringify(reached)}`)
+    }
+  }
+
+  // A step that reads no state back goes by what was seen of it, as a click does: an action of the element's own,
+  // a verb whose control reads no such state, a field cleared, a dropdown brought to an option.
+  const plain: [name: string, step: object][] = [
+    ['a press', verb('AXPress')], ['a menu shown', verb('AXShowMenu')], ['an expand that reads nothing back', verb('expand')],
+    ['a clear', verb('clear')], ['a choice', act({ act: 'action', target: 'ref:e2', name: 'choose', text: 'Upper deck' })],
+  ]
+  for (const [name, step] of plain) {
+    // Seen to change nothing: a miss, and the keys are not sent.
+    said = { effect: 'no_effect' }
+    const nothing = await go([step, keys])
+    assert.deepEqual([nothing.batch.failedAt, nothing.batch.stopped, nothing.sent, nothing.followed, nothing.error.detail],
+      [0, true, ['action'], 0, { step: 0, effect: 'no_effect', reason: 'click_unseen', required: 'not_no_effect', methodUsed: 'ax' }], name)
+    // Seen to change something, or nothing shows either way: the keys follow, and the second is listed.
+    said = { effect: 'changed' }
+    const changed = await go([step, keys])
+    assert.deepEqual([changed.batch.ok, changed.batch.unverified, changed.followed], [true, undefined, 1], name)
+    said = { effect: 'unknown' }
+    const unknown = await go([step, keys])
+    assert.deepEqual([unknown.batch.ok, unknown.batch.unverified, unknown.followed], [true, [0], 1], name)
+    // It found its control already as it was to leave it. That is what the step was for, and unlike a click it was
+    // not to move the keyboard: the keys follow.
+    said = { effect: 'no_effect', already: true }
+    const already = await go([step, keys])
+    assert.deepEqual([already.batch.ok, already.batch.unverified, already.followed], [true, undefined, 1], name)
+    // All that moved was keyboard focus, and the step went by events. Of a click that does not show that it
+    // arrived. This step is answered by its control, so something was seen to change.
+    said = { method_used: 'event', effect: 'changed', basis: ['focus'] }
+    const focused = await go([step, keys])
+    assert.deepEqual([focused.batch.ok, focused.followed], [true, 1], name)
+  }
+
+  // The caller's own word lets the keys follow, as it does on a click, and the step is listed.
+  said = { effect: 'unknown', expanded: false }
+  const let_ = await go([{ ...verb('expand'), requireEffect: false }, keys])
+  assert.deepEqual([let_.batch.ok, let_.sent, let_.followed, let_.batch.unverified], [true, ['action', 'keys'], 1, [0]])
+  // Keys that name their element go to it whatever the list did, so the expand answers for nothing after it: the
+  // batch goes on and lists the step, as before.
+  const named = await go([verb('expand'), act({ act: 'keys', target: 'ref:e5', keys: ['down'] })])
+  assert.deepEqual([named.batch.ok, named.batch.completed, named.batch.unverified, named.followed], [true, 2, [0], 0])
+
+  // A scroll_to brings an element into view and opens, selects and places nothing: it is a scroll to this rule.
+  // One that did not bring it into view is listed, and the keys go as they were written, in either mode.
+  said = { effect: 'no_effect', visible: false }
+  for (const mode of modes) {
+    const scrolled = await go([verb('scroll_to'), keys], mode)
+    assert.deepEqual([scrolled.batch.ok, scrolled.batch.completed, scrolled.batch.unverified, scrolled.followed], [true, 2, [0], 1])
+  }
+
+  // Such a step moves no keyboard, so it takes the keys over from no step before it, and each one before the keys
+  // answers for them: the batch ends at the first that was not seen to do what it is for.
+  const opened: HelperReply = { effect: 'changed', expanded: true }, shut: HelperReply = { effect: 'unknown', expanded: false }
+  helper.act = f => f.act === 'keys' || f.act === 'type' ? { method_used: 'event', effect: 'changed' } : { method_used: 'ax', ...(f.target?.ref === 'e3' ? shut : opened) }
+  const other = act({ act: 'action', target: 'ref:e2', name: 'expand' })
+  const first = await go([verb('expand'), other, keys])
+  assert.deepEqual([first.batch.failedAt, first.batch.results.length, first.sent, first.followed], [0, 1, ['action'], 0])
+  const second = await go([other, verb('expand'), keys])
+  assert.deepEqual([second.batch.failedAt, second.batch.results.length, second.sent, second.followed, second.batch.results[1].error.detail.reason],
+    [1, 2, ['action', 'action'], 0, 'click_unseen'])
+
+  // The intents whose job is the same: a choice in a dropdown and a menu command.
+  helper.act = scripted()
+  const choice = intent({ verb: 'choose', target: 'Deck', text: 'Upper deck' })
+  const menu = intent({ verb: 'menu', path: 'Edit > Find', strategy: 'ax' })
+  for (const [name, step] of [['a choice', choice], ['a menu command', menu]] as const) {
+    for (const mode of modes) {
+      said = { effect: 'no_effect' }
+      const nothing = await go([step, type], mode)
+      assert.deepEqual([nothing.batch.ok, nothing.batch.failedAt, nothing.batch.stopped, nothing.batch.results.length, nothing.followed, nothing.error.code, nothing.error.detail.reason],
+        [false, 0, true, 1, 0, 'no_effect', 'click_unseen'], name)
+    }
+    said = { effect: 'changed' }
+    const changed = await go([step, type])
+    assert.deepEqual([changed.batch.ok, changed.batch.completed, changed.followed], [true, 2, 1], name)
+  }
+
+  // And where a batch is written: the description, the help and the skill say that such a step is held to the rule.
+  assert.match(TOOLS.find(t => t.name === 'desktop_batch')!.description, /An action before such keys \(a state verb, a press or any other, but not scroll_to\), a choose or a menu command is held to the rule as a click is: it stops with that reason when it read back the other state or changed nothing\./)
+  assert.match((await run('help')).out, /an action before such keys \(not scroll_to\), a choose or a menu command is held to the rule as well:\n\s+it stops with that reason when it read back the other state, or changed nothing/)
+  assert.match(skillSource, /Before keys or text with no target such a step is held to that without the word, as a click is\./)
+  assert.match(skillSource, /A step that was to open or select something before such keys is held to the same rule: an `action` \(`expand`, `select`, a press, any other but `scroll_to`\), a `choose` and a `menu` command\./)
   await rt.session.close()
 })
 
@@ -5589,10 +6007,17 @@ test('a state verb that found nothing to do says already with the state it read,
 
   // Sent and not taken is still a miss: a press that changed nothing, a state that belongs to another verb, an
   // older helper's plain no_effect, and anything but a plain true.
+  const aimed = { tool: 'desktop_act', args: { act: 'type', window: 11, target: 'ref:e5', text: 'Harbour' } }
   for (said of [{ checked: false }, { visible: true }, {}, { already: 'yes' }]) {
     const guarded = await callTool(rt, 'desktop_batch', { steps: [{ ...check, requireEffect: true }, type] }) as any
     assert.deepEqual([guarded.ok, guarded.failedAt, guarded.results[0].error.code, guarded.results.length], [false, 0, 'no_effect', 1], JSON.stringify(said))
-    const unguarded = await callTool(rt, 'desktop_batch', { steps: [check, type] }) as any
+    // With no word of the caller's it is a miss as well where text with no target follows. That text was written
+    // for a box that is checked, and it goes wherever the keyboard is: the step is held to the rule for a click
+    // before such keys, and the text is not sent.
+    const held = await callTool(rt, 'desktop_batch', { steps: [check, type] }) as any
+    assert.deepEqual([held.ok, held.failedAt, held.results[0].error.code, held.results[0].error.detail.reason, held.results.length], [false, 0, 'no_effect', 'click_unseen', 1], JSON.stringify(said))
+    // Where the text names its element the step answers for nothing after it: the batch goes on and lists it.
+    const unguarded = await callTool(rt, 'desktop_batch', { steps: [check, aimed] }) as any
     assert.deepEqual([unguarded.ok, unguarded.unverified], [true, [0]], JSON.stringify(said))
   }
   assert.equal(typed(), 7)
@@ -5675,7 +6100,10 @@ test('a state verb step that read back no state goes by its effect, as any act d
     const [ok, okChanged, unverified] = want[effect]!
     for (const requireEffect of [true, 'changed', undefined]) {
       const got = await seen('scroll_to', requireEffect)
-      assert.deepEqual(got, await seen('AXPress', requireEffect), `${effect} ${requireEffect}`)
+      // An action of the element's own stops where the scroll_to stops, under either word. With no word of the
+      // caller's it is held to true all the same here, where text with no target follows it: a press answers for
+      // such text as a click does, and a scroll_to, which opens and selects nothing, does not.
+      assert.deepEqual(await seen('AXPress', requireEffect), requireEffect === undefined ? await seen('scroll_to', true) : got, `${effect} ${requireEffect}`)
       assert.equal(got[0], requireEffect === undefined ? true : requireEffect === true ? ok : okChanged, `${effect} ${requireEffect}`)
       if (got[0]) assert.deepEqual(got[3], unverified, `${effect} ${requireEffect}`)
       else assert.equal(got[5], 'no_effect', `${effect} ${requireEffect}`)
@@ -5691,6 +6119,7 @@ test('a state verb step that read back the other state does not pass requireEffe
   helper.act = f => f.act === 'type' ? { method_used: 'event', effect: 'changed' } : { method_used: 'ax', ...said }
   const verb = (name: string) => ({ tool: 'desktop_act', args: { act: 'action', window: 11, target: 'ref:e3', name } })
   const type = { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }
+  const aimed = { tool: 'desktop_act', args: { act: 'type', window: 11, target: 'ref:e5', text: 'Harbour' } }
   const typed = (): number => helper.of('act').filter(a => a.act === 'type').length
   const states: [name: string, field: string, want: boolean][] = [['check', 'checked', true], ['uncheck', 'checked', false],
     ['expand', 'expanded', true], ['collapse', 'expanded', false], ['select', 'selected', true], ['scroll_to', 'visible', true]]
@@ -5708,9 +6137,17 @@ test('a state verb step that read back the other state does not pass requireEffe
         assert.deepEqual([error.code, error.retryable, error.detail.step, error.detail.effect, error.detail[field]], ['no_effect', false, 0, effect, !want], label)
         assert.match(error.message, new RegExp(`^steps\\[0\\] ran ${name} and read back ${field}: ${!want}\\.`), label)
       }
-      // With no gate the batch goes on and lists the step, also when something changed.
-      const unguarded = await callTool(rt, 'desktop_batch', { steps: [verb(name), type] }) as any
+      // With no gate the batch goes on and lists the step, also when something changed, where the text after it
+      // names its element.
+      const unguarded = await callTool(rt, 'desktop_batch', { steps: [verb(name), aimed] }) as any
       assert.deepEqual([unguarded.ok, unguarded.completed, unguarded.unverified], [true, 2, [0]], `${name} ${effect}`)
+      // Before text with no target the step is held to its state with no gate of the caller's, as a click is held
+      // to what was seen of it: that text was written for the state the verb names. A scroll_to opens and selects
+      // nothing, so it answers for no keys and is listed as before.
+      const sent = typed()
+      const bare = await callTool(rt, 'desktop_batch', { steps: [verb(name), type] }) as any
+      if (name === 'scroll_to') assert.deepEqual([bare.ok, bare.completed, bare.unverified], [true, 2, [0]], `${name} ${effect}`)
+      else assert.deepEqual([bare.ok, bare.failedAt, bare.results.length, typed() - sent, bare.results[0].error.detail.reason, bare.results[0].error.detail[field]], [false, 0, 1, 0, 'click_unseen', !want], `${name} ${effect}`)
     }
   }
   // The name is read as the helper reads it.
@@ -8182,7 +8619,7 @@ class BorrowingHelper extends MemoryHelper {
  */
 const KINDS: Record<string, { by: string; always: string[]; base: Record<string, unknown>; value: Record<string, unknown>; idle: Record<string, unknown[]>; calls: Record<string, Record<string, unknown>[]> }> = {
   desktop_act: {
-    by: 'act', always: ['act', 'window', 'method', 'expect', 'sensitive', 'generation', 'settleMs', 'afterShot'], base: { window: 11, sensitive: false, generation: 1, settleMs: 100, afterShot: false },
+    by: 'act', always: ['act', 'window', 'method', 'expect', 'sensitive', 'generation', 'settleMs', 'afterShot', 'changed', 'changedBytes', 'changedMs'], base: { window: 11, sensitive: false, generation: 1, settleMs: 100, afterShot: false, changed: false, changedBytes: 512, changedMs: 250 },
     value: { target: 'ref:e3', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'right', count: 2, mods: ['shift'], text: 'Harbour', keys: ['return'], name: 'AXShowMenu', dialog: 'confirm', dx: 2, dy: 3, unit: 'pixel', confirm: true, borrowFocus: true },
     idle: { path: [[]], button: ['left'], count: [1], mods: [[]], text: [''], keys: [[], ''], name: [''], dx: [0], dy: [0], unit: ['line'], confirm: [false], borrowFocus: [false] },
     calls: {
@@ -8201,7 +8638,7 @@ const KINDS: Record<string, { by: string; always: string[]; base: Record<string,
     },
   },
   desktop_intent: {
-    by: 'verb', always: ['verb', 'intent', 'window', 'strategy', 'hint', 'timeoutMs', 'roi', 'trace', 'noProgress', 'expect', 'afterShot'], base: { window: 11, strategy: 'auto', hint: 'in the toolbar', timeoutMs: 500, roi: '1,2,30,40', trace: true, noProgress: { windowMs: 900 }, afterShot: false },
+    by: 'verb', always: ['verb', 'intent', 'window', 'strategy', 'hint', 'timeoutMs', 'roi', 'trace', 'noProgress', 'expect', 'afterShot', 'changed', 'changedBytes', 'changedMs'], base: { window: 11, strategy: 'auto', hint: 'in the toolbar', timeoutMs: 500, roi: '1,2,30,40', trace: true, noProgress: { windowMs: 900 }, afterShot: false, changed: false, changedBytes: 512, changedMs: 250 },
     value: { target: 'Save', from: 'point:4,5', to: 'point:40,50', text: 'Hello', path: ['File', 'Export'], targetText: 'Sailing 9', container: 'ref:e3', button: 'right', count: 2, submit: true, direction: 'up', maxSteps: 1, step: 3 },
     idle: { target: [''], from: [''], to: [''], container: [''], text: [''], path: [[], ''], targetText: [''], button: ['left'], count: [1], submit: [false], direction: ['down'] },
     calls: {
@@ -9329,6 +9766,151 @@ test('a single command says the dialog it raised went with it, beside a refusal 
   } finally { await chrome.stop() }
 })
 
+// What changed after an act
+
+/** The windows whose tree the helper was asked for by a `changed` block: those reads alone carry a deadline. */
+const blockReads = (helper: MemoryHelper): number[] => helper.of('ax_tree').filter(read => read.max_ms !== undefined).map(read => read.window)
+type Block = { appeared?: string[]; gone?: string[]; updated?: string[]; sinceMs?: number; lookedMs?: number; replaced?: true; error?: { code: string } }
+type Blocked = { changed: Block }
+type BlockedBatch = { ok: boolean; failedAt?: number; stopped?: boolean; changed?: Block; results: { ok: boolean; result?: any; error?: any }[] }
+/** A block that compared the window with an outline its caller had, and found it as it was. */
+const same = (block: Block | undefined): boolean => block !== undefined && [block.appeared, block.gone, block.updated].every(list => Array.isArray(list) && list.length === 0)
+  && typeof block.sinceMs === 'number' && typeof block.lookedMs === 'number' && block.replaced === undefined
+/** One that had no outline to compare with, and gives the window's from its top. */
+const anew = (block: Block | undefined): boolean => block?.replaced === true && block.appeared?.length === 2 && block.sinceMs === undefined && block.gone === undefined
+const readOf = (window: number) => ({ tool: 'desktop_ax', args: { window } })
+
+test('changed on an act, an intent and a batch: what changed once it is done, on its result, and for a batch once at its end', async () => {
+  const { helper, rt } = await runtime()
+  helper.extraWindows = [ROUTES]
+  // One act with nothing read before it: the outline from its top. The next is compared with that read.
+  const one = await callTool(rt, 'desktop_act', { ...pressIn(11).args, changed: true }) as Blocked
+  assert.deepEqual([anew(one.changed), one.changed.appeared, blockReads(helper)], [true, ['e1 AXWindow "Inbox"', 'e3 AXButton "Save" press'], [11]])
+  assert.equal(same((await callTool(rt, 'desktop_act', { ...pressIn(11).args, changed: true }) as Blocked).changed), true)
+  // The caller's own read of a whole window is an outline to compare with, and a narrowed one is not.
+  await callTool(rt, 'desktop_ax', { window: 13, query: 'Save' })
+  assert.equal(anew((await callTool(rt, 'desktop_act', { ...pressIn(13).args, changed: true }) as Blocked).changed), true)
+  // An intent has it too, and every kind of act takes the key: it is no kind's own.
+  const intent = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save', changed: true }) as Blocked & { ok: boolean }
+  assert.deepEqual([intent.ok, same(intent.changed)], [true, true])
+  for (const args of [{ act: 'type', text: 'Harbour' }, { act: 'scroll', dy: 3 }, { act: 'keys', keys: 'cmd+s' }]) {
+    assert.equal(same((await callTool(rt, 'desktop_act', { window: 11, ...args, changed: true, changedBytes: 512, changedMs: 250 }) as Blocked).changed), true, args.act)
+  }
+  // false asks for none, as leaving the key out does. A word in its place is refused, not read as true, and so is a limit out of its range.
+  helper.calls = []
+  assert.equal('changed' in (await callTool(rt, 'desktop_act', { ...pressIn(11).args, changed: false }) as object), false)
+  for (const [extra, message] of [[{ changed: 'yes' }, 'changed is true or false, not "yes"'], [{ changed: true, changedBytes: 100 }, 'changedBytes is a whole number from 256 to 8192, not 100'], [{ changedMs: 6000 }, 'changedMs is a whole number from 50 to 5000, not 6000']] as const) {
+    const refused = await refusal(callTool(rt, 'desktop_act', { ...pressIn(11).args, ...extra }))
+    assert.deepEqual([refused.code, refused.message, refused.sent], ['bad_request', message, false])
+    const batch = await refusal(callTool(rt, 'desktop_batch', { ...extra, steps: [pressIn(11)] }))
+    assert.deepEqual([batch.code, batch.message], ['bad_request', message])
+  }
+  assert.deepEqual([helper.of('act').length, blockReads(helper)], [1, []])
+
+  // A batch: one block when it ends, of the window its last act went to, whatever was read after. No step has one.
+  helper.calls = []
+  const batch = await callTool(rt, 'desktop_batch', { changed: true, steps: [pressIn(11), pressIn(13), readOf(11)] }) as BlockedBatch
+  assert.deepEqual([batch.ok, same(batch.changed), blockReads(helper), batch.results.map(r => 'changed' in r.result)], [true, true, [13], [false, false, false]])
+  // Stopped at a step that failed: the block is of the window that step was sent to, and the step after it never ran.
+  helper.calls = []
+  const halted = await callTool(rt, 'desktop_batch', { changed: true, steps: [pressIn(11), { tool: 'desktop_act', args: { act: 'click', window: 13, target: { ref: 'e3' }, method: 'event' } }, pressIn(11)] }) as BlockedBatch
+  assert.deepEqual([halted.ok, halted.failedAt, halted.stopped, halted.results[1]!.error.code, same(halted.changed), blockReads(helper)], [false, 1, true, 'needs_foreground', true, [13]])
+  // A step that asks for its own has it on its result. When it is the batch's last act, that block is the batch's too: the window is read once.
+  helper.calls = []
+  const shared = await callTool(rt, 'desktop_batch', { changed: true, steps: [pressIn(11, { changed: true }), pressIn(13, { changed: true })] }) as BlockedBatch
+  const [first, last] = shared.results.map(r => (r.result as Blocked).changed)
+  assert.deepEqual([blockReads(helper), same(first), same(last), shared.changed], [[11, 13], true, true, last])
+  // Steps that ran after that act may have changed the window or read it, so then the batch makes its own when it ends.
+  helper.calls = []
+  const waited = await callTool(rt, 'desktop_batch', { changed: true, steps: [pressIn(11, { changed: true }), readOf(11)] }) as BlockedBatch
+  assert.deepEqual([blockReads(helper), same(waited.changed), same(waited.results[0]!.result.changed)], [[11, 11], true, true])
+  // A compact step keeps it: it is what the step was asked for.
+  const compact = await callTool(rt, 'desktop_batch', { compact: true, steps: [pressIn(11, { changed: true })] }) as BlockedBatch
+  assert.deepEqual(['changed' in compact.results[0]!.result, 'raw' in compact.results[0]!.result, 'changed' in compact], [true, false, false])
+  // A batch with no act or intent has nothing to say it of, and is refused before a step runs.
+  helper.calls = []
+  await assert.rejects(callTool(rt, 'desktop_batch', { changed: true, steps: [readOf(11)] }), (e: unknown) => refusedAs('bad_request')(e) && (e as ScreenRefusal).message === 'A batch changed needs an act or intent')
+  assert.equal(helper.of('ax_tree').length, 0)
+  // One that was cancelled says none, also when its act had gone to the helper by then: nothing more is read for a caller that has gone.
+  helper.calls = []
+  const gone = new AbortController()
+  const request = helper.request.bind(helper)
+  helper.request = async (op, fields) => { if (op === 'act') gone.abort(); return request(op, fields) }
+  const cancelled = await callTool(rt, 'desktop_batch', { changed: true, steps: [pressIn(11)] }, gone.signal).then(result => result as BlockedBatch, () => undefined)
+  helper.request = request
+  assert.deepEqual([helper.of('act').length, cancelled === undefined || !('changed' in cancelled), blockReads(helper)], [1, true, []])
+
+  // Over MCP it is in the structured result, for an act and for a batch.
+  const server = new McpServer(rt)
+  type Reply = { content: { type: string }[]; structuredContent: Blocked; isError: boolean }
+  const call = async (name: string, args: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!.result as Reply
+  for (const [name, args] of [['desktop_act', { ...pressIn(11).args, changed: true }], ['desktop_batch', { changed: true, steps: [pressIn(11)] }]] as const) {
+    const reply = await call(name, args)
+    assert.deepEqual([reply.content.map(c => c.type), same(reply.structuredContent.changed), reply.isError], [['text'], true, false], name)
+  }
+  // The tool list says what an empty list is, where a caller reads it before its first call. It says it once, on
+  // the act: the intent and the batch name that text, and the two limits are numbers with a range and no words.
+  const keys = (tool: string) => TOOLS.find(t => t.name === tool)!.inputSchema.properties as Record<string, { description?: string; minimum?: number; maximum?: number }>
+  assert.match(keys('desktop_act').changed!.description!, /One read after the call: an empty list says that this read found no such line, never that nothing changed\./)
+  assert.match(keys('desktop_act').changed!.description!, /changedBytes \(default 1024\) and changedMs \(default 500\) are the most it takes\./)
+  for (const tool of ['desktop_act', 'desktop_intent', 'desktop_batch']) {
+    if (tool !== 'desktop_act') assert.match(keys(tool).changed!.description!, /changed (in|on) the result, as on desktop_act/, tool)
+    assert.deepEqual([keys(tool).changedBytes, keys(tool).changedMs], [{ type: 'integer', minimum: 256, maximum: 8192 }, { type: 'integer', minimum: 50, maximum: 5000 }], tool)
+  }
+  await rt.session.close()
+})
+
+test('--changed on asks every act and intent for what changed and a batch once at its end, and a call that says false gets none', async () => {
+  const { helper, rt } = await runtime({ changed: true })
+  const without = await runtime()
+  assert.deepEqual([rt.changed, without.rt.changed], [true, undefined])
+  await without.rt.session.close()
+  const said = await callTool(rt, 'desktop_act', pressIn(11).args) as Blocked
+  const no = await callTool(rt, 'desktop_act', { ...pressIn(11).args, changed: false }) as object
+  const intent = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' }) as Blocked
+  assert.deepEqual([anew(said.changed), 'changed' in no, same(intent.changed), blockReads(helper)], [true, false, true, [11, 11]])
+
+  // In a batch: one block, at its end, and none a step. A step has one where its own args ask.
+  helper.calls = []
+  const batch = await callTool(rt, 'desktop_batch', { steps: [pressIn(11), readOf(11), pressIn(11)] }) as BlockedBatch
+  assert.deepEqual([blockReads(helper), batch.results.map(r => 'changed' in r.result), same(batch.changed)], [[11], [false, false, false], true])
+  helper.calls = []
+  const own = await callTool(rt, 'desktop_batch', { steps: [pressIn(11, { changed: true }), pressIn(11)] }) as BlockedBatch
+  assert.deepEqual([blockReads(helper), own.results.map(r => 'changed' in r.result), same(own.changed)], [[11, 11], [true, false], true])
+  // A batch that says false gets none, and one with no act or intent has nothing to say it of: neither is refused.
+  helper.calls = []
+  const off = await callTool(rt, 'desktop_batch', { changed: false, steps: [pressIn(11)] }) as BlockedBatch
+  const reads = await callTool(rt, 'desktop_batch', { steps: [readOf(11)] }) as BlockedBatch
+  assert.deepEqual([off.ok, 'changed' in off, 'changed' in off.results[0]!.result, reads.ok, 'changed' in reads, blockReads(helper)], [true, false, false, true, false, []])
+  await rt.session.close()
+
+  // The option as it is written: on or off, for the server and for every command.
+  assert.deepEqual([runtimeOptionsFromArgv(['--changed', 'on']), runtimeOptionsFromArgv(['act', 'press', '--changed=off'])], [{ changed: true }, { changed: false }])
+  assert.deepEqual(serverOptionsFromArgv(['--changed', 'on', '--socket', 'off']), { changed: true, socket: 'off' })
+  // Any other word would be read as off, and a host that asked for what changed after every call would get none, unsaid.
+  for (const word of ['yes', 'true', '1']) {
+    assert.throws(() => serverOptionsFromArgv(['--changed', word]), (e: unknown) => e instanceof OptionError && e.message === '--changed expects on or off', word)
+    const mistyped = await runRefused('act', 'press', '--window', '11', '--target', 'e3', '--changed', word)
+    assert.deepEqual([mistyped.code, mistyped.out, mistyped.err.split('\n')[0]], [2, '', 'clara-screen: --changed expects on or off'], word)
+  }
+  assert.throws(() => serverOptionsFromArgv(['--socket', 'off', '--changed']), (e: unknown) => e instanceof OptionError && e.message === '--changed needs a value')
+  assert.throws(() => runtimeOptionsFromArgv(['act', 'press', '--changed']), (e: unknown) => e instanceof OptionError && e.message === '--changed needs a value')
+  // The variable says it for a server whose command line a host does not write. The option wins, and a variable
+  // that is neither on nor off is not used, which health says.
+  process.env.CLARA_SCREEN_CHANGED = 'on'
+  try {
+    const [byVariable, byOption] = [await runtime(), await runtime({ changed: false })]
+    assert.deepEqual([byVariable.rt.changed, byOption.rt.changed, byVariable.rt.warnings], [true, undefined, []])
+    process.env.CLARA_SCREEN_CHANGED = 'yes'
+    const unread = await runtime()
+    assert.equal(unread.rt.changed, undefined)
+    assert.deepEqual((await callTool(unread.rt, 'desktop_health') as { warnings: string[] }).warnings, ['changed: CLARA_SCREEN_CHANGED is "yes", not on or off, and was not used'])
+    for (const made of [byVariable, byOption, unread]) await made.rt.session.close()
+  } finally { delete process.env.CLARA_SCREEN_CHANGED }
+  // The help names the option beside the one for pictures.
+  assert.ok((await run('help')).out.includes('--changed <on|off>'))
+})
+
 // A picture after an act
 
 /** What the helper was asked that these tests are about, in order: each act and each picture, with its window. */
@@ -9378,7 +9960,7 @@ test('afterShot on an act, an intent and a batch: a picture once it is done, as 
   assert.equal(stray.message, 'verb scroll_until does not take target (click, set_field, choose take it). It takes roi, trace, noProgress, expect, window, targetText, container, strategy, hint, direction, maxSteps, step, timeoutMs')
   assert.ok(Buffer.byteLength(stray.message) <= 200)
   // The refusal of a key that the tool does not take at all names every key of the tool, and this one among them.
-  assert.match((await refusal(callTool(rt, 'desktop_act', { ...pressIn(11).args, colour: 'red' }))).message, /^desktop_act does not take colour\. It takes expect, act, window, .*, settleMs, afterShot$/)
+  assert.match((await refusal(callTool(rt, 'desktop_act', { ...pressIn(11).args, colour: 'red' }))).message, /^desktop_act does not take colour\. It takes expect, act, window, .*, settleMs, afterShot, changed, changedBytes, changedMs$/)
 
   // A batch: one picture when it ends, of the window its last act went to, whatever was read after.
   helper.calls = []

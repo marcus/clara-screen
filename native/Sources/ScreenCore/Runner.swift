@@ -270,6 +270,10 @@ public protocol Platform: AnyObject {
   /// it owns, such as the list that holds that option. A browser names the option as the app's focused element
   /// while the keyboard stays in the field (FieldFocus.judge). Empty when it names nothing of the kind.
   func ownedElements(_ e: Element) -> [Element]
+  /// Whether an element is part of the selection of the table, outline, list, grid or browser it belongs to: it
+  /// says so itself, or the container lists it among its selected rows, cells or children. A read that failed is
+  /// kept apart from an answer (SelectionReading): keys for a row are decided on it (Runner.selectionHold).
+  func selectionReading(of e: Element, in container: Element) -> SelectionReading
   /// Windows in front of `w` that can take its input, front to back: the same app's other on-screen windows, and Open
   /// and Save panels (which run in AppKit's XPC service) that overlap it.
   func blockers(_ w: WindowInfo) -> [Blocker]
@@ -406,6 +410,7 @@ public extension Platform {
   func focusedElement(pid: Int32) -> Element? { nil }
   func focusReading(pid: Int32) -> FocusReading<Element> { focusedElement(pid: pid).map(FocusReading.named) ?? .nothing }
   func ownedElements(_ e: Element) -> [Element] { [] }
+  func selectionReading(of e: Element, in container: Element) -> SelectionReading { .unread }
   func selectedText(_ e: Element) -> String? { nil }
   func caretToEnd(_ e: Element) -> Bool { false }
   func selectWholeText(_ e: Element) -> Bool { false }
@@ -1266,7 +1271,12 @@ public final class Runner<P: Platform> {
         extra["focus_click"] = true
       }
       d.left = true
-      if let element { try focusForKeys(a, w, element, elementInfo, start: start, foreground: false, d, &extra) }
+      // Text for a text field has its own ladder (focusForKeys). Keys aimed at a ref, and text for anything else,
+      // go only on the app's own word for where its keyboard is after the write (keyboardTo).
+      if let element {
+        if Self.confirmsFocus(a, elementInfo) { try focusForKeys(a, w, element, elementInfo, start: start, foreground: false, d, &extra) }
+        else { try keyboardTo(element, elementInfo, a, w, start: start, foreground: false, d, &extra) }
+      }
       if a.op == .type {
         typeTarget = try resolveTypeTarget(a, element: element, info: elementInfo, window: w, d, went: &acted)
         let paste = try tryAtomicPasteType(a, w, target: typeTarget, focusedNow: element != nil, start: start, foreground: false, d)
@@ -1305,8 +1315,11 @@ public final class Runner<P: Platform> {
       // Activation can put a new overlay over a point that was clear a moment ago.
       try checkCover?()
       // A type into a text field gets its focus from the ladder below, which writes nothing to a field the app
-      // already names. Everything else keeps the write.
-      if let element, a.op == .type || a.op == .keys, !Self.confirmsFocus(a, elementInfo) { _ = platform.setFocused(element) }
+      // already names. Everything else keeps the write, and is held to it in front as it is behind: an element that
+      // refuses the write, or that the app does not name as its keyboard focus after it, gets no key (keyboardTo).
+      if let element, a.op == .type || a.op == .keys, !Self.confirmsFocus(a, elementInfo) {
+        try keyboardTo(element, elementInfo, a, w, start: start, foreground: true, d, &extra)
+      }
       // Put the pointer back, unless the user has taken the mouse meanwhile.
       defer { if let pointerBefore, !leases.userInputSince(start, window: a.window, foreground: true) { platform.warp(pointerBefore) } }
       if let element, Self.confirmsFocus(a, elementInfo) {
@@ -4392,6 +4405,63 @@ public final class Runner<P: Platform> {
 
   /// Tab and Return move focus on, perhaps into a password field.
   static func movesFocus(_ ch: Character) -> Bool { ch == "\t" || ch == "\n" || ch == "\r" || ch == "\r\n" }
+
+  /// Gets the keyboard to an element that keys or text name where `type` does not confirm the focus itself
+  /// (confirmsFocus): keys aimed at a ref, text for a row, a page or a canvas, text for a password field. In front
+  /// as behind the keys go only on the app's own word for where its keyboard is, and never on the answer of the
+  /// focus write alone: an app can answer that write with ok and leave its keyboard where it was, and the keys
+  /// would then go there with the element's name on them.
+  ///
+  /// A row, a cell or an item that is selected in the table, outline or list the app has its keyboard on gets its
+  /// keys with nothing written: that container is where the app sends keys for it (selectionHold). For anything
+  /// else the focus is written as before (focusForKeys, which refuses for an element that refuses the write and
+  /// writes nothing into a WebKit page that is behind), and the app is then asked which element has its keyboard,
+  /// for up to 0.3 s where the write has not shown yet. The keys go when it names the element, something the
+  /// element owns or something inside it (FieldFocus.onField). Inside it, text is held to the rule for text with no
+  /// target: none goes into a password field that was not named. In every other case no key is sent
+  /// (keyboardNotTaken, notSelected). An app that did not answer has refused nothing: that is keyboardUnread.
+  private func keyboardTo(_ e: P.Element, _ info: NodeInfo?, _ a: ActRequest, _ w: WindowInfo, start: Date, foreground: Bool,
+                          _ d: Delivery, _ extra: inout JSON) throws {
+    func selected(_ hold: SelectionHold) throws -> Bool {
+      if case .unread(let container) = hold { throw Self.keyboardUnread(w, info, selectionIn: container) }
+      return hold == .selected
+    }
+    let before = selectionHold(of: e, pid: w.pid)
+    if try selected(before) { return }
+    do {
+      try focusForKeys(a, w, e, info, start: start, foreground: foreground, d, &extra)
+    } catch let refused as ScreenError where refused.extra["reason"] as? String == "focus_refused" {
+      // The element refused the write, as a row does. Where its table has the keyboard, the way on is to select it.
+      if case .notSelected(let container) = before { throw Self.notSelected(w, info, in: container) }
+      throw refused
+    }
+    var watch = FieldWatch<P.Element>()
+    var focus = fieldFocus(e, pid: w.pid, &watch), looks = 6, unanswered = 0
+    // A focus write can take a moment to show. An app that does not answer is asked once more and no further: a
+    // read that times out takes seconds.
+    while focus != .onField, looks > 0 {
+      if focus == .unread {
+        unanswered += 1
+        if unanswered > 1 { break }
+      }
+      platform.pause(0.05)
+      focus = fieldFocus(e, pid: w.pid, &watch)
+      looks -= 1
+    }
+    switch focus {
+    case .onField:
+      let text = a.op == .type || a.keys.contains(where: Keys.isTextKey)
+      if text, info?.secure != true, platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
+    case .unread:
+      throw Self.keyboardUnread(w, info)
+    case .elsewhere, .around, .nothing:
+      let after = selectionHold(of: e, pid: w.pid)
+      if try selected(after) { return }
+      if case .notSelected(let container) = after { throw Self.notSelected(w, info, in: container) }
+      let named = platform.focusedElement(pid: w.pid).flatMap { platform.info($0) }.map(Self.called)
+      throw Self.keyboardNotTaken(a, w, info, focus, names: named)
+    }
+  }
 
   /// Typing stopped because keyboard focus is in a password field. The text is never repeated, and the same call
   /// would stop again, so it is not retryable: typing goes into a password field only when the field is named.

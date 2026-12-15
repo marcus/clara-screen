@@ -118,6 +118,18 @@ public enum AXTree {
     min(64 * 1024, max(scoped ? 0 : 512, requested ?? defaultMaxBytes))
   }
 
+  /// How long the walk of a read may take.
+  public static let walkSeconds: TimeInterval = 6
+  /// When the walk of a read ends: `walkSeconds` from `now`, where the walk begins, or sooner for a caller that
+  /// cannot wait that long. Its `maxMs` is counted from `began`, when the request was taken, so what a read does
+  /// before its walk is inside it, and it is never later than the walk's own end. A limit below one millisecond
+  /// is one millisecond. At its end the walk answers with what it has read, marked as timed out.
+  public static func walkDeadline(began: Date, now: Date, maxMs: Int?) -> Date {
+    let own = now.addingTimeInterval(walkSeconds)
+    guard let maxMs else { return own }
+    return min(own, began.addingTimeInterval(Double(max(1, maxMs)) / 1000))
+  }
+
   static let ignoredActions: Set<String> = ["AXScrollToVisible", "AXShowDefaultUI", "AXShowAlternateUI"]
   static let windowButtons: Set<String> = ["AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"]
   static let chromeRoles: Set<String> = ["AXToolbar", "AXMenuBar", "AXSplitter", "AXGrowArea"]

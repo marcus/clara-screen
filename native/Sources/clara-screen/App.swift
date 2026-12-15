@@ -245,7 +245,7 @@ final class Helper {
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
-                             "set_value_keys": true, "watch_launch": true, "watch_front": true, "watch_front_window": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true,
+                             "set_value_keys": true, "watch_launch": true, "watch_front": true, "watch_front_window": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true, "ax_max_ms": true,
                              "ax_menubar_dialog": true, "open_url": true, "changes": true,
                              // The change log logs nothing an app posts while its keyboard is in a password field or
                              // cannot be read (ChangeLog.keyboard). A helper that says `changes` without this word
@@ -637,11 +637,13 @@ final class Helper {
     }
     let focused = AX.focusedElement(pid: w.pid)
     // Menus report 0×0 frames while closed, and so does a background-launched app's whole menu bar.
-    // Frames on lines are window-local; menu bar frames are on the screen, so they carry none. A read gets 6 seconds.
+    // Frames on lines are window-local; menu bar frames are on the screen, so they carry none. A read gets 6 seconds,
+    // or the `max_ms` of a caller that cannot wait that long, counted from where this read began (hello says
+    // `ax_max_ms`): it then answers with what it has read by then, marked `timed_out`.
     let options = AXTree.Options(allowZeroFrame: menubar, query: query, role: role, exactName: exactName, includeRoot: ref != nil,
                                  inline: inline, windowFrame: menubar ? nil : w.frame, skeleton: skeleton, breadcrumbs: true,
                                  collapseAppleMenu: menubar, full: wholeText, excerpt: excerpt, webOnly: webOnly, offscreen: offscreen,
-                                 deadline: Date().addingTimeInterval(6))
+                                 deadline: AXTree.walkDeadline(began: t0, now: Date(), maxMs: r.int("max_ms")))
     // What is open over a whole window (sheets, dialogs, popovers, a menu) leads the text. A context or pop-up menu is
     // not in the window's tree, so it is also read in full after the window.
     let windowRoot = w.systemChrome ? nil : root

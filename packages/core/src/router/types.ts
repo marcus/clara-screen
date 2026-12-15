@@ -106,6 +106,56 @@ export type AfterShot =
   | { shot: string; path: string; size: Size; scale: number }
   | { error: { code: ScreenErrorCode | 'failed'; message: string } }
 
+/**
+ * A window of the same app that is listed now and was not when the call began. Its title and its first lines are
+ * given where this caller may read that window without anyone being asked, as a read of it would be decided.
+ * Where it may not, the window is named by its number alone, with the code of the refusal a read would get.
+ */
+export type OpenedWindow =
+  | { window: number; title: string; lines?: string[] }
+  | { window: number; reason: ScreenErrorCode | 'failed' }
+
+/**
+ * How a window's outline differs from the last one its caller was given, as an act, an intent or a batch that asked
+ * for it says once it is done (`changed: true`), or as every one says for a host that asked (`--changed on`).
+ * The outline is the one `desktop_ax` reads, and the lines are its lines without their indent, so a ref in
+ * `appeared` is one to act on next.
+ *
+ * It is a comparison of two reads and no more. A list that is there and empty says that the read found no such
+ * line, `lookedMs` after the act was done: what an app shows later than that is not in it, and nothing here says
+ * that nothing changed. A list that is absent says nothing: `gone` is absent where the read was cut or ran out of
+ * time, `updated` for a page attached over DevTools, and all three where no read came back before the time ran out.
+ */
+export interface ChangedLines {
+  /** Lines listed now and not before, as the read writes them. Beside `replaced`: the outline as it is now, from its top. */
+  appeared?: string[]
+  /** Lines listed before and no longer: `<ref> <role> "<label>"`. Closed, removed, or scrolled out of what a read lists. */
+  gone?: string[]
+  /** Lines whose words changed, as they are now. A line that only moved, or only gained or lost the keyboard, is not one. */
+  updated?: string[]
+  /** Windows of the same app that opened. */
+  windows?: OpenedWindow[]
+  /** The line that has the keyboard, where the outline marks one: `<ref> <role> "<label>"`. */
+  focus?: string
+  /** How long ago this caller was given the outline this one is compared with. Absent when it had been given none. */
+  sinceMs?: number
+  /** How long the comparison took, from the end of the act to the end of its reads. */
+  lookedMs: number
+  /** The lists do not hold everything: the block is at its byte limit, or one of the two reads was cut at its own. Read the window. */
+  more?: true
+  /** The time for the comparison ran out. The lists hold what had been read by then. */
+  timedOut?: true
+  /**
+   * The outline is another one: this caller had been given none of this window, the window's refs are of another
+   * generation, or more than half of the earlier lines are gone. `appeared` is the outline now from its top, and
+   * `gone` and `updated` are not listed.
+   */
+  replaced?: true
+}
+
+/** The block, or why there is none. Whatever came of it, the answer of the act it follows is the same. */
+export type Changed = ChangedLines | { error: { code: ScreenErrorCode | 'failed'; message: string } }
+
 export interface IntentResult {
   ok: boolean
   verb: IntentVerb
@@ -142,6 +192,8 @@ export interface IntentResult {
   hint?: string
   /** The picture taken once the intent ended, when one was asked for and a route was let through. */
   afterShot?: AfterShot
+  /** How the window's outline differs from the last one this caller was given, when that was asked for and the intent sent input or succeeded. */
+  changed?: Changed
   /** An app that came to the front after the reply of an earlier page act of this caller, and whether the front was handed back. */
   lateFocus?: { window: number; focusRestored: boolean }
 }
