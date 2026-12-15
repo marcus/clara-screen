@@ -55,9 +55,10 @@ public final class LeaseTable {
   public static let userIdleInterval: TimeInterval = 5
   /// How long recent input warrants asking before an agent takes the foreground.
   public static let userRecent: TimeInterval = 15
-  /// How long a window lease keeps other clients out from when it was set or renewed, at most. Core asks for exactly
-  /// this term and renews well inside it. A client that asked for longer keeps its lease while nobody else wants the
-  /// window, and a holder that has gone this long without renewing gives way to another client.
+  /// How long a window lease keeps other clients out from when it was set or renewed, at most. Core asks for this
+  /// term and renews well inside it, and before an act whose text may go by keys it asks for this term and the time
+  /// of those keys. A client that asked for longer, core too, keeps its lease while nobody else wants the window,
+  /// and a holder that has gone this long without renewing gives way to another client.
   public static let longestHold: TimeInterval = 60
 
   private let lock = NSLock()
@@ -121,7 +122,7 @@ public final class LeaseTable {
         leases[k] = nil; clients[k] = nil
       }
       leases[l.id] = l
-      // The holder chose its own expiry. It keeps others out no longer than core's own term, unless it renews.
+      // The holder chose its own expiry. It keeps others out no longer than `longestHold`, unless it renews.
       clients[l.id] = client.map { ($0, min(l.expires, now.addingTimeInterval(Self.longestHold)), before.subtracting([$0])) }
       return displaced
     }
