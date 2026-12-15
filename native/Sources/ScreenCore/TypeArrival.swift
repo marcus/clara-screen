@@ -252,9 +252,10 @@ public enum TypedReadback: Equatable {
 // MARK: the runner's reads and refusals
 
 extension Runner {
-  /// Whether an act gets the keyboard confirmed on its target before any key goes: a `type` into a text field named
-  /// by ref. Keys aimed at a ref keep the old rule. So does a password field, whose rule is not decided here and
-  /// which this never looks at, and a row, a web area or a canvas, where the keys act on whatever holds the element.
+  /// Whether an act gets the keyboard onto its target by the ladder of focusForKeys before any key goes: a `type`
+  /// into a text field named by ref. Keys aimed at a ref get no click and no ladder, and neither does a password
+  /// field, which this never looks at, nor a row, a web area or a canvas: the focus is written, and the keys go
+  /// only when the app then names the element, or the list that a selected row belongs to (Runner.keyboardTo).
   static func confirmsFocus(_ a: ActRequest, _ info: NodeInfo?) -> Bool {
     guard a.op == .type, let info else { return false }
     return !info.secure && AXTree.textRoles.contains(info.role)

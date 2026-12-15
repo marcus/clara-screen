@@ -185,9 +185,13 @@ final class FakeMac: Platform {
   var onFocus: ((String) -> Void)?
   /// Elements that refuse an AXFocused write, as custom editors and some web inputs do.
   var refusesFocus: Set<String> = []
+  /// Elements that take the keyboard on an AXFocused write: the app names them as its focus from then on. Any other
+  /// element answers the write with ok and leaves the keyboard where it was, unless a test's onFocus moves it.
+  var takesFocus: Set<String> = []
   func setFocused(_ e: String) -> Bool {
     log.append("focus \(e)")
     if refusesFocus.contains(e) { return false }
+    if takesFocus.contains(e) { focused = e }
     onFocus?(e); if stealFocusOnFocus { front = 200 }; return true
   }
   func setSelected(_ e: String) -> Bool { log.append("select \(e)"); inputSeen = true; return true }
@@ -348,6 +352,15 @@ final class FakeMac: Platform {
   /// What an element says is its own although it is not inside it: a combo box's active option, the list that holds it.
   var owned: [String: [String]] = [:]
   func ownedElements(_ e: String) -> [String] { owned[e] ?? [] }
+  /// What a table, an outline or a list names as selected (its selected rows, cells or children), beside what an
+  /// element says of itself in `states`. And elements or containers whose selection the app does not answer for.
+  var listsSelected: [String: [String]] = [:]
+  var selectionUnread: Set<String> = []
+  func selectionReading(of e: String, in container: String) -> SelectionReading {
+    log.append("selected? \(e) in \(container)")
+    if selectionUnread.contains(e) || selectionUnread.contains(container) { return .unread }
+    return states[e]?.selected == true || listsSelected[container]?.contains(e) == true ? .selected : .notSelected
+  }
   /// The same app's windows (and Open panels) in front of the target, as the window server has them now.
   var blockerList: [Blocker] = []
   /// How long that read takes, for a test that steps a clock (`elapse`).
