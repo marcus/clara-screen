@@ -60,6 +60,13 @@ final class FocusKeyLookTests: XCTestCase {
   }
   /// The browser is the app in front, with its keyboard on `focus`, or on nothing.
   private func inFront(focus: String? = nil) { mac.front = 200; mac.focused = focus }
+  /// The caller's own hold on the foreground, taken as a client takes it. No connection is named for it or for
+  /// the window's lease, so one caller holds both. The clicks here that may bring their app forward
+  /// (`borrowFocus`) are sent under it, as a click by method foreground is.
+  private func holdFront() throws {
+    let window = try XCTUnwrap(leases.lease(forWindow: 7))
+    try runner.setForegroundLease(Lease(id: "F", agent: window.agent, window: nil, expires: window.expires), prompt: false)
+  }
   /// What the click says where the app did not answer after the focus write, after the part about a press.
   private func unanswered(_ name: String) -> String {
     "keyboard focus was written to \(name) for its key, and Browser did not answer where its keyboard focus is after that, so the key was not sent and no other way was tried. What the focus write did is not known: read the window before sending more"
@@ -105,7 +112,7 @@ final class FocusKeyLookTests: XCTestCase {
     // browser that comes forward for a focus write is not brought forward on a look that failed.
     for borrowed in [false, true] {
       setUp()
-      if borrowed { mac.stealFocusOnFocus = true } else { inFront(focus: "find") }
+      if borrowed { mac.stealFocusOnFocus = true; try holdFront() } else { inFront(focus: "find") }
       mac.focusUnread = true
       opens(onKey: 125, onPointer: true)
       let r = try click { $0.borrowFocus = borrowed }
@@ -255,9 +262,10 @@ final class FocusKeyLookTests: XCTestCase {
     XCTAssertEqual(tried(r), ["ax no_change"])
   }
 
-  func testAFrontTheWriteTookGoesBackWhereTheAppDidNotAnswerAfterIt() {
-    // Allowed by the caller, the write brought this browser forward, as a page on WebKit does. The click ends on
-    // the look that failed, and the front goes back to the app that had it.
+  func testAFrontTheWriteTookGoesBackWhereTheAppDidNotAnswerAfterIt() throws {
+    // Allowed by the caller, who holds the foreground, the write brought this browser forward, as a page on WebKit
+    // does. The click ends on the look that failed, and the front goes back to the app that had it.
+    try holdFront()
     mac.stealFocusOnFocus = true
     mac.onFocus = { [unowned self] _ in mac.focusUnread = true }
     opens(onKey: 125, onPointer: true)
