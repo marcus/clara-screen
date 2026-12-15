@@ -272,7 +272,7 @@ Commands
                                         so does a failed click or press that untargeted keys/type follow, unless its error says
                                         sent false: those keys are held back with or without it
                                         ok covers delivery and checks. unverified lists steps without observed changes,
-                                        and clicks that said stillClosed
+                                        clicks that said stillClosed, and choices that said verified false
                                         a gone wait that never saw what it waited for is listed there too
                                         tools for steps include ${TOOLS.filter(t => t.name !== 'desktop_batch').map(t => t.name).join(', ')}
                                         expect goes on a step or its args. Batch --expect checks the final act or intent

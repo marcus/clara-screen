@@ -28,6 +28,14 @@ final class FakeDropdown: OptionDriver {
   var disabled: Set<Int> = []           // entries that cannot be chosen: a disabled option, a group's title
   var leaves = false                    // the control goes away with the choice, as a select does that leaves its page
   var spent = false                     // once pressed, the option's row can say nothing more: a menu item, or a row whose list is gone
+  /// The lists the page draws after the press, each with the number of the flow's waits after the press at which it
+  /// comes up, in that order. Each takes the place of the one before it and is a new list: a row says nothing more
+  /// once the list it was read from has made way. One with no options is no list.
+  var redraws: [(at: Int, options: [String])] = []
+  var selectsLater: (row: Int, from: Int)?   // a row of a list drawn after the press that reads chosen from that wait on
+  private var readFrom: Int?            // which of those lists the options were last read from
+  private var drawn: Int? { redraws.lastIndex { $0.at <= waitsAfterChoice } }
+  private(set) var readsAfterChoice = 0 // how often the options were read once the option was sent
   private var pauses = 0, pausesAtChoice: Int?
   /// How often the flow waited after the option was sent.
   var waitsAfterChoice: Int { pausesAtChoice.map { pauses - $0 } ?? 0 }
@@ -47,6 +55,10 @@ final class FakeDropdown: OptionDriver {
   func shown() -> String { value }
   var complete: Bool { cutAt == nil }
   func options() -> [String] {
+    if sent {
+      readsAfterChoice += 1
+      if !redraws.isEmpty { readFrom = drawn; return drawn.map { redraws[$0].options } ?? [] }
+    }
     guard isOpen || listsWhileClosed else { return [] }
     if searchable {
       guard let f = filterText else { return [] }          // a searchable list shows nothing until something is typed
@@ -54,8 +66,16 @@ final class FakeDropdown: OptionDriver {
     }
     return cutAt.map { Array(all.prefix($0)) } ?? all
   }
-  func isChosen(_ index: Int) -> Bool { chosenRow == index }
-  func isSpent(_ index: Int) -> Bool { spent && sent }
+  func isChosen(_ index: Int) -> Bool {
+    if let later = selectsLater, sent { return readFrom != nil && readFrom == drawn && later.row == index && waitsAfterChoice >= later.from }
+    return chosenRow == index
+  }
+  func isSpent(_ index: Int) -> Bool {
+    guard sent else { return false }
+    if spent { return true }
+    // A row of the list that was pressed went with it. One of a list drawn after it stands while that list does.
+    return !redraws.isEmpty && (readFrom == nil || readFrom != drawn || redraws[drawn!].options.isEmpty)
+  }
   var gone: Bool { leaves && sent }
   func isDisabled(_ index: Int) -> Bool { disabled.contains(index) }
   func open() throws -> Bool {
@@ -721,6 +741,7 @@ final class ChooseOptionTests: XCTestCase {
     XCTAssertFalse(out.verified)
     XCTAssertEqual(out.effect, .changed)
     XCTAssertEqual(out.valueAfter, "")
+    XCTAssertEqual(left.readsAfterChoice, 0, "it shows something else than it did: its options are not asked for")
 
     // Gone, and the option was a row of a list that still stands: the row may yet read chosen, so it has its time.
     let row = FakeDropdown(value: "Day crossing", options: crossings); row.leaves = true
@@ -746,6 +767,7 @@ final class ChooseOptionTests: XCTestCase {
     XCTAssertFalse(out.verified)
     XCTAssertEqual(out.effect, .changed, "the list closed on the press")
     XCTAssertEqual(out.valueAfter, "Suite")
+    XCTAssertEqual(typed.readsAfterChoice, 1, "the options are read before the wait ends, and not again after it")
 
     // The same while the list still stands: its row may yet read chosen.
     let up = combo()
@@ -764,6 +786,68 @@ final class ChooseOptionTests: XCTestCase {
     out = try OptionFlow.run(held, want: "Suite", waitMs: 100)
     XCTAssertEqual(held.waitsAfterChoice, 0)
     XCTAssertFalse(out.verified)
+  }
+
+  func testTheReadBackEndsEarlyOnlyOnceTheOptionIsNoLongerOffered() throws {
+    let cabins = ["Inside cabin", "Suite"]
+    /// A combo box whose field takes the option's whole name as its filter, and what its page draws after the press.
+    func combo(_ redraws: [(at: Int, options: [String])]) -> FakeDropdown {
+      let d = FakeDropdown(value: "", options: cabins); d.field = true; d.searchable = true; d.redraws = redraws
+      return d
+    }
+    // The page takes its list away on the press and draws it again at once, as a new list. The row that was pressed
+    // went with the first one, and the field shows the name this call typed: but the list is not closed. The wait
+    // is kept while a list offers the option, and ends when none does, three waits later.
+    let redrawn = combo([(0, ["Suite"]), (3, [])])
+    var out = try OptionFlow.run(redrawn, want: "Suite", waitMs: 100)
+    XCTAssertEqual(redrawn.waitsAfterChoice, 3)
+    XCTAssertFalse(out.verified)
+    XCTAssertEqual(out.effect, .changed, "the list went away")
+    XCTAssertEqual(out.valueAfter, "Suite")
+    XCTAssertEqual(redrawn.readsAfterChoice, 2, "as the first list went and as the second did, and not again after the wait")
+
+    // The new list stands to the end of the wait: only then is it said that nothing was seen to change.
+    let stands = combo([(0, ["Suite"])])
+    out = try OptionFlow.run(stands, want: "Suite", waitMs: 100)
+    XCTAssertEqual(stands.waitsAfterChoice, 8)
+    XCTAssertFalse(out.verified)
+    XCTAssertEqual(out.effect, .noEffect, "the field shows what it showed, and the option is still offered")
+
+    // It is drawn again whole, with the option at another place: the wait goes on with the row that is the option
+    // there, and that row comes to read chosen.
+    let whole = combo([(0, cabins)]); whole.selectsLater = (row: 1, from: 2)
+    out = try OptionFlow.run(whole, want: "Suite", waitMs: 100)
+    XCTAssertTrue(out.verified)
+    XCTAssertEqual(whole.waitsAfterChoice, 2)
+
+    // A title that reads like the option stands before it, and cannot be chosen: the row that can be is the option,
+    // as it was when the option was found.
+    let titled = FakeDropdown(value: "Suite", options: ["Suite", "Suite"]); titled.field = true; titled.disabled = [0]
+    titled.redraws = [(0, ["Suite", "Suite"])]; titled.selectsLater = (row: 1, from: 2)
+    out = try OptionFlow.run(titled, want: "Suite", waitMs: 100)
+    XCTAssertEqual(titled.chose, 1)
+    XCTAssertTrue(out.verified)
+    XCTAssertEqual(titled.waitsAfterChoice, 2)
+
+    // Rows with no chosen state of their own, as a menu's items have none, in a list that is still up after the
+    // press. One look does not make that "nothing happened": the wait is kept, and ends once the list is gone.
+    let menu = combo([(0, ["Suite"])]); menu.spent = true
+    out = try OptionFlow.run(menu, want: "Suite", waitMs: 100)
+    XCTAssertEqual(menu.waitsAfterChoice, 8)
+    XCTAssertEqual(out.effect, .noEffect)
+    let closing = combo([(0, ["Suite"]), (2, [])]); closing.spent = true
+    out = try OptionFlow.run(closing, want: "Suite", waitMs: 100)
+    XCTAssertEqual(closing.waitsAfterChoice, 2)
+    XCTAssertFalse(out.verified)
+    XCTAssertEqual(out.effect, .changed)
+
+    // What the page does after the look that ended the wait is not in the reply: a list that stands again three
+    // waits later is not seen. `verified` is false, and that is what tells the caller to read the control.
+    let back = combo([(3, ["Suite"])])
+    out = try OptionFlow.run(back, want: "Suite", waitMs: 100)
+    XCTAssertEqual(back.waitsAfterChoice, 0)
+    XCTAssertFalse(out.verified)
+    XCTAssertEqual(out.effect, .changed)
   }
 
   func testAValueThatOnlyHoldsTheOptionCountsOnceItChanged() throws {

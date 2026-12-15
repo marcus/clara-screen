@@ -4940,6 +4940,38 @@ test('choose reaches the helper from an intent and from an act, a compact receip
   await rt.session.close()
 })
 
+test('a batch lists a choice that its control did not read back, whatever was seen to change', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  helper.tree = () => ({ text: 'e1 AXStaticText "Cabin"\ne2 AXComboBox "Cabin class" value="Suite"', refs: 2 })
+  // The list went away on the press and the field shows the name the call typed there: something was seen to
+  // change, and the control did not read the option as chosen.
+  let said: HelperReply = { effect: 'changed', verified: false, filtered: true }
+  helper.act = () => ({ method_used: 'ax', took_focus: false, chosen: 'Suite', value_after: 'Suite', delivery: 'ax_press', ...said })
+  const intent = { tool: 'desktop_intent', args: { verb: 'choose', window: 11, target: 'ref:e2', text: 'Suite' } }
+  const act = { tool: 'desktop_act', args: { act: 'action', name: 'choose', window: 11, target: 'ref:e2', text: 'Suite' } }
+  /** What a batch of these steps lists as unverified, once every step of it passed. */
+  const unverified = async (steps: unknown[]): Promise<number[] | undefined> => {
+    const batch = await callTool(rt, 'desktop_batch', { steps }) as any
+    assert.deepEqual([batch.ok, batch.completed], [true, steps.length], JSON.stringify(batch.results))
+    return batch.unverified
+  }
+  const alone = await callTool(rt, 'desktop_batch', { steps: [intent, act] }) as any
+  assert.deepEqual([alone.ok, alone.unverified], [true, [0, 1]])
+  assert.deepEqual([alone.results[0].result.detail.verified, alone.results[0].result.detail.effect, alone.results[1].result.choice.verified, alone.results[1].result.effect], [false, 'changed', false, 'changed'])
+  // A step that requires an effect has one, and is listed all the same: what changed is the list that went away.
+  assert.deepEqual(await unverified([{ ...intent, requireEffect: 'changed' }, { ...act, requireEffect: true }]), [0, 1])
+  // A step's own check is the caller's proof: one that passed is not listed.
+  const expect = { ax: { exactName: 'Cabin class', exists: true }, waitMs: 0 }
+  assert.deepEqual(await unverified([{ ...intent, expect }, { ...act, expect }]), undefined)
+  // A choice that its control read back is not listed. Neither is an option that was found chosen, with nothing sent.
+  said = { effect: 'changed', verified: true }
+  assert.deepEqual(await unverified([intent, act]), undefined)
+  said = { effect: 'no_effect', verified: true, already: true, delivery: 'none' }
+  assert.deepEqual(await unverified([intent, act]), undefined)
+  await rt.session.close()
+})
+
 test('incidental title or chrome changes cannot carry a click or double click through a guarded batch', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })

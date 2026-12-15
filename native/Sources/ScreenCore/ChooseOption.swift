@@ -418,28 +418,45 @@ public enum OptionFlow {
       // Read it back from the control: the option it reads as chosen, a row that reads chosen, or the text of its
       // field where the control wrote it there. Text that this call typed is in the field whatever was chosen.
       var waited = 0
+      // Where the option stands in the list as it was last read, and whether that list still offered it when the
+      // wait last asked.
+      var at = i, offers = true
       while true {
         let now = d.current(), text = d.shown()
         out.valueAfter = text
         let reads = OptionMatch.isCurrent(now, label) || OptionMatch.isCurrent(now, want)
           || (now != was && OptionMatch.norm(now).contains(OptionMatch.norm(label)))
         let wrote = now.isEmpty && OptionMatch.isCurrent(text, label) && text != showed && (typed == nil || text != want)
-        if reads || wrote || d.isChosen(i) {
+        if reads || wrote || d.isChosen(at) {
           out.verified = true; out.effect = .changed
           break
         }
         if waited >= 800 { break }
-        // Nothing is left that could come to read as chosen, so nothing more is waited for. The option's row
+        // Nothing is left that could come to read as chosen, so the wait may end before its time. The option's row
         // cannot. And the control cannot either: it does not say what it is on and its field shows the option's
         // own name to the letter, which is no word of the control's here (this call typed it, or the field showed
         // it before); or the control went away with the choice, as a select does that leaves its page.
-        if d.isSpent(i), (now.isEmpty && text == label) || d.gone { break }
+        if d.isSpent(at), (now.isEmpty && text == label) || d.gone {
+          // A control that shows something else than it did as the step went out has changed: the wait ends on that.
+          if text != before { break }
+          // It shows what it showed, so what the reply says of the step is whether the option is still offered, and
+          // one look does not end the wait on "nothing happened". The options are read again here, in place of the
+          // read after the wait. A list that still offers the option keeps the wait, on the entry it has there now:
+          // a page that took its list away on the press and drew it again as a new element has not closed it. That
+          // entry is the one with the option's name that can be chosen, as when the option was found.
+          let again = d.options()
+          guard let j = again.indices.first(where: { again[$0] == label && !d.isDisabled($0) }) ?? again.firstIndex(of: label) else {
+            offers = false
+            break
+          }
+          at = j
+        }
         d.pause(100); waited += 100
       }
       if !out.verified {
         // Not read as chosen. Something still happened when what the control shows changed with the step or it no
         // longer offers the option; a control that shows nothing gives nothing to judge by.
-        if out.valueAfter != before || !d.options().contains(label) { out.effect = .changed }
+        if out.valueAfter != before || !offers || !d.options().contains(label) { out.effect = .changed }
         else if before.isEmpty { out.effect = .unknown }
       }
       out.opened = d.opened
