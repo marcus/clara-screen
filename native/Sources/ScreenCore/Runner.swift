@@ -1001,6 +1001,12 @@ public final class Runner<P: Platform> {
     sent = true
     // A set_value that goes by the keyboard alone gets the keyboard onto its field itself (setValue).
     let keysOnly = plan == .axSetValue && elementInfo.map { ValueLadder.ways(method: a.method, role: $0.role, secure: $0.secure, inWeb: false).first == .keys } == true
+    // A field with no confirm action is submitted by a Return, and under a sheet of its window that Return would go
+    // to the sheet (windowOver). Seen before anything of the act went, nothing goes: no value and no text either,
+    // since neither could be submitted.
+    if a.confirm, let element, let info = elementInfo, !info.actions.contains("AXConfirm"), let over = windowOver(element, in: w) {
+      throw Self.returnNotSent(.window(over), w, info, value: a.op == .setValue, sent: false, byKeys: false, foreground: foreground, first: true)
+    }
     // Safari accepts AXValue and AXConfirm outside an editing session without navigating. Focus the field before
     // the write so its editor handles the confirmation. Typing by events already focuses the ref before typing.
     if a.confirm, !keysOnly, plan == .axSetValue || plan == .axInsertText, let element {
@@ -1513,29 +1519,20 @@ public final class Runner<P: Platform> {
                               retryable: a.op == .setValue && !Self.heldByModalWindow(e) ? true : e.retryable, extra: e.extra)
           }
         }
-        // Return goes to whatever has the keyboard, so the field is given it first. In a page of a WebKit browser
-        // that is not in front that write would bring the browser forward (focusWrite). A field the app already
-        // names has the keyboard: the Return goes to it with nothing written. For any other the Return is not
-        // sent, and by now the value is written or the text has gone, which the refusal says (returnHeld).
-        switch focusWrite(to: element, info, in: w, foreground: foreground) {
-        case .there: break
-        case .held(let why):
-          var held = Self.returnHeld(why, w, info, value: a.op == .setValue, sent: d.sent, byKeys: d.typed > 0 || d.combosSent > 0)
-          // It still says what was pressed or clicked to bring the focus to the field, as a refused write does,
-          // and after a click it is not one to send again unread.
-          for key in ["focus_press", "focus_click"] where extra[key] != nil { held.extra[key] = true }
-          if held.extra["focus_click"] != nil { held.retryable = false }
-          throw held
-        case .write:
-          guard platform.setFocused(element), platform.state(element)?.focused == true else {
-            throw ScreenError(.failed, "the field refused focus for Return; nothing was submitted")
-          }
-        }
+        // Return goes to whatever has the app's keyboard, so it goes only while the app names the field as its
+        // keyboard focus. A field it already names gets the Return with nothing written. Any other is given the
+        // focus first, where that is written from here: in a page of a WebKit browser that is not in front the
+        // write would bring the browser forward (focusWrite). Where the app does not come to name the field the
+        // Return is not sent, and by now the value is written or the text has gone, which the refusal says
+        // (keyboardForReturn).
+        let keyboard = try keyboardForReturn(a, w, element, info, start: start, foreground: foreground, d, marks: extra)
         var submit = a; submit.op = .keys; submit.keys = [try Keys.parseCombo("return")]
         // Return goes out later than the confirm action would have: the window may have been brought forward since.
         titleAtConfirm = platform.window(w.id)?.title
         try sendEvents(submit, w, element: element, globalPoint: globalPoint, start: start, foreground: foreground, d)
         extra["confirmed"] = "return"
+        // What the app named as its keyboard focus when the Return went: the field itself, or an option of its list.
+        for (key, said) in keyboard { extra[key] = said }
       } else {
         try check(result, "AXConfirm")
         extra["confirmed"] = "ax_confirm"
@@ -3255,6 +3252,75 @@ public final class Runner<P: Platform> {
       : "The same call would send the text a second time: a Return alone goes by keys at this ref with method foreground"
     return ScreenError(.failed, "\(went), and the Return that submits it was not: \(cause). Read the window before sending anything again. \(again)",
                        retryable: false, extra: ["reason": reason])
+  }
+
+  /// The keyboard for the Return of a `confirm` (ConfirmReturn.swift). A Return goes where the app has its
+  /// keyboard, so before the key is sent:
+  /// - A window that belongs to the target window has the keyboard, and the field is not in it (windowOver): no
+  ///   key goes, and the refusal names that window.
+  /// - The app names the field as its keyboard focus (keyboardIsOn): the Return goes, with nothing written.
+  /// - It names anything else, or nothing: the focus is written to the field, where that is written from here
+  ///   (focusWrite), and the app is asked again for up to 0.3 s. The Return goes once it names the field. The
+  ///   field's own word for its focus is not asked.
+  /// - It did not answer: it is asked once more, nothing is written on its silence, and no key goes.
+  /// A refusal says what went before the Return (returnNotSent, returnHeld), and what was pressed or clicked to
+  /// bring the focus to the field (`marks`), as a refused write does: after a click it is not one to send again
+  /// unread.
+  ///
+  /// Answers what the reply says of the keyboard as the Return goes. `focused_at_confirm`: the app named the field
+  /// itself, so a later look that finds it naming something else saw the keyboard leave. `option_at_confirm`: it
+  /// named an option of a list the field owns in the field's place, which is where a combo box has its keyboard
+  /// while a row of its open list is active. What a Return does there is the list's to say, so the reply does not
+  /// read as a plain confirm. It names that option by role and label (`confirm_option`), as a reply names any
+  /// element, and never for a password field. Neither: it named something inside the field.
+  private func keyboardForReturn(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, start: Date, foreground: Bool,
+                                 _ d: Delivery, marks: JSON) throws -> JSON {
+    let value = a.op == .setValue
+    func marked(_ refusal: ScreenError) -> ScreenError {
+      var refusal = refusal
+      for key in ["focus_press", "focus_click"] where marks[key] != nil { refusal.extra[key] = true }
+      if refusal.extra["focus_click"] != nil { refusal.retryable = false }
+      return refusal
+    }
+    func refused(_ why: ReturnHeld) -> ScreenError {
+      marked(Self.returnNotSent(why, w, info, value: value, sent: d.sent, byKeys: d.typed > 0 || d.combosSent > 0, foreground: foreground))
+    }
+    if let over = windowOver(e, in: w) { throw refused(.window(over)) }
+    var watch = FieldWatch<P.Element>()
+    var focus = fieldFocus(e, pid: w.pid, &watch)
+    // An app that did not answer is asked once more and no further: a read that times out takes seconds.
+    if focus == .unread { platform.pause(0.05); focus = fieldFocus(e, pid: w.pid, &watch) }
+    if !Self.keyboardIsOn(focus, watch, info) {
+      var wrote: Bool?
+      switch focusWrite(to: e, info, in: w, foreground: foreground) {
+      case .there:
+        // The app names the field by now. Nothing is written, and the look that follows is the one that counts.
+        focus = fieldFocus(e, pid: w.pid, &watch)
+      case .held(let why):
+        throw marked(Self.returnHeld(why, w, info, value: value, sent: d.sent, byKeys: d.typed > 0 || d.combosSent > 0))
+      case .write:
+        // A read that failed is not an app that names nothing: nothing is written on it.
+        guard focus != .unread else { throw refused(.unread) }
+        // The looks before this write can wait on an app that is slow to answer: the stop is asked after them.
+        try holdTheWrite(start, a, foreground, behind: nil)
+        d.left = true
+        let took = platform.setFocused(e)
+        wrote = took
+        if took { focus = settledFieldFocus(e, pid: w.pid, &watch) }
+      }
+      guard wrote != false, Self.keyboardIsOn(focus, watch, info) else {
+        // A window of this one can take the keyboard while the app is asked: the caller is sent to it.
+        if let over = windowOver(e, in: w) { throw refused(.window(over)) }
+        if wrote != false, focus == .unread { throw refused(.unread) }
+        throw refused(.notNamed(focus, other: watch.other.flatMap { platform.info($0) }.map(Self.called), wrote: wrote))
+      }
+    }
+    guard let option = watch.option else { return watch.inside ? [:] : ["focused_at_confirm": true] }
+    var said: JSON = ["option_at_confirm": true]
+    if !info.secure, let row = platform.info(option), !row.secure {
+      said["confirm_option"] = ["role": AXTree.shortRole(row.role), "label": AXTree.clean(AXTree.displayLabel(row), 40)]
+    }
+    return said
   }
 
   /// A table can report its entire content frame. Aim the wheel where the window and all enclosing

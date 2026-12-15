@@ -2706,6 +2706,78 @@ test('keys that a dialog of the app holds back end set_field and choose as block
   assert.deepEqual([chosen.error?.detail?.reason, chosen.error?.detail?.blockedBy, h.desktop.of('act').length, foreground(h.desktop)], ['blocked', blockedBy, 1, 0])
 })
 
+test('a submit whose Return a sheet of the window would take ends set_field as blocked, and the result says whether the value went', async () => {
+  // The field is under a sheet of its own window. The sheet has the app's keyboard, so a Return for the field would
+  // go to it, where it can press the default button. The helper sends none and names the sheet: reason `blocked`,
+  // not retryable. No route can do better until the sheet is answered, so none is tried and nobody is asked for the
+  // foreground. These are the helper's sentences.
+  const SHEET = 17, blockedBy = { window: SHEET, title: 'Save changes?', app: 'Mail' }
+  const over = `window ${SHEET} "Save changes?" (Mail) belongs to window ${MAIL} and has the keyboard, so a Return would go to it and not to textField "Subject"`
+  const beforeTheValue = `${over}: the value was not written, and nothing was sent. Act in window ${SHEET} first`
+  const beforeTheReturn = `nothing was submitted: the value is written, and the Return that submits it was not sent. ${over}. Act in window ${SHEET} first`
+  const afterTheKeys = `the value was sent by keys, and the Return that submits it was not: ${over}. Read the window before sending anything again. Act in window ${SHEET} first`
+  const held = (detail: string, front: boolean, fields: Record<string, unknown>) => refusalFromHelper({ ok: false, error: front ? 'failed' : 'needs_foreground', detail, retryable: false, reason: 'blocked', blocked_by: blockedBy, ...fields })
+  const foreground = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).length
+  const submit = (session: DesktopSession, extra: object = {}) => session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'tide tables', submit: true, ...extra })
+
+  // The sheet was there before anything went (nothing is written), or it came up as the app took the value (the
+  // value is written). Either ends the intent on its first route, and `sent` is the helper's word for what went.
+  for (const [detail, sent] of [[beforeTheValue, false], [beforeTheReturn, true]] as const) {
+    const a = wire(replacesByKeys(sessionFor()), '', (f, field) => { if (sent) field.value = f.text; throw held(detail, f.method === 'foreground', { input_sent: sent }) })
+    const ended = await submit(a.session)
+    assert.deepEqual([ended.ok, ended.triedBackends, ended.error?.code, ended.error?.retryable, ended.error?.message, ended.sent], [false, ['ax'], 'blocked', false, detail, sent], detail)
+    assert.deepEqual([ended.error?.detail?.reason, ended.error?.detail?.blockedBy, a.desktop.acts(), foreground(a.desktop), a.field.value], ['blocked', blockedBy, ['set_value:ax'], 0, sent ? 'tide tables' : ''], detail)
+    await a.session.close()
+    // In front the helper's refusal is a failure, which the port leads with the reason. The intent says it under the same code.
+    const b = wire(replacesByKeys(sessionFor()), '', f => { throw held(detail, f.method === 'foreground', { input_sent: sent }) })
+    const pinned = await submit(b.session, { strategy: 'foreground' })
+    assert.deepEqual([pinned.ok, pinned.triedBackends, pinned.error?.code, pinned.error?.retryable, pinned.error?.message, pinned.sent], [false, ['foreground'], 'blocked', false, detail, sent], detail)
+    await b.session.close()
+  }
+
+  // Keys went for the value before the sheet came up. Typed characters are input, so that is not the refusal above:
+  // the intent ends there under the helper's own code, with what was typed and the sheet, and no route types again.
+  const readOnly = () => refusalFromHelper({ ok: false, error: 'failed', retryable: false, reason: 'not_settable', detail: 'the element refused the value (AXValue is not settable); nothing was written' })
+  const c = wire(replacesByKeys(sessionFor()), '', f => { if (f.method === 'ax') throw readOnly(); throw held(afterTheKeys, true, { typed_chars: 11, input_sent: true }) })
+  const typed = await submit(c.session)
+  assert.deepEqual([typed.ok, typed.triedBackends, typed.error?.code, typed.error?.retryable, typed.error?.message, typed.sent], [false, ['ax', 'window_event'], 'unavailable', false, `blocked: ${afterTheKeys}`, true])
+  assert.deepEqual([typed.error?.detail?.reason, typed.error?.detail?.blockedBy, typed.error?.detail?.typedChars, c.desktop.acts(), foreground(c.desktop)], ['blocked', blockedBy, 11, ['set_value:ax', 'set_value:event'], 0])
+  await c.session.close()
+})
+
+test('a submit whose Return was not sent because the app does not name the field goes on with the value written, and no route types it again', async () => {
+  // No sheet: the app kept its keyboard on another element after a focus was written to the field. A Return would go
+  // to that element, so the helper sends none (`focus_refused`), and says that the value is written and what works.
+  const kept = 'nothing was submitted: the value is written, and the Return that submits it was not sent. Mail kept its keyboard focus on textField "Search" after a keyboard focus was written to textField "Subject", and a Return goes to whatever has the keyboard. Click textField "Subject" and send the Return alone (keys return with no target)'
+  const refused = (front: boolean) => refusalFromHelper({ ok: false, error: 'failed', detail: front ? kept : `${kept}, or retry with method foreground`, retryable: false, reason: 'focus_refused', input_sent: true })
+  const submit = (session: DesktopSession) => session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'tide tables', submit: true })
+
+  // With the window in front the app names the field and the Return goes: a search box, which empties.
+  const sent: string[] = []
+  const a = wire(replacesByKeys(sessionFor()), '', (f, field) => {
+    field.value = f.text
+    if (f.method !== 'foreground') throw refused(false)
+    sent.push(field.value)
+    field.value = ''
+    return { method_used: 'foreground', effect: 'unknown', confirmed: 'return', focused_at_confirm: true }
+  })
+  const went = await submit(a.session)
+  assert.deepEqual([went.ok, went.backendUsed, went.triedBackends, a.desktop.acts(), sent, went.sent],
+    [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:ax', 'set_value:event', 'set_value:foreground'], ['tide tables'], true])
+  assert.deepEqual(went.attempts.map(t => t.code ?? 'ok'), ['unavailable', 'unavailable', 'ok'])
+  // An intent takes no method: the way its attempts name is the strategy.
+  assert.equal(went.attempts[0]!.message, `focus_refused: ${kept}, or retry with strategy foreground`)
+  await a.session.close()
+
+  // A helper that types at the caret is not asked to type the value again either: it is sent the same write.
+  const b = wire(sessionFor(), '', (f, field) => { field.value = f.text; throw refused(f.method === 'foreground') })
+  const ended = await submit(b.session)
+  assert.deepEqual([ended.ok, ended.triedBackends, ended.error?.code, ended.error?.retryable, ended.error?.detail?.reason, ended.error?.message, ended.sent],
+    [false, ['ax', 'window_event', 'foreground'], 'unavailable', false, 'focus_refused', `focus_refused: ${kept}`, true])
+  assert.deepEqual([b.desktop.acts(), b.field.value], [['set_value:ax', 'set_value:event', 'set_value:foreground'], 'tide tables'])
+  await b.session.close()
+})
+
 test('menu walks the menu bar by accessibility, hands page menus to the model, and brings the app forward last', async () => {
   const a = setup()
   const viaAx = await a.router.menu(MAIL, ['File', 'Export', 'PNG'])
@@ -6105,6 +6177,8 @@ test('a call that is refused before any of its input went out leaves no lease be
     ['a reply that was lost', () => new ScreenRefusal('timeout', 'Clara Screen did not answer the act within 30 s', { retryable: false, detail: { reason: 'delivery_unknown', op: 'act' } })],
     ['a refusal that does not say', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'press may have happened; read the element before retrying', retryable: false })],
     ['a reason that would be refused again, after a click that went for the keyboard', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'the element refused focus; no key was sent', retryable: false, reason: 'focus_refused', focus_click: true })],
+    // The reason does not say what went before it: a value is written before a Return that the helper then holds back.
+    ['a reason that would be refused again, after a value that was written', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'nothing was submitted: the value is written, and the Return that submits it was not sent', retryable: false, reason: 'focus_refused', input_sent: true })],
     ['a reason that would be refused again, after part of the text went', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'a password field has the keyboard now; the rest was not typed', retryable: false, reason: 'secure_field', typed_chars: 3 })],
     ['a reason that would be refused again, after one of the keys went', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'a password field has the keyboard now; the other keys were not sent', retryable: false, reason: 'secure_field', combos_sent: 1 })],
     ['a shortcut whose menu item is disabled, which the foreground is asked for next', () => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'Save is disabled in the menu bar', retryable: false, reason: 'disabled' })],
@@ -11653,8 +11727,13 @@ interface SubmitScript {
   onConfirm?(field: SubmitField, desktop: Desktop): void
   /** What shows from the look numbered `look` on (1 is the first after the confirm). */
   onLook?(field: SubmitField, look: number, desktop: Desktop): void
-  /** What the act's reply leaves out, as a helper that does not say it would. */
-  silent?: readonly ('acted' | 'title')[]
+  /**
+   * What the act's reply leaves out, as a helper that does not say it would. `keyboard`: that the app named the
+   * field as its keyboard focus when the Return went, which an older helper does not say.
+   */
+  silent?: readonly ('acted' | 'title' | 'keyboard')[]
+  /** The keyboard was on this option of the field's list when the Return went: the reply says that, and not the field. */
+  option?: { role: string; label: string }
   /** What a read of the window by role and name answers, where it is not what the tree holds. */
   named?(): HelperReply
   /** Other lines of the tree, beside the field's. */
@@ -11663,9 +11742,10 @@ interface SubmitScript {
 
 /**
  * A field in MAIL that a set_field with submit writes and confirms, answered as the helper answers. The act's reply
- * names the element it acted on and the title the window had as the confirm went out. A read by ref gives the
- * field's value and whether it has the keyboard, and refuses a ref the window no longer has under that number,
- * which is what every ref becomes when the window changes size. `owner` is whether the owner is at work.
+ * names the element it acted on and the title the window had as the confirm went out, and after a Return that the
+ * app named the field as its keyboard focus then. A read by ref gives the field's value and whether it has the
+ * keyboard, and refuses a ref the window no longer has under that number, which is what every ref becomes when the
+ * window changes size. `owner` is whether the owner is at work.
  */
 function submitRig(options: Partial<SessionOptions> & { config?: PolicyConfig } = {}) {
   const { config, ...rest } = options
@@ -11709,6 +11789,10 @@ function submitRig(options: Partial<SessionOptions> & { config?: PolicyConfig } 
       method_used: f.method === 'event' ? 'event' : 'ax', effect: 'unknown',
       ...(script.silent?.includes('acted') ? {} : { acted: { role, label: field.secure ? '' : field.label, ...(field.secure ? { secure: true } : {}) } }),
       ...(f.confirm ? { confirmed: script.confirmed ?? 'ax_confirm', ...(script.silent?.includes('title') ? {} : { title_at_confirm: title }) } : {}),
+      // A Return goes only while the app names the field, and the reply says which of the two it named.
+      ...(f.confirm && script.confirmed === 'return'
+        ? script.option ? { option_at_confirm: true, confirm_option: script.option } : script.silent?.includes('keyboard') ? {} : { focused_at_confirm: true }
+        : {}),
     }
   }
   const session = new DesktopSession({ registry, userActive: () => state.owner, ...(config ? { policy: config } : {}), ...rest,
@@ -11943,6 +12027,71 @@ test('the keyboard leaving the field is no sign of a submit while the owner is u
     state.owner = owner
     assert.deepEqual(submitted(await submit({ confirmed: 'return', onLook: (f, look) => { if (look === 3) f.focused = false } })), [true, true, 'focus_left', undefined], String(owner))
   }
+  await session.close()
+})
+
+test('the keyboard leaving the field is a sign of a submit only where the helper said that the app named the field as the Return went', async () => {
+  const { session, submit, looks } = submitRig()
+  const left: SubmitScript = { confirmed: 'return', onLook: f => { f.focused = false } }
+  // The helper said that the app named the field when the Return went, and the app does not name it now.
+  const seen = await submit(left)
+  assert.deepEqual([submitted(seen), seen.detail?.focusedAtConfirm], [[true, true, 'focus_left', undefined], true])
+  // An older helper sent the Return on the field's own word and says nothing of the app's. A field the app does not
+  // name now may not have been named then either, as a field under a sheet of its window is not: that is no sign.
+  const older = await submit({ ...left, silent: ['keyboard'] })
+  assert.deepEqual([submitted(older), older.error?.code, older.error?.retryable, older.error?.detail, older.detail?.focusedAtConfirm, looks()],
+    [[false, undefined, undefined, 'submit_not_seen'], 'inconclusive', false, { reason: 'submit_not_seen', confirmed: 'return' }, undefined, 4])
+  assert.equal(older.error!.message, 'Submit not seen: it was sent (Return) and nothing shows that the app took it. The field still holds the text, and its window is open under the same title. The app does not name the field as its keyboard focus now, and the helper did not say that it did when the Return went, so that is no sign. It may have worked: read the window before sending it again, or give the step an expect that tells.')
+  // Its other signs are what they were, and a field that kept the keyboard reads as it did.
+  assert.deepEqual(submitted(await submit({ confirmed: 'return', silent: ['keyboard'], onLook: f => { f.focused = false; f.value = '' } })), [true, true, 'value_changed', undefined])
+  assert.match((await submit({ confirmed: 'return', silent: ['keyboard'] })).error!.message, /^Submit not seen: it was sent \(Return\) and nothing shows that the app took it\. The field still holds the text and the keyboard, and its window is open under the same title\. It may have worked/)
+  await session.close()
+})
+
+test('a Return that went while the keyboard was on an option of the field\'s list says so, and where the keyboard is afterwards is no sign', async () => {
+  const { session, submit, looks } = submitRig()
+  const row = { role: 'row', label: 'Harbour Street' }
+  // The app named a row of the field's open list when the Return went, so the Return may have taken that row. The
+  // field then holds the row's text, and the app names the field again or something else: neither is a sign, and
+  // the answer says what the Return may have done.
+  for (const focused of [true, false]) {
+    const picked = await submit({ confirmed: 'return', option: row, onLook: f => { f.value = 'Harbour Street'; f.focused = focused } })
+    assert.deepEqual([submitted(picked), picked.error?.detail, picked.detail?.optionAtConfirm, picked.detail?.confirmOption, picked.detail?.focusedAtConfirm, looks()],
+      [[false, undefined, undefined, 'submit_not_seen'], { reason: 'submit_not_seen', confirmed: 'return', optionAtConfirm: true }, true, row, undefined, 4], String(focused))
+    assert.equal(picked.error!.message, `Submit not seen: it was sent (Return) and nothing shows that the app took it. The field holds other text than was sent${focused ? ' and the keyboard' : ''}, and its window is open under the same title. An app can change what a field holds by itself, so that is no sign. The keyboard was on an option of the field's list when the Return went, so the Return may have taken that option in place of the text. It may have worked: read the window before sending it again, or give the step an expect that tells.`)
+  }
+  // The field holds the text that was sent: the option is still said.
+  const kept = await submit({ confirmed: 'return', option: row, onLook: f => { f.focused = false } })
+  assert.deepEqual(submitted(kept), [false, undefined, undefined, 'submit_not_seen'])
+  assert.match(kept.error!.message, /The field still holds the text, and its window is open under the same title\. The keyboard was on an option of the field's list when the Return went, so the Return may have taken that option in place of the text\. It may have worked/)
+  // A sign that shows is said as ever, and the receipt keeps the mark beside it: what was submitted may be the option.
+  const taken = await submit({ confirmed: 'return', option: row, onLook: (_f, _look, d) => { d.windows[0]!.title = 'Harbour Street' } })
+  assert.deepEqual([submitted(taken), taken.detail?.optionAtConfirm, taken.detail?.confirmOption], [[true, true, 'title_changed', undefined], true, row])
+  await session.close()
+})
+
+test('the option that had the keyboard when a Return went is named to a caller that may read the tree, and any other is told the fact alone', async () => {
+  const row = { role: 'row', label: 'Harbour Street' }
+  const reply = { method_used: 'ax', effect: 'unknown', confirmed: 'return', option_at_confirm: true, confirm_option: row }
+  const write = { window: MAIL, act: 'set_value' as const, target: { ref: 'e5' }, text: 'Harbour', method: 'ax' as const, confirm: true }
+  const { session, desktop, audit } = sessionFor()
+  desktop.onAct = () => reply
+  const told = await session.act(alice, write)
+  assert.deepEqual([told.confirmed, told.optionAtConfirm, told.confirmOption, told.raw.confirm_option], ['return', true, row, row])
+  // The role and the label are text of the window's tree. A caller whose policy does not give it that tree unasked
+  // gets the fact and not the element, in the answer's own field and in the helper's reply beside it.
+  for (const ax of ['deny', 'prompt'] as const) {
+    const effects = { ...new PolicyEngine().profileFor(alice).profile.effects, 'observe.ax': ax }
+    const blind = sessionFor({ config: { profiles: { blind: { name: 'blind', description: 'No tree unasked', effects } }, defaultProfile: 'blind' } })
+    blind.desktop.onAct = () => reply
+    const untold = await blind.session.act(alice, write)
+    assert.deepEqual([untold.confirmed, untold.optionAtConfirm, untold.confirmOption, 'confirm_option' in untold.raw, untold.raw.option_at_confirm, blind.desktop.of('ax_tree').length],
+      ['return', true, undefined, false, true, 0], ax)
+    assert.equal(JSON.stringify(untold).includes('Harbour Street'), false, ax)
+    await blind.session.close()
+  }
+  // The trail takes neither: an audit line names what was acted on, and not what else had the keyboard.
+  assert.equal(JSON.stringify(audit).includes('Harbour Street'), false)
   await session.close()
 })
 

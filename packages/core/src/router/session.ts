@@ -1200,6 +1200,15 @@ function focusAudit(from: { focusClick?: unknown; focusConfirmed?: unknown } | u
   return { ...(from?.focusClick === true ? { focusClick: true as const } : {}), ...(from?.focusConfirmed === false ? { focusConfirmed: false as const } : {}) }
 }
 
+/** Whether an act's answer names the option that had the keyboard when its confirm's Return went: in its own field, or in the helper's reply. */
+const namesConfirmOption = (result: SessionActResult): boolean => result.confirmOption !== undefined || result.raw.confirm_option !== undefined
+
+/** That option taken out of an answer, from both places. That the keyboard was on an option stays (`optionAtConfirm`). */
+function forgetConfirmOption(result: SessionActResult): void {
+  delete result.confirmOption
+  if (result.raw.confirm_option !== undefined) { const { confirm_option: _, ...raw } = result.raw; result.raw = raw }
+}
+
 /** A refusal with the picture taken after the act it refused in its detail (`afterShot`). Any other error, or no picture, is as it came. */
 function pictured(error: unknown, after: AfterShot | undefined): unknown {
   if (!after || !(error instanceof ScreenRefusal)) return error
@@ -1288,6 +1297,9 @@ function leftNothing(error: unknown): boolean {
   // would have pasted its text and the caller's policy keeps the clipboard out (HelperClient.act).
   if (error.detail?.helper !== true) return error.detail?.reason === 'needs_clipboard'
   if (error.code === 'needs_foreground') return false
+  // A helper that says that input went out is taken at its word, whatever the reason: a value can be written before
+  // a refusal of kind 3, as it is before a confirm's Return that was not sent (`focus_refused`, `sent: true`).
+  if (error.sent === true) return false
   const { reason, typedChars, combosSent, partialDelivery, focusClick, focusPress, tried } = error.detail
   if (typedChars || combosSent || partialDelivery === true || focusClick === true || focusPress === true) return false
   if (Array.isArray(tried) && tried.some(way => way?.delivered === true)) return false
@@ -3974,10 +3986,26 @@ export class DesktopSession {
       // the helper's own reply too.
       const acted = heldActed(result?.acted)
       if (result && acted !== result.acted) { result.acted = acted; result.raw = { ...result.raw, acted } }
+      // The option that had the keyboard when a confirm's Return went goes to a caller that is given the text of the
+      // window's tree, and any other is told the fact alone (`optionAtConfirm`).
+      if (result && namesConfirmOption(result) && !this.namesTree(caller, info, guarded)) forgetConfirmOption(result)
       // Beside the helper's stages, the whole of this call, read last: everything above is in it. Only an act whose
       // helper said where its time went has `timing`, so every other result is what it was.
       if (result?.timing) result.timing = { ...result.timing, call: Math.max(0, Math.round(this.elapsedClock() - began)) }
     }
+  }
+
+  /**
+   * Whether an act may name to `caller` an element of the window beside the one it was aimed at: the option that
+   * had the keyboard when a confirm's Return went (`confirmOption`). The helper names it by its role and label,
+   * which is the text of the window's accessibility tree, and an act is decided by another class than a read of
+   * that tree. So it is named to a caller that may read this window's tree without anyone being asked, by the rule
+   * for the legend of an annotated look, and to one under a target policy, which asks for the read before every
+   * act. Any other is told the fact and not the element. Nobody is asked here and nothing is written to the trail.
+   */
+  private namesTree(caller: Caller, info: WindowInfo, guarded: boolean): boolean {
+    if (guarded) return true
+    return this.policy.evaluate({ caller, actionClass: 'observe.ax', ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false }).effect === 'allow'
   }
 
   /**

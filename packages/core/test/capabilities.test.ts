@@ -843,6 +843,7 @@ test('what the helper says of how an act went has a field of its own, and a valu
     method_used: 'ax_menu', raised: true, window_title: 'Timetable (edited)', column_header: true, sort_direction: 'ascending', confirmed: 'return',
     title_at_confirm: 'Timetable', fallback: 'paste', focus_click: true, menu_item: 'Edit > Copy; Edit > Paste', menu_items: ['Edit > Copy', null, 'Edit > Paste'],
     matched_menu: 'Edit > Paste', picked: 'button "Save"', repaired: true, visible: false, paste_withheld: true,
+    focused_at_confirm: true, option_at_confirm: true, confirm_option: { role: 'row', label: 'Harbour Street' },
   }
   const act = (reply: HelperReply) => new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {})).act({ act: 'type', window: 11, lease: 'L1', text: 'Harbour 07:40' })
   const { raw, ...fields } = await act(said)
@@ -850,10 +851,12 @@ test('what the helper says of how an act went has a field of its own, and a valu
     methodUsed: 'ax_menu', raised: true, windowTitle: 'Timetable (edited)', columnHeader: true, sortDirection: 'ascending', confirmed: 'return',
     titleAtConfirm: 'Timetable', fallback: 'paste', focusClick: true, menuItem: 'Edit > Copy; Edit > Paste', menuItems: ['Edit > Copy', null, 'Edit > Paste'],
     matchedMenu: 'Edit > Paste', picked: 'button "Save"', repaired: true, visible: false, pasteWithheld: true,
+    focusedAtConfirm: true, optionAtConfirm: true, confirmOption: { role: 'row', label: 'Harbour Street' },
   })
   assert.deepEqual(raw, said, 'raw is still the whole reply')
   // Only raw carries these: a field never holds a value its type does not allow.
-  const odd = await act({ method_used: 'ax', raised: 'yes', window_title: 7, title_at_confirm: 7, fallback: null, menu_items: ['Edit > Copy', 3], repaired: false, visible: 'no', paste_withheld: 'yes' })
+  const odd = await act({ method_used: 'ax', raised: 'yes', window_title: 7, title_at_confirm: 7, fallback: null, menu_items: ['Edit > Copy', 3], repaired: false, visible: 'no', paste_withheld: 'yes',
+    focused_at_confirm: 'yes', option_at_confirm: 1, confirm_option: 'row "Harbour Street"' })
   assert.deepEqual(Object.keys(odd), ['methodUsed', 'raw'])
   assert.equal(odd.raw.raised, 'yes')
 })

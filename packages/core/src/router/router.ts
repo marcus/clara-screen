@@ -685,11 +685,19 @@ export class IntentRouter {
    *                  that changed size. A field that is found again is watched on under its new ref
    *   value_changed  the field is empty (the helper confirms only a field that holds the text). Other text in it is
    *                  no sign: an app completes or reformats what a field holds by itself
-   *   focus_left     the keyboard left the field (after `return` only: Return is sent to a field that has it) while
-   *                  the owner was not at work in the window (`ctx.ownerActive`), who may have moved it
+   *   focus_left     the keyboard left the field (after `return` only) while the owner was not at work in the
+   *                  window (`ctx.ownerActive`), who may have moved it. Only where the helper said that the app
+   *                  named the field itself as its keyboard focus when the Return went (`focusedAtConfirm`): this
+   *                  look asks whether the app names the field, and that is a change only if it did then. A helper
+   *                  that does not say it sent the Return on the field's own word, which a field under a sheet of
+   *                  its window gives too, and a field whose option or inner element had the keyboard was not
+   *                  named itself before the Return either
    * A sign is put on the receipt (`submitted`, `sign`, and `effect: changed`) and nothing is returned. With none at
    * the last look the answer is `unseen`'s. When the field cannot be read, or the helper did not say what it acted
    * on and so it cannot be found again, nothing is claimed either way.
+   *
+   * A Return that went while the keyboard was on an option of the field's list (`optionAtConfirm`) may have taken
+   * that option in place of the text. The receipt keeps the mark beside any sign, and the answer for no sign says it.
    */
   private async submitSeen(intent: SetFieldIntent, outcome: Outcome & { ok: true }, ctx: CheckedRoute): Promise<ScreenRefusal | undefined> {
     const ax = this.registry.ax, detail = outcome.detail, confirmed = detail?.confirmed, title = outcome.titleAtConfirm
@@ -700,6 +708,8 @@ export class IntentRouter {
     // What the helper said it acted on, to find the field again by. It leaves a password field unnamed.
     const acted = detail.acted && typeof detail.acted === 'object' ? detail.acted as { role?: unknown; label?: unknown; secure?: unknown } : undefined
     const known = acted && !acted.secure && typeof acted.role === 'string' && acted.role !== '' && typeof acted.label === 'string' ? { role: acted.role, label: acted.label } : undefined
+    // Whether the app named the field itself as its keyboard focus when the Return went, as the helper said it.
+    const named = detail.focusedAtConfirm === true
     // What one look found: a sign, or what the field holds. `later`: this look could not tell and the next one may.
     // Nothing: no look can tell.
     type Seen = { sign: string } | { holds: boolean; keyboard: boolean } | 'later' | undefined
@@ -736,7 +746,7 @@ export class IntentRouter {
         return known && refused(error, 'stale_ref') ? 'later' : undefined
       }
       if (!element) return undefined
-      if (confirmed === 'return' && element.focused === false && ctx.ownerActive?.() !== true) return { sign: 'focus_left' }
+      if (confirmed === 'return' && named && element.focused === false && ctx.ownerActive?.() !== true) return { sign: 'focus_left' }
       const holds = fieldHolds(element, text)
       if (holds === undefined) return undefined
       if (!holds && element.value === '') return { sign: 'value_changed' }
@@ -752,11 +762,18 @@ export class IntentRouter {
     // What the window and the field hold now is not known when the last look could not read them.
     if (last === 'later' || 'sign' in last) return undefined
     const keyed = confirmed === 'return'
+    const option = keyed && detail.optionAtConfirm === true
+    // Why a field the app does not name now is no sign: the owner may have moved the keyboard, or the app did not
+    // name the field itself when the Return went, as far as the helper said.
+    const away = !keyed || last.keyboard || option ? ''
+      : named ? ' The keyboard left the field while the owner was using the window, so that is no sign.'
+      : ' The app does not name the field as its keyboard focus now, and the helper did not say that it did when the Return went, so that is no sign.'
     return IntentRouter.unseen(detail, new ScreenRefusal('inconclusive', `Submit not seen: it was sent (${keyed ? 'Return' : 'the confirm action'}) and nothing shows that the app took it. `
       + `The field ${last.holds ? 'still holds the text' : 'holds other text than was sent'}${keyed && last.keyboard ? ' and the keyboard' : ''}, and its window is open${title !== undefined ? ' under the same title' : ''}.`
-      + `${last.holds ? '' : ' An app can change what a field holds by itself, so that is no sign.'}${keyed && !last.keyboard ? ' The keyboard left the field while the owner was using the window, so that is no sign.' : ''}`
+      + `${last.holds ? '' : ' An app can change what a field holds by itself, so that is no sign.'}${away}`
+      + `${option ? ' The keyboard was on an option of the field\'s list when the Return went, so the Return may have taken that option in place of the text.' : ''}`
       + ' It may have worked: read the window before sending it again, or give the step an expect that tells.',
-      { retryable: false, detail: { reason: 'submit_not_seen', confirmed } }))
+      { retryable: false, detail: { reason: 'submit_not_seen', confirmed, ...(option ? { optionAtConfirm: true } : {}) } }))
   }
 
   /**
@@ -787,6 +804,10 @@ export class IntentRouter {
       ...(result.basis ? { basis: result.basis } : {}),
       // How the helper sent a submit: the field's own confirm action (`ax_confirm`), or Return (`return`).
       ...(typeof result.raw.confirmed === 'string' ? { confirmed: result.raw.confirmed } : {}),
+      // What the app named as its keyboard focus when that Return went: the field itself, or an option of its list.
+      ...(result.focusedAtConfirm === true ? { focusedAtConfirm: true } : {}),
+      ...(result.optionAtConfirm === true ? { optionAtConfirm: true } : {}),
+      ...(result.confirmOption ? { confirmOption: result.confirmOption } : {}),
       ...(result.chromeOpened ? { chromeOpened: result.chromeOpened } : {}),
       ...(result.chromeClosed ? { chromeClosed: result.chromeClosed } : {}),
       ...extra,

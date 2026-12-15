@@ -481,9 +481,11 @@ final class FocusWriteBehindTests: XCTestCase {
       XCTAssertEqual(mac.log.filter { $0 == "focus field" }.count, 1, "\(k.what): the focus is written before the value")
       XCTAssertEqual(mac.values["field"], "Deck 4", k.what)
 
-      // And before its Return, for a field with no confirm action.
+      // And before its Return, for a field with no confirm action. The page moves its focus on as it takes the
+      // value, so the app does not name the field by then, and the focus is written again.
       webKitPage()
       method = try k.arrange()
+      mac.writesLandIn = { [unowned self] e in self.mac.focused = "other"; return e }
       let returned = try act(.setValue, ref("field")) { $0.text = "Deck 4"; $0.confirm = true; $0.method = method }
       XCTAssertEqual(returned["confirmed"] as? String, "return", k.what)
       XCTAssertEqual(mac.log.filter { $0 == "focus field" }.count, 2, "\(k.what): before the value and before the Return")

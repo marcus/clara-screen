@@ -316,6 +316,20 @@ export interface ActResult {
    * does not say it.
    */
   titleAtConfirm?: string
+  /**
+   * The app named the field itself as its keyboard focus when the Return of a confirm went, so a later look that
+   * finds the app naming something else saw the keyboard leave the field. Absent where the app named something that
+   * counts as the field (an option of its list, an element inside it), and from a helper that does not say it: that
+   * one sent the Return on the field's own word for its focus.
+   */
+  focusedAtConfirm?: boolean
+  /**
+   * The keyboard was on an option of a list the field owns when the Return went, as in a combo box whose open list
+   * has a row active. The Return may have taken that option in place of the text that was written. `confirmOption`
+   * is that option by role and label, never what is in it: the text of the window's accessibility tree.
+   */
+  optionAtConfirm?: boolean
+  confirmOption?: { role: string; label: string }
   /** The way that delivered it when the first did not: `paste`, `event`, `events`, `selected_text` or `insert_text`. */
   fallback?: string
   /** The menu item pressed for it, such as `Edit > Paste`. Several are joined with `; `. */
