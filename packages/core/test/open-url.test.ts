@@ -245,6 +245,8 @@ class Browsers implements HelperPort {
   during: ((fields: Record<string, any>) => void) | undefined
   /** Added to the reply of an open. */
   beside: Record<string, unknown> = {}
+  /** Answers the question core asks before it asks a person about a page (`open_url_guard`): nothing, or a thrown refusal. */
+  onPageGuard: ((fields: Record<string, any>) => void) | undefined
   /** What the helper says when it is asked before an app is started: a thrown refusal, or nothing. Unset: it holds no start back. */
   onGuard: ((fields: Record<string, any>) => void) | undefined
   private listeners = new Set<(e: HelperEvent) => void>()
@@ -271,6 +273,7 @@ class Browsers implements HelperPort {
         if (!family) throw helperSaid('failed', `a page can be opened in Safari and Safari Technology Preview, and of the Chromium family Google Chrome, Chromium, Microsoft Edge and Brave. ${f.bundle} is none of them, so nothing was sent to it`, 'browser_unsupported', {}, false)
         return { bundle: f.bundle, family, running: this.running.has(f.bundle), ...(this.running.has(f.bundle) ? { pid: 500, launched: true } : {}) }
       }
+      case 'open_url_guard': this.onPageGuard?.(f); return {}
       case 'open_url': {
         this.during?.(f)
         if (this.onOpen) return this.onOpen(f)
@@ -575,6 +578,201 @@ test('a browser that cannot be asked for a window is refused with the ones that 
   const denied = browsing({ config: { bundles: { 'com.apple.Safari': 'prompt' } }, approvals: { requestApproval: async () => ({ approved: false }) } })
   await assert.rejects(denied.session.open(alice, { url: 'https://example.com/' }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'approval_denied')
   assert.deepEqual(denied.helper.asked(), ['browser_info'])
+})
+
+test('an agent that holds the foreground is asked about before a person is, so a page that waits for the hold asks nobody', async () => {
+  const HELD = helperSaid('not_leased', '"Agent B" holds the foreground, and Google Chrome comes in front of every app for a moment when it makes a window, which would take the keyboard there. Nothing was sent: try again once the foreground is released', 'foreground_held', { app: 'Google Chrome', held_by: 'agent-b', held_by_name: 'Agent B' }, true)
+  const ASK: PolicyConfig = { bundles: { 'com.google.Chrome': 'prompt', 'com.apple.Safari': 'prompt' } }
+  /** A helper that answers the question, a hold that refuses a page until it is over, and a person who says yes. */
+  const guarded = (options: { config?: PolicyConfig; answers?: boolean } & Partial<SessionOptions> = {}) => {
+    const { config, answers = true, ...rest } = options
+    const helper = new Browsers()
+    if (answers) helper.hello = { ...helper.hello, capabilities: { open_url: true, window_info: true, open_url_guard: true } }
+    const asks: string[] = []
+    let held = true
+    // The helper refuses for the hold wherever it is asked: at the question, and at the open itself.
+    helper.onPageGuard = () => { if (held) throw HELD }
+    helper.during = () => { if (held) throw HELD }
+    const made = browsing({ helper, ...(config ? { config } : {}), approvals: { requestApproval: async request => { asks.push(request.targetDescription ?? ''); return { approved: true } } }, ...rest })
+    return { ...made, helper, asks, release: () => { held = false } }
+  }
+  const page = { url: 'https://example.com/a?b=1', app: 'Google Chrome' }
+  const trail = (audit: AuditEntry[]) => audit.filter(e => e.event === 'screen.open').map(e => [e.effect, e.reason, e.bundle, e.detail])
+
+  // Where policy says to ask a person, the helper is asked about the hold first. What it refuses is refused as the
+  // open itself would refuse it, and is on the trail as any page that was not opened. Nobody was asked.
+  const waiting = guarded({ config: ASK })
+  const busy = await refusalOf(waiting.session.open(alice, page))
+  assert.deepEqual([busy.code, busy.retryable, busy.detail?.reason, busy.detail?.holder, busy.detail?.holderId, busy.detail?.app], ['busy', true, 'foreground_held', 'Agent B', 'agent-b', 'Google Chrome'])
+  assert.deepEqual([waiting.asks, waiting.helper.asked(), waiting.launched], [[], ['browser_info', 'open_url_guard'], []])
+  // What goes with the question: the browser, who asks, and whether a window of theirs may take the page. No address.
+  assert.deepEqual(waiting.helper.of('open_url_guard').map(({ hidden_bundles, visible_bundles, ...sent }) => sent),
+    [{ bundle: 'com.google.Chrome', app: 'Google Chrome', agent: { id: 'agent-a', name: 'Agent A' }, reuse: true }])
+  assert.equal(JSON.stringify(waiting.helper.of('open_url_guard')).includes('example.com'), false)
+  assert.deepEqual(trail(waiting.audit), [['refused', 'busy: foreground_held', 'com.google.Chrome', { app: 'Google Chrome', host: 'example.com', activate: false }]])
+  // However often the call is sent again while the hold stands, the person is asked nothing.
+  for (let again = 0; again < 3; again++) await assert.rejects(waiting.session.open(alice, page), refused('busy', true, 'foreground_held'))
+  assert.deepEqual([waiting.asks, waiting.helper.of('open_url_guard').length, waiting.helper.of('open_url').length, trail(waiting.audit).length], [[], 4, 0, 4])
+  // Once the hold is over they are asked, once, and the page goes out.
+  waiting.release()
+  const opened = await waiting.session.open(alice, page)
+  assert.deepEqual([opened.window, waiting.asks, waiting.helper.asked().slice(-3)], [100, ['open example.com in Google Chrome'], ['browser_info', 'open_url_guard', 'open_url']])
+
+  // A page that asks for a new window says so in the question, and so does one that is to come forward. With
+  // activate the call is refused there and then: nobody is asked, and no lease is asked for.
+  const fresh = guarded({ config: ASK })
+  await assert.rejects(fresh.session.open(alice, { ...page, reuse: false }), refused('busy', true, 'foreground_held'))
+  await assert.rejects(fresh.session.open(alice, { ...page, activate: true }), refused('busy', true, 'foreground_held'))
+  assert.deepEqual(fresh.helper.of('open_url_guard').map(({ reuse, activate }) => [reuse, activate]), [[false, undefined], [true, true]])
+  assert.deepEqual([fresh.asks, fresh.helper.asked(), fresh.launched], [[], ['browser_info', 'open_url_guard', 'browser_info', 'open_url_guard'], []])
+  assert.deepEqual(trail(fresh.audit).map(([effect, reason, , detail]) => [effect, reason, (detail as { activate?: boolean }).activate]), [['refused', 'busy: foreground_held', false], ['refused', 'busy: foreground_held', true]])
+  await fresh.session.close()
+
+  // A browser that would have been started for the page is not started, and the question names it as the caller did.
+  // This helper answers the page's question alone. One that answers before a start too is asked that first: the
+  // next test.
+  const cold = guarded({ config: ASK })
+  cold.helper.running.delete('com.apple.Safari')
+  await assert.rejects(cold.session.open(alice, { url: 'https://example.com/' }), refused('busy', true, 'foreground_held'))
+  assert.deepEqual([cold.asks, cold.launched, cold.helper.asked(), cold.helper.of('open_url_guard')[0]!.app], [[], [], ['browser_info', 'open_url_guard'], 'Safari'])
+
+  // Where policy asks nobody there is nobody to spare: the helper is not asked twice, and the open refuses as ever.
+  const free = guarded()
+  await assert.rejects(free.session.open(alice, page), refused('busy', true, 'foreground_held'))
+  assert.deepEqual([free.asks, free.helper.asked()], [[], ['browser_info', 'open_url']])
+  // Nor is a helper asked that does not say it answers the question: the person is asked, and the open refuses.
+  const old = guarded({ config: ASK, answers: false })
+  await assert.rejects(old.session.open(alice, page), refused('busy', true, 'foreground_held'))
+  assert.deepEqual([old.asks, old.helper.asked()], [['open example.com in Google Chrome'], ['browser_info', 'open_url']])
+
+  // Whatever else the helper refuses there is the call's refusal, with nobody asked: an app it hides, a stop.
+  const hidden = guarded({ config: ASK })
+  hidden.helper.onPageGuard = () => { throw helperSaid('hidden_app', 'com.google.Chrome is hidden from agents', '') }
+  await assert.rejects(hidden.session.open(alice, page), refused('hidden_app', undefined, ''))
+  assert.deepEqual([hidden.asks, hidden.helper.of('open_url'), trail(hidden.audit).map(([effect]) => effect)], [[], [], ['refused']])
+  // A hold that begins while the person has the question is the open's to refuse, after their yes: the helper's
+  // own check is the one that counts, and the next call asks nobody again.
+  const late = guarded({ config: ASK })
+  late.helper.onPageGuard = undefined
+  await assert.rejects(late.session.open(alice, page), refused('busy', true, 'foreground_held'))
+  late.helper.onPageGuard = () => { throw HELD }
+  await assert.rejects(late.session.open(alice, page), refused('busy', true, 'foreground_held'))
+  assert.deepEqual([late.asks, late.helper.asked()], [['open example.com in Google Chrome'], ['browser_info', 'open_url_guard', 'open_url', 'browser_info', 'open_url_guard']])
+})
+
+test('a browser that would not be started is refused before a person is asked, by the question that is asked before the start', async () => {
+  const ASK: PolicyConfig = { bundles: { 'com.google.Chrome': 'prompt', 'com.apple.Safari': 'prompt' } }
+  /** The helper's refusal of a start under another agent's hold, as it says it for a page. */
+  const noStart = (bundle: string): ScreenRefusal => helperSaid('not_leased',
+    `"Agent B" holds the foreground, and ${NAMES[bundle]} is not running: an app that starts can come in front and take the keyboard, and nothing watches for that while the foreground is held. Nothing was started and nothing was sent: try again once the foreground is released`,
+    'foreground_held', { app: NAMES[bundle], held_by: 'agent-b', held_by_name: 'Agent B' }, true)
+  /** Neither browser runs, the helper says which questions it answers, and a person who is asked says yes. */
+  const cold = (options: { ask?: boolean; capabilities?: Record<string, boolean> } = {}) => {
+    const helper = new Browsers()
+    helper.hello = { ...helper.hello, capabilities: { open_url: true, window_info: true, ...(options.capabilities ?? { open_url_guard: true, launch_guard: true }) } }
+    helper.running.clear()
+    const asks: string[] = []
+    const made = browsing({ helper, ...(options.ask === false ? {} : { config: ASK }), approvals: { requestApproval: async request => { asks.push(request.targetDescription ?? ''); return { approved: true } } } })
+    return { ...made, helper, asks }
+  }
+  const page = { url: 'https://example.com/a?b=1', app: 'Google Chrome' }
+  const trail = (audit: AuditEntry[]) => audit.filter(e => e.event === 'screen.open').map(e => [e.effect, e.reason, e.detail])
+
+  // Where policy says to ask a person, the start is asked about before they are, by the question that is asked
+  // again right before the start. Under a hold nothing is started: the call is refused as the start would refuse
+  // it, it is on the trail as any page that was not opened, and nobody was asked.
+  const held = cold()
+  held.helper.onGuard = f => { throw noStart(f.bundle) }
+  const busy = await refusalOf(held.session.open(alice, page))
+  assert.deepEqual([busy.code, busy.retryable, busy.detail?.reason, busy.detail?.holder, busy.detail?.holderId, busy.detail?.app], ['busy', true, 'foreground_held', 'Agent B', 'agent-b', 'Google Chrome'])
+  assert.match(busy.message, /Google Chrome is not running.*Nothing was started and nothing was sent: try again once the foreground is released$/)
+  assert.deepEqual([held.asks, held.launched, held.helper.asked()], [[], [], ['browser_info', 'launch_guard']])
+  assert.deepEqual(held.helper.of('launch_guard').map(({ hidden_bundles, visible_bundles, ...sent }) => sent),
+    [{ bundle: 'com.google.Chrome', app: 'Google Chrome', agent: { id: 'agent-a', name: 'Agent A' }, page: true }])
+  assert.deepEqual(trail(held.audit), [['refused', 'busy: foreground_held', { app: 'Google Chrome', host: 'example.com', activate: false }]])
+  // However often the call is sent again while the hold stands, the person is asked nothing and nothing is started.
+  for (let again = 0; again < 3; again++) await assert.rejects(held.session.open(alice, page), refused('busy', true, 'foreground_held'))
+  assert.deepEqual([held.asks, held.launched, held.helper.of('launch_guard').length, held.helper.of('open_url_guard').length, held.helper.of('open_url').length], [[], [], 4, 0, 0])
+  // The Safari family too. The page's own question lets a new window through there while that browser is not the
+  // app in front, as one that is not running is not. The start is refused under any hold.
+  await assert.rejects(held.session.open(alice, { url: 'https://example.com/' }), refused('busy', true, 'foreground_held', r => assert.equal(r.detail?.app, 'Safari')))
+  assert.deepEqual([held.asks, held.launched, held.helper.of('open_url_guard').length], [[], [], 0])
+  // Once the hold is over the person is asked, once, and the browser is started for the page. The start was asked
+  // about twice by then: before the person, and right before the start, which is the one that counts.
+  held.helper.onGuard = undefined
+  const opened = await held.session.open(alice, page)
+  assert.deepEqual([opened.started, opened.window, held.asks, held.launched], [true, 100, ['open example.com in Google Chrome'], ['Google Chrome']])
+  assert.deepEqual(held.helper.asked().slice(-5), ['browser_info', 'launch_guard', 'open_url_guard', 'launch_guard', 'open_url'])
+
+  // A hold that begins while the person has the question is the start's own to refuse, after their yes. Nothing
+  // is started, and the next call asks nobody again.
+  const late = cold()
+  let times = 0
+  late.helper.onGuard = f => { if (++times !== 1) throw noStart(f.bundle) }
+  await assert.rejects(late.session.open(alice, page), refused('busy', true, 'foreground_held'))
+  await assert.rejects(late.session.open(alice, page), refused('busy', true, 'foreground_held'))
+  assert.deepEqual([late.asks, late.launched, late.helper.asked()],
+    [['open example.com in Google Chrome'], [], ['browser_info', 'launch_guard', 'open_url_guard', 'launch_guard', 'browser_info', 'launch_guard']])
+
+  // The same question says that a Chromium-family browser is not started for a page while the person is using the
+  // Mac. That refuses the call before anybody is asked too: they are not asked about a browser that would not be started.
+  const typing = cold()
+  typing.helper.onGuard = () => { throw helperSaid('user_active', 'The user is using the Mac, and Google Chrome comes in front of every app for a moment when it makes a window. Nothing was sent: try again after 5 seconds without user input', '', { app: 'Google Chrome' }, true) }
+  await assert.rejects(typing.session.open(alice, page), refused('user_active', true, '', r => assert.equal('started' in (r.detail ?? {}), false)))
+  assert.deepEqual([typing.asks, typing.launched, typing.helper.asked(), trail(typing.audit).map(([effect, reason]) => [effect, reason])], [[], [], ['browser_info', 'launch_guard'], [['refused', 'user_active']]])
+
+  // A browser that is to come forward is started under the foreground lease, so its start is not asked about. The
+  // page's own question is, and refuses under another caller's hold.
+  const forward = cold()
+  forward.helper.onGuard = () => assert.fail('a start that is to come forward is not asked about')
+  forward.helper.onPageGuard = () => { throw helperSaid('not_leased', '"Agent B" holds the foreground, so Google Chrome is not brought forward. Nothing was sent: try again once the foreground is released', 'foreground_held', { app: 'Google Chrome', held_by: 'agent-b', held_by_name: 'Agent B' }, true) }
+  await assert.rejects(forward.session.open(alice, { ...page, activate: true }), refused('busy', true, 'foreground_held'))
+  assert.deepEqual([forward.asks, forward.launched, forward.helper.asked()], [[], [], ['browser_info', 'open_url_guard']])
+  await forward.session.close()
+
+  // A browser that runs is not started, so no start is asked about, before the person or after.
+  const runs = cold()
+  runs.helper.running.add('com.google.Chrome')
+  runs.helper.onGuard = () => assert.fail('nothing is started here')
+  assert.equal((await runs.session.open(alice, page)).started, undefined)
+  assert.deepEqual([runs.asks, runs.launched, runs.helper.asked()], [['open example.com in Google Chrome'], [], ['browser_info', 'open_url_guard', 'open_url']])
+
+  // Where policy asks nobody there is nobody to spare: the start is asked about once, where it was.
+  const free = cold({ ask: false })
+  assert.equal((await free.session.open(alice, page)).started, true)
+  assert.deepEqual([free.asks, free.launched, free.helper.asked()], [[], ['Google Chrome'], ['browser_info', 'launch_guard', 'open_url']])
+
+  // Each question is asked of a helper that says it answers it. One that answers before a start and not for a
+  // page is asked about the start before the person. One that answers for a page alone is not asked about a start.
+  const starts = cold({ capabilities: { launch_guard: true } })
+  starts.helper.onGuard = f => { throw noStart(f.bundle) }
+  await assert.rejects(starts.session.open(alice, page), refused('busy', true, 'foreground_held'))
+  assert.deepEqual([starts.asks, starts.launched, starts.helper.asked()], [[], [], ['browser_info', 'launch_guard']])
+  const pages = cold({ capabilities: { open_url_guard: true } })
+  pages.helper.onGuard = () => assert.fail('a helper that does not say it answers is not asked')
+  assert.equal((await pages.session.open(alice, page)).started, true)
+  assert.deepEqual([pages.asks, pages.launched, pages.helper.asked()], [['open example.com in Google Chrome'], ['Google Chrome'], ['browser_info', 'open_url_guard', 'open_url']])
+})
+
+test('a browser that came forward as it made the window is said, with or without a word from the watch', async () => {
+  // Under an agent's hold the helper's watch stands down, so no event says that the browser came forward. The
+  // helper says it in its reply: the browser is the app in front now, and was not when it was asked for the window.
+  const came = browsing()
+  came.helper.beside = { came_forward: true, front_restored: false }
+  const opened = await came.session.open(alice, { url: 'https://example.com/' })
+  assert.deepEqual([opened.unexpectedActivation, 'tookFocus' in opened, 'focusRestored' in opened, opened.frontRestored], [true, false, false, false])
+  assert.deepEqual(came.audit.filter(e => e.event === 'screen.open').map(e => [e.effect, e.detail?.unexpectedActivation, 'tookFocus' in (e.detail ?? {})]), [['ok', true, false]])
+  // Anything but the helper's own yes says nothing, and a browser that was asked to come forward did what it was asked.
+  for (const said of [false, 'true', 1, undefined]) {
+    const stayed = browsing()
+    stayed.helper.beside = { came_forward: said }
+    assert.equal('unexpectedActivation' in await stayed.session.open(alice, { url: 'https://example.com/' }), false, String(said))
+  }
+  const asked = browsing()
+  asked.helper.beside = { came_forward: true }
+  const forward = await asked.session.open(alice, { url: 'https://example.com/', activate: true })
+  assert.deepEqual([forward.activated, 'unexpectedActivation' in forward], [true, false])
+  await asked.session.close()
 })
 
 test('what the helper refuses reaches the caller with whether anything was sent', async () => {

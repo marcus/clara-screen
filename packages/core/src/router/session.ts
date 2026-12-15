@@ -39,6 +39,7 @@ import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, Shot
 import { actAudit, actRefusal, awayAudit, refusalAudit, shotAudit } from './act-audit.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, pasteboardOf, revealAndTrack, unchangedHeader } from './router.ts'
 import { refuseNamedHost, refuseWrittenHost, shownHost, webAddress, type AddressProbe } from './web-address.ts'
+import { keptName, keptPath, keptSentence } from './act-audit.ts'
 import type { CheckedRoute } from './router.ts'
 import type { AfterShot, Changed, ChangedLines, Intent, IntentResult, OpenedWindow, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 import { diffOutlines, fitChanged, topLines, type OutlineRead } from './outline-diff.ts'
@@ -707,6 +708,14 @@ export interface OpenResult {
   activated: boolean
   /** Whether one of the app's windows is the frontmost one now, from the window list. True with `activated: false` means the app or macOS brought it forward by itself. Missing when the list does not say. */
   front?: boolean
+  /**
+   * The app came forward though it was not asked to. With `tookFocus` and `focusRestored` the helper's watch saw
+   * it, and `focusRestored` says whether the app the person was in has the front again. With `url` and without
+   * them, an agent held the foreground, so nothing watched and nothing gave the front back: the browser was the
+   * app in front once it had made the window, and another app was when it was asked for one. Nothing says then
+   * whether it came forward by itself or somebody switched to it in that moment. `front` says whether the window
+   * is in front still.
+   */
   unexpectedActivation?: true
   tookFocus?: boolean
   focusRestored?: boolean
@@ -727,7 +736,9 @@ export interface OpenResult {
   started?: true
   /**
    * With `url`: false when the new window is in front of the window that was the browser's front one, a person's.
-   * A browser that is not the app in front is left that way; one that is did not put the window back.
+   * A browser that is not the app in front is left that way. One that is did not put the window back, or was not
+   * asked to: it was behind when it was asked for the window, or another of its windows had been brought in
+   * front by then. It says nothing of where the browser is among the apps: `front` does.
    */
   frontRestored?: false
   /** With `url`: the window is wholly covered by the windows in `occludedBy`, as a capture of it would say. */
@@ -1407,6 +1418,16 @@ function namesInput(refusal: ScreenRefusal): boolean {
     || (Array.isArray(d.tried) && d.tried.some(way => way?.delivered === true))
 }
 
+/**
+ * What is asked for, in two texts. `shown` is what a person who approves is told. `kept` is what the decision's
+ * line on the audit trail holds (PolicyRequest.auditDescription), and it names nothing a window shows beyond what
+ * the rules for a label let through: not a title, not a pointer model's instruction, a DevTools method cut as a
+ * ref is, and a menu's items as a label is kept (act-audit.ts).
+ */
+interface Described { shown: string; kept: string }
+/** Where an act goes, as the audit trail keeps it: the app's name, or the window's number. Never a title, which is what the window shows. */
+const keptWhere = (info: WindowInfo, window: number = info.window): string => info.app || `window ${window}`
+
 type LeaveForeground = () => Promise<boolean | undefined>
 /** A foreground hand-back as a reply reports it: the helper's answer, and its reason beside a false when it gave one. */
 export interface HandbackFields { focusRestored: boolean; focusNote?: string }
@@ -1682,10 +1703,15 @@ export class DesktopSession {
     } catch { /* the audit trail never breaks a call */ }
   }
 
-  /** Policy says yes, or this throws the refusal. `approvedEarlier` is one intent's memory of what a person said yes to, so each class is asked about once. */
-  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts, approvedEarlier?: Set<ActionClass>, beforeAsking?: () => void): Promise<void> {
+  /**
+   * Policy says yes, or this throws the refusal. `approvedEarlier` is one intent's memory of what a person said yes to, so each class is asked about once.
+   * `beforeAsking` runs when policy says to ask, before anybody is: what it throws is the refusal, and nobody is asked.
+   */
+  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, described?: string | Described, facts?: TargetFacts, approvedEarlier?: Set<ActionClass>, beforeAsking?: () => unknown): Promise<void> {
     // A person is not asked about an act on behalf of a caller that is stopped. Reads go on.
     if (isActClass(actionClass)) this.refuseStopped(caller)
+    // What is asked for, as one text or as two: the one a person is shown, and the one the decision's line keeps.
+    const targetDescription = typeof described === 'string' ? described : described?.shown, kept = typeof described === 'string' ? undefined : described?.kept
     // When the live helper owns foreground handoff prompting, let `lease_set` decide (auto-pass if idle, show the
     // non-activating pill if the user is active) rather than pre-blocking or sleeping idleMs before asking.
     const foregroundHandoff = this.handsOverForeground(actionClass)
@@ -1699,8 +1725,13 @@ export class DesktopSession {
       ...this.policyRequest(caller, actionClass, info),
       ...(approvedEarlier ? { approvedEarlier } : {}),
       ...(facts ? { facts } : targetDescription ? { targetDescription } : {}),
+      ...(!facts && kept !== undefined ? { auditDescription: kept } : {}),
     }
-    if (beforeAsking && this.policy.evaluate(request).effect === 'prompt') beforeAsking()
+    if (beforeAsking && this.policy.evaluate(request).effect === 'prompt') {
+      // One that asks the helper something is waited for. One that does not runs as it did, in the same turn.
+      const asked = beforeAsking()
+      if (asked instanceof Promise) await asked
+    }
     const decision = await this.policy.authorize(request)
     if (decision.effect === 'allow') {
       // A person may have been asked, and takes as long as they take. A yes given after a stop came sends nothing.
@@ -2426,18 +2457,28 @@ export class DesktopSession {
    * (by its source the Chromium family does), so the helper refuses a new window `user_active` while the person is
    * in its way, and watches for the browser under this call's launch watch from right before it asks for the
    * window: what the watch saw is in the reply, and in the refusal of a call that got that far. Only a browser
-   * that is the app in front has its own front window put back in front of the new one. While an agent holds the
-   * foreground nothing watches for an app that comes forward, so the helper refuses a new window in the Chromium
-   * family then (`busy`, `detail.reason: "foreground_held"`), the caller's own hold included. With `activate` the
+   * that is the app in front has its own front window put back in front of the new one, and only while that
+   * window lies directly behind the new one. While an agent holds the foreground nothing watches for an app that
+   * comes forward, so the helper refuses a new window then (`busy`, `detail.reason: "foreground_held"`), the
+   * caller's own hold included: in the Chromium family under any hold, and in the Safari family while that
+   * browser is the app in front, or while the app in front cannot be told. A browser that is the app in front
+   * once it has made the window under a hold, and was behind another app when it was asked for one, came forward
+   * with nothing watching: the helper says so, and the reply says `unexpectedActivation`. With `activate` the
    * browser comes forward with the page, under the foreground lease: the lease is taken before the browser is
    * started or asked, so under another caller's hold the call waits for it and is refused `busy` without it. A
-   * browser that is not running is started first, as `open` starts any app; the windows it shows by itself are a
-   * person's.
+   * browser that is not running is started first, as `open` starts any app; the windows it shows by itself are
+   * a person's.
    *
    * What would refuse the window is asked before the browser is started for it (`launchGuard`), so a refusal that
    * says nothing was sent is true of the start as well: without `activate` no browser is started while an agent
    * holds the foreground, and no Chromium-family browser while the person is using the Mac. A refusal that comes
    * after this call started the browser says that it did, with `detail.started` (`afterStart`).
+   *
+   * Both are asked before a person is. Where policy says to ask a person about the page, the helper is asked
+   * first whether a browser that is not running may be started now (`launchGuard`), and whether a hold refuses
+   * the page as things are (`openUrlGuard`). What it refuses is refused with nobody asked: a yes is not kept from
+   * one call to the next, so each retry would ask again. With `activate` that call is then refused at once under
+   * another caller's hold, where one that asks nobody waits for the lease.
    */
   private async openPage(caller: Caller, request: OpenRequest): Promise<OpenResult> {
     // Read first, with nothing looked up: what is no address a browser opens asks nothing of anyone.
@@ -2480,7 +2521,25 @@ export class DesktopSession {
     try { await refuseNamedHost(address, protectedBy, this.options.addressProbe) } catch (error) { throw unopened(error) }
     // Whether it is a browser a page can be opened in comes before anybody is asked to approve it.
     const browser = await helper.browserInfo(bundle)
-    await this.authorize(caller, decided, target, what)
+    // So does an agent that holds the foreground and holds the page back. A person's yes is not kept from one
+    // call to the next, so a page that the helper refused for the hold after they said yes would have them asked
+    // again at each retry, for nothing. Where policy says to ask, the helper is asked about the hold first, and
+    // what it refuses is refused here, on the audit trail as any page that was not opened, with nobody asked.
+    const holdFirst = async (): Promise<void> => {
+      try {
+        // A browser that is not running is started for the page, and that start is asked about first, by the
+        // question that is asked again right before the start (`launchGuard`): under a hold nothing is started,
+        // whatever the family, and a Chromium-family browser is not started while the person is using the Mac.
+        // Nobody is asked to approve a page in a browser that would not be started for it.
+        if (!activate && !browser.running) await helper.launchGuard(bundle, caller, { app, page: true })
+        await helper.openUrlGuard({ bundle, app, agent: caller, reuse: request.reuse !== false, activate })
+      } catch (error) {
+        const refusal = unconfirmedOpen(error)
+        this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: refusalAudit(refusal), detail: { app, ...host, activate } })
+        throw refusal
+      }
+    }
+    await this.authorize(caller, decided, target, what, undefined, undefined, holdFirst)
     const started = this.now()
     const asked = this.options.ownWindows
     const cap = typeof asked === 'number' && Number.isFinite(asked) ? Math.min(64, Math.max(1, Math.floor(asked))) : OWN_WINDOWS
@@ -2571,7 +2630,9 @@ export class DesktopSession {
     const window: WindowInfo = { ...(now ?? opened.window), own: true }
     const activation = {
       ...(typeof window.front === 'boolean' ? { front: window.front } : {}),
-      ...(!activate && restored !== undefined ? { unexpectedActivation: true as const } : {}),
+      // The watch saw the browser come forward. Under an agent's hold the watch stands down and says nothing:
+      // there the helper says itself that the browser is in front once the window is made and was behind before.
+      ...(!activate && (restored !== undefined || opened.cameForward === true) ? { unexpectedActivation: true as const } : {}),
       ...(restored !== undefined ? { tookFocus: true, focusRestored: restored } : {}),
     }
     const covered = opened.occluded && !activate ? {
@@ -4180,6 +4241,9 @@ export class DesktopSession {
     const answering = request.act === 'dialog' ? this.registry.cdpFor(request.window)?.dialog : undefined
     const what = request.act === 'dialog' && (rest.name === 'accept' || rest.name === 'dismiss') ? `${rest.name} ${answering?.type ?? 'dialog'}` : request.act
     const describe = targetDescription ?? `${what} in ${info.app ?? info.title ?? `window ${request.window}`}`
+    // What the decision's line keeps of that: never the window's title, and the words an embedding host gave only
+    // where they do not read like an address or a path. The person who approves is shown `describe`.
+    const described: Described = { shown: describe, kept: keptSentence(targetDescription) ?? `${what} in ${keptWhere(info, request.window)}` }
     // An answer may name the kind of dialog it is for. With another kind open it is for a dialog that is not there:
     // nothing is answered, and nobody is asked to approve it.
     const otherKind = (open: PageDialog | undefined): ScreenRefusal | undefined => request.act !== 'dialog' || meant === undefined || !open || open.type === meant ? undefined
@@ -4208,10 +4272,10 @@ export class DesktopSession {
       await this.authorize(caller, 'observe.ax', info)
     } else {
       if (request.borrowFocus === true && actionClass === 'act.sensitive') {
-        await this.authorize(caller, 'act.foreground', info, describe)
+        await this.authorize(caller, 'act.foreground', info, described)
       }
       // A picture that went stale, or a point that is a pixel of one, is refused before a person is asked to approve the click.
-      await this.authorize(caller, actionClass, info, describe, undefined, undefined, () => {
+      await this.authorize(caller, actionClass, info, described, undefined, undefined, () => {
         try {
           stillGood()
           const other = otherKind(answering)
@@ -4467,7 +4531,8 @@ export class DesktopSession {
    * window's accessibility tree, so the caller must be allowed to read that, as for any other read of it.
    */
   private async pageFrame(caller: Caller, info: WindowInfo): Promise<PageFrame | undefined> {
-    if (info.window >= 0 && this.registry.cdpFor(info.window)) await this.authorize(caller, 'observe.ax', info, `Find where the page shows in ${info.app ?? info.title ?? `window ${info.window}`}, to place a point in it`)
+    const find = (where: string): string => `Find where the page shows in ${where}, to place a point in it`
+    if (info.window >= 0 && this.registry.cdpFor(info.window)) await this.authorize(caller, 'observe.ax', info, { shown: find(info.app ?? info.title ?? `window ${info.window}`), kept: find(keptWhere(info)) })
     return this.registry.pageFrame(info.window, info.frame)
   }
 
@@ -4613,7 +4678,10 @@ export class DesktopSession {
     const page = this.registry.cdpFor(request.window)
     if (!page) throw new ScreenRefusal('unavailable', `no DevTools target is attached to window ${request.window}`)
     const actionClass = this.actClass(info, false)
-    await this.authorize(caller, actionClass, info, `${request.method} in ${info.title ?? 'a page'}`)
+    // A person who approves is told the title of the page or the window, which is theirs to see. The audit trail
+    // keeps the method and the app, as it does of an act there: a title is what the page shows, and one with none
+    // is listed by its address.
+    await this.authorize(caller, actionClass, info, { shown: `${request.method} in ${info.title ?? 'a page'}`, kept: `${keptName(request.method)} in ${info.app || 'a page'}` })
     const lease = await this.lease(caller, request.window)
     // An answer to a dialog that is sent by its method name leaves the words a dialog act leaves: which answer, to what kind.
     const answer = request.method === 'Page.handleJavaScriptDialog' ? { answer: request.params?.accept === true ? 'accept' : 'dismiss', ...(page.dialog ? { dialog: page.dialog.type } : {}) } : {}
@@ -4630,7 +4698,7 @@ export class DesktopSession {
       this.windowCache.delete(request.window)
     })
     this.leases.touch(request.window)
-    this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: request.method, ...answer } })
+    this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: keptName(request.method), ...answer } })
     return result
   }
 
@@ -4646,7 +4714,9 @@ export class DesktopSession {
     const info = await this.windowInfo(request.window)
     const actionClass = this.actClass(info, foreground)
     await this.authorize(caller, 'observe.pixels', info)
-    await this.authorize(caller, actionClass, info, `pointer model: ${instructions[0]}`)
+    // A person who approves reads the instruction. The audit trail keeps none of it, here as on the call's own
+    // line: it is the caller's own text at any length, and it can say what to type.
+    await this.authorize(caller, actionClass, info, { shown: `pointer model: ${instructions[0]}`, kept: `pointer model in ${keptWhere(info, request.window)}` })
     const vla = this.registry.vla
     if (!vla?.configured) throw new ScreenRefusal('vla_unavailable', 'no pointer model endpoint is configured', { detail: { reason: 'unconfigured' } })
     const health = await vla.health()
@@ -4752,7 +4822,11 @@ export class DesktopSession {
     const describe = guarded ? intent.verb : describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
     // What a person is asked about a route that takes the front. The rule that asks and the class can be the same as
     // for the background routes, so the words say what is new. A menu path is walked through accessibility there too.
-    const describeInFront = `${describe}, brought to the front${intent.verb === 'menu' ? '' : ', with the real pointer or keyboard'}`
+    const inFront = (text: string): string => `${text}, brought to the front${intent.verb === 'menu' ? '' : ', with the real pointer or keyboard'}`
+    const describeInFront = inFront(describe)
+    // What the decision's line keeps of either: a menu's path as a label is kept, and never the window's title.
+    const keptPathOf = intent.verb === 'menu' ? keptPath((intent as { path?: unknown }).path) : undefined
+    const kept = guarded ? intent.verb : `${intent.verb}${keptPathOf ? ` ${keptPathOf}` : ''} in ${keptWhere(info, intent.window)}`
     const allow = (actionClass: ActionClass) => this.authorize(caller, actionClass, info, undefined, undefined, approved)
     // The pictures this intent aims by are checked again each time a route waited for a person: what the owner did
     // to the window meanwhile makes them stale. The points were made from them once, above, and stay as they are.
@@ -4807,7 +4881,7 @@ export class DesktopSession {
           if (pictures) current = await this.windowInfo(intent.window)
           // Before a person is asked, as for an act, and again after the answer, against the window as it is then.
           let asked = false
-          await this.authorize(caller, this.actClass(info, foreground), info, foreground ? describeInFront : describe, undefined, foreground ? approvedInFront : approved, () => { stillGood(); asked = true })
+          await this.authorize(caller, this.actClass(info, foreground), info, foreground ? { shown: describeInFront, kept: inFront(kept) } : { shown: describe, kept }, undefined, foreground ? approvedInFront : approved, () => { stillGood(); asked = true })
           if (asked && pictures) current = await this.windowAgain(intent.window)
           stillGood()
         }

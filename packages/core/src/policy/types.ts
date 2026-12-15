@@ -130,6 +130,14 @@ export interface PolicyRequest {
   /** Shown to the person approving, such as `click "Send" in Mail`. */
   targetDescription?: string
   /**
+   * What the decision's line on the audit trail keeps in place of `targetDescription`. A person who approves may be
+   * shown what a window shows (the title of their own page, the items of a menu) or what a caller wrote at length,
+   * and a line is not the place for that: whoever asks hands the line a text of its own here. Left out, the line
+   * keeps `targetDescription`. Empty, it keeps none. Either is held to one line and cut (engine.ts,
+   * DESCRIPTION_KEPT). No person is shown this one.
+   */
+  auditDescription?: string
+  /**
    * The action classes a person has already said yes to in the same piece of work, such as one intent that tries
    * several routes. authorize() does not ask again about a class in it, and adds a class when a person says yes.
    * It answers a prompt and nothing else: every rule is still evaluated on every call. Keep one set per intent on

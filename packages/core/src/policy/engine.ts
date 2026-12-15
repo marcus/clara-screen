@@ -198,8 +198,8 @@ export class PolicyEngine {
    * The denial for a caller whose profile denies a class whatever the app is, or undefined when some app could be
    * allowed and the decision has to wait for it. A caller that may not act at all can be refused before anything is
    * looked up for it, and so learns nothing about what is installed. Recorded like any other denial, with
-   * `targetDescription` saying what was asked for in the caller's own words. The app's bundle id is not on that
-   * line: it is what a lookup finds, and none was made.
+   * `targetDescription` saying what was asked for in the caller's own words, held as any description on a line is
+   * (keptDescription). The app's bundle id is not on that line: it is what a lookup finds, and none was made.
    */
   deniedWhateverApp(caller: Caller, actionClass: PolicyRequest['actionClass'], targetDescription?: string): PolicyDecision | undefined {
     // The profile's own answer: what `evaluate` says of an app that has no rule of its own.
@@ -343,7 +343,7 @@ export class PolicyEngine {
           profile: decision.profile, matchedRule: decision.matchedRule, requireApproval: decision.requireApproval,
           ...(decision.code ? { code: decision.code } : {}),
           ...pageFacts(decision),
-          ...(!request.facts && request.targetDescription ? { targetDescription: request.targetDescription } : {}),
+          ...keptDescription(request),
           // Of the facts, the one that names nothing on the screen: what was decided on could not be seen.
           ...(request.facts?.offscreen === true ? { offscreen: true } : {}),
           ...(request.facts?.destination?.offscreen === true ? { destinationOffscreen: true } : {}),
@@ -366,6 +366,28 @@ export function refusalFor(decision: PolicyDecision): ScreenRefusal {
     detail: { profile: decision.profile, matchedRule: decision.matchedRule, ...(reason ? { reason } : {}), ...pageFacts(decision) },
     ...(decision.retryable !== undefined ? { retryable: decision.retryable } : {}),
   })
+}
+
+/** The most characters of a description that a decision's line keeps, and how many of its characters are read for them. */
+export const DESCRIPTION_KEPT = 256
+const DESCRIPTION_READ = 4 * DESCRIPTION_KEPT
+
+/**
+ * What a decision's line keeps of what was asked for (`detail.targetDescription`): the request's `auditDescription`
+ * where it has one, else its `targetDescription`, on one line and cut to DESCRIPTION_KEPT characters, with a mark
+ * where it was cut. A person who approves is handed `targetDescription` as it is. The line is not: whoever wrote
+ * the words and whatever is in them, a line does not grow with them. Only the first DESCRIPTION_READ characters
+ * are read, so a text of any length costs the same. A request with target facts has no description on its line.
+ */
+function keptDescription(request: PolicyRequest): { targetDescription?: string } {
+  if (request.facts) return {}
+  const text = request.auditDescription ?? request.targetDescription
+  if (typeof text !== 'string') return {}
+  // Half a character at the end of what is read is not read.
+  const chars = Array.from(text.slice(0, DESCRIPTION_READ).replace(/[\uD800-\uDBFF]$/, '').replace(/\s+/g, ' ').trim())
+  const cut = chars.length > DESCRIPTION_KEPT || text.length > DESCRIPTION_READ
+  const line = cut ? `${chars.slice(0, DESCRIPTION_KEPT).join('')}…` : chars.join('')
+  return line ? { targetDescription: line } : {}
 }
 
 /** What a decision about a page whose browser is not known says of that, for a refusal and for the audit trail. */

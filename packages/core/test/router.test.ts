@@ -4442,6 +4442,166 @@ test('an intent asks a person once per kind of action, and a no ends it', async 
   assert.equal(twoChecks.desktop.of('act').length, 0)
 })
 
+// What a decision's line keeps of what was asked for. A person who approves is shown the words whole. The line is
+// kept, so it has a text of its own wherever the words name what a window shows or repeat what a caller wrote.
+
+/** The descriptions on the decision lines of a trail, in order. */
+const keptWords = (trail: AuditEntry[]): unknown[] => trail.filter(e => e.event === 'policy.decision' && e.detail?.targetDescription !== undefined).map(e => e.detail?.targetDescription)
+/** An approval handler that says yes and remembers the words it was shown. */
+const sayingYes = (shown: (string | undefined)[]) => ({ requestApproval: async (request: ApprovalRequest) => { shown.push(request.targetDescription); return { approved: true, by: 'reviewer' } } })
+const small = (trail: AuditEntry[]): boolean => trail.every(e => JSON.stringify(e).length < 1024)
+
+test('the decision line of a DevTools call names its method and the app, and the title of the page is shown to the person who approves and kept on no line', async () => {
+  const shown: (string | undefined)[] = [], trail: AuditEntry[] = []
+  const page = unboundPage({ bundles: { [HARBOR]: 'prompt' } }, { bundle: HARBOR }, { audit: { record: e => { trail.push(e) } }, approvals: sayingYes(shown) })
+  // A page with no title is listed by its address, path and query included.
+  const address = 'https://ledger.example/files/Crew%20list%202025.pdf?key=k-4f2a'
+  page.cdp.title = address
+  Object.assign(page.cdp, { pageInfo: async () => ({ title: '', url: address }) })
+  await page.session.cdp(alice, { window: page.window, method: 'Runtime.evaluate', params: { expression: '1' } })
+  // The person who approves is told which page it is: that is theirs to see. The trail keeps the method and the
+  // app, which is what the line of an act on the same page says of it.
+  assert.deepEqual([shown, keptWords(trail)], [[`Runtime.evaluate in ${address}`], ['Runtime.evaluate in CDP page']])
+  assert.doesNotMatch(JSON.stringify(trail), /ledger\.example|Crew|k-4f2a/)
+
+  // A title of any length: no line grows with it.
+  trail.length = 0
+  Object.assign(page.cdp, { pageInfo: async () => ({ title: 'Timetable '.repeat(104_858), url: 'https://ledger.example/' }) })
+  await page.session.cdp(alice, { window: page.window, method: 'Page.reload' })
+  assert.deepEqual([keptWords(trail), trail.filter(e => e.event === 'screen.cdp').map(e => e.detail?.method)], [['Page.reload in CDP page'], ['Page.reload']])
+  assert.ok(small(trail), String(trail.map(e => JSON.stringify(e).length)))
+  assert.equal(shown.at(-1)?.startsWith('Page.reload in Timetable Timetable '), true)
+
+  // The method is the caller's own word, of any length. The decision's line and the call's own line each keep 64
+  // characters of it, on one line. One that fits is as it came, above.
+  trail.length = 0
+  await page.session.cdp(alice, { window: page.window, method: 'M'.repeat(1_048_576) })
+  await page.session.cdp(alice, { window: page.window, method: 'Page.\n  reload' })
+  assert.deepEqual([keptWords(trail), trail.filter(e => e.event === 'screen.cdp').map(e => e.detail?.method)],
+    [[`${'M'.repeat(64)}… in CDP page`, 'Page. reload in CDP page'], [`${'M'.repeat(64)}…`, 'Page. reload']])
+  assert.ok(small(trail), String(trail.map(e => JSON.stringify(e).length)))
+
+  // A page in a browser's own window is told by the title of that window, as the helper lists it. The line names
+  // the app the window is of.
+  const served = Object.assign(fakePage().cdp, { browser: async () => ({ bundle: HARBOR }) })
+  const own = sessionFor({ page: served })
+  own.desktop.windows[0]!.title = 'Crew list for the north pier'
+  await own.session.cdp(alice, { window: MAIL, method: 'Page.reload' })
+  assert.deepEqual(keptWords(own.audit), ['Page.reload in Mail'])
+  assert.doesNotMatch(JSON.stringify(own.audit), /Crew|pier/)
+})
+
+test('a pointer model\'s instruction is shown to the person who approves, and no line of the trail keeps a word of it', async () => {
+  const shown: (string | undefined)[] = []
+  const { session, audit } = sessionFor({ config: { bundles: { 'com.apple.Mail': 'prompt' } }, approvals: sayingYes(shown) })
+  // An instruction is the caller's own text. It can quote what a window shows, and it can say what to type.
+  const instruction = 'Click the row "Crew list for the north pier, berth 12" and type harbor-4f2a'
+  await assert.rejects(session.vla(alice, { window: MAIL, instruction }), refusal('vla_unavailable'))
+  assert.deepEqual([shown, keptWords(audit)], [[`pointer model: ${instruction}`], ['pointer model in Mail']])
+  assert.doesNotMatch(JSON.stringify(audit), /Crew|berth|harbor-4f2a/)
+  // Of several the person is shown the first, as before, and the line says the same of all of them.
+  await assert.rejects(session.vla(alice, { window: MAIL, instructions: ['Click "Berth 12"', 'Type harbor-4f2a'] }), refusal('vla_unavailable'))
+  assert.deepEqual([shown.at(-1), keptWords(audit).at(-1)], ['pointer model: Click "Berth 12"', 'pointer model in Mail'])
+  // One of any length: no line grows with it.
+  await assert.rejects(session.vla(alice, { window: MAIL, instruction: `Click "${'x'.repeat(1_048_576)}"` }), refusal('vla_unavailable'))
+  assert.equal(keptWords(audit).at(-1), 'pointer model in Mail')
+  assert.ok(small(audit), String(audit.map(e => JSON.stringify(e).length)))
+  assert.doesNotMatch(JSON.stringify(audit), /Berth|harbor-4f2a|xxxx/)
+})
+
+test('the decision line of a menu intent keeps its path as a label is kept, and the person who approves is shown the path whole', async () => {
+  const shown: (string | undefined)[] = []
+  const prompting = () => sessionFor({ config: { bundles: { 'com.apple.Mail': 'prompt' } }, approvals: sayingYes(shown) })
+  // Names a menu shows are labels. A path of them that fits and reads like no address is on the line as it was shown.
+  const plain = prompting()
+  await plain.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'Open Recent', 'Crew list 2025.pdf'] })
+  assert.deepEqual([shown, keptWords(plain.audit)], [['menu File > Open Recent > Crew list 2025.pdf in Mail'], ['menu File > Open Recent > Crew list 2025.pdf in Mail']])
+
+  // An item that reads like an address or a path: the person sees it, and the line has the verb and the app.
+  const address = 'https://ledger.example/files/Crew%20list.pdf?key=k-4f2a'
+  for (const item of [address, '~/Documents/Crew list.pdf', 'Harbor/Ledgers/Crew list']) {
+    shown.length = 0
+    const { session, audit } = prompting()
+    await session.intent(alice, { verb: 'menu', window: MAIL, path: ['History', item] })
+    assert.deepEqual([shown, keptWords(audit)], [[`menu History > ${item} in Mail`], ['menu in Mail']], item)
+    assert.doesNotMatch(JSON.stringify(audit), /ledger\.example|Crew|k-4f2a|Documents/, item)
+  }
+
+  // An item of any length is cut where a label is, at 64 characters of the path, and no line grows with it.
+  const long = prompting()
+  await long.session.intent(alice, { verb: 'menu', window: MAIL, path: ['File', 'x'.repeat(1_048_576)] })
+  assert.deepEqual(keptWords(long.audit), [`menu File > ${'x'.repeat(57)}… in Mail`])
+  assert.ok(small(long.audit), String(long.audit.map(e => JSON.stringify(e).length)))
+
+  // A route that takes the front is asked about in more words, and its line says the same of the front. The item is
+  // in its menu both times: a name that is not there is not sought again in front.
+  const history = `m1 AXMenuBarItem "History"\n  m2 AXMenu "History"\n    m5 AXMenuItem "${address}"`
+  for (const [path, kept, menubar] of [[['File', 'Export', 'PNG'], 'menu File > Export > PNG in Mail', undefined], [['History', address], 'menu in Mail', history]] as const) {
+    shown.length = 0
+    const bar = prompting()
+    if (menubar) bar.desktop.menubar = menubar
+    bar.desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'disabled in the background', { retryable: true }) }
+    await bar.session.intent(alice, { verb: 'menu', window: MAIL, path: [...path] })
+    assert.deepEqual(shown, [`menu ${path.join(' > ')} in Mail`, `menu ${path.join(' > ')} in Mail, brought to the front`])
+    assert.deepEqual([...new Set(keptWords(bar.audit))], [kept, `${kept}, brought to the front`])
+    assert.doesNotMatch(JSON.stringify(bar.audit), /ledger\.example|Crew|k-4f2a/, path.join(' > '))
+  }
+})
+
+test('where a window has no app name the person who approves is told its title, and the decision line has the number of the window', async () => {
+  const shown: (string | undefined)[] = []
+  const { desktop, session, audit } = sessionFor({ config: { bundles: { 'com.example.quay': 'prompt' } }, approvals: sayingYes(shown) })
+  // A helper that names no app for a window: with no word for it at all, and with an empty one.
+  const frame = { x: 0, y: 0, width: 400, height: 300 }
+  desktop.windows.push({ window: 31, pid: 7, bundle: 'com.example.quay', title: 'Crew list for the north pier', frame, onscreen: true })
+  desktop.windows.push({ window: 32, pid: 7, bundle: 'com.example.quay', app: '', title: 'Berth 12 ledger', frame, onscreen: true })
+  await session.act(alice, { window: 31, act: 'press', target: { ref: 'e3' } })
+  await session.intent(alice, { verb: 'click', window: 31, target: 'Save' })
+  await session.intent(alice, { verb: 'menu', window: 31, path: ['File', 'Export'] })
+  await session.act(alice, { window: 32, act: 'press', target: { ref: 'e3' } })
+  assert.deepEqual(shown, ['press in Crew list for the north pier', 'click in Crew list for the north pier', 'menu File > Export in Crew list for the north pier', 'press in '])
+  // A title is what the window shows. The line has the window's number, which every other line of the call has too.
+  assert.deepEqual(keptWords(audit), ['press in window 31', 'click in window 31', 'menu File > Export in window 31', 'press in window 32'])
+  assert.doesNotMatch(JSON.stringify(audit), /Crew|pier|Berth|ledger/)
+
+  // The read that places a point in a page says what it is for, and of a window with no app name it says the same.
+  const lines: AuditEntry[] = []
+  shown.length = 0
+  const prompts = { ...new PolicyEngine().profileFor(alice).profile.effects, 'observe.ax': 'prompt' as const }
+  const engine = new PolicyEngine({ profiles: { careful: { name: 'careful', description: 'Asks before a read', effects: prompts } }, defaultProfile: 'careful' }, { approvals: sayingYes(shown), audit: { record: e => { lines.push(e) } } })
+  const paged = sessionFor({ page: fakePage().cdp, policy: engine })
+  delete paged.desktop.windows[0]!.app
+  paged.desktop.windows[0]!.title = 'Crew list for the north pier'
+  paged.desktop.tree = `${TREE}\n${WEB_AREA}`
+  await paged.session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 300, y: 200 } }, method: 'cdp' })
+  assert.deepEqual(shown, ['Find where the page shows in Crew list for the north pier, to place a point in it'])
+  assert.deepEqual(new Set(keptWords(lines)), new Set([`click in window ${MAIL}`, `Find where the page shows in window ${MAIL}, to place a point in it`]))
+  assert.doesNotMatch(JSON.stringify([lines, paged.audit]), /Crew|pier/)
+  await paged.session.close()
+})
+
+test('the words an embedding host gives an act are shown to the person who approves, and the decision line keeps them where they read like no address or path', async () => {
+  const shown: (string | undefined)[] = []
+  const { session, audit } = sessionFor({ config: { bundles: { 'com.apple.Mail': 'prompt' } }, approvals: sayingYes(shown) })
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' } } as const
+  const words = [
+    'press "Save" in the draft to the harbor office',
+    'press the link to https://ledger.example/files/Crew%20list.pdf?key=k-4f2a',
+    'attach\n~/Documents/Crew list.pdf',
+    `press "Save" in ${'the draft to the harbor office '.repeat(100)}`,
+    `press "Save" in Harbor/Ledger ${'and on '.repeat(200)}`,
+  ]
+  for (const targetDescription of words) await session.act(alice, { ...press, targetDescription })
+  // The person is shown each as the host wrote it.
+  assert.deepEqual(shown, words)
+  // The line keeps the first, and of the long one a line of 256 characters. Words with an address or a path in
+  // them are not kept: the line then has the session's own sentence. Nor are words that go on past what is read
+  // with a slash in the part that is read, since a path can be told only by its end.
+  assert.deepEqual(keptWords(audit), [words[0], 'press in Mail', 'press in Mail', `${words[3]!.slice(0, 256)}…`, 'press in Mail'])
+  assert.doesNotMatch(JSON.stringify(audit), /ledger\.example|Crew|k-4f2a|Documents|Harbor\/Ledger/)
+  assert.ok(small(audit), String(audit.map(e => JSON.stringify(e).length)))
+})
+
 test('a route that takes the front is not asked for while the helper is still away', async () => {
   const asked: string[] = []
   const prompting = () => sessionFor({ config: { bundles: { 'com.apple.Mail': 'prompt' } }, approvals: { requestApproval: async request => { asked.push(request.actionClass); return { approved: true, by: 'reviewer' } } } })

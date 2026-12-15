@@ -227,6 +227,7 @@ final class Helper {
     case "window_manage": return try windowManage(r)
     case "browser_info": return try browserInfo(r)
     case "open_url": return try openURL(r)
+    case "open_url_guard": return try openURLGuard(r)
     case "launch_guard": return try launchGuard(r)
     case "stop": stop(reason: "request"); return ["armed": false]
     case "arm": arm(); return ["armed": true]
@@ -254,6 +255,8 @@ final class Helper {
                              "changes_quiet": true,
                              // `launch_guard` is answered: core asks it before it starts an app that is not to come forward.
                              "launch_guard": true,
+                             // `open_url_guard` is answered: core asks it before it asks a person to approve a page.
+                             "open_url_guard": true,
                              // An act request's `paste: false` is read: such an act never puts text on the pasteboard.
                              "act_no_paste": true,
                              // An act request's `borrow_focus` is read: a click may send its control's key behind other apps.
@@ -297,6 +300,29 @@ final class Helper {
       reply["launched"] = app.isFinishedLaunching
     }
     return reply
+  }
+
+  /// Asked by core before it asks a person to approve a page: the refusal the page would get now because an
+  /// agent holds the foreground (BrowserOpener.heldBack), or nothing. A person's yes is not kept from one call to
+  /// the next, so a page that is refused for the hold after they were asked would have them asked again at each
+  /// retry. Nothing is sent to the browser, macOS is asked nothing, and nothing is recorded. `app` is the name
+  /// the refusal says for a browser that is not running, as the caller gave it. Whether such a browser may be
+  /// started is not answered here: core asks `launch_guard` for that, before the person too.
+  func openURLGuard(_ r: Request) throws -> JSON {
+    let agent = try r.require(Agent.parse(r.raw["agent"]), "agent")
+    let bundle = try r.require(r.string("bundle"), "bundle")
+    let reuse = try r.flag("reuse", default: true), activate = try r.flag("activate", default: false)
+    guard let family = BrowserFamily.of(bundle: bundle) else { throw Self.unsupportedBrowser(bundle) }
+    if hiddenApps.contains(bundle) { throw ScreenError(.hiddenApp, "\(Agent.shown(bundle, limit: 80)) is hidden from agents") }
+    let app = Browsers.running(bundle: bundle)
+    let named = Agent.shown(r.string("app") ?? "", limit: 80)
+    let name = app?.localizedName ?? (named.isEmpty ? Agent.shown(bundle, limit: 80) : named)
+    // A browser that is not running has no process to read: `heldBack` is told so, and reads none.
+    let target = BrowserOpener.Target(pid: app?.processIdentifier ?? 0, bundle: bundle, name: name, family: family)
+    // The address is not read for this question.
+    let asked = BrowserOpener.Request(agent: agent.id, url: "", reuse: reuse, activate: activate)
+    if let held = opener.heldBack(asked, in: target, running: app != nil, foreground: { [self] in leases.foregroundLease?.agent }) { throw held }
+    return [:]
   }
 
   /// Asked by core right before it starts an app for an agent that is not to come forward: the refusal of a start
@@ -387,6 +413,8 @@ final class Helper {
                                            heldBy: leases.holder(ofWindow: w.id), openedBy: WindowLedger.mark(of: agent.id)),
                        "reused": opened.reused, "family": family.rawValue]
     if let restored = opened.frontRestored { reply["front_restored"] = restored }
+    // The browser is the app in front now and was not when it was asked for the window: it came forward.
+    if opened.cameForward { reply["came_forward"] = true }
     let covers = w.onscreen ? Windows.occludedBy(w.id, region: w.frame) : []
     if !covers.isEmpty { reply["occluded"] = true; reply["occludedBy"] = covers.map(Int.init) }
     log("open_url: \(agent.name) \(opened.reused ? "sent a page to its window" : "opened window") \(w.id) in \(name)\(covers.isEmpty ? "" : ", covered")")

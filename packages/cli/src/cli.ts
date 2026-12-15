@@ -85,8 +85,8 @@ Commands
                                         --activate under this caller's own hold.
                                         a browser that is not running is not started under a hold, nor a Chromium-family one
                                         while the person is active. detail.started: a refused call had started the browser
-                                        frontRestored: false: the new window is in front of the browser's others, as in a
-                                        browser that is behind
+                                        frontRestored: false: the new window is in front of the browser's others. front says
+                                        whether that browser is the app in front
                                         occluded: the window is wholly covered, and a Chromium-family browser then has no page
                                         to read. only http and https; this Mac, link-local addresses and the policy file's
                                         protectedHosts are refused. the first open in a browser makes macOS ask a person
