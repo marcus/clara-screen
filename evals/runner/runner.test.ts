@@ -4,6 +4,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { loadRuns, renderReport } from '../report/generate-html.ts';
 import { SUITE, tasksInBucket } from '../tasks/suite.ts';
 import { BUCKETS, validateSuite, validateTask } from '../tasks/types.ts';
@@ -603,6 +604,58 @@ test('cdp-dom declines visual-only tasks and the playground when no page is give
   assert.equal(new CdpDomDriver({ playground: '/tmp/p.html' }).skipReason(task('web-save-button')), null);
   assert.equal(surfaceUrl(task('web-save-button'), '/tmp/p.html'), 'file:///tmp/p.html');
   assert.match(surfaceUrl(task('visual-canvas-shape'))!, /^data:text\/html;base64,/);
+});
+
+// --- how the baseline driver waits for a browser, shown on a stand-in for one -----------------------------------------
+
+test("the baseline driver gives a browser's first commands a longer wait than any later one, and says which wait ran out", async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'clara-eval-stand-in-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const quoted = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
+  const standIn = fileURLToPath(new URL('./stand-in-browser.ts', import.meta.url));
+  let made = 0;
+  /**
+   * A program the driver starts in a browser's place (stand-in-browser.ts). It answers command n after `waits[n]`
+   * milliseconds, never where that is null, and at once past the end of the list.
+   */
+  const browser = (waits: (number | null)[]): string => {
+    const path = join(dir, `browser-${++made}`);
+    writeFileSync(path, `#!/bin/sh\nexec ${quoted(process.execPath)} ${quoted(standIn)} ${quoted(JSON.stringify(waits))}\n`, { mode: 0o755 });
+    return path;
+  };
+
+  // The waits a page gets when it is given none: a minute for the commands it is set up with, and for every
+  // command after them the fifteen seconds that all of them had.
+  const usual = await CdpPage.launch(browser([]));
+  try {
+    assert.deepEqual(usual.limits, { first: 60_000, later: 15_000 });
+  } finally {
+    await usual.close();
+  }
+
+  // A browser that takes longer over each of its first answers than a later command is given. The page comes up,
+  // because those two wait the longer time.
+  const slow = await CdpPage.launch(browser([300, 300]), { later: 100 });
+  try {
+    assert.deepEqual(slow.limits, { first: 60_000, later: 100 });
+  } finally {
+    await slow.close();
+  }
+
+  // A browser that never answers its first command, and one that answers it and not the second. The start is
+  // given up when the longer wait is over, and the error says that it was the start, which command, and how long.
+  await assert.rejects(CdpPage.launch(browser([null]), { first: 300, later: 50 }), { message: 'the browser gave no answer to Emulation.setDeviceMetricsOverride, one of its first commands, in 0.3 s' });
+  await assert.rejects(CdpPage.launch(browser([0, null]), { first: 300, later: 50 }), { message: 'the browser gave no answer to Page.enable, one of its first commands, in 0.3 s' });
+
+  // A command after those is as it was: the shorter wait, and the sentence it had.
+  const page = await CdpPage.launch(browser([0, 0, null]), { first: 10_000, later: 100 });
+  try {
+    const began = Date.now();
+    await assert.rejects(page.send('Runtime.evaluate', { expression: '1' }), { message: 'CDP Runtime.evaluate timed out' });
+    assert.ok(Date.now() - began < 5000, 'a later command does not wait as long as a first one');
+  } finally {
+    await page.close();
+  }
 });
 
 test('cdp-dom drives a real headless page: click, type, precondition, verdict', { skip: findChrome() ? false : 'no Chrome on this machine' }, async () => {
