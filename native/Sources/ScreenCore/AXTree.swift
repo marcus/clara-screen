@@ -207,6 +207,11 @@ public enum AXTree {
     /// Web areas the walk came to, in view or not. Zero does not say the window has no page: a skeleton does not
     /// count them, and a walk that a limit stopped, or one kept to a few levels, may not have come to it.
     public var webAreas: Int = 0
+    /// The ref of the menu bar item a read with `Options.collapseAppleMenu` kept shut as the Apple menu, by its
+    /// title or by standing first in the bar: the one its listing or its closing line tells the caller to read by
+    /// ref. A caller that follows a path of names holds that item to be the Apple menu whatever it is titled. Nil
+    /// when the read gave the item no ref (a skeleton, a listing the byte limit ended before it).
+    public var appleMenu: String?
     /// A window that is still loading can have a root but no children. Never keep that miss for the cache TTL, nor a
     /// read the app did not finish answering.
     public var cacheable: Bool { refs > 0 && surfaces.isEmpty && !timedOut && unanswered == 0 }
@@ -243,6 +248,13 @@ public enum AXTree {
     /// of an 8 KB read), so the bytes go to the app's own menus. A query or role search does not look inside it
     /// either, and says so after its matches, since a match there is one it did not find. Only a read that starts
     /// in it goes in: one of its ref, or of the ref of something in it.
+    ///
+    /// The Apple menu is known by its title (`isAppleMenu`) and by where it stands: macOS puts it first in every
+    /// app's menu bar, whatever it is titled there. So in a read that starts at a menu bar the bar's first item is
+    /// taken for it as well, and `Result.appleMenu` names the item that was kept shut. A bar that starts with a menu
+    /// of the app's own has that menu kept shut the same way: it is read by its ref. So has a bar drawn inside a
+    /// window, where a read with this option starts at it by its ref: the walk does not know whose bar it was given.
+    /// A bar the walk meets below where it started is not the app's, and its first menu is read like the others.
     public var collapseAppleMenu = false
     /// More of every label and value than the `labelWidth` and `valueWidth` characters of a listing, from the bytes
     /// that listing leaves under the limit: the same elements are listed, the shortest of the cut texts are whole,
@@ -372,7 +384,11 @@ public enum AXTree {
     i.label.isEmpty ? (subroleLabels[i.subrole] ?? "") : i.label
   }
 
-  /// The system's Apple menu in an app's menu bar.
+  /// The system's Apple menu in an app's menu bar, by its title. Accessibility gives a menu bar item no identifier,
+  /// and its role and subrole are those of every other menu, so the title is all an item says of itself. Where the
+  /// item stands is the other mark, and each guard adds it where it has the bar: the first item of a menu bar is
+  /// the Apple menu whatever it is titled (`Options.collapseAppleMenu`, `MenuShortcuts.search`,
+  /// `Platform.firstMenuBarItem`).
   public static func isAppleMenu(_ i: NodeInfo) -> Bool { i.role == "AXMenuBarItem" && i.label == "Apple" }
 
   /// A menu separator: an untitled, disabled menu item.
@@ -1019,6 +1035,8 @@ public enum AXTree {
     var inWeb = false      // under a web area
     var webAreas = 0
     var appleMenuPassed: String?   // a search passed the Apple menu by: its ref, for the line that says so
+    var applePlace: S.Element?     // the first item of the menu bar the read starts at: the Apple menu, whatever its title
+    var appleMenu: String?         // the ref of the item kept shut as the Apple menu, for `Result.appleMenu`
     var marks: [(ref: String, frame: CGRect)] = []
     var seen = Set<S.Element>()
     let windowClip = clip
@@ -1228,10 +1246,12 @@ public enum AXTree {
       defer { inWeb = outerWeb }
       // The Apple menu is not gone into from above it, listing or searching (see `collapseAppleMenu`). A listing says
       // so under its line. A search says so after its matches, with the ref to read it by, listed or not.
-      if options.collapseAppleMenu, raw > 0, isAppleMenu(info) {
+      if options.collapseAppleMenu, raw > 0, isAppleMenu(info) || e == applePlace {
         if filtering {
           appleMenuPassed = listed ?? ref(e, info)
+          appleMenu = appleMenu ?? appleMenuPassed
         } else if let listed, !counting {
+          appleMenu = appleMenu ?? listed
           let note = String(repeating: "  ", count: min(nextIndent, 16)) + "… Apple menu not expanded; read it with ref \(listed)\n"
           if out.utf8.count + note.utf8.count <= limit { appendLine(note) }
         }
@@ -1264,7 +1284,11 @@ public enum AXTree {
                   cap: cap, listed: listed, parentLabel: childParentLabel, context: childContext)
         return
       }
-      let kids = orderWithInfo(source.children(e), parent: info, source: source)
+      let unordered = source.children(e)
+      // Where the read starts at a menu bar, its first item is the Apple menu (see `collapseAppleMenu`): taken as the
+      // app gives its items, before they are put in listing order.
+      if options.collapseAppleMenu, raw == 0, info.role == "AXMenuBar" { applePlace = unordered.first }
+      let kids = orderWithInfo(unordered, parent: info, source: source)
       // Safari's "Tab bar, N tabs" is a provider list of tab buttons. Its label and ref give agents the
       // count and a way to expand it. Keep other controls and tab groups inside the web page.
       let compactTabs = options.inline && !filtering && listed != nil && info.subrole == "AXOpaqueProviderList"
@@ -1459,7 +1483,7 @@ public enum AXTree {
     return Result(text: end.text, refs: refs, truncated: truncated || menuTruncated || capNoted, visited: visited + menuVisited, uniqueRef: uniqueRef,
                   marks: marks, omitted: omitted + menuOmitted, omittedAtLeast: atLeast, timedOut: timedOut, surfaces: surfaceList,
                   clipped: end.clipped, soleRef: end.sole ? lastRef : nil, offscreen: outsideTotal, unanswered: unanswered,
-                  webAreas: webAreas)
+                  webAreas: webAreas, appleMenu: appleMenu)
   }
 
   /// Whether a read is kept to the web page in its window, from the request's `in` field: only `web` is a scope.
@@ -1555,6 +1579,8 @@ public enum AXTree {
       } else {
         children = source.children(e)
       }
+      // As in `render`: the first item of the menu bar the read starts at is the Apple menu, whatever its title.
+      let applePlace = options.collapseAppleMenu && raw == 0 && info.role == "AXMenuBar" ? children.first : nil
       let ordered: [(S.Element, NodeInfo)]
       var hitLimit = false, hitTimeout = false
       if collectionRoles.contains(info.role) || children.count > pageSize {
@@ -1598,7 +1624,7 @@ public enum AXTree {
         let shown = !hidden && listable
         if shown { total += 1; if isActionable(ci) { actionable += 1 } }
         // A count goes no further into the Apple menu than a listing does (see `collapseAppleMenu`).
-        if options.collapseAppleMenu, isAppleMenu(ci) { continue }
+        if options.collapseAppleMenu, isAppleMenu(ci) || c == applePlace { continue }
         let container = !hidden && isSkeletonContainer(ci)
         var index: Int?
         if container { index = entries.count; entries.append(Entry(element: c, info: ci, level: level + 1, away: away)) }

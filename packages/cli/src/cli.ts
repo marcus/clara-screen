@@ -186,7 +186,8 @@ Commands
          in blockedBy: act in the dialog first. intent click on that ref ends as blocked too, and so does a
          menu path that stops at an item the dialog has disabled. by ref, a command the dialog has disabled is
          refused as disabled, like any disabled control, and names no dialog: ax --menubar names it, in blockedBy.
-         the Apple menu is refused by path and by ref
+         the Apple menu is refused by path and by ref: the item titled Apple, and the first item of the
+         menu bar whatever it is titled
          for cells, one untargeted type sends real Tab and Return keys on macOS, e.g. --text $'Drink\\tPrice\\n'
          act action --name choose --text "Upper deck" --target e12 is the one act behind intent choose. With no
          method it stays in the background and answers needs_foreground where a menu has to open or keys

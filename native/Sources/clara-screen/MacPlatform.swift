@@ -515,12 +515,26 @@ final class MacPlatform: Platform {
     return (names as? [String])?.contains(attribute) == true
   }
 
-  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String? {
-    AX.triggerMenuShortcut(pid: pid, combo: combo, matching: path)
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String, before press: () throws -> Void) throws -> String? {
+    try AX.triggerMenuShortcut(pid: pid, combo: combo, matching: path, before: press)
   }
-  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String? { AX.triggerMenuShortcut(pid: pid, combo: combo) }
-  func pasteText(_ text: String, pid: Int32) -> String? { AX.pasteText(text, pid: pid) }
-  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void) -> String? {
-    AX.pasteText(text, pid: pid, restoration: restoration)
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, before press: () throws -> Void) throws -> String? {
+    try AX.triggerMenuShortcut(pid: pid, combo: combo, before: press)
+  }
+  /// The first item of the bar that the app of `e` names as its menu bar (AX.firstMenuBarItem). The app is the
+  /// process the element itself belongs to, not the one of the window it was reached through: a status item is
+  /// reached through the menu bar's own window. The helper's own elements are in no app's menu bar, and the helper
+  /// does not ask itself.
+  func firstMenuBarItem(appOf e: El) -> (item: El?, answered: Bool) {
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(e.e, &pid) == .success, pid > 0, pid != selfPid else { return (nil, true) }
+    let first = AX.firstMenuBarItem(pid: pid)
+    return (first.item.map(El.init), first.answered)
+  }
+  func pasteText(_ text: String, pid: Int32, before press: () throws -> Void) throws -> String? {
+    try AX.pasteText(text, pid: pid, before: press)
+  }
+  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void, before press: () throws -> Void) throws -> String? {
+    try AX.pasteText(text, pid: pid, restoration: restoration, before: press)
   }
 }

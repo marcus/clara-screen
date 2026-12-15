@@ -541,7 +541,8 @@ final class KeysTests: XCTestCase {
 
   func testTheMenuRouteNeverFindsASessionShortcut() throws {
     let src = FakeAX(nodes: [
-      "bar": (NodeInfo(role: "AXMenuBar"), ["file", "finder"]),
+      "bar": (NodeInfo(role: "AXMenuBar"), ["apple", "file", "finder"]),
+      "apple": (NodeInfo(role: "AXMenuBarItem", label: "Apple"), []),
       "file": (NodeInfo(role: "AXMenuBarItem", label: "File"), ["fileMenu"]),
       "fileMenu": (NodeInfo(role: "AXMenu"), ["trash", "out", "quit"]),
       "trash": (NodeInfo(role: "AXMenuItem", label: "Empty Trash", shortcut: MenuShortcut(char: "\u{8}", virtualKey: 51, modifiers: 1)), []),

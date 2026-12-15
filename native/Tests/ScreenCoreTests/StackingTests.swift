@@ -365,4 +365,110 @@ final class StackingTests: XCTestCase {
     _ = render(own, root: "apple", max: 8192, AXTree.Options(allowZeroFrame: true, includeRoot: true, skeleton: true, collapseAppleMenu: true))
     XCTAssertTrue(own.into.contains("recentMenu"), "\(own.into)")
   }
+
+  // MARK: 6: the Apple menu by where it stands
+
+  /// `menuBar` on a Mac that titles its Apple menu otherwise. The menu stands first all the same, and nothing in the
+  /// bar is titled "Apple".
+  func retitledBar(_ title: String = "Orchard", recent: Int = 40) -> FakeAX {
+    var bar = menuBar(recent: recent)
+    bar.nodes["apple"]!.0.label = title
+    return bar
+  }
+
+  func testTheFirstItemOfAMenuBarIsKeptShutWhateverItsTitle() {
+    let src = Asked(retitledBar())
+    let r = render(src, AXTree.Options(allowZeroFrame: true, collapseAppleMenu: true))
+    XCTAssertFalse(r.truncated, r.text)
+    XCTAssertTrue(r.text.hasPrefix("e1 AXMenuBarItem \"Orchard\" press\n  … Apple menu not expanded; read it with ref e1\n"), r.text)
+    XCTAssertEqual(r.appleMenu, "e1", "the read names the item it kept shut")
+    for word in inApple.words { XCTAssertFalse(r.text.contains(word), word) }
+    XCTAssertEqual(src.into.filter(inApple.elements.contains), [], "nothing in it was asked for what is under it")
+    // The second item is the app's own menu: it and the menus after it are read as they were.
+    for item in ["Preferences…", "Import", "Select All", "Top", "Zoom"] { XCTAssertTrue(r.text.contains("\"\(item)\""), item) }
+    XCTAssertEqual(r.text.components(separatedBy: "Apple menu not expanded").count, 2, "one item is kept shut: \(r.text)")
+    // A bar whose Apple menu has its usual title names it the same way.
+    XCTAssertEqual(render(menuBar(), AXTree.Options(allowZeroFrame: true, collapseAppleMenu: true)).appleMenu, "e1")
+
+    // An item with no title at all is kept shut by where it stands.
+    let untitled = Asked(retitledBar(""))
+    let bare = render(untitled, AXTree.Options(allowZeroFrame: true, collapseAppleMenu: true))
+    for word in inApple.words { XCTAssertFalse(bare.text.contains(word), word) }
+    XCTAssertEqual(untitled.into.filter(inApple.elements.contains), [])
+    XCTAssertTrue(bare.text.contains("\"Preferences…\""), bare.text)
+
+    // A menu titled "Apple" further along is kept shut as it was: the title still counts.
+    var both = retitledBar()
+    both.nodes["view"]!.0.label = "Apple"
+    let two = render(both, AXTree.Options(allowZeroFrame: true, collapseAppleMenu: true))
+    XCTAssertFalse(two.text.contains("\"Top\"") || two.text.contains("\"Bottom\""), two.text)
+    XCTAssertEqual(two.text.components(separatedBy: "Apple menu not expanded").count, 3, two.text)
+    XCTAssertEqual(two.appleMenu, "e1", "the one that stands first is the one named")
+
+    // A read that is not of a menu bar keeps nothing shut, by title or by place.
+    let plain = render(retitledBar(recent: 3), AXTree.Options(allowZeroFrame: true))
+    XCTAssertTrue(plain.text.contains("\"About This Mac\""), plain.text)
+    XCTAssertNil(plain.appleMenu)
+  }
+
+  func testASearchAndACountPassTheFirstItemByWhateverItsTitle() {
+    let note = "… the Apple menu was not searched; read it with ref e1\n"
+    // Words that stand only in the first menu find nothing, and the read says where it did not look.
+    for query in ["recent", "document name", "About This Mac"] {
+      let src = Asked(retitledBar())
+      let r = render(src, AXTree.Options(allowZeroFrame: true, query: query, collapseAppleMenu: true))
+      XCTAssertEqual(r.text, note, query)
+      XCTAssertEqual(r.refs, 0, query)
+      XCTAssertEqual(r.appleMenu, "e1", query)
+      XCTAssertEqual(src.into.filter(inApple.elements.contains), [], "\(query): nothing in the first menu was asked for what is under it")
+    }
+    let src = Asked(retitledBar())
+    let byRole = render(src, max: 8192, AXTree.Options(allowZeroFrame: true, role: "menuitem", collapseAppleMenu: true))
+    XCTAssertEqual(byRole.refs, 12, byRole.text)
+    XCTAssertTrue(byRole.text.hasSuffix(note), byRole.text)
+    for word in inApple.words { XCTAssertFalse(byRole.text.contains(word), word) }
+    XCTAssertEqual(src.into.filter(inApple.elements.contains), [])
+    // Its own line is a match like any other item of the bar, and the note names the same ref.
+    let itself = render(retitledBar(), AXTree.Options(allowZeroFrame: true, query: "orchard", collapseAppleMenu: true))
+    XCTAssertEqual(itself.text, "e1 AXMenuBarItem \"Orchard\" press\n" + note)
+    // A skeleton counts what an ordinary read would list, and goes no further into the first menu than that does.
+    let counted = Asked(retitledBar(recent: 100))
+    let skeleton = render(counted, max: 8192, AXTree.Options(allowZeroFrame: true, skeleton: true, collapseAppleMenu: true))
+    XCTAssertEqual(counted.into.filter(inApple.elements.contains), [], "nothing in the first menu was asked for what is under it")
+    XCTAssertTrue(skeleton.text.contains("… Apple menu not expanded; read it with ref "), skeleton.text)
+    for word in inApple.words { XCTAssertFalse(skeleton.text.contains(word), word) }
+  }
+
+  func testOnlyTheMenuBarAReadStartsAtHasAnAppleMenuByPlace() {
+    // A read by the ref of the app's own menu starts below the bar: what stands first under it is no Apple menu.
+    let byRef = render(retitledBar(), root: "app", AXTree.Options(allowZeroFrame: true, includeRoot: true, collapseAppleMenu: true))
+    XCTAssertTrue(byRef.text.contains("\"Preferences…\""), byRef.text)
+    XCTAssertFalse(byRef.text.contains("Apple menu"), byRef.text)
+    XCTAssertNil(byRef.appleMenu)
+    // By the ref of the first item itself the read goes in, as it does for one titled "Apple".
+    let own = render(retitledBar(recent: 3), root: "apple", AXTree.Options(allowZeroFrame: true, includeRoot: true, collapseAppleMenu: true))
+    XCTAssertTrue(own.text.contains("\"About This Mac\"") && own.text.contains("number 2.3mf"), own.text)
+    XCTAssertFalse(own.text.contains("Apple menu not expanded"), own.text)
+    // A menu bar that a page draws inside a window is not the app's. A read that meets one below where it starts
+    // lists its first menu like the others.
+    let page = FakeAX(nodes: [
+      "area": (NodeInfo(role: "AXGroup", label: "Crossings", frame: .zero), ["pagebar"]),
+      "pagebar": (NodeInfo(role: "AXMenuBar", frame: .zero), ["routes", "fares"]),
+      "routes": (NodeInfo(role: "AXMenuBarItem", label: "Routes", actions: ["AXPress"], frame: .zero), ["routesMenu"]),
+      "routesMenu": (NodeInfo(role: "AXMenu", frame: .zero), ["islay"]),
+      "islay": (NodeInfo(role: "AXMenuItem", label: "Islay", actions: ["AXPress"], frame: .zero), []),
+      "fares": (NodeInfo(role: "AXMenuBarItem", label: "Fares", actions: ["AXPress"], frame: .zero), []),
+    ])
+    let inPage = render(page, root: "area", AXTree.Options(allowZeroFrame: true, includeRoot: true, collapseAppleMenu: true))
+    XCTAssertTrue(inPage.text.contains("\"Islay\""), inPage.text)
+    XCTAssertFalse(inPage.text.contains("Apple menu"), inPage.text)
+    XCTAssertNil(inPage.appleMenu)
+    // A read with the option that starts at such a bar by its ref does not know whose bar it is: the first menu is
+    // kept shut, the read names it, and the menu after it is listed.
+    let atPageBar = render(page, root: "pagebar", AXTree.Options(allowZeroFrame: true, includeRoot: true, collapseAppleMenu: true))
+    XCTAssertFalse(atPageBar.text.contains("\"Islay\""), atPageBar.text)
+    XCTAssertTrue(atPageBar.text.contains("\"Fares\""), atPageBar.text)
+    XCTAssertNotNil(atPageBar.appleMenu)
+    XCTAssertTrue(atPageBar.text.contains("… Apple menu not expanded; read it with ref \(atPageBar.appleMenu ?? "none")\n"), atPageBar.text)
+  }
 }

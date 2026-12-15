@@ -217,15 +217,31 @@ public protocol Platform: AnyObject {
   /// Presses the app's enabled menu item whose key equivalent `combo` is, through accessibility, and returns its path
   /// ("Edit > Select All"); nil when no menu item has it (a Chromium shortcut, a key no menu lists), and when the
   /// menu bar was not read to the end (MenuShortcuts.search).
-  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String?
+  ///
+  /// `before` is asked once the search has found the item, and the item is pressed right after it. The search of a
+  /// slow menu bar takes seconds, so what an act asks before it sends anything is asked there again, of the moment
+  /// of the press and not of the moment the search began (Runner.beforeMenuPress). What it throws is thrown on, and
+  /// nothing was pressed. It is not asked where there is no item to press.
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, before press: () throws -> Void) throws -> String?
   /// A guarded command must match the actual enabled menu item at dispatch.
-  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String?
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String, before press: () throws -> Void) throws -> String?
   /// Includes disabled equivalents. Only a combination that no menu lists can use window events directly: a menu
   /// bar that was not read to the end may list it.
   func menuEquivalent(pid: Int32, combo: Keys.Combo) -> MenuEquivalent
+  /// The first item of the menu bar of the app that `item` belongs to, the bar that app names as its menu bar: the
+  /// Apple menu, whatever it is titled. Not an item of the bar its status items hang from. The app is the one the
+  /// element itself belongs to, whichever window it was reached through. `item` is nil for an app that names no
+  /// menu bar and for one that did not answer, and `answered` tells the two apart: an app too busy to say may have
+  /// a menu bar all the same. It has no default, so that no platform leaves the Apple menu to its title alone
+  /// unasked.
+  func firstMenuBarItem(appOf item: Element) -> (item: Element?, answered: Bool)
   /// Copies `text` to the pasteboard, presses Edit > Paste, and restores the prior pasteboard. Never called for secure fields.
-  func pasteText(_ text: String, pid: Int32) -> String?
-  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void) -> String?
+  ///
+  /// `before` is asked with the text on the pasteboard and the item found, and the item is pressed right after it,
+  /// as for a shortcut's menu item: the searches of the menu bar and the staging of the text take time. What it
+  /// throws is thrown on once the pasteboard is put back, and nothing was pasted.
+  func pasteText(_ text: String, pid: Int32, before press: () throws -> Void) throws -> String?
+  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void, before press: () throws -> Void) throws -> String?
   /// Replaces a text field's whole value without a key window: selects all of it through AXSelectedTextRange, reads
   /// the selection back, then writes AXSelectedText. Follows vercel-labs/agent-desktop (Apache-2.0), cell_editor.rs.
   func replaceTextViaSelection(_ e: Element, _ s: String) -> AXOutcome
@@ -333,7 +349,7 @@ private struct ShortcutSource: AXSource {
 }
 
 public extension Platform {
-  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String? { nil }
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String, before press: () throws -> Void) throws -> String? { nil }
   func documentHost(_ w: WindowInfo) -> String? { nil }
   func policyHit(_ w: WindowInfo, at point: CGPoint) -> (element: Element, labels: [String])? {
     guard let hit = pickCandidates(pid: w.pid, at: point).first(where: { $0.window == w.id }) else { return nil }
@@ -365,8 +381,8 @@ public extension Platform {
   func finishCursor(agent: Agent, interrupted: Bool) {}
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool { focusedWindow(pid: w.pid) == w.id }
   func keyFocus(pid: Int32) -> KeyFocus { .unreadable }
-  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void) -> String? {
-    pasteText(text, pid: pid)
+  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void, before press: () throws -> Void) throws -> String? {
+    try pasteText(text, pid: pid, before: press)
   }
   func isFocusedSecure(pid: Int32) -> Bool { false }
   func isInsideWebArea(_ e: Element) -> Bool { false }
@@ -697,10 +713,12 @@ public final class Runner<P: Platform> {
   /// The one way an act reaches the pasteboard: Edit > Paste pressed with the text staged there, and what was on it
   /// put back. An act whose request keeps the pasteboard out (`paste: false`, a caller whose policy does not allow
   /// the clipboard) stages nothing: this answers nil, as it does for an app with no Paste to press, so the keys
-  /// carry the text, and the act is marked as kept from pasting.
-  private func paste(_ text: String, _ a: ActRequest, _ w: WindowInfo, _ d: Delivery) -> String? {
+  /// carry the text, and the act is marked as kept from pasting. The press is held to what the act asks before it
+  /// sends (beforeMenuPress): a refusal there is thrown on, with the pasteboard put back and nothing pasted.
+  private func paste(_ text: String, _ a: ActRequest, _ w: WindowInfo, start: Date, foreground: Bool, _ d: Delivery) throws -> String? {
     guard a.paste else { d.pasteWithheld = true; return nil }
-    return platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 })
+    return try platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 },
+                                  before: { try self.beforeMenuPress(a, w, start, foreground) })
   }
 
   /// The failure of an act that was kept from pasting says so (`paste_withheld`), whatever went wrong. Where the
@@ -3282,7 +3300,7 @@ public final class Runner<P: Platform> {
     if !foreground { try checkKeyWindow(w) }
     try checkCancelled(start, a, foreground)
     if focusedNow, a.paste { platform.pause(0.05) }   // let WebKit re-validate Edit > Paste after taking focus
-    guard let path = paste(text, a, w, d) else { return (true, false, nil, nil) }
+    guard let path = try paste(text, a, w, start: start, foreground: foreground, d) else { return (true, false, nil, nil) }
     d.went()
     if let before = target.before {
       if waitForChange(target.element, from: before) != nil {
@@ -3531,7 +3549,7 @@ public final class Runner<P: Platform> {
     guard let combo = (try? Keys.parseSequence("cmd+a"))?.first else { return false }
     if !foreground { try checkKeyWindow(w) }
     try checkCancelled(start, a, foreground)
-    if platform.triggerMenuShortcut(pid: w.pid, combo: combo) != nil {
+    if try platform.triggerMenuShortcut(pid: w.pid, combo: combo, before: { try self.beforeMenuPress(a, w, start, foreground) }) != nil {
       d.went()
       d.combosSent += 1
       return true
@@ -3704,7 +3722,7 @@ public final class Runner<P: Platform> {
     let pastes = a.method == .auto || (foreground && text.count > 1 && text.contains(where: { $0 == "@" || !$0.isASCII }))
     if pastes, !movesFocus, foreground || (try? checkKeyWindow(w)) != nil {
       try checkCancelled(start, a, foreground)
-      if let path = paste(text, a, w, d) {
+      if let path = try paste(text, a, w, start: start, foreground: foreground, d) {
         d.went()
         extra["fallback"] = "paste"; extra["menu_item"] = path
         // No key follows a paste that was pressed, as for a `type`. One that does not show went to whatever has
@@ -4305,9 +4323,12 @@ public final class Runner<P: Platform> {
             // adapter ignores disabled branches and can find another enabled copy of the command.
             try checkCancelled(start, a, foreground)
             try checkKeyWindow(w)
-            let pressed = a.expectedFacts == nil
-              ? platform.triggerMenuShortcut(pid: w.pid, combo: combo)
-              : platform.triggerMenuShortcut(pid: w.pid, combo: combo, matching: hit.path)
+            // The press searches the bar for the item itself, which can take as long again, and asks once more
+            // with the item found.
+            let hold = { try self.beforeMenuPress(a, w, start, foreground) }
+            let pressed = try a.expectedFacts == nil
+              ? platform.triggerMenuShortcut(pid: w.pid, combo: combo, before: hold)
+              : platform.triggerMenuShortcut(pid: w.pid, combo: combo, matching: hit.path, before: hold)
             if let item = pressed {
               d.went()
               d.combosSent += 1
@@ -4352,6 +4373,18 @@ public final class Runner<P: Platform> {
     else { next = "the app may be busy, so send the call again. Otherwise \(ways)" }
     return ScreenError(.failed, "\(what), so whether a menu command has \(Keys.display(combo)) is not known and the keys were not sent; \(next)",
                        extra: ["reason": "menu_unknown"])
+  }
+
+  /// What the platform asks once its search of the menu bar has found the item an act presses, right before the
+  /// press: a shortcut's menu item, Select All, Edit > Paste (Platform.triggerMenuShortcut, Platform.pasteText). A
+  /// search takes seconds on a slow menu bar, a paste can make three, and its text is staged first. In that time
+  /// the person can stop screen control or start using the window, a lease can run out, and the app's keyboard can
+  /// go to another of its windows, where a command of the menu bar then acts. So what the act asked before the
+  /// search is asked again of the moment of the press: the stop, the lease and the person's own input, and from
+  /// behind the key window. A refusal here has pressed nothing.
+  private func beforeMenuPress(_ a: ActRequest, _ w: WindowInfo, _ start: Date, _ foreground: Bool) throws {
+    try checkCancelled(start, a, foreground)
+    if !foreground { try checkKeyWindow(w) }
   }
 
   /// Key events posted to a process go to its key window. Refuse when that is not the leased window, so an agent's
@@ -4452,13 +4485,13 @@ public final class Runner<P: Platform> {
   /// way down. Read off the element's own ancestors, so it is the path that is there, whatever names led to the
   /// element. `describe` gives it to a classifier as `menuPath`, and `checkMenuBarItem` refuses by it, so the two
   /// cannot name different menus. `step` runs before each read.
-  func menuItemsAbove(_ e: P.Element, step: () throws -> Void = {}) throws -> [NodeInfo] {
-    var above: [NodeInfo] = [], current = e
+  func menuItemsAbove(_ e: P.Element, step: () throws -> Void = {}) throws -> [(element: P.Element, info: NodeInfo)] {
+    var above: [(element: P.Element, info: NodeInfo)] = [], current = e
     for _ in 0..<15 {
       try step()
       guard let parent = platform.parent(current) else { break }
       guard let item = platform.info(parent) else { throw ScreenError(.staleRef, "the menu above the target could not be read; look again") }
-      if item.role == "AXMenuItem" || item.role == "AXMenuBarItem" { above.insert(item, at: 0) }
+      if item.role == "AXMenuItem" || item.role == "AXMenuBarItem" { above.insert((element: parent, info: item), at: 0) }
       else if item.role != "AXMenu" { break }
       current = parent
     }
@@ -4470,22 +4503,48 @@ public final class Runner<P: Platform> {
   /// window's own. Only an act on a ref comes here: a click by point or a key is not looked up in the menu bar.
   ///  - The Apple menu is the Mac's, not the app's. Restart, Shut Down and Sleep carry no shortcut for the session
   ///    shortcut check to catch, so the menu and everything in it is refused by where it sits, whatever the method.
+  ///    It is known by its title and by its place (isAppleMenu below).
   ///  - A command acts on the app's key window, which can be another document than this one, so Close, Save or
   ///    Export would land there. The key window is checked as it is for keys and for a shortcut's menu item, unless
   ///    the act itself brings the window forward. What acts on no window is let through: opening a menu from the
   ///    bar, opening a submenu, and cancelling.
   private func checkMenuBarItem(_ e: P.Element, _ info: NodeInfo, _ a: ActRequest, _ w: WindowInfo, foreground: Bool) throws {
     guard info.role == "AXMenuItem" || info.role == "AXMenuBarItem" else { return }
-    guard let top = try menuItemsAbove(e).first ?? (info.role == "AXMenuBarItem" ? info : nil), top.role == "AXMenuBarItem" else { return }
-    if AXTree.isAppleMenu(top) {
-      throw ScreenError(.badRequest, "the Apple menu is the Mac's, not \(w.app)'s (Restart, Shut Down, Log Out); nothing in it is pressed by ref",
-                        retryable: false, extra: ["reason": "apple_menu"])
+    var outermost = try menuItemsAbove(e).first
+    if outermost == nil, info.role == "AXMenuBarItem" { outermost = (element: e, info: info) }
+    guard let top = outermost, top.info.role == "AXMenuBarItem" else { return }
+    if try isAppleMenu(top.element, top.info) {
+      // Refused by where it stands, the refusal says which item was taken for it: an app whose bar starts with a
+      // menu of its own has that menu refused, and its caller is told why.
+      let title = top.info.label.isEmpty ? "" : " (\"\(AXTree.clean(top.info.label, 40))\")"
+      let said = AXTree.isAppleMenu(top.info)
+        ? "the Apple menu is the Mac's, not \(w.app)'s (Restart, Shut Down, Log Out); nothing in it is pressed by ref"
+        : "the first item of \(w.app)'s menu bar\(title) is the Apple menu, whatever it is titled: it is the Mac's (Restart, Shut Down, Log Out), and nothing in it is pressed by ref"
+      throw ScreenError(.badRequest, said, retryable: false, extra: ["reason": "apple_menu"])
     }
     // A status item's menu is reached through the menu bar's own window, which is nobody's key window.
     guard !w.systemChrome, info.role == "AXMenuItem", !foreground, [.press, .click, .action].contains(a.op) else { return }
     if a.op == .action, a.action.flatMap({ AXTree.resolveAction($0, in: info.actions) }) == "AXCancel" { return }
     if platform.children(e).contains(where: { platform.info($0)?.role == "AXMenu" }) { return }
     try checkKeyWindowForMenu(w)
+  }
+
+  /// Whether a menu bar item is the Apple menu: by its title, or by standing first in its app's menu bar, where
+  /// macOS puts the Apple menu whatever it is titled. The bar asked for is the one that the item's own app names
+  /// as its menu bar, whichever window the item was reached through. So a status item, which hangs from another
+  /// bar, is never the first of it, and neither is the first menu of a bar drawn inside a window.
+  ///  - An app that names no menu bar, or an empty one, leaves the title to go by, as before the place was asked.
+  ///  - An app that did not answer may have a menu bar all the same, so the item cannot be told from the Apple
+  ///    menu. The act is refused with nothing sent, and the same call may be taken the next time.
+  private func isAppleMenu(_ item: P.Element, _ info: NodeInfo) throws -> Bool {
+    if AXTree.isAppleMenu(info) { return true }
+    let first = platform.firstMenuBarItem(appOf: item)
+    if let found = first.item { return found == item }
+    guard first.answered else {
+      throw ScreenError(.failed, "the app did not answer which item stands first in its menu bar, so the Apple menu could not be told from the app's own menus and nothing was pressed; the app may be busy, so send the call again",
+                        extra: ["reason": "menu_unknown"])
+    }
+    return false
   }
 
   private func inWindow(_ p: CGPoint, _ w: WindowInfo) -> Bool {

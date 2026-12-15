@@ -15,8 +15,13 @@ const menuRows = (bar: string) => bar.split('\n').flatMap(line => {
  * the Apple menu left shut; under a `ref` that element first and what is below it down to `max_depth`; a note where
  * the read stops above more; and the element behind the ref, with the size a menu has while it is open (`open` holds
  * the refs of the open ones) and none while it is closed.
+ *
+ * The helper keeps the Apple menu shut and names the item in `apple_menu`: the one titled "Apple", and the one that
+ * stands first in the app's menu bar, whatever it is titled. Most bars in these tests are written without their
+ * Apple menu and start at a menu of the app's own, so the first row is not taken for it here. A test of a bar whose
+ * Apple menu has another title says which row that is: `first`, its ref.
  */
-export function readMenuBar(bar: string, fields: Record<string, any>, open: ReadonlySet<string> = new Set()): HelperReply {
+export function readMenuBar(bar: string, fields: Record<string, any>, open: ReadonlySet<string> = new Set(), first?: string): HelperReply {
   const rows = menuRows(bar)
   const at = fields.ref === undefined ? -1 : rows.findIndex(r => r.ref === fields.ref)
   if (fields.ref !== undefined && at < 0) throw new ScreenRefusal('stale_ref', `${fields.ref} is not in window ${fields.window}'s current tree`)
@@ -26,6 +31,7 @@ export function readMenuBar(bar: string, fields: Record<string, any>, open: Read
   const limit = Number(fields.max_depth ?? 40)
   const out: string[] = []
   let refs = 0
+  let apple: string | undefined
   for (let i = Math.max(at, 0); i < rows.length; i++) {
     const row = rows[i]!
     if (root && i > at && row.depth <= root.depth) break
@@ -37,8 +43,9 @@ export function readMenuBar(bar: string, fields: Record<string, any>, open: Read
     const end = rows.findIndex((r, j) => j > i && r.depth <= row.depth)
     const below = rows.slice(i + 1, end < 0 ? rows.length : end)
     const children = below.filter(r => r.depth === row.depth + 1).length
-    if (!root && row.role === 'AXMenuBarItem' && row.label === 'Apple') {
+    if (!root && row.role === 'AXMenuBarItem' && (row.label === 'Apple' || row.ref === first)) {
       out.push(`${indent}  … Apple menu not expanded; read it with ref ${row.ref}`)
+      apple ??= row.ref
       i += below.length
     } else if (level === limit && children) {
       out.push(`${indent}  … ${children} children at depth limit; read with ref ${row.ref}`)
@@ -48,7 +55,7 @@ export function readMenuBar(bar: string, fields: Record<string, any>, open: Read
     ref: root.ref, role: root.role, label: root.label, enabled: !/(^|\s)disabled(\s|$)/.test(root.rest),
     frame: root.role !== 'AXMenu' ? { x: 0, y: 0, width: 60, height: 24 } : open.has(root.ref) ? { x: 0, y: 24, width: 220, height: 180 } : CLOSED,
   }
-  return { text: out.join('\n'), refs, truncated: false, window: fields.window, ...(element ? { element } : {}) }
+  return { text: out.join('\n'), refs, truncated: false, window: fields.window, ...(element ? { element } : {}), ...(apple ? { apple_menu: apple } : {}) }
 }
 
 /**

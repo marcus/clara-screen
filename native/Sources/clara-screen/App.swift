@@ -29,7 +29,8 @@ final class Helper {
   private var tracked: [String: CGRect] = [:]   // lease id -> last outline frame
   private let trackLock = NSLock()
   private struct Cached {
-    let text: String; let refs: Int; let truncated: Bool; let omitted: Int; let clipped: Int; let offscreen: Int; let element: JSON?; let at: Date
+    let text: String; let refs: Int; let truncated: Bool; let omitted: Int; let clipped: Int; let offscreen: Int; let element: JSON?
+    let appleMenu: String?; let at: Date
   }
   private var axCache: [String: Cached] = [:]
   private let cacheLock = NSLock()
@@ -546,6 +547,7 @@ final class Helper {
       if let e = c.element { reply["element"] = e }
       if c.omitted > 0 { reply["omitted"] = c.omitted }
       if c.offscreen > 0 { reply["offscreen"] = c.offscreen }
+      if let appleMenu = c.appleMenu { reply["apple_menu"] = appleMenu }
       reply.merge(beside()) { _, said in said }
       return reply
     }
@@ -670,7 +672,7 @@ final class Helper {
       cacheLock.withLock {
         axCache[key] = !checkParent && noPage == nil && res.cacheable && (status?.skipped ?? 0) == 0
           ? Cached(text: res.text, refs: res.refs, truncated: res.truncated, omitted: res.omitted, clipped: res.clipped,
-                   offscreen: res.offscreen, element: element, at: Date()) : nil
+                   offscreen: res.offscreen, element: element, appleMenu: res.appleMenu, at: Date()) : nil
       }
     }
     var reply: JSON = ["text": noPage?.closing(res.text, app: w.app, maxBytes: maxBytes) ?? res.text, "refs": res.refs, "generation": gen, "truncated": res.truncated,
@@ -691,6 +693,9 @@ final class Helper {
     if res.offscreen > 0 { reply["offscreen"] = res.offscreen }
     if res.unanswered > 0 { reply["unanswered"] = res.unanswered }
     if res.timedOut { reply["timed_out"] = true }
+    // A read of the menu bar names the item it kept shut as the Apple menu, by its title or by standing first in the
+    // bar, so a caller that follows a path of names keeps out of the same item whatever it is titled.
+    if let appleMenu = res.appleMenu { reply["apple_menu"] = appleMenu }
     reply.merge(beside()) { _, said in said }
     if let status, let statusShift {
       reply["status_items"] = status.items.count

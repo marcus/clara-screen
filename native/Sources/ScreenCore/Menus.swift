@@ -120,7 +120,9 @@ public enum MenuShortcuts {
   /// ("Edit > Select All"). A session shortcut (log out, Force Quit, lock screen, Empty Trash, by modifier superset)
   /// is listed nowhere for this search, so the menu route cannot press what the key route refuses. Disabled menus
   /// are skipped with their items, and so is the Apple menu (Lock Screen, Force Quit), which no window's shortcut
-  /// should reach.
+  /// should reach. The Apple menu is the first item of the bar, whatever it is titled there, and any item titled
+  /// "Apple" (AXTree.isAppleMenu). The first item is passed by before anything is asked of it, so `root` is to be
+  /// the app's menu bar itself.
   ///
   /// The bar is read level by level: the menus' own items before any submenu, and a submenu's items before what is
   /// under them. An app may build a closed menu only when the menu is asked for its items, and a submenu that it
@@ -143,7 +145,8 @@ public enum MenuShortcuts {
       var below: [(element: S.Element, path: [String])] = []
       for (e, path) in level {
         if now() >= deadline { return outOfTime() }
-        for c in source.children(e) where seen.insert(c).inserted {
+        for (place, c) in source.children(e).enumerated() where seen.insert(c).inserted {
+          if e == root, place == 0 { continue }
           visited += 1
           if visited > maxNodes { return .unread(.large) }
           if now() >= deadline { return outOfTime() }

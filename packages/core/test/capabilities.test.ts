@@ -2416,6 +2416,68 @@ test('the Services menu of the application menu is neither opened nor walked', a
   assert.deepEqual(acts(share), ['press:m12'])
 })
 
+test('the first item of the menu bar is the Apple menu whatever it is titled: a path keeps out of the item the helper names', async () => {
+  // A Mac that titles its Apple menu otherwise: nothing in the bar is titled "Apple". The helper keeps the first
+  // item of the bar shut and says which it is, and a path holds that item to be the Apple menu.
+  const bar = (first: string) => [
+    `m1 AXMenuBarItem "${first}" cancel,press,pick`, `  m2 AXMenu "${first}" cancel`, '    m3 AXMenuItem "Restart…" cancel,press,pick',
+    'm4 AXMenuBarItem "Timetable" cancel,press,pick', '  m5 AXMenu "Timetable" cancel', '    m6 AXMenuItem "About Timetable" cancel,press,pick',
+    '    m7 AXMenuItem "Dienste" cancel,press,pick', '      m8 AXMenu "Dienste" cancel',
+    'm10 AXMenuBarItem "File" cancel,press,pick', '  m11 AXMenu "File" cancel', '    m12 AXMenuItem "Print" cancel,press,pick',
+  ].join('\n')
+  const placed = () => new MemoryHelper((op, fields) => op === 'ax_tree' ? readMenuBar(bar('Orchard'), fields, new Set(), 'm1') : { method_used: 'ax' })
+  const onlyTheBar = (port: MemoryHelper, why: string) => assert.deepEqual([acts(port), port.of('ax_tree').map(t => t.ref ?? null)], [[], [null]], `${why}: the bar was read, nothing under its first item, and nothing pressed`)
+  // The read's reply carries the ref, on a read of the menu bar only.
+  const client = new HelperClient(placed())
+  assert.equal((await client.axTree({ window: 11, menubar: true, maxDepth: 1 })).appleMenu, 'm1')
+  assert.equal((await new HelperClient(new MemoryHelper(() => ({ text: '', refs: 0, truncated: false, apple_menu: 'm1' }))).axTree({ window: 11 })).appleMenu, undefined)
+
+  // By its title on this Mac, in any case, and by the name "Apple": the path is refused before anything under the
+  // item is read. The refusal says which item was taken for the Apple menu when it is not titled so.
+  const byPlace = /^the first item of the menu bar \("Orchard"\) is the Apple menu, whatever it is titled: it is the Mac's \(Restart, Shut Down, Log Out\), and a menu path does not go into it\. Nothing was pressed\.$/
+  for (const [path, message] of [[['Orchard', 'Restart…'], byPlace], [['orchard', 'Restart…'], byPlace], [['Apple', 'Restart…'], /^the Apple menu is the Mac's, not this app's/]] as const) {
+    const port = placed()
+    await assert.rejects(walker(port).menu(11, [...path]), (error: unknown) => stopped('bad_request', { reason: 'apple_menu', path: [...path], index: 0, found: [], pressed: false }, message)(error)
+      && (error as ScreenRefusal).retryable === false, path.join(' > '))
+    onlyTheBar(port, path.join(' > '))
+  }
+  // A caller that checks the path before it brings the app forward is refused the same way.
+  const checked = placed()
+  await assert.rejects(walker(checked).checkMenuPath(11, ['Orchard', 'Restart…']), stopped('bad_request', { reason: 'apple_menu', path: ['Orchard', 'Restart…'], index: 0, found: [], pressed: false }, byPlace))
+  onlyTheBar(checked, 'checked')
+  // Its items are not found from the bar either, and it is not offered as a menu.
+  const offered = placed()
+  await assert.rejects(walker(offered).menu(11, ['Restart…']), (error: unknown) => {
+    assert.ok(refusal('stale_ref')(error), String(error))
+    assert.deepEqual((error as ScreenRefusal).detail?.available, ['Timetable', 'File'])
+    return true
+  })
+  assert.deepEqual(acts(offered), [])
+
+  // The application menu is the one that stands after it. So the menu in it that lists nothing until it opens is
+  // still known for Services, in any language, and is neither opened nor walked.
+  const services = placed(), into = ['Timetable', 'Dienste', 'Look Up Route']
+  await assert.rejects(walker(services).menu(11, into), stopped('bad_request', { reason: 'services', path: into, index: 1, found: ['Timetable'], pressed: false }))
+  assert.deepEqual(acts(services), [], 'not pressed open to be read')
+  // The second item is the app's own menu, whatever the first is titled: its command is pressed.
+  const own = placed()
+  await walker(own).menu(11, ['Timetable', 'About Timetable'])
+  assert.deepEqual(acts(own), ['press:m6'])
+
+  // A helper from before the place was asked names no item, and the title is then all there is to go by: a bar
+  // whose Apple menu is titled "Apple" is kept out of as it was.
+  const older = () => new MemoryHelper((op, fields) => {
+    if (op !== 'ax_tree') return { method_used: 'ax' }
+    const reply = { ...readMenuBar(bar('Apple'), fields) }
+    delete reply.apple_menu
+    return reply
+  })
+  const before = older()
+  await assert.rejects(walker(before).menu(11, ['Apple', 'Restart…']), stopped('bad_request', { reason: 'apple_menu', path: ['Apple', 'Restart…'], index: 0, found: [], pressed: false }, /^the Apple menu is the Mac's, not this app's/))
+  onlyTheBar(before, 'an older helper')
+  await assert.rejects(walker(older()).menu(11, into), stopped('bad_request', { reason: 'services', path: into, index: 1, found: ['Timetable'], pressed: false }))
+})
+
 test('helper-backed health reflects grants, the lock screen and a missing helper', async () => {
   const port = new MemoryHelper()
   const client = new HelperClient(port)

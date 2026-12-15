@@ -59,7 +59,7 @@ extension Runner {
       let label = try metadata(node.secure ? "" : AXTree.displayLabel(node))
       var result: JSON = ["role": try metadata(node.role), "label": label, "secure": node.secure]
       if node.role == "AXMenuItem" || node.role == "AXMenuBarItem" {
-        result["menuPath"] = try menuItemsAbove(element, step: checkTime).map { try metadata($0.label) } + [label]
+        result["menuPath"] = try menuItemsAbove(element, step: checkTime).map { try metadata($0.info.label) } + [label]
       }
       return result
     }
