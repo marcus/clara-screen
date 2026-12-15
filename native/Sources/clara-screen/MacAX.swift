@@ -33,6 +33,18 @@ enum AX {
     var names: CFArray?
     return AXUIElementCopyAttributeNames(e, &names) == .success && ((names as? [String])?.contains(a) ?? false)
   }
+  /// As `lists`, with nil where the app did not answer in time: "it did not say" is not "it does not list it".
+  static func listsRead(_ e: AXUIElement, _ a: String) -> Bool? {
+    var names: CFArray?
+    let err = AXUIElementCopyAttributeNames(e, &names)
+    return listsAnswer(code: err.rawValue, names: names as? [String], a)
+  }
+  /// What a read of an element's attribute names says of `a`: nil where the read left the question open
+  /// (`AXCode.unanswered`). Any other error is an answer, and the answer is no.
+  static func listsAnswer(code: Int32, names: [String]?, _ a: String) -> Bool? {
+    if AXCode.unanswered(code) { return nil }
+    return code == AXCode.success && (names?.contains(a) ?? false)
+  }
   /// How many values an array attribute holds, counted without fetching them; nil when the app does not say.
   static func count(_ e: AXUIElement, _ a: String) -> Int? {
     var n: CFIndex = 0
@@ -903,20 +915,19 @@ enum AX {
 /// since cells in an Open panel all report AXFocused. Without it, cells are never marked.
 struct LiveAX: AXSource {
   var focused: AXUIElement?
-  /// Children reads the app did not answer, kept by reference so every copy of this source counts into one place.
+  /// Reads an app did not answer, kept by reference so every copy of a source counts into one place.
   final class Silence { var count = 0 }
-  let silence = Silence()
-  var unanswered: Int { silence.count }
+  /// The elements that left a read open (`LiveReads`), kept by reference in the same way.
+  let reads = LiveReads<El>()
+  var unanswered: Int { reads.unanswered }
   func info(_ e: El) -> NodeInfo {
-    guard var i = AX.info(e.e) else { return NodeInfo(role: "AXUnknown") }
+    guard var i = reads.info(e, AX.infoResult(e.e)) else { return NodeInfo(role: "AXUnknown") }
     if let focused { i.focused = CFEqual(e.e, focused) }
     else if i.role == "AXCell" { i.focused = false }
     return i
   }
   func children(_ e: El) -> [El] {
-    let read = AX.childrenRead(e.e)
-    if !read.answered { silence.count += 1 }
-    return read.elements.map(El.init)
+    reads.children(e, AX.childrenRead(e.e)).map(El.init)
   }
   // Collections are read a page at a time. Follows vercel-labs/agent-desktop (Apache-2.0), tree/query/child_read.rs.
   func visibleRowPage(_ e: El) -> AXRowPage<El>? { AX.visibleRows(e.e) }
@@ -926,9 +937,59 @@ struct LiveAX: AXSource {
     return AX.values(e.e, src.attribute, from: index, maxCount: maxCount)?.map(El.init)
   }
   // A web view answers "not expanded" for attributes it does not list, so its false counts only when it lists this one.
-  func canOpen(_ e: El) -> Bool { AX.lists(e.e, kAXExpandedAttribute) }
+  func canOpen(_ e: El) -> Bool { reads.canOpen(e, lists: AX.listsRead(e.e, kAXExpandedAttribute)) }
   func countRows(_ e: El) -> Int? { AX.count(e.e, kAXRowsAttribute) }
   func countSelectedRows(_ e: El) -> Int? { AX.count(e.e, kAXSelectedRowsAttribute) }
+}
+
+/// What a live source makes of the three reads a walk asks of an element, in the order it asks them: its
+/// attributes, whether a row can open, its children. A read the app did not answer leaves the walk's read open
+/// (`AXSource.unanswered`), and the walk says so in its closing line: an element whose attributes did not come has no
+/// line, a row that did not say whether it can open reads as one that cannot, and one that did not give its children
+/// reads as empty. Each element counts once, however many of its reads went unanswered. Generic, so that the tests
+/// reach it with made-up elements.
+struct LiveReads<Element: Hashable> {
+  final class Open {
+    var count = 0
+    var elements: Set<Element> = []
+  }
+  private let open = Open()
+  init() {}
+  /// How many elements left a read open, over the life of the source: a walk takes the difference.
+  var unanswered: Int { open.count }
+
+  /// Whether a read of an element's attributes left its question open: the app did not answer. An element that is
+  /// gone, or one read with Accessibility taken away, is answered.
+  static func leftOpen<T>(_ read: Result<T, AX.ReadError>) -> Bool {
+    if case .failure(.unresponsive) = read { return true }
+    return false
+  }
+  /// An element's attributes, nil where they did not come. Silence counts every time: a second walk of the same
+  /// source that finds the element silent again is as open as the first. Attributes that came end what the
+  /// element left open before.
+  func info(_ e: Element, _ read: Result<NodeInfo, AX.ReadError>) -> NodeInfo? {
+    if Self.leftOpen(read) {
+      open.elements.insert(e)
+      open.count += 1
+    } else if !open.elements.isEmpty {
+      open.elements.remove(e)
+    }
+    return try? read.get()
+  }
+  /// Whether a row can open, from whether it lists the attribute that says so: false where the app did not say.
+  func canOpen(_ e: Element, lists: Bool?) -> Bool {
+    guard let lists else { left(e); return false }
+    return lists
+  }
+  /// An element's children, none where the app did not answer.
+  func children<Child>(_ e: Element, _ read: (elements: [Child], answered: Bool)) -> [Child] {
+    if !read.answered { left(e) }
+    return read.elements
+  }
+  /// A read after the element's attributes went unanswered: counted unless the element is counted already.
+  private func left(_ e: Element) {
+    if open.elements.insert(e).inserted { open.count += 1 }
+  }
 }
 
 /// A light view of menus for the shortcut search: role, title, enabled and key equivalent in one round trip per item.
