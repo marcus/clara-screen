@@ -356,6 +356,9 @@ final class Helper {
                         extra: ["reason": "browser_settling", "app": name])
     }
     let target = BrowserOpener.Target(pid: app.processIdentifier, bundle: bundle, name: name, family: family)
+    // A window an agent opened that has gone holds no place under its cap, in this browser or another. The timer
+    // forgets such windows every two seconds: an open that comes sooner is not refused for one that is not there.
+    forgetClosed()
     // The focus watch of this open runs under the token the client watches by, so that what it sees reaches the
     // caller, and is armed anew right before the browser is asked for a window: the watch a launch gets began with
     // the call, and is over by the time a browser that was started, is slow or was busy makes its window. A client
