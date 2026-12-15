@@ -142,6 +142,8 @@ test('help, version and tools need no helper, and a bad command line exits 2', a
   for (const word of ['nothing was sent)', 'error.detail.reason is options_unread', 'not_found with candidates', 'One approval per route covers what the route', 'a focus, the keys, the presses, a click and the Escape']) assert.ok(help.out.includes(word), word)
   // And what an act and an intent say of their input: on the reply, and on a refusal.
   for (const word of ['sent on the reply, and error.sent on a refusal, say whether any input went into the app', 'true or no sent means read the window first']) assert.ok(help.out.includes(word), word)
+  // And what false leaves out, which is not input: a caller is not told that the window is as it was.
+  for (const word of ['false is about input alone: the window may have come forward', 'None of those is input', 'A write the app answered is input, whether or not the app then shows it']) assert.ok(help.out.includes(word), word)
   assert.equal((await run('--help')).code, 0)
   assert.match((await run('version')).out, /^\d+\.\d+\.\d+$/)
   const tools = await run('tools', '--compact')
