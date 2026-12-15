@@ -2830,8 +2830,6 @@ public final class Runner<P: Platform> {
           guard let to = aim() else { return .skipped(.noPosition) }
           let point = to.point
           guard inWindow(point, w) else { return .skipped(.outsideWindow) }
-          // Nor at a ref that is out of view: the event would land on whatever is drawn in its place.
-          guard !to.away else { return .skipped(.offscreen) }
           // The event lands on whatever is under the ref's middle in this window: never a password field, and never
           // something else that covers the ref. What is inside the ref, however deep, is the ref.
           let there = under(point, w)
@@ -2840,6 +2838,10 @@ public final class Runner<P: Platform> {
             cover = hit
             return .skipped(.covered)
           }
+          // Nor at a ref that is out of view: the event would land on whatever is drawn in its place. Asked after
+          // the look, so that a click which names what is over the place keeps that answer, and this one is for
+          // where accessibility has nothing else there.
+          guard !to.away else { return .skipped(.offscreen) }
           // From here the click is a pointer event, judged by what shows afterwards: by the watch below where the
           // control says it is closed, and as any pointer click is where it does not. Either watch looks around the
           // place the event goes to.
@@ -2875,15 +2877,19 @@ public final class Runner<P: Platform> {
       // (aim). Where something else is over that point, no pointer click reaches the ref with the window in front
       // either, so the click ends here and names what is there instead of the foreground. Looked at now: the
       // pointer event may never have been reached, after two ways that were delivered.
-      // Nor does one reach a ref that is out of view, and that is asked before what is over the point.
       let to = a.method != .ax ? aim() : nil
-      if let to, inWindow(to.point, w), to.away {
-        extra["reason"] = "offscreen"
-        throw refusal(.failed, Self.outOfViewWords(name, c.ref, after: closed), retryable: false, extra)
-      }
       if let to, inWindow(to.point, w), let over = whatCovers(element, control: c.control, among: under(to.point, w)) {
         let said = covered(over, name, w, extra, after: closed)
         throw refusal(.failed, said.text, retryable: false, said.extra)
+      }
+      // Nor does one reach a ref that is out of view, which is asked after what is over the place. Input went out
+      // before this refusal, so it has to end the click for every caller: one that goes on to another way of
+      // clicking from a failure whose reason it does not know would click after a press that went. `bad_request`
+      // is what this reason comes with where nothing was sent, and the code a caller ends at whatever the reason.
+      // The reply says beside it that input went (`input_sent`), and the sentence begins with what was delivered.
+      if let to, inWindow(to.point, w), to.away {
+        extra["reason"] = "offscreen"
+        throw refusal(.badRequest, Self.outOfViewWords(name, c.ref, after: closed), retryable: false, extra)
       }
       extra["reason"] = "still_closed"
       let what = "\(closed) Read the window before sending more"
@@ -4101,14 +4107,16 @@ public final class Runner<P: Platform> {
 
   /// What a refusal says of an element that is out of view where a pointer event was to go to it: that none was
   /// sent, and the scroll that brings it into view. `what` names the element. `delivered` is what was sent before
-  /// and changed nothing, when anything was.
+  /// and changed nothing, when anything was: the sentence then begins with it and says that no pointer event
+  /// followed, never that nothing was sent, and that the window is read before more is sent.
   static func outOfViewWords(_ what: String, _ info: NodeInfo, after delivered: String? = nil) -> String {
     let scroll = info.actions.contains("AXScrollToVisible")
       ? "the action scroll_to on its ref, or a scroll of what holds it"
       : "a scroll of what holds it, since it has no scroll_to of its own (no AXScrollToVisible)"
     let why = "\(what) is out of view: a pointer event would go to whatever is drawn in its place"
     guard let delivered else { return "\(why), so none was sent. Scroll it into view first: \(scroll)" }
-    return "\(delivered) \(why), in the background or in front, so none was sent. Read the window before sending more. A pointer click needs it in view: \(scroll)"
+    return "\(delivered) \(what) is out of view, so no pointer event followed: it would go to whatever is drawn in its place, in the background or in front. "
+      + "Read the window before sending more. A pointer click needs it in view: \(scroll)"
   }
 
   /// The refusal of a pointer event at an element that is out of view: nothing was sent, as nothing is to a point
