@@ -35,9 +35,9 @@ import type { ActionClass, PolicyConfig, TargetFacts } from '../policy/index.ts'
 import { Shots, shotRegion, windowPoint, windowRegion } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal, auditCaller } from '../types.ts'
-import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
+import type { ApprovalHandler, AuditSink, Caller, DialogTold, Frame, PageDialog, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
 import { actAudit, actRefusal, awayAudit, refusalAudit, shotAudit } from './act-audit.ts'
-import { refusalWithoutTreeText, withoutTreeText } from './act-text.ts'
+import { attemptWithoutDialogWords, dialogWithout, isDialogRefusal, refusalWithoutDialogWords, refusalWithoutTreeText, refusedWithoutDialogWords, withoutTreeText } from './act-text.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, pasteboardOf, revealAndTrack, unchangedHeader } from './router.ts'
 import { refuseNamedHost, refuseWrittenHost, shownHost, webAddress, type AddressProbe } from './web-address.ts'
 import type { CheckedRoute } from './router.ts'
@@ -377,7 +377,7 @@ export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' |
   dialog?: PageDialog['type']
 }
 /** A JavaScript dialog a page was showing as its caller left, with the page's window. */
-export interface ExitDialog extends PageDialog { window: number }
+export interface ExitDialog extends DialogTold { window: number }
 /**
  * What became of the dialogs pages were showing as a caller left (DesktopSession.leaveDialogs): the ones that were
  * dismissed, and the ones left open, each with why in a word.
@@ -397,7 +397,7 @@ export interface SessionActResult extends ActResult {
   /** Advice, not a refusal: the act was sent as asked. Set when a bare point may have been read off a picture whose pixels are not window points. */
   hint?: string
   /** The JavaScript dialog a page is waiting on after this act. Answer it with a `dialog` act before anything else on that page. */
-  dialog?: PageDialog
+  dialog?: DialogTold
   /**
    * Beside `dialog`, for an act over DevTools: what the act wrote to the page before the dialog, which is all of it.
    * How many times the mouse button went down and came up, how many characters of text and how many key
@@ -409,7 +409,7 @@ export interface SessionActResult extends ActResult {
   typedChars?: number
   combosSent?: number
   /** For a `dialog` act: the dialog that was answered, and how. */
-  answered?: PageDialog & { accepted: boolean }
+  answered?: DialogTold & { accepted: boolean }
   /**
    * For a click over DevTools: its point lies in a frame of another origin, which a page cannot look into. The
    * click was sent, and what it landed on in the frame was not looked at first, as it is everywhere else on a page.
@@ -447,7 +447,8 @@ export interface SessionActResult extends ActResult {
    * It is the text of the window's accessibility tree, so it goes only to a caller that may read that tree without
    * anyone being asked (`observe.ax`), or whose act looked its target up by name or checked an element and was let
    * read the tree for it. The word is the one `axWithheld` on a look is: the code a read would be refused with, or
-   * `needs_approval`. A refusal that was held to the same rule has it in its `detail`.
+   * `needs_approval`. A refusal that was held to the same rule has it in its `detail`. What a page's dialog says is
+   * held to it too: `dialog` and `answered` then have the dialog's kind, and the word as well.
    */
   axWithheld?: string
 }
@@ -1482,7 +1483,7 @@ export class DesktopSession {
           try {
             await page.answerDialog(false)
             sent += 1
-            out.dismissed.push({ window, ...dialog })
+            out.dismissed.push({ window, ...this.dialogTold(caller, info, dialog) })
             this.record('screen.act', caller, { ...line, effect: 'ok', detail: { window, act: 'dialog', methodUsed: 'cdp', ...what } })
             continue
           } catch (error) {
@@ -1493,7 +1494,7 @@ export class DesktopSession {
           }
         }
         looked()
-        out.left.push({ window, ...dialog, reason })
+        out.left.push({ window, ...this.dialogTold(caller, info, dialog), reason })
         break
       }
     }
@@ -1858,8 +1859,9 @@ export class DesktopSession {
     }
     return windows.filter(w => this.policy.access(w.bundle, w.detail !== undefined) !== 'hidden' && (chrome || w.systemChrome !== true) && named(w)
       && (!options.onScreenOnly || (w.onScreen !== false && !w.minimized)))
-      // A page attached to a real window says here, as a page of its own does, that it waits on a dialog.
-      .map(w => { const dialog = w.window >= 0 ? this.registry.cdpFor(w.window)?.dialog : undefined; return dialog ? { ...w, dialog } : w })
+      // A page attached to a real window says here, as a page of its own does, that it waits on a dialog. Either
+      // says what the dialog says only to a caller that is given the page's text (dialogTold).
+      .map(w => { const dialog = w.window >= 0 ? this.registry.cdpFor(w.window)?.dialog : w.dialog; return dialog ? { ...w, dialog: this.dialogTold(caller, w, dialog) } : w })
       // A window this caller opened itself is marked for it, and for nobody else: the list is kept for the next
       // caller too, so the mark is put on a copy.
       .map(w => w.window >= 0 && this.registry.helper?.opened(w.window, caller.id) ? { ...w, own: true as const } : w)
@@ -2941,7 +2943,7 @@ export class DesktopSession {
   }
 
   /** A screenshot of a window, registered as a shot so its pixels can be used as targets. */
-  async look(caller: Caller, options: LookOptions): Promise<LookResult> { return this.takeLook(caller, options) }
+  async look(caller: Caller, options: LookOptions): Promise<LookResult> { return this.takeLook(caller, options).catch(async (error: unknown) => { throw await this.lookRefused(caller, options.window, error) }) }
 
   /**
    * The picture after an act, an intent or a batch (`afterShot`): a look at the window as it is now, whole and at
@@ -2956,7 +2958,8 @@ export class DesktopSession {
     try {
       const { shot, path, size, scale } = await this.takeLook(caller, { window }, { approved })
       return { shot, path, size, scale }
-    } catch (error) {
+    } catch (thrown) {
+      const error = await this.lookRefused(caller, window, thrown)
       return { error: error instanceof ScreenRefusal ? { code: error.code, message: error.message } : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
     }
   }
@@ -3048,6 +3051,49 @@ export class DesktopSession {
     const decision = this.policy.evaluate({ caller, actionClass: 'observe.ax', ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false })
     if (decision.effect === 'allow') return undefined
     return decision.effect === 'prompt' ? 'needs_approval' : refusalFor(decision).code
+  }
+
+  /**
+   * A page's JavaScript dialog as `caller` is told of it by a call that is not a read of the page: the window list,
+   * an act, an intent, a call to the page by its method, a caller that leaves. What a dialog says, and what a
+   * prompt came filled with, are the page's text, which `observe.ax` decides, whatever let the call through. So a
+   * caller that may read the page's tree without anyone being asked is told the dialog whole. Any other is told
+   * that it is open, its kind, and why its words are not there (axWithheldFrom, dialogWithout), which is what it
+   * takes to answer the dialog or to leave it. Nobody is asked here.
+   */
+  private dialogTold(caller: Caller, info: WindowInfo, dialog: DialogTold): DialogTold {
+    const withheld = this.axWithheldFrom(caller, info)
+    return withheld ? dialogWithout(dialog, withheld) : dialog
+  }
+
+  /**
+   * `axWithheldFrom` for a window by its number, read now. A window that cannot be read just then gives its text to
+   * nobody, since who may read it is not known: the word is that refusal's code.
+   */
+  private async axWithheldOn(caller: Caller, window: number): Promise<string | undefined> {
+    try { return this.axWithheldFrom(caller, await this.windowInfo(window)) } catch (error) { return error instanceof ScreenRefusal ? error.code : 'unavailable' }
+  }
+
+  /**
+   * The dialog the page of `window` is waiting on, as `caller` is told of it (dialogTold), and nothing where it
+   * waits on none. For what a host says beside the answer of a call to the page by its method (`cdp`), which is
+   * the page's own.
+   */
+  async dialogOn(caller: Caller, window: number): Promise<DialogTold | undefined> {
+    const dialog = this.registry.cdpFor(window)?.dialog
+    if (!dialog) return undefined
+    const withheld = await this.axWithheldOn(caller, window)
+    return withheld ? dialogWithout(dialog, withheld) : dialog
+  }
+
+  /**
+   * What a look at a window threw, as `caller` is told it. A page that waits on a dialog gives no picture, and its
+   * refusal is of that dialog. The look was let through as a picture and not as a read of the page's text, so the
+   * refusal says the dialog's words only to a caller that is given that text (dialogTold). Anything else that a
+   * look throws is as it came. This is asked where the look is called: the page refuses in the middle of it.
+   */
+  private async lookRefused(caller: Caller, window: number, error: unknown): Promise<unknown> {
+    return isDialogRefusal(error) ? refusalWithoutDialogWords(error, await this.axWithheldOn(caller, window)) : error
   }
 
   /**
@@ -3756,7 +3802,9 @@ export class DesktopSession {
         try {
           stillGood()
           const other = otherKind(answering)
-          if (other) throw other
+          // Thrown from here it does not pass the end of this act, where what is thrown is held to the rule for
+          // the tree's text: the dialog it names is told by its kind to a caller that is not given the page's text.
+          if (other) throw refusalWithoutDialogWords(other, this.axWithheldFrom(caller, info))
         } catch (error) {
           this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: actRefusal(request, error), detail: actAudit(request, guarded) })
           throw error
@@ -3943,6 +3991,8 @@ export class DesktopSession {
       // it. Where the page's connection heard it open, the act says so, as an act over DevTools does. Whichever way
       // the act went, a dialog that opened under it is one this session may dismiss as it leaves (leaveDialogs).
       if (page?.dialog) {
+        // What the dialog says is the page's text: a caller that is not given that is told its kind (dialogWithout).
+        if (!result.dialog && withheld) result = { ...result, dialog: dialogWithout(page.dialog, withheld), axWithheld: withheld }
         result.dialog ??= page.dialog
         if (page.dialog !== openBefore) this.raisedByAct.add(page.dialog)
       }
@@ -4156,7 +4206,7 @@ export class DesktopSession {
     const answer = request.method === 'Page.handleJavaScriptDialog' ? { answer: request.params?.accept === true ? 'accept' : 'dismiss', ...(page.dialog ? { dialog: page.dialog.type } : {}) } : {}
     // The result is the page's own, so what the watch on the front found is told beside it (`took`).
     const result = await this.keepingFront(caller, info, () => untilStopped(() => this.whyEnded(caller, [lease]), () => page.send(request.method, request.params ?? {}), true).catch(error => {
-      if (!replyTaken(error) || !page.dialog) throw error
+      if (!replyTaken(error) || !page.dialog) throw refusalWithoutDialogWords(error, this.axWithheldFrom(caller, info))
       this.raisedByAct.add(page.dialog)
       return undefined
     }), (_, taken) => { took?.(taken) }, TO_FRONT.has(request.method)).finally(() => {
@@ -4212,7 +4262,9 @@ export class DesktopSession {
       this.record('screen.vla', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: results.every(r => r.ok) ? 'ok' : 'failed', detail: { window: request.window, outcomes: results.map(r => r.outcome) } })
       return results
     } catch (thrown) {
-      const error = this.explain(caller, thrown, lease, this.foregroundOf(leave))
+      // A page that waits on a dialog shows the model nothing: that refusal says the dialog's words only to a
+      // caller that is given the page's text (dialogTold).
+      const error = this.explain(caller, refusalWithoutDialogWords(thrown, this.axWithheldFrom(caller, info)), lease, this.foregroundOf(leave))
       // The model's view of the window could not be opened, so it took no step in it.
       if (!surface) await this.giveBack(caller, lease)
       if (foreground && error instanceof ScreenRefusal) {
@@ -4406,6 +4458,16 @@ export class DesktopSession {
     if (hint) result.hint = hint
     const dialog = this.registry.cdpFor(intent.window)?.dialog
     if (dialog) result.dialog = dialog
+    // What a dialog says is the page's text. An intent that a person let read the tree keeps it, as an act that was
+    // let read it does. Any other caller that is not given that text is told the dialog by its kind, in `dialog`,
+    // in the refusal the intent ended with and in the attempts that a dialog ended (dialogTold).
+    const withheld = approved.has('observe.ax') ? undefined : this.axWithheldFrom(caller, info)
+    if (withheld) {
+      if (dialog) result.dialog = dialogWithout(dialog, withheld)
+      if (result.error) result.error = refusedWithoutDialogWords(result.error, withheld)
+      // An attempt that a dialog ended is said with the kind of the dialog the page shows now, or with none.
+      result.attempts = result.attempts.map(attempt => attemptWithoutDialogWords(attempt, dialog?.type, withheld))
+    }
     // One that opened under an intent whose input went out, whole or in part, is this session's to dismiss as it leaves.
     if (dialog && dialog !== openBefore && (result.ok || result.error?.detail?.reason === 'delivery_unknown')) this.raisedByAct.add(dialog)
     const late = this.lateFocusOf(caller)
