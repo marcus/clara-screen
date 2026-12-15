@@ -9,7 +9,7 @@ import type { ScreenErrorCode } from '../types.ts'
  *   window  as `window`: the named step's own window, or the one window a desktop_windows or desktop_open step
  *           listed, or the one an orient call chose
  *   opened  as `window`: the new window that stays after the named act or intent, as `$new` is after the last one
- *   ref     as `target`: the one match of the named desktop_ax search
+ *   ref     as `target`: the one match of the named desktop_ax search by `exactName`
  *   value   as `text`:   the value of that match, from a read of it by its ref
  *
  * Nothing here asks anything of the desktop. `planBindings` settles before the first step runs all that can be
@@ -17,6 +17,10 @@ import type { ScreenErrorCode } from '../types.ts'
  * named step answered, and a binding that names nothing then refuses that step with what there was to choose from.
  * A search says of its match a line, which flattens line breaks and quotes and cuts a long text, and the element's
  * own text only where that line was cut. So the batch reads the match by its ref for a value (`valueOfRead`).
+ *
+ * Which element a search matched is said by the read itself (`uniqueRef`), and the helper says it of a search for a
+ * whole name only: a search by `query` or `role` answers lines and names no element, however many it found. So a
+ * ref and a value are asked of a step that searches by `exactName`, and of no other. That is settled before step one.
  */
 
 export const BINDING_FIELDS = ['window', 'opened', 'ref', 'value'] as const
@@ -88,8 +92,13 @@ function cannotGive(field: BindingField, from: number, step: PlannedStep): strin
     return step.args.window === undefined || step.args.window === null || step.args.window === 'foreground' ? `${it} (${step.tool}) has no window to give` : undefined
   }
   if (field === 'opened') return step.tool === 'desktop_act' || step.tool === 'desktop_intent' ? undefined : `it is the window an act or intent opened, and ${it} is a ${step.tool}`
-  if (step.tool !== 'desktop_ax') return `it is of the one match of a desktop_ax search, and ${it} is a ${step.tool}`
-  if (!(step.args.query || step.args.role || step.args.exactName)) return `it is of the one match of a search, and ${it} has no query, role or exactName`
+  if (step.tool !== 'desktop_ax') return `it is of the one match of a desktop_ax search by exactName, and ${it} is a ${step.tool}`
+  if (!step.args.exactName) {
+    const by = step.args.query ? 'query' : step.args.role ? 'role' : undefined
+    return by
+      ? `it is of the one match of a search by exactName, and ${it} searches by ${by}: only a search for a whole name says which element matched. Give ${it} exactName, with role to tell two of a name apart`
+      : `it is of the one match of a search by exactName, and ${it} has no exactName`
+  }
   if (step.args.gone === true) return `${it} waits for its match to go and finds none`
   if ((literalWindow(step.args.window) ?? 0) < 0) return `${it} reads a page, and a page read gives no refs: aim by name there`
   return undefined
@@ -263,7 +272,8 @@ export function windowOfOpen(use: BindingUse, result: unknown): number {
 
 /**
  * The ref of the one match of a search. The read says it has one (`uniqueRef`) only when one element matched and
- * the read was not cut short, so a match beside others that were left out is never taken for the only one.
+ * the read was not cut short, so a match beside others that were left out is never taken for the only one. It says
+ * so of a search by `exactName` alone, which is why no other search is asked for a ref (`cannotGive`).
  */
 export function refOfRead(use: BindingUse, result: unknown): string {
   const r = isObject(result) ? result : {}

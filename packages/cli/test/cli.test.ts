@@ -5629,23 +5629,25 @@ test('in a batch "$new" is the window that stays: one that closes first is passe
 
 import { MAX_BOUND_TEXT_BYTES } from '../../core/src/router/bindings.ts'
 
-// Batch bindings. A small app with two windows. What a search finds there is said by its query: a line, and the ref
-// of its one match. As with the helper, a search whose line is whole says nothing more of the element: its own
-// text comes with a read by ref.
+// Batch bindings. A small app with two windows. What a search finds there is said by the name it asks for. As with
+// the helper, a search for a whole name (`exact_name`) says a line and the ref of its one match, and a search by
+// query says the same lines and names no element. A search whose line is whole says nothing more of the element:
+// its own text comes with a read by ref.
 const QUAY = { bundle: 'com.example.quayoffice', app: 'Quay Office', pid: 7, onscreen: true }
 const QUAY_FOUND: Record<string, Record<string, unknown>> = {
-  berth: { text: 'e7 AXTextField "Berth" value="North 4" @20,30 120×22', refs: 1, unique_ref: 'e7' },
-  'next sailing': { text: 'e9 AXStaticText "07:40" @20,60 60×16', refs: 1, unique_ref: 'e9' },
-  sailing: { text: 'e11 AXButton "Sailing 1" press\n  e12 AXButton "Sailing 2" press', refs: 2 },
-  tide: { text: '', refs: 0 },
-  depart: { text: 'e3 AXButton "Depart" press', refs: 1, unique_ref: 'e3' },
-  pilot: { text: 'e5 AXGroup "Pilot"', refs: 1, unique_ref: 'e5' },
-  gangway: { text: 'e8 AXTextField "Gangway" value="Aft"', refs: 1, unique_ref: 'e8' },
-  manifest: { text: 'e6 AXTextArea "Manifest" value="crate crate crate…"', refs: 1, unique_ref: 'e6' },
+  Berth: { text: 'e7 AXTextField "Berth" value="North 4" @20,30 120×22', refs: 1, unique_ref: 'e7' },
+  'Next sailing': { text: 'e9 AXTextField "Next sailing" value="07:40" @20,60 60×16', refs: 1, unique_ref: 'e9' },
+  Sailing: { text: 'e11 AXButton "Sailing" press\ne12 AXMenuItem "Sailing" press', refs: 2 },
+  Fog: { text: 'e10 AXStaticText "Fog"', refs: 1, unique_ref: 'e10' },
+  Depart: { text: 'e3 AXButton "Depart" press', refs: 1, unique_ref: 'e3' },
+  Pilot: { text: 'e5 AXGroup "Pilot"', refs: 1, unique_ref: 'e5' },
+  Gangway: { text: 'e8 AXTextField "Gangway" value="Aft"', refs: 1, unique_ref: 'e8' },
+  Manifest: { text: 'e6 AXTextArea "Manifest" value="crate crate crate…"', refs: 1, unique_ref: 'e6' },
 }
 const QUAY_ELEMENT: Record<string, Record<string, unknown>> = {
   e7: { role: 'AXTextField', label: 'Berth', value: 'North 4' },
-  e9: { role: 'AXStaticText', label: '07:40' },
+  e9: { role: 'AXTextField', label: 'Next sailing', value: '07:40' },
+  e10: { role: 'AXStaticText', label: 'Fog' },
   e3: { role: 'AXButton', label: 'Depart' },
   e6: { role: 'AXTextArea', label: 'Manifest', value: 'crate '.repeat(100) },
 }
@@ -5665,7 +5667,13 @@ class QuayHelper extends ScriptedHelper {
       const cut = typeof value === 'string' && Buffer.byteLength(value) > f.max_bytes ? { value: value.slice(0, f.max_bytes), valueTruncated: true, valueLeft: Buffer.byteLength(value) - f.max_bytes } : {}
       return { window: f.window, generation: 4, truncated: false, text: '', refs: 1, ...(element ? { element: { ref: f.ref, ...element, ...cut } } : {}) }
     }
-    return { window: f.window, generation: 4, truncated: false, ...(QUAY_FOUND[String(f.query ?? '').toLowerCase()] ?? { text: 'e1 AXWindow "Berths"\n  e3 AXButton "Depart" press', refs: 2 }) }
+    const reply = { window: f.window, generation: 4, truncated: false }
+    // A whole name, in its own case, names the one element that has it. No element has a name that is not listed.
+    if (f.exact_name !== undefined) return { ...reply, ...(QUAY_FOUND[f.exact_name] ?? { text: '', refs: 0 }) }
+    // A query finds the same lines, whatever its case, and names no element: unique_ref is said of a whole name alone.
+    const { unique_ref: _, ...lines } = Object.entries(QUAY_FOUND).find(([name]) => name.toLowerCase() === String(f.query ?? '').toLowerCase())?.[1]
+      ?? { text: 'e1 AXWindow "Berths"\n  e3 AXButton "Depart" press', refs: 2 }
+    return { ...reply, ...lines }
   }
   override act = (f: Record<string, any>): HelperReply => { this.sent.push(f); return { method_used: f.method ?? 'auto', effect: 'changed' } }
 }
@@ -5675,14 +5683,14 @@ const quay = async (extra: object = {}) => {
 }
 type BoundBatch = { ok: boolean; completed: number; total: number; failedAt?: number; stopped?: boolean; results: { tool: string; window?: number; ok: boolean; bound?: { target?: string; text?: string }; result?: any; error?: any }[] }
 const inBerths = { as: 'w', tool: 'desktop_windows', args: { app: 'Quay Office', titleContains: 'Berths' } }
-const quayFind = (as: string, query: string, window: unknown = '$w.window') => ({ as, tool: 'desktop_ax', args: { window, query } })
+const quayFind = (as: string, exactName: string, window: unknown = '$w.window') => ({ as, tool: 'desktop_ax', args: { window, exactName } })
 const quayPress = (window: unknown, target: unknown, extra: object = {}) => ({ tool: 'desktop_act', args: { act: 'press', window, target }, ...extra })
 const quaySent = (helper: QuayHelper) => helper.sent.map(a => [a.act, a.window, a.target?.ref, a.text])
 
 test('a later step of a batch takes what a named step found: the one window of a listing, the one match of a search, and its value', async () => {
   const { helper, rt } = await quay()
   const batch = await callTool(rt, 'desktop_batch', { steps: [
-    inBerths, quayFind('berth', 'berth'), quayFind('next', 'next sailing'),
+    inBerths, quayFind('berth', 'Berth'), quayFind('next', 'Next sailing'),
     quayPress('$w.window', '$berth.ref'),
     { tool: 'desktop_act', args: { act: 'set_value', window: '$w.window', target: '$berth.ref', text: '$next.value' } },
     { tool: 'desktop_act', args: { act: 'type', window: '$berth.window', target: 'ref:e3', text: '$berth.value' } },
@@ -5693,12 +5701,18 @@ test('a later step of a batch takes what a named step found: the one window of a
   assert.deepEqual(quaySent(helper), [['press', 5100, 'e7', undefined], ['set_value', 5100, 'e7', '07:40'], ['type', 5100, 'e3', 'North 4']])
   // A value is read from the match by its ref when the step that takes it runs: a search says a line of its match,
   // and the element's own text only where that line was cut. It is a fresh read, not one the helper kept.
-  assert.deepEqual(helper.of('ax_tree').map(r => [r.window, r.query ?? r.ref, r.max_bytes, r.fresh]), [[5100, 'berth', undefined, undefined], [5100, 'next sailing', undefined, undefined], [5100, 'e9', MAX_BOUND_TEXT_BYTES, true], [5100, 'e7', MAX_BOUND_TEXT_BYTES, true]])
+  assert.deepEqual(helper.of('ax_tree').map(r => [r.window, r.exact_name ?? r.ref, r.max_bytes, r.fresh]), [[5100, 'Berth', undefined, undefined], [5100, 'Next sailing', undefined, undefined], [5100, 'e9', MAX_BOUND_TEXT_BYTES, true], [5100, 'e7', MAX_BOUND_TEXT_BYTES, true]])
   assert.deepEqual([batch.results[1]!.result.uniqueRef, 'element' in batch.results[1]!.result], ['e7', false])
   assert.equal(helper.of('capture').at(-1)!.target.window, 5100)
   // A value goes to any window: it is read in the window it was found in, and written where the step says.
-  const across = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('berth', 'berth'), { tool: 'desktop_act', args: { act: 'type', window: 5102, target: 'ref:e3', text: '$berth.value' } }] }) as BoundBatch
+  // The name is asked for under either spelling desktop_ax takes (exact_name is read as exactName before the batch
+  // is planned), and a role beside it goes to the helper with it.
+  const across = await callTool(rt, 'desktop_batch', { steps: [inBerths, { as: 'berth', tool: 'desktop_ax', args: { window: '$w.window', exact_name: 'Berth', role: 'textfield' } }, { tool: 'desktop_act', args: { act: 'type', window: 5102, target: 'ref:e3', text: '$berth.value' } }] }) as BoundBatch
   assert.deepEqual([across.ok, helper.of('ax_tree').at(-1)!.window, helper.of('ax_tree').at(-1)!.ref, quaySent(helper).at(-1)], [true, 5100, 'e7', ['type', 5102, 'e3', 'North 4']])
+  assert.deepEqual([helper.of('ax_tree').at(-2)!.exact_name, helper.of('ax_tree').at(-2)!.role], ['Berth', 'textfield'])
+  // A static text is named by what it shows, so that is its value, as the app writes it.
+  const shows = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('fog', 'Fog'), { tool: 'desktop_act', args: { act: 'type', window: '$w.window', target: 'ref:e3', text: '$fog.value' } }] }) as BoundBatch
+  assert.deepEqual([shows.ok, shows.results[2]!.bound, quaySent(helper).at(-1)], [true, { text: 'Fog' }, ['type', 5100, 'e3', 'Fog']])
   // Its entry says what was bound: the window where "$new" says one, the target and the text beside it.
   assert.deepEqual(batch.results.map(r => [r.window, r.bound]), [[undefined, undefined], [5100, undefined], [5100, undefined], [5100, { target: 'ref:e7' }], [5100, { target: 'ref:e7', text: '07:40' }], [5100, { text: 'North 4' }], [5100, undefined]])
   assert.deepEqual(Object.keys(batch.results[4]!), ['tool', 'window', 'ok', 'ms', 'bound', 'result'])
@@ -5713,15 +5727,23 @@ test('a later step of a batch takes what a named step found: the one window of a
   // An orient call lists both windows of the app and names the one in front: that is the window of its name.
   const oriented = await callTool(rt, 'desktop_batch', { steps: [{ as: 'o', tool: 'desktop_windows', args: { app: 'Quay Office', orient: true } }, { tool: 'desktop_ax', args: { window: '$o.window', query: 'berth' } }] }) as BoundBatch
   assert.deepEqual([oriented.ok, oriented.results[0]!.result.lines.length, oriented.results[0]!.result.orient.window, oriented.results[1]!.window], [true, 2, 5100, 5100])
+  // That read is a search by query. It found the one field, and it says its line and not which element that is:
+  // a read names its one match for a whole name alone, which is why a ref is asked of no other search.
+  assert.deepEqual([oriented.results[1]!.result.refs, oriented.results[1]!.result.text, 'uniqueRef' in oriented.results[1]!.result], [1, 'e7 AXTextField "Berth" value="North 4" @20,30 120×22', false])
 
   // The schema says the key, and a step's keys are refused by it.
   const step = TOOLS.find(t => t.name === 'desktop_batch')!.inputSchema.properties.steps as { items: { properties: Record<string, { type?: string; description?: string }> } }
   assert.equal(step.items.properties.as!.type, 'string')
-  for (const word of ['"$w.window"', '"$w.opened"', '"$w.ref"', '"$w.value"', 'fails its step with candidates and sends nothing', 'bound.target or bound.text', 'Keys or text with no target are not taken in a bound window']) assert.ok(step.items.properties.as!.description!.includes(word), word)
+  for (const word of ['"$w.window"', '"$w.opened"', '"$w.ref"', '"$w.value"', 'the one match of this desktop_ax search by exactName', 'fails its step with candidates and sends nothing', 'bound.target or bound.text', 'Keys or text with no target are not taken in a bound window']) assert.ok(step.items.properties.as!.description!.includes(word), word)
+  // The command line's help says of a ref what the schema says.
+  assert.ok((await run('--help')).out.includes('"$w.ref" as its target (the one match of that desktop_ax search by exactName) or "$w.value" as its text'))
   // The skill teaches the same four and the rule for keys, and the batch it shows passes every check before step one:
   // on this desktop its app has no window, which is the first thing the batch finds out, at the step that asks.
-  for (const word of ['## Use what an earlier step found', '`"window": "$w.window"`', '`"window": "$w.opened"`', '`"target": "$pier.ref"`', '`"text": "$pier.value"`', 'Keys and text with no target are not taken in a bound window']) assert.ok(skillSource.includes(word), word)
-  const shown = JSON.parse(/## Use what an earlier step found[^]*?```json\n([^]*?)```/.exec(skillSource)![1]!) as { steps: object[] }
+  for (const word of ['## Use what an earlier step found', '`"window": "$w.window"`', '`"window": "$w.opened"`', '`"target": "$pier.ref"`', '`"text": "$pier.value"`', 'the one match of the named `desktop_ax` search by `exactName`',
+    'A search by `query` or `role` names no one element, so a ref or a value asked of one is `bad_request` before step one', 'Keys and text with no target are not taken in a bound window']) assert.ok(skillSource.includes(word), word)
+  const shown = JSON.parse(/## Use what an earlier step found[^]*?```json\n([^]*?)```/.exec(skillSource)![1]!) as { steps: { as?: string; args: Record<string, unknown> }[] }
+  // The step it takes a ref from searches for a whole name.
+  assert.deepEqual([shown.steps[1]!.as, shown.steps[1]!.args.exactName, shown.steps[1]!.args.role, 'query' in shown.steps[1]!.args, shown.steps[2]!.args.target], ['pier', 'Pier', 'textfield', false, '$pier.ref'])
   const taught = await callTool(rt, 'desktop_batch', shown) as BoundBatch
   assert.deepEqual([taught.total, taught.failedAt, taught.results[1]!.error.code, taught.results[1]!.error.message], [3, 1, 'no_window', '"$w.window" names no window: steps[0] listed none'])
   await rt.session.close()
@@ -5734,7 +5756,7 @@ test('a batch opens an app as a named step and goes on in the one window it show
   const launcher = { bundleOf: async () => QUAY.bundle, launch: async () => { setTimeout(() => { helper.extraWindows = shown.slice(0, 1) }, 40) } }
   const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', launcher })
   const steps = [
-    { as: 't', tool: 'desktop_open', args: { app: 'Quay Office' } }, quayFind('berth', 'berth', '$t.window'),
+    { as: 't', tool: 'desktop_open', args: { app: 'Quay Office' } }, quayFind('berth', 'Berth', '$t.window'),
     { tool: 'desktop_act', args: { act: 'type', window: '$t.window', target: '$berth.ref', text: 'South 2' } },
     { tool: 'desktop_ax', args: { window: '$t.window', ref: 'e7' } },
   ]
@@ -5761,15 +5783,26 @@ test('a batch opens an app as a named step and goes on in the one window it show
 test('a batch checks its bindings before step one: a wrong name, field or place in a later step runs nothing, and the rest of a bound step is checked as ever', async () => {
   const { helper, rt } = await quay()
   const said = async (steps: object[], extra: object = {}) => { const e = await refusal(callTool(rt, 'desktop_batch', { steps, ...extra })); assert.equal(e.code, 'bad_request'); return e.message }
-  const berth = quayFind('berth', 'berth')
+  const berth = quayFind('berth', 'Berth')
   assert.equal(await said([inBerths, berth, quayPress('$w.window', '$bert.ref')]), 'steps[2]: target "$bert.ref" names no step. Named in this batch: w, berth. To send those characters themselves, use a batch that names no step')
   assert.equal(await said([inBerths, berth, quayPress('$w.window', '$berth.reff')]), 'steps[2]: target "$berth.reff": a named step has window, opened, ref, value, not reff')
   assert.equal(await said([quayPress('$w.window', 'ref:e3'), inBerths]), 'steps[0]: window "$w.window" is asked of steps[1], which runs after this one: name an earlier step')
   assert.equal(await said([inBerths, berth, quayPress('$berth.ref', 'ref:e3')]), 'steps[2]: "$berth.ref" goes in target, not in window')
-  assert.equal(await said([inBerths, quayPress('$w.window', '$w.ref')]), 'steps[1]: "$w.ref": it is of the one match of a desktop_ax search, and steps[0] is a desktop_windows')
+  assert.equal(await said([inBerths, quayPress('$w.window', '$w.ref')]), 'steps[1]: "$w.ref": it is of the one match of a desktop_ax search by exactName, and steps[0] is a desktop_windows')
+  // A ref and a value are of a search for a whole name, and of no other: the helper says which element a read
+  // matched of that search alone, so a step that searches by query or by role could never give one.
+  const searching = (args: object) => ({ as: 'berth', tool: 'desktop_ax', args: { window: '$w.window', ...args } })
+  const typeBerth = { tool: 'desktop_act', args: { act: 'type', window: '$w.window', target: 'ref:e3', text: '$berth.value' } }
+  const whole = (by: string) => `it is of the one match of a search by exactName, and steps[1] searches by ${by}: only a search for a whole name says which element matched. Give steps[1] exactName, with role to tell two of a name apart`
+  assert.equal(await said([inBerths, searching({ query: 'berth' }), quayPress('$w.window', '$berth.ref')]), `steps[2]: "$berth.ref": ${whole('query')}`)
+  assert.equal(await said([inBerths, searching({ query: 'berth', role: 'textfield' }), typeBerth]), `steps[2]: "$berth.value": ${whole('query')}`)
+  assert.equal(await said([inBerths, searching({ role: 'textfield' }), quayPress('$w.window', '$berth.ref')]), `steps[2]: "$berth.ref": ${whole('role')}`)
+  assert.equal(await said([inBerths, searching({}), typeBerth]), 'steps[2]: "$berth.value": it is of the one match of a search by exactName, and steps[1] has no exactName')
+  // Its window is the step's own whatever it searches by.
+  assert.equal(await said([inBerths, searching({ query: 'berth' }), { tool: 'desktop_act', args: { act: 'press', window: '$berth.window', target: 'ref:e3', count: 'two' } }]), 'steps[2]: count is a whole number, not "two"')
   assert.equal(await said([inBerths, { ...berth, as: 'w' }]), 'steps[1]: as "w" is the name of steps[0] already')
   assert.match(await said([{ ...inBerths, as: 'The window' }]), /^steps\[0\]: as is a name for this step: a lowercase letter, /)
-  assert.equal(await said([quayFind('berth', 'berth', 5100), quayPress(5102, '$berth.ref')]), 'steps[1]: "$berth.ref" was read in window 5100 (steps[0]) and this step is in window 5102: a ref belongs to the window it was read in')
+  assert.equal(await said([quayFind('berth', 'Berth', 5100), quayPress(5102, '$berth.ref')]), 'steps[1]: "$berth.ref" was read in window 5100 (steps[0]) and this step is in window 5102: a ref belongs to the window it was read in')
   // The rest of a bound step is checked before step one as any step is, with what it binds standing in by type.
   assert.match(await said([inBerths, berth, quayPress('$w.window', '$berth.ref', { colour: 'red' })]), /^steps\[2\] does not take colour\. It takes tool, args, waitMs, expect, requireEffect, expectChanged, as$/)
   assert.match(await said([inBerths, berth, { tool: 'desktop_act', args: { act: 'press', window: '$w.window', target: '$berth.ref', colour: 'red' } }]), /^steps\[2\]: desktop_act does not take colour\. It takes /)
@@ -5778,7 +5811,7 @@ test('a batch checks its bindings before step one: a wrong name, field or place 
   assert.equal(await said([inBerths, berth, { tool: 'desktop_act', args: { act: 'press', window: '$w.window' } }]), 'steps[2]: press needs target')
   assert.equal(await said([inBerths, berth, { tool: 'desktop_ax', args: { window: '$w.window', full: 'yes' } }]), 'steps[2]: full is true or false, not "yes"')
   // A step in "$new" may bind its target: the window stands in as it does there, and the target by its type.
-  assert.equal(await said([quayPress(5100, 'ref:e3'), quayFind('berth', 'berth', '$new'), { tool: 'desktop_act', args: { act: 'press', window: '$new', target: '$berth.ref', count: 'two' } }]), 'steps[2]: count is a whole number, not "two"')
+  assert.equal(await said([quayPress(5100, 'ref:e3'), quayFind('berth', 'Berth', '$new'), { tool: 'desktop_act', args: { act: 'press', window: '$new', target: '$berth.ref', count: 'two' } }]), 'steps[2]: count is a whole number, not "two"')
   // A wait on a step is the wait for a window that opens: "$name.opened" takes one as "$new" does, and "$name.window" waits for nothing.
   const opens = { as: 'add', ...quayPress(5100, 'ref:e3') }
   assert.equal(await said([opens, { ...quayPress('$add.opened', 'ref:e4'), waitMs: -1 }]), 'steps[1]: waitMs must be an integer from 0 to 30000')
@@ -5815,42 +5848,42 @@ test('a binding that names nothing when its step runs refuses that step with wha
   const none = await callTool(rt, 'desktop_batch', { steps: [{ as: 'w', tool: 'desktop_windows', args: { app: 'Quay Office', titleContains: 'Tides' } }, { tool: 'desktop_ax', args: { window: '$w.window' } }] }) as BoundBatch
   assert.deepEqual([none.failedAt, none.results[1]!.error], [1, { code: 'no_window', message: '"$w.window" names no window: steps[0] listed none', detail: { binding: '$w.window', from: 0, reason: 'none', matches: 0 } }])
   // A search with two matches, and one with none: the press that was to follow is not sent.
-  const two = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('s', 'sailing'), quayPress('$w.window', '$s.ref')] }) as BoundBatch
+  const two = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('s', 'Sailing'), quayPress('$w.window', '$s.ref')] }) as BoundBatch
   assert.deepEqual([two.failedAt, two.results[2]!.window, two.results[2]!.error], [2, 5100, {
     code: 'stale_ref', sent: false, message: '"$s.ref" names 2 elements where one was expected. Use the ref of the one you mean, from the text of steps[1], or narrow that search',
-    detail: { binding: '$s.ref', from: 1, reason: 'several', matches: 2, candidates: ['e11 AXButton "Sailing 1" press', 'e12 AXButton "Sailing 2" press'] },
+    detail: { binding: '$s.ref', from: 1, reason: 'several', matches: 2, candidates: ['e11 AXButton "Sailing" press', 'e12 AXMenuItem "Sailing" press'] },
   }])
-  const no = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('s', 'tide'), quayPress('$w.window', '$s.ref')] }) as BoundBatch
+  const no = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('s', 'Tide'), quayPress('$w.window', '$s.ref')] }) as BoundBatch
   assert.deepEqual([no.failedAt, no.results[2]!.error.code, no.results[2]!.error.sent, no.results[2]!.error.message], [2, 'stale_ref', false, '"$s.ref" names no element: steps[1] matched none'])
   // A match with no value, and a ref from another window than the step's.
-  const mute = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('b', 'depart'), { tool: 'desktop_act', args: { act: 'type', window: '$w.window', target: 'ref:e7', text: '$b.value' } }] }) as BoundBatch
+  const mute = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('b', 'Depart'), { tool: 'desktop_act', args: { act: 'type', window: '$w.window', target: 'ref:e7', text: '$b.value' } }] }) as BoundBatch
   assert.deepEqual([mute.failedAt, mute.results[2]!.error.detail.reason, mute.results[2]!.error.message], [2, 'no_value', '"$b.value" names no value: the match of steps[1], e3 AXButton, says none beside its name'])
   // The read by ref says nothing of the element, or is refused: the step is refused with the read's own code.
   const typeIn = (text: string) => ({ tool: 'desktop_act', args: { act: 'type', window: '$w.window', target: 'ref:e7', text } })
-  const bare = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('p', 'pilot'), typeIn('$p.value')] }) as BoundBatch
+  const bare = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('p', 'Pilot'), typeIn('$p.value')] }) as BoundBatch
   assert.deepEqual([bare.failedAt, bare.results[2]!.error.code, bare.results[2]!.error.detail.reason, bare.results[2]!.error.message],
     [2, 'stale_ref', 'no_value', '"$p.value" names no value: the read of e5, the match of steps[1], says nothing of that element'])
   // A value longer than a bound text may be comes back cut from the read, and is not written in part.
-  const long = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('m', 'manifest'), typeIn('$m.value')] }) as BoundBatch
+  const long = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('m', 'Manifest'), typeIn('$m.value')] }) as BoundBatch
   assert.deepEqual([long.failedAt, long.results[2]!.error.detail.reason, long.results[2]!.error.message, helper.of('ax_tree').at(-1)!.max_bytes],
     [2, 'value_cut', `"$m.value" names a value of more than ${MAX_BOUND_TEXT_BYTES} bytes, which is not written in part. Read e6 by ref with desktop_ax and send its text`, MAX_BOUND_TEXT_BYTES])
-  const absent = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('t', 'tide'), typeIn('$t.value')] }) as BoundBatch
+  const absent = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('t', 'Tide'), typeIn('$t.value')] }) as BoundBatch
   assert.deepEqual([absent.failedAt, absent.results[2]!.error.sent, absent.results[2]!.error.message], [2, false, '"$t.value" names no element: steps[1] matched none'])
-  const gone = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('g', 'gangway'), typeIn('$g.value')] }) as BoundBatch
+  const gone = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('g', 'Gangway'), typeIn('$g.value')] }) as BoundBatch
   assert.deepEqual([gone.failedAt, gone.results[2]!.window, gone.results[2]!.error], [2, 5100, {
     code: 'stale_ref', sent: false, message: '"$g.value" was not read: the read of e8, the match of steps[1], was refused: ref e8 names no element of window 5100 now',
     detail: { binding: '$g.value', from: 1, reason: 'unread', ref: 'e8' },
   }])
-  const other = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('b', 'berth'), quayPress(5102, '$b.ref')] }) as BoundBatch
+  const other = await callTool(rt, 'desktop_batch', { steps: [inBerths, quayFind('b', 'Berth'), quayPress(5102, '$b.ref')] }) as BoundBatch
   assert.deepEqual([other.failedAt, other.results[2]!.error.code, other.results[2]!.error.detail.reason, other.results[2]!.error.message],
     [2, 'stale_ref', 'other_window', '"$b.ref" was read in window 5100 (steps[1]) and this step is in window 5102: a ref belongs to the window it was read in'])
   assert.deepEqual(helper.sent, [], 'not one of the acts went out')
 
   // A batch told to go on runs the steps that ask nothing of the failed one. One that does is refused: a step that
   // failed gives the steps after it nothing, whatever its result holds.
-  helper.tree = f => { if (f.query === 'berth') throw new ScreenRefusal('timeout', 'the read took too long', { retryable: true }); return { window: f.window, generation: 4, truncated: false, text: 'e1 AXWindow "Berths"', refs: 1 } }
+  helper.tree = f => { if (f.exact_name === 'Berth') throw new ScreenRefusal('timeout', 'the read took too long', { retryable: true }); return { window: f.window, generation: 4, truncated: false, text: 'e1 AXWindow "Berths"', refs: 1 } }
   const reads = helper.of('ax_tree').filter(r => r.ref).length
-  const on = await callTool(rt, 'desktop_batch', { continueOnError: true, steps: [inBerths, quayFind('b', 'berth'), quayPress('$w.window', '$b.ref'), { tool: 'desktop_act', args: { act: 'type', window: '$b.window', target: 'ref:e7', text: 'x' } }, typeIn('$b.value'), quayPress('$w.window', 'ref:e3')] }) as BoundBatch
+  const on = await callTool(rt, 'desktop_batch', { continueOnError: true, steps: [inBerths, quayFind('b', 'Berth'), quayPress('$w.window', '$b.ref'), { tool: 'desktop_act', args: { act: 'type', window: '$b.window', target: 'ref:e7', text: 'x' } }, typeIn('$b.value'), quayPress('$w.window', 'ref:e3')] }) as BoundBatch
   assert.deepEqual([on.ok, on.failedAt, on.stopped, on.results.map(r => r.ok)], [false, 1, undefined, [true, false, false, false, false, true]])
   // Its value is not read, and the text that names it is never typed as it is written.
   assert.deepEqual([on.results[4]!.error.code, on.results[4]!.error.sent, on.results[4]!.error.message, helper.of('ax_tree').filter(r => r.ref).length], ['stale_ref', false, '"$b.value" names nothing: steps[1], which is named b, did not succeed', reads])
@@ -5958,7 +5991,7 @@ test('"$name.opened" is the new window that stays after the named act, for any n
 })
 
 test('each bound step of a batch is authorised when it runs, as the same call with its window and target written out is', async () => {
-  const steps = (window: unknown, target: unknown) => [inBerths, quayFind('berth', 'berth', window), quayPress(window, target), { tool: 'desktop_ax', args: { window } }]
+  const steps = (window: unknown, target: unknown) => [inBerths, quayFind('berth', 'Berth', window), quayPress(window, target), { tool: 'desktop_ax', args: { window } }]
   // A profile that may only look: the reads run, and the press in the bound window is refused in the words of the one with a number.
   const { helper, rt } = await quay({ profile: 'readonly' })
   const bound = await callTool(rt, 'desktop_batch', { steps: steps('$w.window', '$berth.ref'), continueOnError: true }) as BoundBatch
@@ -5997,7 +6030,7 @@ test('each bound step of a batch is authorised when it runs, as the same call wi
   const valued = async (name: string, ...rest: object[]) => {
     const auditPath = join(scratch, `bound-value-${name}.jsonl`)
     const run = await quay({ auditPath })
-    const result = await callTool(run.rt, 'desktop_batch', { steps: [inBerths, quayFind('berth', 'berth', 5100), ...rest] }) as BoundBatch
+    const result = await callTool(run.rt, 'desktop_batch', { steps: [inBerths, quayFind('berth', 'Berth', 5100), ...rest] }) as BoundBatch
     assert.equal(result.ok, true)
     await run.rt.session.close()
     return { sent: quaySent(run.helper), lines: readFileSync(auditPath, 'utf8').trim().split('\n').map(line => { const { event, actionClass, bundle, effect, window } = JSON.parse(line); return [event, actionClass, bundle, effect, window] }) }
@@ -6009,7 +6042,7 @@ test('each bound step of a batch is authorised when it runs, as the same call wi
   assert.deepEqual(byName.sent, [['type', 5100, 'e3', 'North 4']])
   // A caller that may only look reads the value and is refused the act that was to write it.
   const reader = await quay({ profile: 'readonly' })
-  const kept = await callTool(reader.rt, 'desktop_batch', { steps: [inBerths, quayFind('berth', 'berth', 5100), typeBerth('$berth.value')] }) as BoundBatch
+  const kept = await callTool(reader.rt, 'desktop_batch', { steps: [inBerths, quayFind('berth', 'Berth', 5100), typeBerth('$berth.value')] }) as BoundBatch
   assert.deepEqual([kept.failedAt, kept.results[2]!.error.code, kept.results[2]!.error.sent, kept.results[2]!.bound, reader.helper.sent], [2, 'policy_denied', false, { text: 'North 4' }, []])
   await reader.rt.session.close()
 })
@@ -6019,7 +6052,7 @@ test('the stops of a batch stand where steps are named: the click before keys th
   // A click by a bound ref in a window given by number, then text that names no target: the click is held to its
   // effect as a click by a written ref is, and one that changed nothing stops the batch before the text.
   helper.act = f => { helper.sent.push(f); return { method_used: 'auto', effect: f.act === 'click' ? 'no_effect' : 'changed' } }
-  const steps = (target: unknown) => [inBerths, quayFind('berth', 'berth', 5100), { tool: 'desktop_act', args: { act: 'click', window: 5100, target } }, { tool: 'desktop_act', args: { act: 'type', window: 5100, text: 'North 4' } }]
+  const steps = (target: unknown) => [inBerths, quayFind('berth', 'Berth', 5100), { tool: 'desktop_act', args: { act: 'click', window: 5100, target } }, { tool: 'desktop_act', args: { act: 'type', window: 5100, text: 'North 4' } }]
   const bound = await callTool(rt, 'desktop_batch', { steps: steps('$berth.ref') }) as BoundBatch
   const written = await callTool(rt, 'desktop_batch', { steps: steps('ref:e7') }) as BoundBatch
   assert.deepEqual([bound.failedAt, bound.stopped, bound.results[2]!.error.code, bound.results[2]!.error.detail.reason], [2, true, 'no_effect', 'click_unseen'])

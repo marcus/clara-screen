@@ -279,7 +279,7 @@ Commands
                                         window "$new" or "$opened" waits for the one new same-owner window that stays after an act or intent
                                         one that closes again first is passed over; several that stay are refused with numbers and titles
                                         a step with "as": "w" is named: a later step writes "$w.window" or "$w.opened" as its window,
-                                        "$w.ref" as its target (the one match of that desktop_ax search) or "$w.value" as its text
+                                        "$w.ref" as its target (the one match of that desktop_ax search by exactName) or "$w.value" as its text
                                         one that names nothing fails its step with candidates. Keys with no target need a window number
                                         waitMs is bounded to 30000. AX also takes exact_name, wait_ms and max_bytes
                                         --compact-steps omits raw data and timing from successful acts. Failures keep their evidence

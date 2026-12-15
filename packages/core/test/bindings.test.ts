@@ -17,7 +17,7 @@ const said = (steps: PlannedStep[], hold = false): string => {
   return error.message
 }
 const windows = (as?: string): PlannedStep => ({ tool: 'desktop_windows', args: { app: 'Ferry Desk' }, ...(as ? { as } : {}) })
-const search = (as: string, window: unknown = 11, args: object = { query: 'pier' }): PlannedStep => ({ tool: 'desktop_ax', args: { window, ...args }, as })
+const search = (as: string, window: unknown = 11, args: object = { exactName: 'Pier' }): PlannedStep => ({ tool: 'desktop_ax', args: { window, ...args }, as })
 const press = (window: unknown, target: unknown = 'ref:e3', as?: string): PlannedStep => ({ tool: 'desktop_act', args: { act: 'press', window, target }, ...(as ? { as } : {}) })
 const type = (window: unknown, text: unknown, target?: unknown): PlannedStep => ({ tool: 'desktop_act', args: { act: 'type', window, text, ...(target !== undefined ? { target } : {}) } })
 const use = (text: string, from = 0): BindingUse => { const form = bindingForm(text)!; return { text, name: form.name, field: form.field as BindingUse['field'], from } }
@@ -98,16 +98,27 @@ test('a field is asked only of a step that can give it', () => {
   assert.equal(said([windows('w'), press('$w.opened')]), 'steps[1]: "$w.opened": it is the window an act or intent opened, and steps[0] is a desktop_windows')
   const plan = planBindings([press(11, 'ref:e3', 'a'), { tool: 'desktop_intent', args: { verb: 'click', window: '$a.opened', target: 'Next' }, as: 'b' }, press('$b.opened'), press('$a.opened')])!
   assert.deepEqual([[...plan.openers], [...plan.names]], [[0, 1], [['a', 0], ['b', 1]]])
-  // ref and value: the one match of a search.
+  // ref and value: the one match of a search for a whole name.
   for (const field of ['ref', 'value']) {
     const asks = field === 'ref' ? (from: PlannedStep) => [from, press(11, `$s.${field}`)] : (from: PlannedStep) => [from, type(11, `$s.${field}`, 'ref:e3')]
-    assert.equal(said(asks(press(11, 'ref:e3', 's'))), `steps[1]: "$s.${field}": it is of the one match of a desktop_ax search, and steps[0] is a desktop_act`)
-    assert.equal(said(asks(search('s', 11, {}))), `steps[1]: "$s.${field}": it is of the one match of a search, and steps[0] has no query, role or exactName`)
-    assert.equal(said(asks(search('s', 11, { ref: 'e3' }))), `steps[1]: "$s.${field}": it is of the one match of a search, and steps[0] has no query, role or exactName`)
-    assert.equal(said(asks(search('s', 11, { query: 'pier', gone: true, waitMs: 500 }))), `steps[1]: "$s.${field}": steps[0] waits for its match to go and finds none`)
+    assert.equal(said(asks(press(11, 'ref:e3', 's'))), `steps[1]: "$s.${field}": it is of the one match of a desktop_ax search by exactName, and steps[0] is a desktop_act`)
+    for (const none of [{}, { ref: 'e3' }, { exactName: '' }, { skeleton: true }]) {
+      assert.equal(said(asks(search('s', 11, none))), `steps[1]: "$s.${field}": it is of the one match of a search by exactName, and steps[0] has no exactName`, JSON.stringify(none))
+    }
+    // A read says which element it matched of a search for a whole name alone. One by query or role answers lines,
+    // so a ref asked of it would be refused every time the batch ran: it is refused before step one, with the way on.
+    const whole = (by: string) => `steps[1]: "$s.${field}": it is of the one match of a search by exactName, and steps[0] searches by ${by}: only a search for a whole name says which element matched. Give steps[0] exactName, with role to tell two of a name apart`
+    assert.equal(said(asks(search('s', 11, { query: 'pier' }))), whole('query'))
+    assert.equal(said(asks(search('s', 11, { role: 'textfield' }))), whole('role'))
+    assert.equal(said(asks(search('s', 11, { query: 'pier', role: 'textfield' }))), whole('query'))
+    assert.equal(said(asks(search('s', 11, { query: 'pier', exactName: '' }))), whole('query'))
+    assert.equal(said(asks(search('s', 11, { exactName: 'Pier', gone: true, waitMs: 500 }))), `steps[1]: "$s.${field}": steps[0] waits for its match to go and finds none`)
     assert.equal(said(asks(search('s', -1))), `steps[1]: "$s.${field}": steps[0] reads a page, and a page read gives no refs: aim by name there`)
-    for (const filter of [{ query: 'pier' }, { role: 'textfield' }, { exactName: 'Pier' }]) assert.ok(planBindings(asks(search('s', 11, filter))), JSON.stringify(filter))
+    // A whole name, with a role or without. (The batch reads desktop_ax's other spelling of it, exact_name, as this one before it plans.)
+    for (const filter of [{ exactName: 'Pier' }, { exactName: 'Pier', role: 'textfield' }]) assert.ok(planBindings(asks(search('s', 11, filter))), JSON.stringify(filter))
   }
+  // The step's window is its own whatever it searches by, or when it searches for nothing.
+  for (const filter of [{ query: 'pier' }, { role: 'textfield' }, {}]) assert.equal(planBindings([search('s', 11, filter), press('$s.window')])!.uses.get(1)!.window!.from, 0, JSON.stringify(filter))
 })
 
 test('a ref is used in the window it was read in, as far as that is known before step one', () => {
@@ -145,10 +156,10 @@ test('the two rules that are worked out from window numbers before step one neve
 test('a plan says what each step binds, and each bound value stands in by its type before step one', () => {
   const steps: PlannedStep[] = [
     windows('w'),
-    search('email', '$w.window', { query: 'email', role: 'textfield' }),
+    search('email', '$w.window', { exactName: 'Email', role: 'textfield' }),
     { tool: 'desktop_intent', args: { window: '$w.window', verb: 'set_field', target: '$email.ref', text: 'ada@example.com' } },
     { tool: 'desktop_intent', args: { window: '$w.window', verb: 'click', target: { exactName: 'Create account', role: 'button' } }, as: 'go' },
-    { tool: 'desktop_ax', args: { window: '$go.opened', query: 'Welcome' }, as: 'hello' },
+    { tool: 'desktop_ax', args: { window: '$go.opened', exactName: 'Welcome' }, as: 'hello' },
     { tool: 'desktop_act', args: { act: 'type', window: 12, target: 'ref:e5', text: '$hello.value' } },
   ]
   const plan = planBindings(steps)!
@@ -222,6 +233,8 @@ test('ref is the one match of a search, and only a read that says it had one giv
   // A line of a page read has no ref.
   const page = refused(() => refOfRead(s, { window: -1, text: 'textbox "Pier" @20,30 120×22', refs: 1, truncated: false }))
   assert.deepEqual([page.code, page.detail?.reason, page.message], ['stale_ref', 'no_ref', '"$s.ref" names no ref: the one match of steps[1] has none, as a line of a page read has none. Aim by name there'])
+  // Nor is a ref taken from the line of a read that did not say which element it matched, though the line starts with one.
+  assert.equal(refused(() => refOfRead(s, read())).detail?.reason, 'no_ref')
   // Many matches: a few lines to choose from, each cut.
   const long = refused(() => refOfRead(s, read({ refs: 12, text: Array.from({ length: 12 }, (_, i) => `e${i} AXStaticText "${'Sailing '.repeat(40)}${i}"`).join('\n') })))
   const candidates = long.detail?.candidates as string[]

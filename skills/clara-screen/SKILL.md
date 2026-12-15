@@ -191,13 +191,13 @@ A step of a `desktop_batch` can have a name, `"as": "w"`, and a later step can t
 
 - `"window": "$w.window"`: the named step's own window, the window an orient call chose (`orient.window`), or the one window a `desktop_windows` or `desktop_open` step listed.
 - `"window": "$w.opened"`: the new window that stays after the named act or intent, by the `"$new"` rule above, for any named step and not only the last one. `waitMs` on the step is the wait for it.
-- `"target": "$pier.ref"`: the one match of the named `desktop_ax` search (`query`, `role` or `exactName`), used in the window it was read in.
+- `"target": "$pier.ref"`: the one match of the named `desktop_ax` search by `exactName` (add `role` to tell two of a name apart), used in the window it was read in. A search by `query` or `role` names no one element, so a ref or a value asked of one is `bad_request` before step one.
 - `"text": "$pier.value"`: the value of that match, whole, up to 512 bytes. It is read from the match by its ref when the step that takes it runs, so it costs one `desktop_ax` read more. A static text's value is what it shows.
 
 ```json
 {"steps": [
  {"as": "w", "tool": "desktop_windows", "args": {"app": "Timetable", "titleContains": "Sailings"}},
- {"as": "pier", "tool": "desktop_ax", "args": {"window": "$w.window", "query": "pier", "role": "textfield"}},
+ {"as": "pier", "tool": "desktop_ax", "args": {"window": "$w.window", "exactName": "Pier", "role": "textfield"}},
  {"tool": "desktop_intent", "args": {"window": "$w.window", "verb": "set_field", "target": "$pier.ref", "text": "North 4"},
   "expect": {"ax": {"exactName": "Pier", "role": "textfield", "value": "North 4"}}}
 ]}
