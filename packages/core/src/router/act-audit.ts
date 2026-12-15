@@ -294,8 +294,20 @@ export function actAudit(request: SessionActRequest, guarded: boolean, result?: 
       // Text given with an answer goes to the page only when a prompt is accepted: no other answer has a length.
       ...(typed !== undefined && (act !== 'dialog' || (answer.answer === 'accept' && answer.dialog === 'prompt')) ? { textLength: typed.length } : {}),
       ...(keys ? { keys } : {}),
+      ...withheldOf(result, refused),
     }
   } catch { return base }
+}
+
+/**
+ * That the act's caller was not given what the act said of the window's elements, and why (`axWithheld`): the word
+ * its answer or its refusal carries (act-text.ts). The line then has no role and no label either, since it is
+ * written from that answer. The same word, so a line can be matched to what its caller was told.
+ */
+function withheldOf(result: ActResult | undefined, refused: unknown): { axWithheld?: string } {
+  const said = (result as { axWithheld?: unknown } | undefined)?.axWithheld ?? (refused instanceof ScreenRefusal && isObject(refused.detail) ? refused.detail.axWithheld : undefined)
+  const word = codeWord(said)
+  return word ? { axWithheld: word } : {}
 }
 
 /**
@@ -369,7 +381,22 @@ const OWN_WORDS: ReadonlyMap<string, true | readonly RegExp[]> = new Map<string,
 ])
 
 /** A code or a reason as a refusal writes one: a short word, never a sentence. */
-const codeWord = (value: unknown): string | undefined => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,47}$/.test(value) ? value : undefined
+export const codeWord = (value: unknown): string | undefined => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,47}$/.test(value) ? value : undefined
+
+/** A refusal as these rules read one: thrown, or as a result carries it. */
+type Refused = { code: string; message: string; detail?: Record<string, unknown> | undefined }
+
+/** Whether a refusal's sentence is core's own (OWN_WORDS), so that none of its words is read from a window or a page. */
+export function ownWords(refusal: Refused): boolean {
+  const own = isObject(refusal.detail) && refusal.detail.helper === true ? undefined : OWN_WORDS.get(refusal.code)
+  return own === true || (own !== undefined && own.some(sentence => sentence.test(refusal.message)))
+}
+
+/** A refusal as its code, followed by its `detail.reason` when that is a word (`unavailable: disabled`). */
+export function codeAndReason(refusal: Refused): string {
+  const code = codeWord(refusal.code) ?? 'refused', reason = codeWord(isObject(refusal.detail) ? refusal.detail.reason : undefined)
+  return reason ? `${code}: ${reason}` : code
+}
 
 /**
  * Why an act was refused, as an ordinary session's trail keeps it.
@@ -385,16 +412,13 @@ const codeWord = (value: unknown): string | undefined => typeof value === 'strin
 export function actRefusal(request: SessionActRequest, error: unknown): string {
   try {
     if (!(error instanceof ScreenRefusal)) return (error instanceof Error ? codeWord(error.name) : undefined) ?? 'error'
-    const detail = isObject(error.detail) ? error.detail : {}
-    const own = detail.helper === true ? undefined : OWN_WORDS.get(error.code)
-    if (own === true || own?.some(sentence => sentence.test(error.message))) {
+    if (ownWords(error)) {
       let words = error.message
       // Longest first, so one that starts with another is cut as itself.
       for (const given of quotable(request).sort((a, b) => b.length - a.length)) words = words.split(given).join(clip(given))
       return clip(lead(words, 2 * AUDIT_REASON_LIMIT + 2), AUDIT_REASON_LIMIT)
     }
-    const code = codeWord(error.code) ?? 'refused', reason = codeWord(detail.reason)
-    return reason ? `${code}: ${reason}` : code
+    return codeAndReason(error)
   } catch { return 'refused' }
 }
 

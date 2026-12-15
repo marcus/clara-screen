@@ -37,6 +37,7 @@ import type { Shot } from '../shots.ts'
 import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
 import { actAudit, actRefusal, awayAudit, refusalAudit, shotAudit } from './act-audit.ts'
+import { refusalWithoutTreeText, withoutTreeText } from './act-text.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, pasteboardOf, revealAndTrack, unchangedHeader } from './router.ts'
 import { refuseNamedHost, refuseWrittenHost, shownHost, webAddress, type AddressProbe } from './web-address.ts'
 import type { CheckedRoute } from './router.ts'
@@ -440,6 +441,15 @@ export interface SessionActResult extends ActResult {
   afterShot?: AfterShot
   /** An app that came to the front after the reply of an earlier page act of this caller (`LateFocus`). */
   lateFocus?: LateFocus
+  /**
+   * What the act said of the window's elements was left out of this answer, and why: the role and label of what was
+   * acted on (`acted`, `picked`), the option a choice took, the menu item a key went through, and the same in `raw`.
+   * It is the text of the window's accessibility tree, so it goes only to a caller that may read that tree without
+   * anyone being asked (`observe.ax`), or whose act looked its target up by name or checked an element and was let
+   * read the tree for it. The word is the one `axWithheld` on a look is: the code a read would be refused with, or
+   * `needs_approval`. A refusal that was held to the same rule has it in its `detail`.
+   */
+  axWithheld?: string
 }
 /**
  * What the helper saw in the two seconds after a page act had replied: the app of `window` came to the front by its
@@ -3023,9 +3033,21 @@ export class DesktopSession {
    */
   private legend(caller: Caller, info: WindowInfo, ax: string | undefined): Pick<LookResult, 'ax' | 'axWithheld'> {
     if (!ax) return {}
+    const axWithheld = this.axWithheldFrom(caller, info)
+    return axWithheld ? { axWithheld } : { ax }
+  }
+
+  /**
+   * Why `caller` is not given the text of a window's accessibility tree by a call that is not a read of it: the
+   * code a read would be refused with, or `needs_approval` where a person would be asked for the read. Nothing
+   * where the caller may read that tree without anyone being asked. Nobody is asked here and nothing is written to
+   * the trail: this only says what policy would answer. It is the one rule for the legend of an annotated look and
+   * for what an act says of the elements it acted on.
+   */
+  private axWithheldFrom(caller: Caller, info: WindowInfo): string | undefined {
     const decision = this.policy.evaluate({ caller, actionClass: 'observe.ax', ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false })
-    if (decision.effect === 'allow') return { ax }
-    return { axWithheld: decision.effect === 'prompt' ? 'needs_approval' : refusalFor(decision).code }
+    if (decision.effect === 'allow') return undefined
+    return decision.effect === 'prompt' ? 'needs_approval' : refusalFor(decision).code
   }
 
   /**
@@ -3742,6 +3764,11 @@ export class DesktopSession {
         asked = true
       })
     }
+    // Why what this act says of the window's elements is not its caller's to have, or nothing where it is: the
+    // helper names the element it acted on, and that is the text of the window's tree (axWithheldFrom). A target
+    // policy has asked for the read above. A target by name and a check of an element ask for it below, and an
+    // act that was let read the tree for either keeps what it says.
+    let withheld = guarded ? undefined : this.axWithheldFrom(caller, info)
     // Said after the rules have had their say: whether a window has a page is something about the window.
     if (request.act === 'dialog' && !this.registry.cdpFor(request.window)) {
       throw new ScreenRefusal('bad_request', `a dialog act answers a JavaScript dialog on a page attached over DevTools, and window ${request.window} has no page attached. In a native window a dialog is a window or sheet of its own: press its button`)
@@ -3773,6 +3800,7 @@ export class DesktopSession {
         }
         const lookup = { window: info.window, exactName: target.exactName, role: target.role, fresh: true, ...(target.in ? { in: target.in } : {}) }
         let tree = guarded ? await this.readAx({ ...lookup, agent: caller }) : await this.ax(caller, lookup)
+        withheld = undefined
         // Nothing in view has that name, and the read left elements outside the visible part of the window: look
         // there once. Only a whole first read counts, and what is in view is never outvoted by what is not.
         const beyond = leftOutOfView(tree, info.window)
@@ -3816,6 +3844,7 @@ export class DesktopSession {
         // A guarded act has asked for the read above. Any other asks here, as a read of the window would. An act has
         // no other route to the element, so a read that fell short with no match is said to be that, and not none.
         if (!guarded) await this.authorize(caller, 'observe.ax', current)
+        withheld = undefined
         const hit = await ax.only(info.window, { ...(given(role) ? { role } : {}), ...(given(words) ? { name: words } : {}) }, { fresh: true, offscreen: true, unsure: true, ...(within === 'web' ? { in: 'web' as const } : {}) })
         if (!hit) {
           const what = given(words) ? `matches ${JSON.stringify(words)}${given(role) ? ` with role ${role}` : ''}` : `has role ${role}`
@@ -3856,6 +3885,7 @@ export class DesktopSession {
         ...(path ? { path: path.map(p => this.target(p, current, caller)) } : {}),
       }
       const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, checkOf, undefined, found?.scrolledIntoView === false)
+      if (expect?.ax) withheld = undefined
       if (foreground && !guarded) {
         const taken = !this.leases.holds('foreground', caller.id)
         leave = await this.enterForeground(caller, describe)
@@ -3904,6 +3934,10 @@ export class DesktopSession {
         const { sent: _, ...refusal } = error.toJSON()
         result = { methodUsed: 'unknown', raw: {}, error: { ...refusal, retryable: false } }
       }
+      // What the helper or the page said of the window's elements goes to a caller that may read them. It is taken
+      // out here, as the reply comes in: what is added below is the session's own, and the line of the trail is
+      // written from the answer as it leaves, so it has no more of them than the caller was given.
+      if (withheld) result = withoutTreeText(result, withheld)
       if (scrolls && !result.error && !result.blockedBy) this.shots.noteScroll(request.window, caller.id)
       // An act that went to the window, by events or by accessibility, can raise a dialog on the page that shows in
       // it. Where the page's connection heard it open, the act says so, as an act over DevTools does. Whichever way
@@ -3947,7 +3981,9 @@ export class DesktopSession {
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...awayAudit(away()), ...focusAudit(result), ...pasteboardOf(result), ...shotAudit(result.afterShot) } })
       return result
     } catch (thrown) {
-      const error = await this.borrowHinted(request, this.explain(caller, thrown, lease, this.foregroundOf(leave)))
+      // What was thrown is held to the same rule first. What the session then says in its own words (a stop, the
+      // word that allows a key that was left out) is said to every caller.
+      const error = await this.borrowHinted(request, this.explain(caller, refusalWithoutTreeText(thrown, withheld), lease, this.foregroundOf(leave)))
       // An act that was let through and refused, or whose reply was lost, may have changed the window, and one the
       // helper refused shows what it was refused in: its picture is in the refusal's detail.
       const eligible = guarded ? approvedAct : handed

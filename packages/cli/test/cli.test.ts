@@ -4830,6 +4830,58 @@ test('over MCP an orient call with look attaches its picture, and the server and
   await rt.session.close()
 })
 
+test('over MCP, in a batch and from the tool table, an act names what it acted on only to a caller that may read the tree', async () => {
+  // A helper that names what it acted on, as the real one does: the element's role and label, and the line of what was pressed.
+  const SAILING = 'Sailing 3 to Island'
+  const OF_ELEMENT = /Sailing|button/
+  const naming = (made: Awaited<ReturnType<typeof ferry>>) => {
+    const request = made.helper.request.bind(made.helper)
+    made.helper.request = async (op, fields) => {
+      const reply = await request(op, fields)
+      return op === 'act' ? { ...reply, effect: 'changed', acted: { role: 'button', label: SAILING }, picked: `button "${SAILING}"` } : reply
+    }
+    return made
+  }
+  const press = { act: 'press', window: 4800, target: { ref: 'e3' } }
+  const call = async (rt: Runtime, name: string, args: object) =>
+    (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!.result as { isError: boolean; structuredContent: any }
+
+  // A caller that may read the tree is told the element over MCP, as before.
+  const reader = naming(await ferry())
+  const told = await call(reader.rt, 'desktop_act', press)
+  assert.deepEqual([told.isError, told.structuredContent.acted, 'axWithheld' in told.structuredContent], [false, { role: 'button', label: SAILING }, false])
+  await reader.rt.session.close()
+
+  // A caller that may act and may not read the tree: by a rule that denies the read, and by one that would ask a person.
+  for (const [ax, word] of [['deny', 'policy_denied'], ['prompt', 'needs_approval']] as const) {
+    const made = naming(await ferry({ profile: 'acts', effects: { 'observe.ax': ax } }))
+    // tools/call: the answer has the word, and neither the role nor the label is in anything the server sends.
+    const done = await call(made.rt, 'desktop_act', press)
+    assert.deepEqual([done.isError, done.structuredContent.axWithheld, 'acted' in done.structuredContent, done.structuredContent.effect, done.structuredContent.sent], [false, word, false, 'changed', true], ax)
+    // The steps of a batch, whole and compact, by a ref and by a point.
+    for (const compact of [false, true]) {
+      const batch = await call(made.rt, 'desktop_batch', { compact, steps: [{ tool: 'desktop_act', args: press }, { tool: 'desktop_act', args: { act: 'click', window: 4800, target: { point: { x: 60, y: 80 } } } }] })
+      const results = batch.structuredContent.results as { ok: boolean; result?: { axWithheld?: string } }[]
+      assert.deepEqual([batch.isError, results.map(step => [step.ok, step.result?.axWithheld])], [false, [[true, word], [true, word]]], `${ax}, compact ${compact}`)
+      assert.doesNotMatch(JSON.stringify(batch), OF_ELEMENT)
+    }
+    // A refusal: its code and whether it can be sent again reach the client, and the helper's sentence does not.
+    made.helper.refuse.act = refusalFromHelper({ error: 'stale_ref', detail: `e3 changed since it was read: its name was "Sailing 2 to Island" and is now "${SAILING}"; read it again`, retryable: true })
+    const refused = await call(made.rt, 'desktop_act', press)
+    const error = refused.structuredContent.error as { code: string; retryable?: boolean; sent?: boolean; detail: Record<string, unknown> }
+    assert.deepEqual([refused.isError, error.code, error.retryable, error.sent, error.detail.axWithheld], [true, 'stale_ref', true, false, word], ax)
+    assert.doesNotMatch(JSON.stringify([done, refused]), OF_ELEMENT)
+    // The tool table, which the CLI's act command calls, answers the same.
+    delete made.helper.refuse.act
+    assert.equal(toolCall(['act', 'press'], { window: '4800', target: 'e3' }).name, 'desktop_act')
+    const direct = await callTool(made.rt, 'desktop_act', press) as Record<string, unknown>
+    assert.deepEqual([direct.axWithheld, 'acted' in direct, OF_ELEMENT.test(JSON.stringify(direct))], [word, false, false], ax)
+    // Nothing was read for any of it.
+    assert.equal(made.helper.of('ax_tree').length, 0, ax)
+    await made.rt.session.close()
+  }
+})
+
 test('batch reports its final handback and leaves an explicit replacement foreground lease alone', async () => {
   const { helper, rt } = await runtime()
   const request = helper.request.bind(helper)
