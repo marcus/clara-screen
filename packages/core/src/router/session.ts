@@ -1078,6 +1078,13 @@ const stopIsOver = (caller: Caller, onAgent: boolean): ScreenRefusal => new Scre
   `${onAgent ? `The user stopped ${caller.name}` : 'The user stopped screen control'}, which ended the lease this ran under. Screen control has been re-armed since: look at what was sent, then take the lease again`,
   { retryable: false, detail: { reason: onAgent ? 'agent_stopped' : 'all_stopped' } })
 /**
+ * A stop that reached a batch and is over since, because the person armed the helper again. What it held stays held:
+ * a step of that batch that would change something is told which stop it was, not that everything is stopped now.
+ */
+const stopHoldsBatch = (caller: Caller, onAgent: boolean): ScreenRefusal => new ScreenRefusal('stopped',
+  `${onAgent ? `The user stopped ${caller.name}` : 'The user stopped screen control'}, and that stop holds the rest of this batch: nothing more of it is sent. Screen control has been re-armed since: look at what was sent, then start again`,
+  { retryable: false, detail: { reason: onAgent ? 'agent_stopped' : 'all_stopped' } })
+/**
  * What a caller is told while the screen is locked about a change that does not pass through the helper: the
  * helper's own words, and the flag its refusal of an act has. Nothing was sent, and the same call works once a
  * person has unlocked the screen.
@@ -1347,6 +1354,8 @@ export class DesktopSession {
   private endings = new WeakMap<Lease, { reason: EndReason; at: number }>()
   /** The leases that the person's stop on their one agent ended, as against a stop of everything. */
   private agentStops = new WeakSet<Lease>()
+  /** How many stops the helper has told of: of everything, and of each agent by its id. A batch counts from where it began (`stopWatch`). */
+  private stopsHeard = { all: 0, agent: new Map<string, number>() }
   /** What the helper said became of focus when it was told to forget a lease. */
   private handbacks = new WeakMap<Lease, Promise<boolean | undefined>>()
   /** The foreground lease each `enterForeground` gave, by the function it returned. */
@@ -1410,6 +1419,9 @@ export class DesktopSession {
           }
         }
         if (event.event === 'window_changed' && typeof event.window === 'number') this.windowCache.delete(event.window)
+        // Every stop is counted as it is heard, for a batch that was under way when it came (stopWatch).
+        if (event.event === 'stop_key') this.stopsHeard.all += 1
+        if (event.event === 'agent_stop' && typeof event.agent === 'string') this.stopsHeard.agent.set(event.agent, (this.stopsHeard.agent.get(event.agent) ?? 0) + 1)
         // The person's stop. The helper has dropped these leases. Kept here, they would be announced again.
         if (event.event === 'agent_stop' && typeof event.agent === 'string') {
           this.stoppedCallers.add(event.agent)
@@ -2594,6 +2606,32 @@ export class DesktopSession {
     if (!limit) return undefined
     const heldMs = limit.at - limit.lease.renewed
     return new ScreenRefusal('not_held', `The foreground was held for its limit of ${Math.round(heldMs / 1000)} s and has been given back, which ended the input under it. Look at what that input left, then do the rest in another, shorter hold`, { retryable: false, detail: { reason: 'foreground_limit', heldMs } })
+  }
+  /**
+   * A watch on the person's stops, for a batch whose steps take their leases one at a time: a stop ends the lease
+   * of the step that ran, and the next step would take a new one once the person has re-armed. What this returns is
+   * asked before each step that would change something. It says nothing until a stop has reached the batch: the
+   * helper told of one since the watch began (the stop key, or Stop on the caller's agent), or `told` says that a
+   * step of the batch was refused for one, which is how a stop is heard that came before this client was connected.
+   * From then on it gives the refusal for every such step, re-armed or not: what any call is told while a stop
+   * holds, and which stop it was once that is over. So a stop holds what was under way when it came, as the helper
+   * has it for a request of its own.
+   */
+  stopWatch(caller: Caller): (told?: boolean) => ScreenRefusal | undefined {
+    const all = this.stopsHeard.all, own = this.stopsHeard.agent.get(caller.id) ?? 0
+    // With no stop heard since, a step was refused for the one that was on when the batch began.
+    const stopped = this.stoppedCallers.has(caller.id)
+    return (told = false) => {
+      const onAgent = (this.stopsHeard.agent.get(caller.id) ?? 0) !== own
+      if (!told && !onAgent && this.stopsHeard.all === all) return undefined
+      const holds = this.stopOf(caller)
+      if (holds) return holds
+      // While the helper says that everything is stopped, that is what the caller is told, whichever stop it was. A
+      // stop of everything is over once the helper says that it is armed, as for a lease a stop ended (whyEnded).
+      const armed = this.registry.helper?.port.state().hello?.armed
+      const agent = onAgent || (stopped && this.stopsHeard.all === all)
+      return armed === false || (!agent && armed !== true) ? allStopped() : stopHoldsBatch(caller, agent)
+    }
   }
   /**
    * The helper ends input in flight when the lease it runs under ends, and says `not_leased`; this session says

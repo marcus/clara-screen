@@ -2494,6 +2494,211 @@ test('an agent the person stopped is told so by every tool that changes somethin
   await whole.session.close()
 })
 
+import { STOP_HOLDS, stopHolds } from '../src/mcp.ts'
+
+test('a batch that a stop has reached sends nothing more of what changes something, re-armed or not, and its reads go on', async () => {
+  // Never the real launcher: this one writes down what it is asked and does nothing.
+  const launched: string[] = []
+  const launcher = {
+    bundleOf: async (app: string) => { launched.push(`lookup ${app}`); return 'com.example.Ledger' },
+    launch: async (app: string) => { launched.push(`launch ${app}`) },
+    quit: async (bundle: string) => { launched.push(`quit ${bundle}`) },
+    isRunning: async () => true,
+  }
+  type Failure = { code: string; message: string; retryable?: boolean; sent?: boolean; detail?: Record<string, unknown> }
+  type Batch = { ok: boolean; completed: number; failedAt?: number; stopped?: boolean; results: { ok: boolean; error?: Failure; result?: { error?: Failure } }[] }
+  const type = (text: string) => ({ tool: 'desktop_act', args: { act: 'type', window: 11, text } })
+  // A read that is in flight while the person does something: the helper is asked, and `meanwhile` runs before it answers.
+  const read = { tool: 'desktop_ax', args: { window: 11, query: 'Save' } }
+  const ledger = { app: 'Ledger', timeoutMs: 0 }
+  const setup = async (meanwhile: (helper: EventfulHelper) => void = () => {}) => {
+    const helper = new EventfulHelper()
+    let reads = 0
+    helper.tree = fields => {
+      if (fields.query === 'Save' && ++reads === 1) meanwhile(helper)
+      return { text: 'e1 AXWindow "Inbox"\n  e3 AXButton "Save" press', refs: 2, truncated: false, window: fields.window, generation: 1 }
+    }
+    return { helper, rt: await createRuntime({ helper, policyPath: POLICY, caller: 'tester', profile: 'unattended', launcher }) }
+  }
+  // What the helper does and says at the stop key, at Stop on an agent's pill and when the person arms it again.
+  const stopKey = (helper: EventfulHelper) => { helper.hello = { ...helper.hello, armed: false }; helper.emit({ event: 'stop_key', reason: 'stop_key' }) }
+  const stopAgent = (helper: EventfulHelper, agent = 'tester') => helper.emit({ event: 'agent_stop', agent, leases: helper.of('lease_set').map(l => l.lease) })
+  const rearm = (helper: EventfulHelper) => { helper.hello = { ...helper.hello, armed: true }; helper.emit({ event: 'armed', armed: true }) }
+  const typed = (helper: EventfulHelper) => helper.of('act').map(f => f.text)
+  // A tool throws its refusal, and an intent returns it in its result.
+  const answers = (batch: Batch) => batch.results.map(r => r.ok ? 'ok' : r.error ?? r.result?.error)
+  // A stop that is over: which one it was, that it holds the rest, and what to do. While it is on: what every call is told.
+  const over = (who: string, reason: string): Failure => ({ code: 'stopped', message: `The user stopped ${who}, and that stop holds the rest of this batch: nothing more of it is sent. Screen control has been re-armed since: look at what was sent, then start again`, retryable: false, detail: { reason } })
+  const allStopped: Failure = { code: 'stopped', message: 'Screen control is stopped. The user can re-arm it', retryable: false, detail: { reason: 'all_stopped' } }
+  const agentStopped: Failure = { code: 'stopped', message: 'The user stopped tester. It sends no input until the user re-arms screen control or this client is restarted', retryable: false, detail: { reason: 'agent_stopped' } }
+  // An act and an intent say of their refusal that no input went out.
+  const unsent = (error: Failure): Failure => ({ ...error, sent: false })
+
+  // The stop key while a read is in flight, and the person arms the helper again before the read answers: the read
+  // answers, and the text after it is not typed. Each step takes its lease anew, and would have got one.
+  const key = await setup(helper => { stopKey(helper); rearm(helper) })
+  const cut = await callTool(key.rt, 'desktop_batch', { steps: [type('one'), read, type('two')] }) as Batch
+  assert.deepEqual([cut.ok, cut.completed, cut.failedAt, answers(cut)], [false, 2, 2, ['ok', 'ok', unsent(over('screen control', 'all_stopped'))]])
+  assert.deepEqual([typed(key.helper), toolFailed('desktop_batch', cut)], [['one'], true])
+  // The stop holds that batch, and nothing after it: the next call goes.
+  await callTool(key.rt, 'desktop_act', type('three').args)
+  assert.deepEqual(typed(key.helper), ['one', 'three'])
+  await key.rt.session.close()
+
+  // In a batch told to go on, every later step that would change something is refused as that stop, each tool as
+  // it says a stop anywhere: an act and an intent with sent false. What only reads, lists or gives back goes on.
+  const on = await setup(helper => { stopKey(helper); rearm(helper) })
+  const stop = over('screen control', 'all_stopped')
+  const went = await callTool(on.rt, 'desktop_batch', { continueOnError: true, steps: [
+    type('one'), read, type('two'), { tool: 'desktop_ax', args: { window: 11 } }, { tool: 'desktop_lease' }, { tool: 'desktop_lease', args: { action: 'release' } },
+    { tool: 'desktop_open', args: ledger }, { tool: 'desktop_clipboard', args: { action: 'write', text: 'x' } }, { tool: 'desktop_clipboard', args: { action: 'read' } },
+    { tool: 'desktop_window', args: { window: 11, x: 5 } }, { tool: 'desktop_lease', args: { action: 'hold', window: 11 } }, { tool: 'desktop_quit', args: ledger },
+    { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Save' } }, { tool: 'desktop_windows' }, type('three'),
+  ] }) as Batch
+  assert.deepEqual([went.ok, went.completed, went.failedAt, went.stopped, answers(went)],
+    [false, 6, 2, undefined, ['ok', 'ok', unsent(stop), 'ok', 'ok', 'ok', stop, stop, stop, stop, stop, stop, unsent(stop), 'ok', unsent(stop)]])
+  assert.deepEqual([typed(on.helper), on.helper.of('clipboard'), on.helper.of('window_frame'), launched, on.rt.session.leases.all()], [['one'], [], [], [], []], 'nothing more was typed, written, moved, held, looked up or started')
+  await on.rt.session.close()
+
+  // Stop on the agent's pill, armed again: the same, by that stop's name and reason.
+  const pill = await setup(helper => { stopAgent(helper); rearm(helper) })
+  const mine = await callTool(pill.rt, 'desktop_batch', { steps: [type('one'), read, type('two')] }) as Batch
+  assert.deepEqual([mine.failedAt, answers(mine), typed(pill.helper)], [2, ['ok', 'ok', unsent(over('tester', 'agent_stopped'))], ['one']])
+  await pill.rt.session.close()
+
+  // While the stop is on, a step says what every call says then, as before.
+  for (const [stopNow, said] of [[stopKey, allStopped], [stopAgent, agentStopped]] as const) {
+    const held = await setup(helper => stopNow(helper))
+    const still = await callTool(held.rt, 'desktop_batch', { continueOnError: true, steps: [type('one'), read, type('two'), { tool: 'desktop_open', args: ledger }] }) as Batch
+    assert.deepEqual([answers(still), typed(held.helper), launched], [['ok', 'ok', unsent(said), said], ['one'], []])
+    await held.rt.session.close()
+  }
+
+  // A stop on another agent is not this batch's, and neither is one that was over before the batch began.
+  const other = await setup(helper => { stopAgent(helper, 'someone-else'); rearm(helper) })
+  const theirs = await callTool(other.rt, 'desktop_batch', { steps: [type('one'), read, type('two')] }) as Batch
+  assert.deepEqual([theirs.ok, typed(other.helper)], [true, ['one', 'two']])
+  stopKey(other.helper); rearm(other.helper)
+  stopAgent(other.helper); rearm(other.helper)
+  const after = await callTool(other.rt, 'desktop_batch', { steps: [type('three'), { tool: 'desktop_ax', args: { window: 11 } }, type('four')] }) as Batch
+  assert.deepEqual([after.ok, typed(other.helper)], [true, ['one', 'two', 'three', 'four']])
+  // A step that failed for anything else is no stop: in a batch told to go on, the step after it is sent.
+  const failed = await callTool(other.rt, 'desktop_batch', { continueOnError: true, steps: [{ tool: 'desktop_ax', args: { window: 99 } }, type('five')] }) as Batch
+  assert.deepEqual([failed.results.map(r => r.ok ? 'ok' : r.error?.code), typed(other.helper).at(-1)], [['no_window', 'ok'], 'five'])
+  await other.rt.session.close()
+
+  // A stop that was on when the batch began, which no event told this client of: the step that is refused for it
+  // is how the batch hears it. Armed again during the read, the batch still sends nothing after that step.
+  const begun = await setup(rearm)
+  begun.helper.hello = { ...begun.helper.hello, armed: false }
+  const late = await callTool(begun.rt, 'desktop_batch', { continueOnError: true, steps: [type('one'), read, type('two'), { tool: 'desktop_ax', args: { window: 11 } }] }) as Batch
+  assert.deepEqual([late.failedAt, answers(late), typed(begun.helper)], [0, [unsent(allStopped), 'ok', unsent(stop), 'ok'], []])
+  await begun.rt.session.close()
+  // So with Stop on the agent, which is what the later step says once the person has armed the helper again, and
+  // with an intent as the step that was refused, which returns its refusal.
+  const pilled = await setup(rearm)
+  stopAgent(pilled.helper)
+  const told = await callTool(pilled.rt, 'desktop_batch', { continueOnError: true, steps: [{ tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Save' } }, read, type('two')] }) as Batch
+  assert.deepEqual([answers(told), typed(pilled.helper)], [[agentStopped, 'ok', unsent(over('tester', 'agent_stopped'))], []])
+  await pilled.rt.session.close()
+  // A batch that began under a stop and met none of it, because the person armed the helper before its first step
+  // that changes something, goes on: no step of it was refused.
+  const unmet = await setup(rearm)
+  unmet.helper.hello = { ...unmet.helper.hello, armed: false }
+  const whole = await callTool(unmet.rt, 'desktop_batch', { steps: [read, type('one')] }) as Batch
+  assert.deepEqual([whole.ok, typed(unmet.helper)], [true, ['one']])
+  await unmet.rt.session.close()
+
+  // The watch itself: nothing until a stop is heard or told, then what holds now, then which stop it was.
+  const { helper, rt } = await setup()
+  const refusal = (e: ScreenRefusal | undefined) => e && [e.message, e.detail?.reason]
+  const watch = rt.session.stopWatch(rt.caller)
+  assert.deepEqual([watch(), refusal(watch(true))], [undefined, [stop.message, 'all_stopped']])
+  stopAgent(helper)
+  assert.deepEqual(refusal(watch()), [agentStopped.message, 'agent_stopped'])
+  rearm(helper)
+  assert.deepEqual(refusal(watch()), [over('tester', 'agent_stopped').message, 'agent_stopped'])
+  // Everything stopped since: that is what is said, whichever stop came first. A watch begun now has heard nothing.
+  stopKey(helper)
+  assert.deepEqual([refusal(watch()), rt.session.stopWatch(rt.caller)()], [[allStopped.message, 'all_stopped'], undefined])
+  // A helper that does not say whether it is armed is not taken to be: a stop of everything is over when it says so.
+  const { armed, ...unsaid } = helper.hello
+  helper.hello = unsaid
+  const quiet = rt.session.stopWatch(rt.caller)
+  helper.emit({ event: 'stop_key', reason: 'request' })
+  assert.deepEqual([armed, refusal(quiet())], [false, [allStopped.message, 'all_stopped']])
+  rearm(helper)
+  assert.deepEqual(refusal(quiet()), [stop.message, 'all_stopped'])
+  // Begun while Stop on the agent was on: a step that was refused for it is told that stop once it is over, and
+  // the stop key's once that has been heard.
+  stopAgent(helper)
+  const under = rt.session.stopWatch(rt.caller)
+  rearm(helper)
+  assert.deepEqual([under(), refusal(under(true))], [undefined, [over('tester', 'agent_stopped').message, 'agent_stopped']])
+  stopKey(helper); rearm(helper)
+  assert.deepEqual(refusal(under()), [stop.message, 'all_stopped'])
+  await rt.session.close()
+})
+
+test('a batch that holds the foreground says a stop as before: by the lease it ended, for its reads as well', async () => {
+  const helper = new EventfulHelper()
+  let reads = 0
+  helper.tree = fields => {
+    // The stop key, and the helper armed again, while the first read is in flight.
+    if (fields.query === 'Save' && ++reads === 1) {
+      helper.hello = { ...helper.hello, armed: false }; helper.emit({ event: 'stop_key', reason: 'stop_key' })
+      helper.hello = { ...helper.hello, armed: true }; helper.emit({ event: 'armed', armed: true })
+    }
+    return { text: 'e1 AXWindow "Inbox"\n  e3 AXButton "Save" press', refs: 2, truncated: false, window: fields.window, generation: 1 }
+  }
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', profile: 'unattended' })
+  const type = (text: string) => ({ tool: 'desktop_act', args: { act: 'type', window: 11, text } })
+  const read = { tool: 'desktop_ax', args: { window: 11, query: 'Save' } }
+  const batch = await callTool(rt, 'desktop_batch', { holdForeground: true, continueOnError: true, steps: [type('one'), read, type('two'), read] }) as { failedAt: number; results: { ok: boolean; error?: { code: string; message: string; sent?: boolean; detail?: Record<string, unknown> } }[] }
+  const ended = 'The user stopped screen control, which ended the lease this ran under. Screen control has been re-armed since: look at what was sent, then take the lease again'
+  assert.deepEqual([batch.failedAt, batch.results.map(r => r.ok ? 'ok' : [r.error?.code, r.error?.message, r.error?.sent, r.error?.detail?.reason])],
+    [2, ['ok', 'ok', ['stopped', ended, false, 'all_stopped'], ['stopped', ended, undefined, 'all_stopped']]])
+  assert.deepEqual(helper.of('act').map(f => f.text ?? f.act), ['focus', 'one'])
+  await rt.session.close()
+})
+
+test('what a stop holds is said for every tool of the list, a tool that is not classed is held, and the session refuses the same calls while a stop is on', async () => {
+  const names = TOOLS.map(t => t.name)
+  assert.deepEqual(names.filter(name => !Object.hasOwn(STOP_HOLDS, name)), [], 'a tool added to the list is classed here: held, or a read')
+  assert.deepEqual(Object.keys(STOP_HOLDS).filter(name => !names.includes(name)), [], 'and nothing is classed that is not a tool')
+  assert.deepEqual(names.filter(name => !stopHolds(name, {})).sort(), ['desktop_ax', 'desktop_health', 'desktop_lease', 'desktop_look', 'desktop_policy', 'desktop_read_text', 'desktop_windows'])
+  // By action where a tool has both: taking a window is held, and so is an action nobody has classed.
+  assert.deepEqual(['list', 'release', undefined, null, 'hold', 'take'].map(action => stopHolds('desktop_lease', { action })), [false, false, false, false, true, true])
+  assert.deepEqual([stopHolds('desktop_clipboard', { action: 'read' }), stopHolds('desktop_later', {}), stopHolds('toString', {}), stopHolds('__proto__', {})], [true, true, true, true])
+
+  // The session, asked for each tool while the person has stopped the agent: what is held here is refused there as
+  // the stop, before anything else, and what is a read here answers. Never the real launcher.
+  const helper = new EventfulHelper()
+  const launched: string[] = []
+  const launcher = { bundleOf: async (app: string) => { launched.push(app); return 'com.example.Ledger' }, launch: async (app: string) => { launched.push(app) }, quit: async (bundle: string) => { launched.push(bundle) }, isRunning: async () => true }
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', profile: 'unattended', launcher })
+  helper.emit({ event: 'agent_stop', agent: 'tester', leases: [] })
+  const calls: Record<string, Record<string, unknown>[]> = {
+    desktop_intent: [{ verb: 'click', window: 11, target: 'Save' }], desktop_act: [{ act: 'type', window: 11, text: 'x' }], desktop_vla: [{ window: 11, instruction: 'press Save' }],
+    desktop_cdp: [{ window: 11, method: 'Page.reload' }], desktop_window: [{ window: 11, x: 5 }, { window: 11, action: 'close' }],
+    desktop_clipboard: [{ action: 'read' }, { action: 'write', text: 'x' }], desktop_open: [{ app: 'Ledger', timeoutMs: 0 }], desktop_quit: [{ app: 'Ledger', timeoutMs: 0 }],
+    desktop_batch: [{ steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'x' } }] }],
+    desktop_windows: [{}], desktop_look: [{ window: 11 }], desktop_read_text: [{ window: 11 }], desktop_ax: [{ window: 11 }], desktop_health: [{}], desktop_policy: [{}],
+    desktop_lease: [{}, { action: 'list' }, { action: 'release' }, { action: 'hold', window: 11 }],
+  }
+  assert.deepEqual(names.filter(name => !calls[name]), [], 'every tool of the list is asked here')
+  for (const name of names) for (const args of calls[name]!) {
+    // An intent and a batch answer with their refusal, the other tools throw it.
+    const refused = await callTool(rt, name, args).then(result => {
+      const said = result as { error?: { code?: string }; results?: { error?: { code?: string } }[] }
+      return (said.error ?? said.results?.[0]?.error)?.code === 'stopped'
+    }, error => { if (refusedAs('stopped')(error)) return true; throw error })
+    assert.equal(refused, stopHolds(name, args), `${name} ${JSON.stringify(args)}`)
+  }
+  assert.deepEqual([helper.of('act'), helper.of('clipboard'), launched], [[], [], []])
+  await rt.session.close()
+})
+
 test('notifications/cancelled ends the call it names and no other: its wait returns, its input in flight ends, the steps it had left do not run, and it gets no reply', async () => {
   const helper = new ScriptedHelper()
   helper.extraWindows = [{ window: 40, bundle: 'com.apple.iWork.Numbers', app: 'Numbers', title: 'Blank', frame: { x: 50, y: 60, width: 800, height: 600 }, onscreen: true }]
