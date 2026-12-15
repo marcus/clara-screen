@@ -386,10 +386,17 @@ public final class ChangeLog: @unchecked Sendable {
     state.lock()
     guard let log = logs[window] else { state.unlock(); return }
     let now = monotonic()
-    let first = note.first ?? now, last = max(first, note.last ?? now)
-    // A delayed observer drain may span two leases. Its combined count and label cannot be split safely.
-    guard first >= log.began else { state.unlock(); return }
-    if note.source == .notify { log.heard += note.count }
+    var first = note.first ?? now
+    let last = max(first, note.last ?? now)
+    var count = note.count
+    // A delayed observer drain may span two leases. What ended before this log began is not this log's. What
+    // began before it and ended in it cannot be split, so it is one change at its last time: how often the
+    // element changed before the log is not told, and a change that a cursor of this log waits for is not lost.
+    if first < log.began {
+      guard last >= log.began else { state.unlock(); return }
+      first = last; count = 1
+    }
+    if note.source == .notify { log.heard += count }
     // The tick sees a move or a resize that the app has said already.
     if note.source == .poll, log.ring.contains(where: { $0.source == .notify && $0.kind == note.kind && now - $0.mono <= Self.pollCovers }) {
       state.unlock(); return
@@ -403,7 +410,7 @@ public final class ChangeLog: @unchecked Sendable {
     }
     if let i = joins {
       let began = log.ring[i].mono - log.ring[i].span
-      log.ring[i].count += note.count
+      log.ring[i].count += count
       log.ring[i].mono = max(log.ring[i].mono, last)
       log.ring[i].span = max(0, log.ring[i].mono - began)
       log.ring[i].wall = wall()
@@ -411,7 +418,7 @@ public final class ChangeLog: @unchecked Sendable {
     }
     issued += stride
     seq = issued
-    log.ring.append(ChangeEntry(seq: seq, kind: note.kind, source: note.source, count: note.count, mono: last, span: max(0, last - first),
+    log.ring.append(ChangeEntry(seq: seq, kind: note.kind, source: note.source, count: count, mono: last, span: max(0, last - first),
                                 wall: wall(), role: role, label: label, appWide: note.appWide, element: note.element))
     if log.ring.count > ringSize { log.lost = log.ring.removeFirst().seq }
     for (client, armed) in log.listeners where armed { tell.append(client); log.listeners[client] = false }

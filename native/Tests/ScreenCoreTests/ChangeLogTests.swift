@@ -318,16 +318,29 @@ final class ChangeLogTests: XCTestCase {
     log.end(window: 7)
     clock.t += 0.02
     log.begin(window: 7, pid: 1)
-    let cursor = try log.read(window: 7, after: nil).seq
+    var told = 0
+    log.onDirty = { _, _, _ in told += 1 }
+    let cursor = try log.read(window: 7, after: nil, client: "a").seq
     clock.t += 0.01
+    // What ended before this log began is not this log's.
     log.append(ChangeNote(kind: .value, first: queued, last: queued), window: 7)
-    log.append(ChangeNote(kind: .selection, count: 2, first: queued, last: clock.t), window: 7)
-    let read = try log.read(window: 7, after: cursor)
+    var read = try log.read(window: 7, after: cursor)
     XCTAssertEqual(read.heard, 0)
     XCTAssertEqual(read.seq, cursor)
     XCTAssertTrue(read.entries.isEmpty)
+    XCTAssertEqual(told, 0)
+    // What began before it and ended in it cannot be split. It is one change at its last time: how often the
+    // element changed before the log is not told, and the change the caller's cursor waits for is not lost.
+    log.append(ChangeNote(kind: .selection, count: 5, first: queued, last: clock.t), window: 7)
+    read = try log.read(window: 7, after: cursor)
+    XCTAssertEqual(read.entries.map(\.kind), [.selection])
+    XCTAssertEqual(read.entries.first?.count, 1)
+    XCTAssertNil(read.entries.first?.json["span_ms"])
+    XCTAssertEqual(read.entries.first?.json["mono_ms"] as? Int, Int((clock.t * 1000).rounded()))
+    XCTAssertEqual(read.heard, 1)
+    XCTAssertEqual(told, 1, "the connection that was answered is told of it")
     log.append(ChangeNote(kind: .value, first: clock.t, last: clock.t), window: 7)
-    XCTAssertEqual(try log.read(window: 7, after: cursor).heard, 1)
+    XCTAssertEqual(try log.read(window: 7, after: cursor).heard, 2)
   }
 
   func testNothingIsLoggedForAWindowWithoutALease() throws {
