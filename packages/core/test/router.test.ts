@@ -2528,6 +2528,20 @@ test('choose says what an earlier route left in the control when a later route e
   assert.deepEqual([done.ok, done.backendUsed, done.detail?.valueAfter], [true, 'foreground', 'Upper deck'])
 })
 
+test('choose hands on what the helper says of the list an option was read from', async () => {
+  const { desktop, router } = setup()
+  desktop.tree = DECK
+  // By which tie a list that came up was taken for the dropdown's own.
+  for (const list of ['named', 'held', 'says_open', 'position']) {
+    desktop.onAct = () => chose({ opened: 'ax_press', list })
+    const done = await router.choose(MAIL, 'Deck', 'Upper deck')
+    assert.deepEqual([done.ok, done.detail?.list, done.detail?.opened], [true, list, 'ax_press'], list)
+  }
+  // A reply that names no tie carries none: the option was among the control's own items or rows.
+  desktop.onAct = () => chose()
+  assert.equal('list' in (await router.choose(MAIL, 'Deck', 'Upper deck')).detail!, false)
+})
+
 test('a session carries choose to the helper once, under the window lease, and asks for the foreground only on the route that needs it', async () => {
   const foreground = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).map(l => l.reason)
   const quiet = sessionFor()

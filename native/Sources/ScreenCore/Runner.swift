@@ -4107,7 +4107,10 @@ public final class Runner<P: Platform> {
     do {
       // A host that approved this text approved one option: only an option that is the text is chosen.
       let out = try OptionFlow.run(driver, want: want, exact: a.expectedFacts != nil)
-      return (out.effect, out.json, driver.sentEvents, driver.menuReleased)
+      var said = out.json
+      // By which tie the list the option was read from is the control's, in the driver's own word.
+      if let tie = driver.tie { said["list"] = tie }
+      return (out.effect, said, driver.sentEvents, driver.menuReleased)
     } catch var refused as ScreenError {
       // A menu this call put up held the keyboard, also when the option was not there.
       if let released = driver.menuReleased {

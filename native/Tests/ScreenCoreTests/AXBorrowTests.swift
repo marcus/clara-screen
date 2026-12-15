@@ -1490,7 +1490,8 @@ final class AXBorrowRunnerTests: XCTestCase {
   /// A page "page" with a combo box "combo" that names no list of its own. Keys typed while the field has the
   /// keyboard go into it, and `listAfter` pauses after the page last heard text go into the field it draws the list
   /// "menu" with the cabins that hold the text (never, when nil). A press on a row writes its words into the field
-  /// and takes the list away. The page also writes a line that holds the field's text, and draws that line again
+  /// and takes the list away. The field says that it is expanded while its list is up, as a combo box does that
+  /// keeps aria-expanded. The page also writes a line that holds the field's text, and draws that line again
   /// as a new element at every pause. The page is a WebKit one unless `chromium`: its field lists
   /// AXBlockQuoteLevel, as every element of such a page does, a focus written to its field
   /// brings the app to the front, a selection written to the field is answered and changes nothing, a press on
@@ -1543,6 +1544,7 @@ final class AXBorrowRunnerTests: XCTestCase {
       guard let listAfter, let at = heardAt, ticks - at >= listAfter, mac.parents["menu"] == nil, let typed = mac.values["combo"] else { return }
       mac.nodes["menu"] = NodeInfo(role: "AXList", frame: below(1))
       mac.parents["menu"] = "page"
+      mac.states["combo", default: AXState()].expanded = true
       for (i, name) in cabins.enumerated() where name.lowercased().contains(typed.lowercased()) {
         mac.nodes["menu.\(i)"] = NodeInfo(role: "AXStaticText", label: name, actions: ["AXPress"], frame: below(i + 1))
         mac.parents["menu.\(i)"] = "menu"
@@ -1553,6 +1555,7 @@ final class AXBorrowRunnerTests: XCTestCase {
       guard e.hasPrefix("menu."), let i = Int(e.dropFirst(5)) else { return }
       mac.values["combo"] = cabins[i]
       for gone in ["menu"] + cabins.indices.map({ "menu.\($0)" }) { mac.nodes[gone] = nil; mac.parents[gone] = nil }
+      mac.states["combo", default: AXState()].expanded = false
       heardAt = nil
     }
   }

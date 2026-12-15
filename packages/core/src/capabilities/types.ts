@@ -199,6 +199,12 @@ export interface Choice {
   closed?: false
   /** The option's text was typed into the control's field to narrow its list. */
   filtered?: true
+  /**
+   * By which tie the list the option was read from is the control's, where it was read from a list: `named` or `held`
+   * (the control names the list or holds it), `says_open` (the one list that came up in the page while the control
+   * came to say that it is open) or `position` (the one list that came up, standing at the control).
+   */
+  list?: string
 }
 
 export interface ActResult {
