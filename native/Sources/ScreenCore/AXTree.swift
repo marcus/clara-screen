@@ -51,9 +51,12 @@ public struct AXRowPage<Element: Hashable> {
   public let elements: [Element]
   let total: Int
   let incomplete: Bool
+  /// Whether `elements` begins with the header, which is no row.
+  let headed: Bool
 
   public init(rows: [Element], header: Element?, firstIndex: Int, total: Int?, headerKnown: Bool = true) {
     elements = (header.map { [$0] } ?? []) + rows
+    headed = header != nil
     // AX indices and counts come from another process. Reject impossible values before arithmetic.
     let start = (0...Int(Int32.max)).contains(firstIndex) ? firstIndex : 0
     let end = start + rows.count
@@ -195,9 +198,10 @@ public enum AXTree {
     public var uniqueRef: String?
     /// Every listed element's ref and frame (global points), for Set-of-Marks badges.
     public var marks: [(ref: String, frame: CGRect)] = []
-    /// Showable elements left out after the byte limit, counted within the node limit and the deadline.
+    /// Showable elements left out after the byte limit, counted within the node limit and the deadline, and the
+    /// rows that the lines under a table, outline or list say its share of the bytes left out.
     public var omitted: Int = 0
-    /// Whether `omitted` is only a lower bound because the count itself hit the node limit or the deadline.
+    /// Whether `omitted` is only a lower bound: the count itself hit the node limit or the deadline, or it counts rows.
     public var omittedAtLeast = false
     /// The walk stopped because its deadline passed.
     public var timedOut = false
@@ -1042,6 +1046,12 @@ public enum AXTree {
     // Known missing lines at a collection cutoff, until its row notice fits or the whole listing ends.
     var capped: Int?
     var capNoted = false   // such a note was written: rows were left out, so the read is not whole
+    // What that cutoff left out of each collection it passed on its way up, the innermost first: where its line goes,
+    // its own rows left out (nil where it cannot count them), and whether they include the child the cutoff fell in.
+    var cutNotes: [(indent: Int, rows: Int?, withChild: Bool)] = []
+    // The lines written under collections, a cutoff's together: where they start, and what they stand for in
+    // `omitted`, which the closing line does not say again.
+    var noted: [(at: Int, rows: Int)] = []
     var outside = 0        // elements outside the viewport that a clipped walk met and did not go into
     var rowsOutside = 0    // rows of a paged collection left unread for lying outside it; counted in `omitted` too
     var inWeb = false      // under a web area
@@ -1067,8 +1077,9 @@ public enum AXTree {
     // they hold is listed under them yet. A line that does not fit takes them back with it (`takeBack`), so a read
     // that is cut there does not end on a row that shows nothing.
     var pending: [(limit: Int, start: String.Index, refs: Int, marks: Int, cuts: Int, removable: Int, last: String?)] = []
-    // The table or outline whose rows are being walked, for what is said once of all of them.
-    var rows: (of: S.Element, indent: Int, asked: Bool, allSelected: Bool)?
+    // The table or outline whose rows are being walked, for what is said once of all of them. `noteEnd`: where its
+    // line of all rows selected ends in the text, 0 while it has none.
+    var rows: (of: S.Element, indent: Int, asked: Bool, allSelected: Bool, noteEnd: Int)?
     /// `stateOnly`: the line is a row's or a cell's that is listed only for its state.
     func appendLine(_ line: String, root: Bool = false, stateLimit: Int? = nil) {
       let stateOnly = stateLimit != nil
@@ -1100,17 +1111,39 @@ public enum AXTree {
       truncated = true
       counting = true
     }
-    func collectionNote(_ note: String, limit: Int) {
-      let missing = capped ?? 0
-      capped = nil
-      if out.utf8.count + note.utf8.count <= limit {
-        appendLine(note)
-        capNoted = true
-      } else {
+    /// The lines a cutoff leaves under the collections it passed, written by the one whose share ended, the innermost
+    /// first. Each counts its own rows. One that lost no row has no line, except the innermost, which says that
+    /// something is left out and not how much; so does one that cannot count its rows. They all fit in `limit` or
+    /// none is written: the listing ends there, and the closing lines say that the read was cut.
+    func collectionNotes(limit: Int) {
+      let missing = capped ?? 0, notes = cutNotes
+      capped = nil; cutNotes.removeAll()
+      var text = "", counted = 0
+      for (i, note) in notes.enumerated() {
+        let pad = String(repeating: "  ", count: min(note.indent, 16))
+        if let rows = note.rows, rows > 0 {
+          text += pad + "… \(rows) more rows omitted; use query or maxBytes\n"
+          counted += rows
+        } else if note.rows == nil || i == 0 {
+          text += pad + "… more omitted; use query or maxBytes\n"
+        }
+      }
+      guard out.utf8.count + text.utf8.count <= limit else {
         unreadRows = true  // The rest of the collection was not walked. The count is a lower bound.
         exhausted(limit, missing: missing)
+        return
       }
+      // `omitted` takes the rows the lines count, and the lines known to be missing that are in none of those rows.
+      let left = counted + (notes.first?.withChild == true ? 0 : max(missing, 1))
+      noted.append((out.utf8.count, left))
+      appendLine(text)
+      capNoted = true
+      omitted += left
     }
+    /// Where what is listed of a child begins, for one whose walk began at `before`. The line that says all of a
+    /// table's rows are selected is written in the walk of its first row and is the table's: a row with nothing
+    /// after that line has nothing listed.
+    func listedFrom(_ before: Int) -> Int { max(before, rows?.noteEnd ?? 0) }
     // The elements the walk is under, the root's first: with `above`, the parents of the one it is looking at.
     var under: [Above] = []
     /// Out of view, by the one test for it. A walk with no clip (a menu bar, an open menu) has no view to be out of.
@@ -1172,6 +1205,7 @@ public enum AXTree {
             if !counting {
               if out.utf8.count + note.utf8.count <= limit {
                 appendLine(note)
+                table.noteEnd = out.utf8.count
               } else {
                 // No room for the line: the listing ends here, as it does at a row that does not fit.
                 exhausted(limit, missing: 0)
@@ -1289,7 +1323,7 @@ public enum AXTree {
       // What is said once of all of a table's rows goes under its line, before the first of them. A table inside
       // one of its cells has rows of its own.
       let hasRows = info.role == "AXTable" || info.role == "AXOutline", outerRows = rows
-      if hasRows { rows = (of: e, indent: nextIndent, asked: false, allSelected: false) }
+      if hasRows { rows = (of: e, indent: nextIndent, asked: false, allSelected: false, noteEnd: 0) }
       defer { if hasRows { rows = outerRows } }
       if pagedRoles.contains(info.role), let paged = pagedSource(e) {
         walkPaged(e, paged, info: info, depth: childDepth, raw: raw, indent: nextIndent, limit: limit, childLimit: childLimit,
@@ -1310,34 +1344,40 @@ public enum AXTree {
         walk(c, ci, depth: childDepth, raw: raw + 1, indent: nextIndent, limit: childLimit, parentLabel: childParentLabel, context: childContext)
         if stopped { return }
         if capped != nil {
-          // Only this collection's own cap is noted here; an outer one's (or none) passes up.
-          guard cap, childLimit < limit else { return }
+          // A cutoff passes up to the collection whose share ended, and every collection on its way notes what it
+          // lost itself: a collection inside another never has the tighter limit, and its rows are not the outer one's.
+          guard pagedRoles.contains(info.role) else { return }
           // What the cap left out, in rows where the collection has rows: its other children (a web table's columns
-          // and its header group) are none. The child it stopped in is one of them when nothing of it is listed.
+          // and its header group) are none. The child it stopped in is one of them when nothing of it is listed,
+          // and what a collection inside that child noted is then counted with it.
           let rowsOnly = kids.contains { $0.1.role == "AXRow" }
           let counts = { (k: NodeInfo) in !rowsOnly || k.role == "AXRow" }
-          let omittedRows = kids[(i + 1)...].filter { counts($0.1) }.count + (out.utf8.count > before || !counts(ci) ? 0 : 1)
-          let note = String(repeating: "  ", count: min(nextIndent, 16)) + "… \(omittedRows) more rows omitted; use query or maxBytes\n"
-          collectionNote(note, limit: limit)
+          let unlisted = out.utf8.count <= listedFrom(before)
+          if unlisted { cutNotes.removeAll() }
+          let withChild = unlisted && counts(ci)
+          cutNotes.append((nextIndent, kids[(i + 1)...].filter { counts($0.1) }.count + (withChild ? 1 : 0), withChild))
+          if cap, childLimit < limit { collectionNotes(limit: limit) }
           return
         }
       }
     }
     /// A collection's children as its visible rows, or as a count to read in pages; nil reads them all at once.
     /// An offscreen read wants every row, so it pages through them from the first.
-    func pagedSource(_ e: S.Element) -> (rows: [S.Element]?, total: Int)? {
+    /// `counted`: its total can be held to, which that of rows an app gave out of step cannot. `headed`: the first
+    /// of its rows on screen is its header.
+    func pagedSource(_ e: S.Element) -> (rows: [S.Element]?, total: Int, counted: Bool, headed: Bool)? {
       if !options.offscreen, let page = source.visibleRowPage(e) {
         if page.incomplete { incompleteRows = true; unreadRows = true }
-        return (page.elements, page.total)
+        return (page.elements, page.total, !page.incomplete, page.headed)
       }
-      if let n = source.childCount(e) { return (nil, n) }
+      if let n = source.childCount(e) { return (nil, n, true, false) }
       return nil
     }
     /// Walks a big collection without reading all of it: its visible rows, or pages of children read only while the
     /// node and byte budgets last, stopping at the first row below the clip (an offscreen read goes on past it).
     /// Children never read are added to `omitted` as a floor, so a 5,000-row table costs a page of reads rather
     /// than 5,000.
-    func walkPaged(_ e: S.Element, _ paged: (rows: [S.Element]?, total: Int), info: NodeInfo, depth: Int, raw: Int, indent: Int,
+    func walkPaged(_ e: S.Element, _ paged: (rows: [S.Element]?, total: Int, counted: Bool, headed: Bool), info: NodeInfo, depth: Int, raw: Int, indent: Int,
                    limit: Int, childLimit: Int, cap: Bool, listed: String?, parentLabel: String?, context: String?) {
       var page = paged.rows ?? [], at = 0, read = page.count, walked = 0
       var failed = false
@@ -1375,12 +1415,20 @@ public enum AXTree {
         let before = out.utf8.count
         walk(c, ci, depth: depth, raw: raw + 1, indent: indent, limit: childLimit, parentLabel: parentLabel, context: context)
         if capped != nil {
-          guard cap, childLimit < limit else { return }
-          // The child the cap stopped in is left out too when nothing of it is listed.
-          let rest = left()
-          let omittedRows = rest.count + (out.utf8.count > before || (rest.rows && ci.role != "AXRow") ? 0 : 1)
-          let note = String(repeating: "  ", count: min(indent, 16)) + "… \(omittedRows) more rows omitted; use query or maxBytes\n"
-          collectionNote(note, limit: limit)
+          // As where a collection is read at once: this one notes its own rows, whichever collection's share ended.
+          // The child the cap stopped in is left out too when nothing of it is listed, unless it is no row: the
+          // header that leads the rows on screen, or what a table read through its children holds beside its rows.
+          // Rows an app gave with no total it can be held to are not counted.
+          let unlisted = out.utf8.count <= listedFrom(before)
+          if unlisted { cutNotes.removeAll() }
+          var rows: Int?, withChild = false
+          if paged.counted {
+            let rest = left()
+            withChild = unlisted && !(rest.rows && ci.role != "AXRow") && !(paged.headed && at == 1)
+            rows = rest.count + (withChild ? 1 : 0)
+          }
+          cutNotes.append((indent, rows, withChild))
+          if cap, childLimit < limit { collectionNotes(limit: limit) }
           return
         }
       }
@@ -1419,7 +1467,7 @@ public enum AXTree {
         menuCuts = cuts.map { var l = $0; l.start += title.utf8.count; return l }
       }
       out = ""; truncated = false; stopped = false; counting = false; capped = nil; visited = 0; omitted = 0; unreadRows = false
-      rowsOutside = 0
+      rowsOutside = 0; noted.removeAll()
       removable.removeAll(); cuts.removeAll()
       nodeLimit = maxNodes; clip = windowClip
       budget = max(0, maxBytes - head.utf8.count - menuText.utf8.count)
@@ -1428,7 +1476,7 @@ public enum AXTree {
     // The root's own line (a ref-scoped read) is not placed in itself; what is under it is.
     walk(root, rootInfo, depth: 0, raw: 0, indent: 0, limit: budget, parentLabel: nil, context: nil)
     // Interrupted counts and unread rows give only a lower bound.
-    let atLeast = (counting && stopped) || unreadRows || menuAtLeast || incompleteRows
+    var atLeast = (counting && stopped) || unreadRows || menuAtLeast || incompleteRows
     var notice: String
     if incompleteRows && !truncated {
       notice = "… incomplete collection read; row coverage unknown\n"
@@ -1452,8 +1500,9 @@ public enum AXTree {
       var text = noPage ? "… no web page in this window\n" : ""
       if let appleMenuPassed { text += appleMenuNote(ref: appleMenuPassed) }
       if outsideTotal > 0, !counting { text += outsideNote(outsideTotal, searched: filtering) }
-      // Rows outside the window are in `omitted` as well; the line above has said them.
-      let left = omitted - rowsOutside
+      // Rows outside the window are in `omitted` as well; the line above has said them. So have the lines under
+      // the collections a share cut, of the rows they count.
+      let left = omitted - rowsOutside - noted.reduce(0) { $0 + $1.rows }
       if left > 0 {
         text += "… \(atLeast ? "at least " : "")\(left) more element\(left == 1 ? "" : "s") not listed; \(counting ? "try skeleton" : "scroll, or use query or ref")\n"
       }
@@ -1468,6 +1517,8 @@ public enum AXTree {
       while truncated, let last = removable.last, out.utf8.count + tail.utf8.count > budget || (squeezed && last.stateOnly) {
         removable.removeLast(); squeezed = true
         out.removeSubrange(last.start...)
+        // Lines that counted rows and went with them say nothing now: the closing line counts those rows, as a floor.
+        while let block = noted.last, block.at >= out.utf8.count { noted.removeLast(); atLeast = true }
         omitted += refs - last.refs
         refs = last.refs
         marks.removeLast(marks.count - last.marks)
@@ -1493,7 +1544,7 @@ public enum AXTree {
     let uniqueRef = refs == 1 && !truncated && !menuTruncated ? matchRef : nil
     // A table that said how many rows its share of the bytes left out is not a whole read either.
     return Result(text: end.text, refs: refs, truncated: truncated || menuTruncated || capNoted, visited: visited + menuVisited, uniqueRef: uniqueRef,
-                  marks: marks, omitted: omitted + menuOmitted, omittedAtLeast: atLeast, timedOut: timedOut, surfaces: surfaceList,
+                  marks: marks, omitted: omitted + menuOmitted, omittedAtLeast: atLeast || capNoted, timedOut: timedOut, surfaces: surfaceList,
                   clipped: end.clipped, soleRef: end.sole ? lastRef : nil, offscreen: outsideTotal, unanswered: unanswered,
                   webAreas: webAreas, appleMenu: appleMenu)
   }
