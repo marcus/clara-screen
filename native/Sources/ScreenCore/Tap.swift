@@ -44,6 +44,16 @@ public enum TapClassifier {
     }
   }
 
+  /// Whether a key of the user's is their own Copy or Cut: a key with Command down whose character is c or x. The
+  /// character is the one the event carries under the keyboard layout in use, so a layout that moves the letters
+  /// moves the shortcut with them, and it is asked for only where Command is down: what a person types is never
+  /// looked at. Shift, Option and Control are not asked about. A combination too many only keeps a tool's copy
+  /// from being taken for the selection (Clipboard.copy in the app); one that is missed leaves that as it was.
+  public static func copiesOrCuts(_ t: CGEventType, flags: CGEventFlags, character: () -> String?) -> Bool {
+    guard t == .keyDown, flags.contains(.maskCommand), let c = character()?.lowercased() else { return false }
+    return c == "c" || c == "x"
+  }
+
   /// Return and the keypad's Enter, by key code: the keys that open what is selected. Space is not among them. It
   /// presses a control and shows a preview, but it is in nearly every two seconds of a person who types and almost
   /// never brings another app forward: counted, it would leave an agent's app in front exactly while the person

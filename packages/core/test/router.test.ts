@@ -8222,6 +8222,94 @@ test('a stop that comes while a person is asked about the clipboard: a yes after
   }
 })
 
+test('a read of a clipboard that holds an item marked concealed says so, and hands on no text and no type names', async () => {
+  const { desktop, session, audit } = sessionFor({ config: typist('allow') })
+  const request = desktop.request.bind(desktop)
+  const read = () => session.clipboard(alice, { action: 'read', includeTypes: true })
+  desktop.request = async (op, fields) => op === 'clipboard' ? { restoration: 'notRequested', concealed: true } : request(op, fields)
+  assert.deepEqual(await read(), { restoration: 'notRequested', concealed: true })
+  // A helper that says concealed and sends the text beside it is not believed for the text.
+  desktop.request = async (op, fields) => op === 'clipboard' ? { restoration: 'notRequested', concealed: true, text: 'synthetic-passphrase', types: ['public.utf8-plain-text'] } : request(op, fields)
+  assert.deepEqual(await read(), { restoration: 'notRequested', concealed: true })
+  assert.equal(JSON.stringify(audit).includes('synthetic-passphrase'), false, 'the audit holds nothing of it')
+  // A clipboard with nothing concealed on it is read as before.
+  desktop.request = async (op, fields) => op === 'clipboard' ? { restoration: 'notRequested', text: 'plain', types: ['public.utf8-plain-text'] } : request(op, fields)
+  assert.deepEqual(await read(), { restoration: 'notRequested', text: 'plain', types: ['public.utf8-plain-text'] })
+  await session.close()
+})
+
+test('a copy that sent nothing because a copy key of the person came says so in words, and no other refusal of a copy does', async () => {
+  const { desktop, session, audit } = sessionFor({ config: typist('allow') })
+  const request = desktop.request.bind(desktop)
+  const helperSays = (fields: Record<string, unknown>) => {
+    desktop.request = async (op, sent) => {
+      if (op === 'clipboard') throw refusalFromHelper({ error: 'failed', detail: 'Clipboard operation failed', retryable: false, ...fields })
+      return request(op, sent)
+    }
+  }
+  const refused = async (ask: Parameters<typeof session.clipboard>[1] = { action: 'copy', window: MAIL }) => {
+    const e = await session.clipboard(alice, ask).then(() => undefined, (error: unknown) => error)
+    assert.ok(e instanceof ScreenRefusal, 'the call is refused')
+    return [e.code, e.message, e.retryable, e.detail]
+  }
+  const plain = 'Clipboard operation failed'
+  // Nothing was sent and the clipboard did not move: their key is the one reason for that pair.
+  helperSays({ clipboard_code: 'changed', restoration: 'unchanged' })
+  assert.deepEqual(await refused(), ['unavailable', plain + ": a copy or cut key of the person's came just before or during this copy, so nothing was sent and the clipboard was left as it is. The selection was not copied",
+    false, { restoration: 'unchanged', clipboardCode: 'changed' }])
+  // Where the clipboard moved, or Command+C went out first, the pair is another one, and so is every other code.
+  helperSays({ clipboard_code: 'changed', restoration: 'skippedChanged' })
+  assert.deepEqual(await refused(), ['unavailable', plain, false, { restoration: 'skippedChanged', clipboardCode: 'changed' }])
+  helperSays({ clipboard_code: 'busy', restoration: 'unchanged' })
+  assert.deepEqual(await refused(), ['unavailable', plain, false, { restoration: 'unchanged', clipboardCode: 'busy' }])
+  // The words are the host's own: what a helper wrote is not handed on, here or anywhere.
+  desktop.request = async (op, sent) => {
+    if (op === 'clipboard') throw refusalFromHelper({ error: 'failed', detail: 'synthetic-passphrase', retryable: false, clipboard_code: 'changed', restoration: 'unchanged' })
+    return request(op, sent)
+  }
+  assert.equal(JSON.stringify(await refused()).includes('synthetic-passphrase'), false)
+  // A read is no copy: the pair says nothing there.
+  helperSays({ clipboard_code: 'changed', restoration: 'unchanged' })
+  assert.deepEqual(await refused({ action: 'read' }), ['unavailable', plain, false, { restoration: 'unchanged', clipboardCode: 'changed' }])
+  assert.equal(JSON.stringify(audit).includes("person's"), false, 'the audit holds the effect and not the sentence')
+  await session.close()
+})
+
+test('a copy on a marked clipboard says what that is and what to do next, and a clipboard another call holds stays busy with no words', async () => {
+  const { desktop, session, audit } = sessionFor({ config: typist('allow') })
+  const request = desktop.request.bind(desktop)
+  const helperSays = (fields: Record<string, unknown>) => {
+    desktop.request = async (op, sent) => {
+      if (op === 'clipboard') throw refusalFromHelper({ error: 'failed', detail: 'Clipboard operation failed', retryable: false, ...fields })
+      return request(op, sent)
+    }
+  }
+  const refused = async (ask: Parameters<typeof session.clipboard>[1] = { action: 'copy', window: MAIL }) => {
+    const e = await session.clipboard(alice, ask).then(() => undefined, (error: unknown) => error)
+    assert.ok(e instanceof ScreenRefusal, 'the call is refused')
+    return [e.code, e.message, e.retryable, e.detail]
+  }
+  const plain = 'Clipboard operation failed'
+  // The helper stood off from a clipboard that holds a marked item: the code is its own, and the words say the rest.
+  helperSays({ clipboard_code: 'marked', restoration: 'unchanged' })
+  assert.deepEqual(await refused(), ['unavailable', plain + ': the clipboard holds an item that its app marked as not to be kept, as a password manager marks a secret and a tool marks a text it stages for a moment. Such an item is not saved, so nothing was sent and the selection was not copied. A staged text is gone in a moment, and a secret stays until the person copies something else. Until then read the text another way, and leave the clipboard as it is',
+    false, { restoration: 'unchanged', clipboardCode: 'marked' }])
+  // Another clipboard call at work is `busy`, as it was, and is not told as a marked clipboard.
+  helperSays({ clipboard_code: 'busy', restoration: 'unchanged' })
+  assert.deepEqual(await refused(), ['unavailable', plain, false, { restoration: 'unchanged', clipboardCode: 'busy' }])
+  // A read of a concealed item is answered and not refused, so the words are a copy's alone.
+  helperSays({ clipboard_code: 'marked', restoration: 'unchanged' })
+  assert.deepEqual(await refused({ action: 'read' }), ['unavailable', plain, false, { restoration: 'unchanged', clipboardCode: 'marked' }])
+  // The words are the host's own: what a helper wrote is not handed on.
+  desktop.request = async (op, sent) => {
+    if (op === 'clipboard') throw refusalFromHelper({ error: 'failed', detail: 'synthetic-passphrase', retryable: false, clipboard_code: 'marked', restoration: 'unchanged' })
+    return request(op, sent)
+  }
+  assert.equal(JSON.stringify(await refused()).includes('synthetic-passphrase'), false)
+  assert.equal(JSON.stringify(audit).includes('password manager'), false, 'the audit holds the effect and not the sentence')
+  await session.close()
+})
+
 test('a stop that comes while a person is asked about quitting an app that is not running: the answer is the stop, not that the app has quit', async () => {
   const quit = (session: DesktopSession, who: Caller) => session.quit(who, { app: 'Ledger', timeoutMs: 0 })
   // Asked as an act behind the other windows.

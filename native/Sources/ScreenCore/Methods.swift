@@ -28,6 +28,12 @@ public struct ActRequest {
   /// and the key goes wherever that app has its keyboard. Without it that way is left out as `not_in_front`.
   public var borrowFocus = false
   public var keys: [Keys.Combo] = []
+  /// What the caller asks last, right before a key combination of a `keys` act goes out: before the press of its
+  /// menu item, once the item is found, and before its key events. It throws to hold the act, and nothing of that
+  /// combination was sent. No request sets it: the clipboard's Copy asks there whether the clipboard is still the
+  /// one it saved (Clipboard.copy in the app), since an act can take seconds to get to its press and a copy the
+  /// person makes in that time would be taken for the selection.
+  public var beforeSend: (() throws -> Void)?
   public var action: String?
   public var dx: Double = 0, dy: Double = 0
   public var unit: ScrollUnit = .line

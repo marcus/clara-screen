@@ -642,7 +642,12 @@ enum AX {
   /// `press` is asked with the text staged and the item found, right before the item is pressed: the menu bar is
   /// searched up to three times on the way there, and the text is staged behind whatever holds the pasteboard. What
   /// it throws is thrown on once the pasteboard is put back (heldPaste), and nothing was pasted.
-  static func pasteText(_ text: String, pid: pid_t, restoration: (String) -> Void = { _ in }, before press: () throws -> Void) throws -> String? {
+  ///
+  /// `landed` is asked once the item was pressed, with the text still on the pasteboard, which is put back when it
+  /// answers (Clipboard.paste). It is given a look at the press: whether the app has answered it by the time that
+  /// is asked. A caller with nothing to read answers false, and the app gets `Clipboard.readTime` as before.
+  static func pasteText(_ text: String, pid: pid_t, restoration: (String) -> Void = { _ in }, before press: () throws -> Void,
+                        landed: (_ answered: () -> Bool) -> Bool = { _ in false }) throws -> String? {
     guard let cmdV = (try? Keys.parseSequence("cmd+v"))?.first else { return nil }
     let pb = NSPasteboard.general
     // Reading the pasteboard to restore it must never show the user a privacy prompt: without Always Allow the paste
@@ -657,19 +662,33 @@ enum AX {
       guard Clipboard.onBoardIfFree({ pb.types?.contains(.string) == true }) == false,
             MenuShortcuts.find(root: El(e: bar), source: AnyMenuAX(), combo: cmdV) != nil else { return nil }
     }
-    return try heldPaste(text, on: pb, restoration: restoration) {
+    // The look at the press that `landed` is given, kept from the press to the read that follows it.
+    final class Pressed { var answered: (() -> Bool)? }
+    let pressed = Pressed()
+    return try heldPaste(text, on: pb, restoration: restoration, press: { staged in
       if hit == nil {
         hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: cmdV)
       }
       guard let target = hit else { return nil }
-      try press()
-      let outcome = perform(target.element.e, kAXPressAction, timeout: 2)
-      if outcome.isDenied { return nil }
-      switch outcome {
-      case .ok, .stillRunning, .failed: return target.path
-      case .unsupported: return nil
-      }
-    }
+      pressed.answered = try pressStaged(staged, before: press) { performKept(target.element.e, kAXPressAction, timeout: 2) }
+      return pressed.answered == nil ? nil : target.path
+    }, shown: { landed { pressed.answered?() ?? true } })
+  }
+
+  /// The press of a paste, with the item found and the text staged, in the order that matters. First what the act
+  /// asks before it sends anything (`hold`, which throws to refuse): that can take a moment, and it is asked of the
+  /// moment of the press. Then one more look at the pasteboard (`staged`): somebody who copied since the text was
+  /// staged has their copy there now, the app would paste that into the act's field, and so nothing is pressed.
+  /// Then the press, which counts as pressed unless the item certainly refused it. nil when nothing was pressed.
+  /// Otherwise a look to take later: whether the app has answered the press by then.
+  static func pressStaged(_ staged: () -> Bool, before hold: () throws -> Void,
+                          perform: () -> (outcome: AXOutcome, answered: () -> Bool)) throws -> (() -> Bool)? {
+    try hold()
+    guard staged() else { return nil }
+    let press = perform()
+    if press.outcome.isDenied { return nil }
+    if case .unsupported = press.outcome { return nil }
+    return press.answered
   }
 
   /// A paste whose press can be held: `pressPaste` runs with the text staged, and what it throws is kept until the
@@ -677,10 +696,20 @@ enum AX {
   /// between the staging and the press leaves the pasteboard as it was, and `restoration` says so.
   static func heldPaste(_ text: String, on pb: NSPasteboard, restoration: (String) -> Void = { _ in },
                         press pressPaste: () throws -> String?) throws -> String? {
+    try heldPaste(text, on: pb, restoration: restoration, press: { _ in try pressPaste() }, shown: { false })
+  }
+
+  /// As above, for a paste that is read back: `pressPaste` is given the look at the pasteboard, and `shown` is asked
+  /// after a press, with the text still staged (Clipboard.paste).
+  static func heldPaste(_ text: String, on pb: NSPasteboard, restoration: (String) -> Void = { _ in },
+                        press pressPaste: (_ staged: () -> Bool) throws -> String?, shown: () -> Bool) throws -> String? {
     var held: Error?
-    let path = pasteText(text, on: pb, restoration: restoration) {
-      do { return try pressPaste() } catch { held = error; return nil }
-    }
+    let path = pasteText(text, on: pb, restoration: restoration, press: { staged in
+      // The look is handed on to the caller's press, itself a closure that does not outlive this call.
+      withoutActuallyEscaping(staged) { staged -> String? in
+        do { return try pressPaste(staged) } catch { held = error; return nil }
+      }
+    }, shown: shown)
     if let held { throw held }
     return path
   }
@@ -688,7 +717,13 @@ enum AX {
   /// Give the application time to read the temporary text after a delivered or uncertain press.
   static func pasteText(_ text: String, on pb: NSPasteboard, restoration: (String) -> Void = { _ in },
                         pressPaste: () -> String?) -> String? {
-    switch Clipboard(on: pb).paste(text, pressPaste: pressPaste) {
+    pasteText(text, on: pb, restoration: restoration, press: { _ in pressPaste() }, shown: { false })
+  }
+
+  /// The same with the look `Clipboard.paste` gives the press and the question it asks after one.
+  static func pasteText(_ text: String, on pb: NSPasteboard, restoration: (String) -> Void = { _ in },
+                        press: (_ staged: () -> Bool) -> String?, shown: () -> Bool) -> String? {
+    switch Clipboard(on: pb).paste(text, press: press, shown: shown) {
     case .success(let receipt):
       restoration(receipt.restoration.rawValue)
       return receipt.path
@@ -970,6 +1005,36 @@ enum AX {
     }
     if done.wait(timeout: .now() + timeout) == .timedOut { return .stillRunning }
     return AXCode.grade(box.r.rawValue, write: false)
+  }
+
+  /// As `perform`, for a caller that goes on working and looks at the call again later. `outcome` is what `perform`
+  /// answers. `answered` says, whenever it is asked, whether the app has answered the call by then
+  /// (AXCode.answered): it has not while the call is out, nor when the call came back as the one error that says
+  /// the app did not answer in the time a call is given. The helper sets that time to 2 s for the process, so with
+  /// a `timeout` of 2 s a call that is still out when the wait ends comes back with that error a moment later.
+  static func performKept(_ e: AXUIElement, _ action: String, timeout: TimeInterval) -> (outcome: AXOutcome, answered: () -> Bool) {
+    kept(timeout: timeout) { AXUIElementPerformAction(e, action as CFString).rawValue }
+  }
+
+  /// The same for any call that answers an AXError's raw value. The call runs on a thread of its own, which is left
+  /// to end by itself when the wait for it runs out. What it comes back with is kept under a lock, since the look
+  /// at it is taken from the caller's thread.
+  static func kept(timeout: TimeInterval, _ call: @escaping @Sendable () -> Int32) -> (outcome: AXOutcome, answered: () -> Bool) {
+    final class Box: @unchecked Sendable {
+      private let lock = NSLock()
+      private var result: Int32?
+      func came(_ r: Int32) { lock.lock(); result = r; lock.unlock() }
+      var code: Int32? { lock.lock(); defer { lock.unlock() }; return result }
+    }
+    let done = DispatchSemaphore(value: 0)
+    let box = Box()
+    Thread.detachNewThread {
+      box.came(call())
+      done.signal()
+    }
+    let outcome: AXOutcome = done.wait(timeout: .now() + timeout) == .timedOut
+      ? .stillRunning : AXCode.grade(box.code ?? AXCode.failure, write: false)
+    return (outcome, { AXCode.answered(box.code) })
   }
 }
 
