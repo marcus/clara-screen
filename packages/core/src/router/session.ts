@@ -2981,7 +2981,7 @@ export class DesktopSession {
       shot = { id, caller: caller.id, kind: 'window', window: options.window, frame, scale: view.scale, size, at, path, page: true }
       result = { shot: id, path, size, scale: view.scale, window: options.window }
     } else {
-      const helper = this.requireHelper()
+      const helper = after ? this.helperAfterAnAct() : this.requireHelper()
       const reply = await helper.capture({ window: options.window, agent: caller, ...(options.out ? { out: options.out } : {}), ...(options.edge ? { edge: options.edge } : {}), ...(options.quality ? { quality: options.quality } : {}), ...(options.annotate ? { annotate: true } : {}), ...(crop ? { rect: crop.rect } : {}) })
       if (reply.edge !== undefined) edgeMax = reply.edge
       if (reply.clamped !== undefined) clamped = reply.clamped
@@ -3559,6 +3559,16 @@ export class DesktopSession {
     const helper = this.registry.helper
     if (!helper) throw new ScreenRefusal('unavailable', 'no helper is registered on this host')
     return helper
+  }
+
+  /**
+   * The helper as the picture after an act asks it: every capture says that it is one (`after`). The helper names
+   * such a picture apart from a look and keeps a ceiling on that kind in its folder, so the word goes with each of
+   * them, and never with a look, which asks the helper itself.
+   */
+  private helperAfterAnAct() {
+    const helper = this.requireHelper()
+    return { capture: (options: Parameters<typeof helper.capture>[0]) => helper.capture({ ...options, after: true }) }
   }
 
   /**

@@ -12696,6 +12696,40 @@ test('with no afterShot and no session option an act and an intent cost what the
   assert.equal(on.trail.filter(([event]) => event === 'screen.look').length, 2)
 })
 
+test('the helper is told of every picture after an act that it is one, and never of a look', async () => {
+  const { desktop, session } = sessionFor()
+  const changed = (): HelperReply => ({ method_used: 'ax', effect: 'changed' })
+  desktop.onAct = changed
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' }, afterShot: true } as const
+  /** What the helper was told of each picture it was asked for since the last time: `after` as it came, or that it had no such key. */
+  const told = (from: Desktop = desktop): unknown[] => from.calls.splice(0).filter(call => call.op === 'capture').map(call => 'after' in call.fields ? call.fields.after : 'no word')
+
+  // The picture after an act is asked for as a plain look is, with the one word more. A look of the caller's own
+  // says nothing of it, plain or with everything a look can ask for.
+  await session.act(alice, press)
+  await session.look(alice, { window: MAIL })
+  const [pictured, looked] = desktop.of('capture')
+  assert.deepEqual([pictured, 'after' in looked!], [{ ...looked, after: true }, false])
+  await session.look(alice, { window: MAIL, edge: 800, quality: 0.5, annotate: true, crop: { x: 10, y: 20, width: 300, height: 40 } })
+  assert.deepEqual(told(), [true, 'no word', 'no word'])
+
+  // The picture of an act the helper refused, the picture of an intent, and the one a batch asks the session for.
+  desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true }) }
+  await assert.rejects(session.act(alice, press), refusal('needs_foreground'))
+  desktop.onAct = changed
+  shotOf((await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save', afterShot: true })).afterShot)
+  shotOf(await session.lookAfter(alice, MAIL))
+  assert.deepEqual(told(), [true, true, true])
+
+  // Where the session takes a picture after every act, each one says it. A look there still says nothing.
+  const always = sessionFor({ afterShot: true })
+  always.desktop.onAct = changed
+  await always.session.act(alice, { window: MAIL, act: 'press', target: { ref: 'e3' } })
+  await always.session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  await always.session.look(alice, { window: MAIL })
+  assert.deepEqual(told(always.desktop), [true, true, 'no word'])
+})
+
 test('a bare point is never read as a pixel of a picture taken after an act: only of a look the caller asked for', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'cs-after-'))
   try {

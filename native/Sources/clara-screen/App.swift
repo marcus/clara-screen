@@ -390,8 +390,11 @@ final class Helper {
     let t0 = Date()
     let shot = try Capture.shot(target, edge: edge, rect: rect, displays: Displays.current(), systemChrome: try r.systemChrome())
     let covers = shot.window.map { Windows.occludedBy($0, region: shot.frame) } ?? []
+    // A picture taken after an act says so (`after`). Where the helper chooses the file, it is named as one, and
+    // the pictures of that kind are held to a ceiling (Capture.holdAfterPictures). A look says nothing, and is not.
+    let after = r.bool("after") == true && r.string("out") == nil
     // Only JPEGs under the home folder or a temporary one, at the path `out` names once made standard (Shot.outPath).
-    guard let out = ScreenCore.Shot.outPath(r.string("out") ?? Capture.shotsDir + "/\(UUID().uuidString).jpg",
+    guard let out = ScreenCore.Shot.outPath(r.string("out") ?? Capture.ownPath(after: after),
                                             home: NSHomeDirectory(), temp: NSTemporaryDirectory()) else {
       throw ScreenError(.badRequest, "out must be an absolute .jpg path under \(NSHomeDirectory()), /tmp or the temporary folder, and not on an external volume")
     }
@@ -432,6 +435,7 @@ final class Helper {
     reply["edge"] = shot.edge; reply["clamped"] = shot.clamped
     if shot.clamped, let edge { reply["requested_edge"] = edge }
     if let ax { reply["ax"] = ax.text; reply["refs"] = ax.refs; reply["truncated"] = ax.truncated }
+    if after { Capture.holdAfterPictures() }
     return reply
   }
 
