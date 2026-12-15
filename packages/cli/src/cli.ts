@@ -43,15 +43,22 @@ Commands
                                         "App", held by "caller" and own (a browser window this caller opened with
                                         open --url). No bundle id or pid
                                         --orient with --app or --title-contains also reads the best window in the same
-                                        call: the one in front when it fits, else the first on screen and not minimized,
-                                        an app's own window before a status item. The listing is lines, and orient has
-                                        window, rule (front or first), others (the rest on screen that fit), any blocker
+                                        call: a window this caller opened itself when one fits (own), else the one in
+                                        front when it fits, else the first on screen and not minimized, an app's own
+                                        window before a status item. The listing is lines, and orient has window, rule
+                                        (own, front or first), own: false when the window is not this caller's (it and
+                                        what is open in it are the person's or another caller's), held when this caller
+                                        holds its lease or heldBy when another does, others (the rest on screen that
+                                        fit, this caller's first, each with window, own, held or heldBy), any blocker
                                         in full, down (the backends that are not available, each with why), policy (the
                                         profile, and may: allow, prompt or deny for each action class in that app with
                                         the person idle; idleOnlyForeground when the foreground is given only then) and
                                         ax, the first read. --look adds look, an annotated picture. A part that could
                                         not be read has error in its place. No window on screen: reason says no_window
-                                        or none_on_screen and nothing is read. The reply is at most ${MAX_ORIENT_REPLY_BYTES} bytes: lines
+                                        or none_on_screen and nothing is read (not_listed: the windows could not be
+                                        listed, and nativeError says why). dialog is the JavaScript dialog the page in
+                                        that window waits on, and wall has error where that page was not asked for a
+                                        wall. The reply is at most ${MAX_ORIENT_REPLY_BYTES} bytes: lines
                                         past half of that are counted in linesOmitted, and the read gets what is left
   window <id> [--x n] [--y n] [--width n] [--height n] [--display main|secondary|id]
                                         move or resize in the background with global points (negative x allowed)
