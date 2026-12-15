@@ -20,6 +20,11 @@ func sentChecked(_ runner: Runner<FakeMac>, _ mac: FakeMac, _ a: ActRequest, fil
     if mac.inputSeen {
       XCTAssertEqual(e.extra["input_sent"] as? Bool, true, "\(a.op.rawValue): input reached the app and the refusal says none was sent: \(e.detail)", file: file, line: line)
     }
+    // The sentence is held to the same: once input of the act went, no refusal says in words that nothing was sent.
+    if mac.inputSeen || e.extra["input_sent"] as? Bool == true {
+      XCTAssertFalse(e.detail.localizedCaseInsensitiveContains("nothing was sent"),
+                     "\(a.op.rawValue): input of the act went and the refusal's sentence says that nothing was sent: \(e.detail)", file: file, line: line)
+    }
     throw e
   }
 }
@@ -285,5 +290,136 @@ final class SentTests: XCTestCase {
     let clicked = try act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .foreground }
     XCTAssertEqual(clicked["took_focus"] as? Bool, true)
     XCTAssertEqual(clicked["input_sent"] as? Bool, true)
+  }
+
+  private func foregroundLease() throws {
+    try leases.set(Lease(id: "L", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+  }
+  private let stayedBehind = "Target (pid 200) did not come forward"
+  private let restNotSent = "the rest of this act was not sent, and what it sent before that stays"
+
+  /// A window can be asked forward after input of the act went. A `set_value` with `confirm` writes its value by
+  /// accessibility with the window behind, and needs the window in front only for the Return. Where the app does
+  /// not come forward the value is in the field, so the refusal does not say that nothing was sent. The same value
+  /// again leaves the same field, so it is still one to send again.
+  func testAWindowThatStaysBehindAfterTheValueWentDoesNotSayThatNothingWasSent() throws {
+    try foregroundLease()
+    mac.front = 100; mac.activateWorks = false
+    let e = try XCTUnwrap(refusal { try self.act(.setValue, self.ref("field")) { $0.text = "Pier 9"; $0.confirm = true; $0.method = .foreground } })
+    XCTAssertEqual(mac.values["field"], "Pier 9", "the value was written before the window was asked forward")
+    XCTAssertEqual(e.detail, "\(stayedBehind); \(restNotSent)")
+    XCTAssertEqual(e.code, .failed)
+    XCTAssertEqual(e.retryable, true, "the same value again leaves the same field")
+    XCTAssertEqual(sent(e), true)
+    XCTAssertNil(e.extra["reason"])
+    XCTAssertTrue(mac.posted.isEmpty, "no Return went")
+
+    // Before any input the sentence is the one it was, and so is the flag: a click in front whose app stays behind.
+    setUp()
+    try foregroundLease()
+    mac.front = 100; mac.activateWorks = false
+    let nothing = try XCTUnwrap(refusal { try self.act(.click, .point(CGPoint(x: 50, y: 50))) { $0.method = .foreground } })
+    XCTAssertEqual(nothing.detail, "\(stayedBehind); nothing was sent")
+    XCTAssertEqual(nothing.retryable, true)
+    XCTAssertEqual(sent(nothing), false)
+  }
+
+  /// The same on the way to the keys of a `set_value`: the field answered the accessibility write and kept what it
+  /// held, so the value is to be typed, and the app does not come forward for the keys. The write went, and the
+  /// refusal that names it says so to its end.
+  func testAWindowThatStaysBehindAfterAWriteTheFieldIgnoredDoesNotSayThatNothingWasSent() throws {
+    try foregroundLease()
+    mac.front = 100; mac.activateWorks = false
+    mac.values["field"] = ""
+    mac.ignoreSetValue = true
+    let e = try XCTUnwrap(refusal { try self.act(.setValue, self.ref("field")) { $0.text = "Pier 9"; $0.method = .foreground } })
+    XCTAssertTrue(mac.log.contains("set field Pier 9"), "\(mac.log)")
+    XCTAssertEqual(e.extra["reason"] as? String, "write_ignored")
+    XCTAssertTrue(e.detail.hasSuffix("and it could not be typed instead: \(stayedBehind); \(restNotSent)"), e.detail)
+    XCTAssertFalse(e.detail.contains("nothing was sent"), e.detail)
+    XCTAssertEqual(e.retryable, true)
+    XCTAssertEqual(sent(e), true)
+    XCTAssertTrue(mac.posted.isEmpty, "no key went")
+  }
+
+  /// A value write that the app did not answer for is not sent, and may be sent again. Where it follows input of
+  /// the same act, its refusal does not say that nothing was sent: a text view's selection was written first and
+  /// the view kept its text, or a field of a web page was pressed first for the page's focus.
+  func testAValueWriteTheAppDidNotAnswerForAfterInputOfTheActSaysThatTheRestWasNotSent() throws {
+    mac.nodes["area"] = NodeInfo(role: "AXTextArea", label: "Notes", value: "Draft", frame: CGRect(x: 150, y: 300, width: 300, height: 80))
+    mac.values["area"] = "Draft"
+    mac.selectionResult = .ok; mac.ignoresSelectionWrite = true
+    mac.setResult = .settableUnknown("AXValue", AXCode.cannotComplete)
+    let e = try XCTUnwrap(refusal { try self.act(.setValue, self.ref("area")) { $0.text = "Boarding at nine" } })
+    XCTAssertTrue(mac.log.contains("replace-selection area Boarding at nine"), "\(mac.log)")
+    XCTAssertEqual(mac.values["area"], "Draft")
+    XCTAssertEqual(e.extra["reason"] as? String, "settable_unknown")
+    XCTAssertEqual(e.retryable, true, "the same value again leaves the same text")
+    XCTAssertEqual(sent(e), true)
+    XCTAssertTrue(e.detail.hasPrefix("the value was not written ("), e.detail)
+    XCTAssertTrue(e.detail.hasSuffix("); \(restNotSent)"), e.detail)
+
+    setUp()
+    mac.webArea = ["field"]
+    mac.nodes["field"]!.actions = ["AXPress"]
+    mac.values["field"] = ""
+    mac.setResult = .settableUnknown("AXValue", AXCode.cannotComplete)
+    let pressed = try XCTUnwrap(refusal { try self.act(.setValue, self.ref("field")) { $0.text = "Pier 9" } })
+    XCTAssertTrue(mac.log.contains("perform field AXPress"), "\(mac.log)")
+    XCTAssertEqual(pressed.extra["focus_press"] as? Bool, true)
+    XCTAssertEqual(pressed.extra["reason"] as? String, "settable_unknown")
+    XCTAssertEqual(pressed.retryable, true)
+    XCTAssertEqual(sent(pressed), true)
+    XCTAssertTrue(pressed.detail.hasSuffix("); \(restNotSent)"), pressed.detail)
+    XCTAssertEqual(mac.values["field"], "")
+  }
+
+  /// Text that was typed stays typed. Where the front is lost before the Return that confirms it, the same call
+  /// would type the text a second time: the refusal is not one to send again, and it names the reason a caller reads
+  /// the window for.
+  func testATypeWhoseFrontIsLostBeforeItsReturnIsNotOneToSendAgain() throws {
+    try foregroundLease()
+    mac.focused = "field"; mac.values["field"] = ""
+    mac.onPost = { [unowned self] e in
+      if case .key(let k) = e, k.down, let s = k.unicode { self.mac.values["field", default: ""] += s }
+    }
+    // The text is in. While the act waits to read it back, the person's app takes the front and keeps it.
+    mac.onPause = { [unowned self] in if self.mac.paused.last == 0.125 { self.mac.front = 100; self.mac.activateWorks = false } }
+    let e = try XCTUnwrap(refusal {
+      try self.act(.type, self.ref("field")) { $0.text = "Pier 9"; $0.confirm = true; $0.method = .foreground; $0.settle = 0.125 }
+    })
+    XCTAssertEqual(mac.values["field"], "Pier 9", "the text was typed with the window in front")
+    XCTAssertEqual(e.detail, "\(stayedBehind); \(restNotSent)")
+    XCTAssertEqual(e.code, .failed)
+    XCTAssertEqual(e.retryable, false, "the same call would type the text a second time")
+    XCTAssertEqual(e.extra["reason"] as? String, "focus_changed")
+    XCTAssertEqual(e.extra["typed_chars"] as? Int, 6)
+    XCTAssertEqual(sent(e), true)
+    XCTAssertFalse(mac.posted.contains { if case .key(let k) = $0 { return k.keyCode == 36 }; return false }, "no Return went")
+  }
+
+  /// A refusal that has a reason of its own keeps it after input went, and is no more one to send again than any
+  /// other: a dialog of the app that kept the keyboard is still the thing to act in.
+  func testARefusalWithItsOwnReasonKeepsItAfterInputWent() throws {
+    try foregroundLease()
+    mac.focused = "field"; mac.values["field"] = ""
+    mac.onPost = { [unowned self] e in
+      if case .key(let k) = e, k.down, let s = k.unicode { self.mac.values["field", default: ""] += s }
+    }
+    mac.windows[9] = WindowInfo(id: 9, pid: 200, bundle: "com.example.target", app: "Target", title: "Save changes?", frame: CGRect(x: 200, y: 200, width: 300, height: 160))
+    // The text is in. A dialog of the app comes up and takes the keyboard, and raising the window does not take it back.
+    mac.onPause = { [unowned self] in
+      guard self.mac.paused.last == 0.125 else { return }
+      self.mac.keyWindow = 9; self.mac.raiseTakesKey = false
+      self.mac.blockerList = [Blocker(window: self.mac.windows[9]!, modal: true)]
+    }
+    let e = try XCTUnwrap(refusal {
+      try self.act(.type, self.ref("field")) { $0.text = "Pier 9"; $0.confirm = true; $0.method = .foreground; $0.settle = 0.125 }
+    })
+    XCTAssertEqual(e.extra["reason"] as? String, "blocked")
+    XCTAssertEqual(e.retryable, false)
+    XCTAssertEqual(sent(e), true)
+    XCTAssertTrue(e.detail.contains("; \(restNotSent). Act in window 9 instead"), e.detail)
+    XCTAssertFalse(e.detail.contains("nothing was sent"), e.detail)
   }
 }
