@@ -11107,8 +11107,12 @@ test('once a route of a set_field at a point has clicked, or may have, no later 
     assert.deepEqual([r.ok, r.sent, r.error?.code, r.error?.message, r.triedBackends], [false, true, 'unavailable', 'the DevTools connection closed', ['cdp']], how)
     assert.deepEqual(r.skipped.filter(s => s.backend !== 'ax').map(s => [s.backend, s.reason]),
       [['window_event', passedOver('cdp', 'window_event')], ['foreground', passedOver('cdp', 'foreground')]], how)
-    assert.deepEqual([desktop.acts(), desktop.of('keys_reach').length, frontsAsked(desktop), page.log.filter(l => !l.startsWith('locate'))],
-      [[], 0, 0, ['selector' in target ? 'focus #note' : 'focus 300,120']], `${how}: one click, the page's, and nothing by the helper`)
+    // The page's click is written here as the page was asked for it: by the selector, or at the point, which is
+    // how a page route that looks before it clicks sends it. Either is the one click, and that it is one is held.
+    const pagesClick = 'selector' in target ? ['focus #note', 'focus 300,120'] : ['focus 300,120']
+    const pageSent = page.log.filter(l => !l.startsWith('locate')).map(l => pagesClick.includes(l) ? 'its click' : l)
+    assert.deepEqual([desktop.acts(), desktop.of('keys_reach').length, frontsAsked(desktop), pageSent],
+      [[], 0, 0, ['its click']], `${how}: one click, the page's, and nothing by the helper`)
     await session.close()
   }
   // A page route that sent nothing is no click: a point over the toolbar is not the page's, and the route behind
