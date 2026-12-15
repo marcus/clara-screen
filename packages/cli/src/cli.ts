@@ -79,8 +79,8 @@ Commands
                                         foreground a new window waits the same way (busy, reason foreground_held; the Safari
                                         family while that browser is in front): again once the foreground is free, or with
                                         --activate under this caller's own hold.
-                                        frontRestored: false: the new window is in front of the browser's others, as in a
-                                        browser that is behind
+                                        frontRestored: false: the new window is in front of the browser's others. front says
+                                        whether that browser is the app in front
                                         occluded: the window is wholly covered, and a Chromium-family browser then has no page
                                         to read. only http and https; this Mac, link-local addresses and the policy file's
                                         protectedHosts are refused. the first open in a browser makes macOS ask a person

@@ -844,8 +844,16 @@ export interface OpenUrlReply {
   /**
    * Whether the window that was the browser's front one is its front one again. Missing when there was none to put
    * back. False also for a browser that is not the app in front: its windows are left in the order they have.
+   * False says nothing of where the browser is among the apps: `cameForward` and the window's `front` do.
    */
   frontRestored?: boolean
+  /**
+   * An agent holds the foreground, so the helper's watch stands down, and the browser is the app in front now,
+   * with the new window in front of its others, though another app was when it was asked for the window: it came
+   * forward as it made the window, or somebody brought it forward in that moment. Nothing was put back. A helper
+   * up to 0.5.0 does not say it.
+   */
+  cameForward?: true
   /** The window is wholly covered by the windows in `occludedBy`. */
   occluded?: true
   occludedBy?: number[]
@@ -949,6 +957,21 @@ export class HelperClient {
   }
 
   /**
+   * Asked before a person is asked to approve a page: the helper refuses when an agent that holds the foreground
+   * holds the page back as things are, by the rule `openUrl` refuses it by (`not_leased` with `detail.reason:
+   * "foreground_held"` and the holder), so that nobody is asked to approve what the hold refuses. Nothing is asked
+   * of the browser, of macOS or of a person, and nothing is opened. `app` is the name the refusal says for a
+   * browser that is not running.
+   *
+   * A helper whose hello does not say `capabilities.open_url_guard`, as one up to 0.5.0 does not, is not asked: the
+   * page is then refused where it was, by `openUrl`, after the person was asked.
+   */
+  async openUrlGuard(options: { bundle: string; app: string; agent: Caller; reuse?: boolean; activate?: boolean }): Promise<void> {
+    if (this.port.state().hello?.capabilities?.open_url_guard !== true) return
+    await this.request('open_url_guard', defined({ bundle: options.bundle, app: options.app, agent: { id: options.agent.id, name: options.agent.name }, reuse: options.reuse, activate: options.activate || undefined }))
+  }
+
+  /**
    * Opens a web address in a browser window of the caller's own, or sends a window it has there to the address.
    * The helper settles macOS's permission to control the browser before it sends the browser anything, tells the
    * new window from the browser's others for certain or refuses (`open_url_unconfirmed`), and records the window as
@@ -963,6 +986,7 @@ export class HelperClient {
       window: this.windowTold(reply.window), reused: reply.reused === true,
       ...(typeof reply.family === 'string' ? { family: reply.family } : {}),
       ...(typeof reply.front_restored === 'boolean' ? { frontRestored: reply.front_restored } : {}),
+      ...(reply.came_forward === true ? { cameForward: true as const } : {}),
       ...(reply.occluded === true ? { occluded: true as const, occludedBy: Array.isArray(reply.occludedBy) ? reply.occludedBy.filter((n: unknown) => typeof n === 'number') : [] } : {}),
     }
   }

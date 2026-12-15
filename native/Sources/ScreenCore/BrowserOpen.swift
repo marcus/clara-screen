@@ -29,14 +29,34 @@
 // holds the foreground asks for the front on purpose, with `activate`. And with `activate` no browser is asked
 // for anything while another agent holds the foreground.
 //
+// A hold is asked about first of all (`heldBack`), before macOS is asked whether the helper may control the
+// browser, which can put a question to the person: nobody is asked about a page that a hold refuses. Whoever
+// asks a person to approve a page asks the same question before they do.
+//
+// The app in front is read anew each time the person or a hold is asked about, and for the last time right
+// before the request for a window goes out. When macOS names no app as the one in front, nothing says that the
+// browser is behind: a new window waits then as it does in a browser that is in front, and no window is moved.
+//
 // Putting a window in front of the browser's others goes through the system's own ordering. By a note in the same
 // source that ordering makes the window the key one and lays it over the windows of every app, whether or not the
 // browser is the app in front. So the person's window is put back in front of the new one only in a browser that
-// is the app in front. Any other keeps the order it has, with the new window first, and the reply says so.
+// was the app in front at that last look and still is, and only while it lies directly behind the new one: with
+// another window in between, somebody has changed the order since, and what they put in front stays there. Any
+// other browser keeps the order it has, with the new window first, and the reply says so. One that is the app in
+// front once the window is made, and was behind another app at the last look, came forward: by itself, or by
+// somebody's hand in that moment. Nothing says which. The window behind the new one had the keyboard only in the
+// second case, and put in front in the first it would take the keys of whoever works in front. So nothing is
+// moved. Whoever runs the opener watches for a browser that comes forward (`watchFront`) and says so, except
+// while an agent holds the foreground, when nothing watches: there the opener says it itself
+// (`Opened.cameForward`), so that the reply does not read as that of a browser that is behind.
 //
 // What a person stopped is not sent: the opener asks (`halted`) once it has its turn and again before each
 // request it sends for the agent, since it may have waited for a person, for another open or for the browser in
 // between.
+//
+// A refusal says whether anything was sent. A window of the agent's that the browser no longer has is found out
+// only by asking the browser to take the page in it, so a refusal that comes after that says what went, and that
+// no page was opened, where it would have said that nothing was sent (`afterGone`).
 import Foundation
 
 /// The browsers a page can be opened in. Each family has one scripting dictionary.
@@ -157,11 +177,20 @@ public final class BrowserOpener {
     /// The page went into a window the agent had already.
     public let reused: Bool
     /// Whether the window that was the browser's front one is its front one again. Nil when there was none to put
-    /// back, the page went into a window the agent had, or the browser was to come forward. False when the new
-    /// window is in front of it: the browser was not the app in front, so its windows were left in the order they
-    /// had, or it did not put the window back.
+    /// back, the page went into a window the agent had, or the browser was to come forward. False when it is
+    /// not: the browser was not the app in front when it was asked for the window, or is not any more, so its
+    /// windows were left in the order they have; the window was no longer the one directly behind the new one;
+    /// or the browser did not put it back. False says nothing of where the browser is among the apps.
     public let frontRestored: Bool?
-    public init(window: UInt32, reused: Bool, frontRestored: Bool? = nil) { self.window = window; self.reused = reused; self.frontRestored = frontRestored }
+    /// An agent holds the foreground, so nothing watches for an app that comes forward, and the browser is the
+    /// app in front now, with the new window in front of its others, though another app was at the last look
+    /// before it was asked for the window: it came forward as it made the window, or somebody brought it forward
+    /// in that moment. Nothing was put back. Never true for a browser that was to come forward, and never while
+    /// nobody holds the foreground: whoever watches the front says it then (`watchFront`).
+    public let cameForward: Bool
+    public init(window: UInt32, reused: Bool, frontRestored: Bool? = nil, cameForward: Bool = false) {
+      self.window = window; self.reused = reused; self.frontRestored = frontRestored; self.cameForward = cameForward
+    }
   }
 
   /// How long a person is waited for who is being asked whether the helper may control the browser.
@@ -190,7 +219,7 @@ public final class BrowserOpener {
 
   /// Nothing was sent, and the same call would be refused again until a person changes the setting.
   static func noAutomation(_ t: Target) -> ScreenError {
-    ScreenError(.noGrant, "macOS has not allowed Clara Screen to control \(t.name), so nothing was sent to it. A person allows it in System Settings, under Privacy & Security, Automation",
+    ScreenError(.noGrant, "macOS has not allowed Clara Screen to control \(t.name), \(nothingSentToIt). A person allows it in System Settings, under Privacy & Security, Automation",
                 retryable: false, extra: ["reason": "no_automation", "grant": "automation", "app": t.name])
   }
   /// Nothing was sent: the person has the question in front of them and has not answered it.
@@ -204,34 +233,64 @@ public final class BrowserOpener {
                 extra: ["reason": "automation_unknown", "grant": "automation", "app": t.name])
   }
   static func notRunning(_ t: Target) -> ScreenError {
-    ScreenError(.failed, "\(t.name) is not running any more, so nothing was sent to it", retryable: true, extra: ["reason": "browser_not_running", "app": t.name])
+    ScreenError(.failed, "\(t.name) is not running any more, \(nothingSentToIt)", retryable: true, extra: ["reason": "browser_not_running", "app": t.name])
+  }
+  /// What a refusal says of a call that sent the browser nothing. A refusal that comes after a window of the
+  /// caller's was asked to take the page says what went in its place (`afterGone`), so every refusal that can
+  /// come then says it in these words.
+  static let nothingSent = "Nothing was sent"
+  /// The same, as the refusals say it of a browser that macOS keeps the helper from or that has quit.
+  static let nothingSentToIt = "so nothing was sent to it"
+  /// A refusal that says nothing was sent, when a window of the caller's had been asked to take the page before
+  /// it and the browser no longer had it (`reuse`). That request went out, so the sentence would not be true of
+  /// the call: the refusal says what went, and that no page was opened. Any other refusal is as it was.
+  static func afterGone(_ e: ScreenError, _ t: Target, windows: [UInt32]) -> ScreenError {
+    guard !windows.isEmpty else { return e }
+    let asked = "asked to take the page in window \(windows.map(String.init).joined(separator: ", ")) of this caller's, which it no longer has"
+    let said: String
+    if e.detail.contains(nothingSent) {
+      said = e.detail.replacingOccurrences(of: nothingSent, with: "\(t.name) was \(asked), and nothing else was sent. No page was opened")
+    } else if e.detail.contains(nothingSentToIt) {
+      said = e.detail.replacingOccurrences(of: nothingSentToIt, with: "so nothing more was sent to it after it was \(asked). No page was opened")
+    } else {
+      return e
+    }
+    return ScreenError(e.code, said, retryable: e.retryable, extra: e.extra)
   }
   /// Nothing was sent. `everyApp`: the person is in another app, and the browser would come in front of it.
-  static func userActive(_ t: Target, everyApp: Bool = false) -> ScreenError {
+  /// `untold`: macOS named no app as the one in front, so nothing says that the person is not in the browser.
+  static func userActive(_ t: Target, everyApp: Bool = false, untold: Bool = false) -> ScreenError {
     let why = everyApp
       ? "The user is using the Mac, and \(t.name) comes in front of every app for a moment when it makes a window"
-      : "The user is using \(t.name), and a new window would come up in front of theirs"
-    return ScreenError(.userActive, "\(why). Nothing was sent: try again after \(Int(LeaseTable.userIdleInterval)) seconds without user input",
+      : untold
+        ? "The user is using the Mac, and the app in front could not be told, so a new window in \(t.name) may come up in front of theirs"
+        : "The user is using \(t.name), and a new window would come up in front of theirs"
+    return ScreenError(.userActive, "\(why). \(nothingSent): try again after \(Int(LeaseTable.userIdleInterval)) seconds without user input",
                        retryable: true, extra: ["app": t.name])
   }
   /// Nothing was sent: an agent holds the foreground, and the browser would come in front of what it is doing
   /// there. `own`: the agent that asked is the one that holds it, so the same call is refused again while it does.
   /// `forward`: the call asked for the browser to come forward. `inFront`: the browser is the app in front, so a
-  /// new window comes up in front of the one that has the keyboard. The holder's name is data from its client.
-  static func foregroundHeld(_ t: Target, by holder: Agent, own: Bool, forward: Bool, inFront: Bool = false) -> ScreenError {
+  /// new window comes up in front of the one that has the keyboard. `untold`: macOS named no app as the one in
+  /// front, so nothing says that it is not the browser: the same call may go through in a moment, under the
+  /// caller's own hold too. The holder's name is data from its client.
+  static func foregroundHeld(_ t: Target, by holder: Agent, own: Bool, forward: Bool, inFront: Bool = false, untold: Bool = false) -> ScreenError {
     let who = own ? "This caller holds the foreground" : "\"\(holder.shownName)\" holds the foreground"
     let free = "try again once the foreground is released"
     let why: String
     if forward {
-      why = ", so \(t.name) is not brought forward. Nothing was sent: \(free)"
+      why = ", so \(t.name) is not brought forward. \(nothingSent): \(free)"
     } else if inFront {
-      why = " and \(t.name) is the app in front, so a new window would come up in front of the window that has the keyboard. Nothing was sent: "
+      why = " and \(t.name) is the app in front, so a new window would come up in front of the window that has the keyboard. \(nothingSent): "
         + (own ? "open the page with activate to have the new window in front on purpose, or \(free)" : free)
+    } else if untold {
+      why = " and the app in front could not be told, so a new window in \(t.name) may come up in front of the window that has the keyboard. \(nothingSent): "
+        + (own ? "open the page with activate to have the new window in front on purpose, or try again in a moment" : "try again in a moment")
     } else {
-      why = ", and \(t.name) comes in front of every app for a moment when it makes a window, which would take the keyboard there. Nothing was sent: "
+      why = ", and \(t.name) comes in front of every app for a moment when it makes a window, which would take the keyboard there. \(nothingSent): "
         + (own ? "open the page with activate to bring \(t.name) forward on purpose, or \(free)" : free)
     }
-    return ScreenError(.notLeased, who + why, retryable: !own,
+    return ScreenError(.notLeased, who + why, retryable: !own || (untold && !forward && !inFront),
                        extra: ["reason": "foreground_held", "app": t.name, "held_by": Agent.shown(holder.id), "held_by_name": holder.shownName])
   }
   /// A stop or a locked screen came after a window was made for the agent and before its page was sent: the
@@ -246,7 +305,7 @@ public final class BrowserOpener {
                        retryable: stop.retryable, extra: extra)
   }
   static func settling(_ t: Target) -> ScreenError {
-    ScreenError(.failed, "\(t.name) is still opening or closing windows, so the one a page opens in could not be told from them. Nothing was sent: try again in a moment",
+    ScreenError(.failed, "\(t.name) is still opening or closing windows, so the one a page opens in could not be told from them. \(nothingSent): try again in a moment",
                 retryable: true, extra: ["reason": "browser_settling", "app": t.name])
   }
   /// No window was asked for: a question that comes before it got no answer.
@@ -261,7 +320,7 @@ public final class BrowserOpener {
   }
   static func cap(_ r: Request, has: [UInt32]) -> ScreenError {
     let list = has.map(String.init).joined(separator: ", ")
-    return ScreenError(.failed, "this caller has \(r.cap) window\(r.cap == 1 ? "" : "s") of its own open already\(list.isEmpty ? "" : " (\(list))"), which is as many as it may have. Nothing was sent: close one of them first",
+    return ScreenError(.failed, "this caller has \(r.cap) window\(r.cap == 1 ? "" : "s") of its own open already\(list.isEmpty ? "" : " (\(list))"), which is as many as it may have. \(nothingSent): close one of them first",
                        retryable: false, extra: ["reason": "window_cap", "windows": has.map { Int($0) }, "count": r.cap])
   }
   /// The browser answered a request for a window with an error, and no new window is listed.
@@ -315,10 +374,24 @@ public final class BrowserOpener {
   /// one may bring it in front of the person's app.
   ///
   /// `foreground` answers with the agent that holds the foreground lease, and nil when nobody does. It is asked
-  /// where the person is asked about: once the open has its turn, right before the browser is asked for a window,
-  /// and once more after the watch was announced (`underHold`).
+  /// first of all, before macOS is asked for its permission (`heldBack`), and then where the person is asked
+  /// about: once the open has its turn, right before the browser is asked for a window, and once more after the
+  /// watch was announced (`underHold`).
   public func open(_ r: Request, in t: Target, halted: () -> ScreenError? = { nil }, watchFront: () -> Void = {},
                    foreground: () -> Agent? = { nil }) throws -> Opened {
+    // The windows of the agent's that were asked to take the page and that the browser no longer had. What
+    // refuses the open after one of them says so, where it would have said that nothing was sent.
+    var gone: [UInt32] = []
+    do { return try opening(r, in: t, halted: halted, watchFront: watchFront, foreground: foreground, gone: &gone) }
+    catch let e as ScreenError { throw Self.afterGone(e, t, windows: gone) }
+  }
+
+  private func opening(_ r: Request, in t: Target, halted: () -> ScreenError?, watchFront: () -> Void,
+                       foreground: () -> Agent?, gone: inout [UInt32]) throws -> Opened {
+    // An agent that holds the foreground is asked about before anybody else is. The permission that comes next
+    // can put macOS's own question to the person, in front of what that agent is doing, for a page the hold
+    // refuses in any case.
+    if let held = heldBack(r, in: t, foreground: foreground) { throw held }
     switch scripting.permission(pid: t.pid, wait: consentWait) {
     case .allowed: break
     case .denied: throw Self.noAutomation(t)
@@ -336,7 +409,7 @@ public final class BrowserOpener {
     if let stop = halted() { throw stop }
     // A browser that is to come forward is asked for nothing while another agent has the foreground.
     if let held = underHold(r, t, foreground, window: false) { throw held }
-    if r.reuse, let own = try reuse(r, in: t, halted: halted, foreground: foreground) { return own }
+    if r.reuse, let own = try reuse(r, in: t, halted: halted, foreground: foreground, gone: &gone) { return own }
     // A page that goes into a window the agent has brings nothing up, so only a new window is held back.
     if let person = inTheWay(r, t) { throw person }
     if let held = underHold(r, t, foreground, window: true) { throw held }
@@ -362,18 +435,55 @@ public final class BrowserOpener {
         }
       }
     }
-    let restored = r.activate ? nil : restore(made, in: t)
+    // Under a hold nothing watches for a browser that comes forward, so what `restore` sees of it is said.
+    let after = r.activate ? (restored: Bool?.none, cameForward: false) : restore(made, in: t, held: foreground() != nil)
     if let failure { throw failure }
-    return Opened(window: made.own.window, reused: false, frontRestored: restored)
+    return Opened(window: made.own.window, reused: false, frontRestored: after.restored, cameForward: after.cameForward)
+  }
+
+  /// The refusal a page would get now because an agent holds the foreground, or nil: what `open` says of a hold
+  /// before it has asked for anything, as a question of its own. Nothing is asked of the browser, of macOS or of
+  /// a person, and nothing is changed: a window that has gone stays in the ledger until an open forgets it.
+  /// `open` asks this first of all. Whoever is about to ask a person to approve a page asks it before they do, so
+  /// that nobody is asked about a page the hold refuses. A hold that begins later is met where `open` asks again,
+  /// and so is a window of the agent's that the browser turns out not to have any more.
+  ///
+  /// `running`: false for a browser that is not running. It has no window to take the page and is not the app in
+  /// front, and nothing is read of a process then.
+  public func heldBack(_ r: Request, in t: Target, running: Bool = true, foreground: () -> Agent?) -> ScreenError? {
+    guard let holder = foreground() else { return nil }
+    // A browser that is to come forward is asked for nothing while another agent has the foreground.
+    if r.activate { return underHold(r, t, { holder }, window: false) }
+    guard running else { return underHold(r, t, { holder }, window: true, look: .another) }
+    // A page that goes into a window the agent has brings nothing up, so only a new window is held back.
+    if r.reuse {
+      let (listed, inUse) = looked(r, in: t)
+      if ledger.windows(of: r.agent).contains(where: { $0.pid == t.pid && listed.contains($0.window) && usable($0, by: r, inUse: inUse) }) { return nil }
+    }
+    return underHold(r, t, { holder }, window: true)
+  }
+
+  /// Where the browser is among the apps. `untold`: macOS named no app as the one in front.
+  enum Front { case browser, another, untold }
+
+  /// Read anew by whoever asks: the person or the agent that holds the foreground may have brought the browser
+  /// forward since the last look.
+  private func front(of t: Target) -> Front {
+    guard let pid = desk.frontPid() else { return .untold }
+    return pid == t.pid ? .browser : .another
   }
 
   /// The refusal of a new window while the person is in its way, or nil. A window that comes up in the person's
   /// own browser while they type there takes their keyboard for a moment. By its source the Chromium family comes
   /// in front of every app when it makes a window, so there the person is in the way whatever app they are in.
-  private func inTheWay(_ r: Request, _ t: Target) -> ScreenError? {
+  /// `look`: where the browser is, when whoever asks has just read it. An app in front that cannot be told is not
+  /// a browser that is behind: the person may be in it, so a new window waits.
+  private func inTheWay(_ r: Request, _ t: Target, look: Front? = nil) -> ScreenError? {
     guard !r.activate, desk.userActive() else { return nil }
-    let inFront = desk.frontPid() == t.pid
-    return inFront || t.family == .chromium ? Self.userActive(t, everyApp: !inFront) : nil
+    let front = look ?? self.front(of: t)
+    if front == .browser { return Self.userActive(t) }
+    if t.family == .chromium { return Self.userActive(t, everyApp: true) }
+    return front == .untold ? Self.userActive(t, untold: true) : nil
   }
 
   /// The refusal of a browser that would come in front of an agent that holds the foreground, or nil. That agent
@@ -385,26 +495,46 @@ public final class BrowserOpener {
   /// too: that caller asks for the front on purpose, with `activate`. With `activate` nothing is asked of a
   /// browser while another agent holds the foreground: a window that is made comes forward, and a window that is
   /// put in front is laid over every app.
-  private func underHold(_ r: Request, _ t: Target, _ foreground: () -> Agent?, window: Bool) -> ScreenError? {
+  ///
+  /// `look`: where the browser is, when whoever asks has just read it. Otherwise it is read here, each time a
+  /// hold is asked about and a new window depends on it. An app in front that cannot be told is not a browser
+  /// that is behind: nothing says that the window would not come up in front of the one that has the keyboard, so
+  /// it is asked for no more than in a browser that is in front.
+  private func underHold(_ r: Request, _ t: Target, _ foreground: () -> Agent?, window: Bool, look: Front? = nil) -> ScreenError? {
     guard let holder = foreground() else { return nil }
     let own = holder.id == r.agent
     if r.activate { return own ? nil : Self.foregroundHeld(t, by: holder, own: false, forward: true) }
-    let inFront = desk.frontPid() == t.pid
-    return window && (inFront || t.family == .chromium) ? Self.foregroundHeld(t, by: holder, own: own, forward: false, inFront: inFront) : nil
+    guard window else { return nil }
+    let front = look ?? self.front(of: t)
+    if front == .another, t.family != .chromium { return nil }
+    return Self.foregroundHeld(t, by: holder, own: own, forward: false, inFront: front == .browser, untold: front == .untold && t.family != .chromium)
+  }
+
+  /// What `reuse` goes by: the windows the process has, and the one of them the person is using, if they are.
+  private func looked(_ r: Request, in t: Target) -> (listed: Set<UInt32>, inUse: UInt32?) {
+    let windows = desk.windows(pid: t.pid)
+    // The window is in the person's own browser, and they can land in it: the Dock shows them the browser's front
+    // window whoever opened it. While they are using the browser, its front window is theirs to finish in. They
+    // may be using it too when the app in front cannot be told.
+    let inUse = !r.activate && desk.userActive() && front(of: t) != .another ? windows.first(where: \.onscreen)?.id : nil
+    return (Set(windows.map(\.id)), inUse)
+  }
+
+  /// Whether a page may go into a window of the agent's that the process still has: not into one another agent
+  /// works in, or the person is using.
+  private func usable(_ own: OwnedWindow, by r: Request, inUse: UInt32?) -> Bool {
+    if let holder = heldBy(own.window), holder != r.agent { return false }
+    return own.window != inUse
   }
 
   /// The agent's newest window in this process that it can still use, sent to the page. Nil: it has none, and a new one is opened.
-  private func reuse(_ r: Request, in t: Target, halted: () -> ScreenError?, foreground: () -> Agent?) throws -> Opened? {
-    let windows = desk.windows(pid: t.pid)
-    let listed = Set(windows.map(\.id))
-    // The window is in the person's own browser, and they can land in it: the Dock shows them the browser's front
-    // window whoever opened it. While they are using the browser, its front window is theirs to finish in.
-    let inUse = !r.activate && desk.frontPid() == t.pid && desk.userActive() ? windows.first(where: \.onscreen)?.id : nil
+  /// `gone` takes each window the browser was asked to send to the page and no longer had.
+  private func reuse(_ r: Request, in t: Target, halted: () -> ScreenError?, foreground: () -> Agent?, gone: inout [UInt32]) throws -> Opened? {
+    let (listed, inUse) = looked(r, in: t)
     for own in ledger.windows(of: r.agent).reversed() where own.pid == t.pid {
       // One that has gone is forgotten; one another agent works in, or the person is using, is left to them.
       guard listed.contains(own.window) else { ledger.forget(own.window); continue }
-      if let holder = heldBy(own.window), holder != r.agent { continue }
-      if own.window == inUse { continue }
+      guard usable(own, by: r, inUse: inUse) else { continue }
       if let stop = halted() { throw stop }
       if let held = underHold(r, t, foreground, window: false) { throw held }
       do {
@@ -430,8 +560,9 @@ public final class BrowserOpener {
         switch f {
         case .denied: throw Self.noAutomation(t)
         case .gone: throw Self.notRunning(t)
-        // The browser no longer has it by that id: closed a moment ago. The next one, or a new one.
-        case .refused(let code, _) where code == Self.noSuchObject: ledger.forget(own.window)
+        // The browser no longer has it by that id: closed a moment ago. The next one, or a new one. The request
+        // went out all the same, and what refuses the open from here on says so.
+        case .refused(let code, _) where code == Self.noSuchObject: ledger.forget(own.window); gone.append(own.window)
         case .refused: throw Self.refusedInOwn(t, window: own.window, f)
         case .unknown, .unreadable: throw Self.unknownInOwn(t, window: own.window, f)
         }
@@ -475,8 +606,8 @@ public final class BrowserOpener {
     /// The browser's front window before, by the window server, and by the browser's own id where it is known.
     let front: UInt32?
     let frontID: ScriptingID?
-    /// Whether the browser was the app in front.
-    let wasFront: Bool
+    /// Where the browser was among the apps at the last look before it was asked for the window.
+    let look: Front
   }
 
   private func make(_ r: Request, in t: Target, halted: () -> ScreenError?, watchFront: () -> Void, foreground: () -> Agent?) throws -> Made {
@@ -485,16 +616,19 @@ public final class BrowserOpener {
     if let stop = halted() { throw stop }
     let known = Set(before.map(\.id))
     let front = before.first(where: \.onscreen)
-    let wasFront = desk.frontPid() == t.pid
+    // Whether the browser is the app in front as it is asked about its front window. What is put back afterwards
+    // goes by a later look, the last before the request for a window.
+    let early = desk.frontPid() == t.pid
     // The browser's own id of its front window is what that window is put back by, and that is asked for only in
     // a browser that is the app in front (`restore`): any other is not asked which window it has in front.
     var frontID: ScriptingID?
-    if !r.activate, wasFront, let front {
+    if !r.activate, let front {
       switch t.family {
-      // The Safari family names a window by its number.
+      // The Safari family names a window by its number, so it is asked nothing for it.
       case .safari: frontID = ScriptingID.number(Int32(truncatingIfNeeded: front.id))
       // The Chromium family names it by an id of its own. The id of the window it calls its first is kept only when
       // that window is where the window server has the front one: no other window is ever put in front.
+      case .chromium where !early: break
       case .chromium:
         do {
           if let id = try scripting.frontWindow(pid: t.pid) {
@@ -514,17 +648,22 @@ public final class BrowserOpener {
     }
     // The last moment nothing has gone out: a browser that was slow to answer about its front window is not asked
     // for a window once a person has stopped it, or has come back to the Mac, or an agent has taken the foreground.
+    // The app in front is read for it here, once for the person and the hold both, and the last such look is
+    // what is gone by afterwards (`restore`): the browser may have come in front, or gone behind, since its
+    // windows were waited for.
     if let stop = halted() { throw stop }
-    if let person = inTheWay(r, t) { throw person }
-    if let held = underHold(r, t, foreground, window: true) { throw held }
+    var look = self.front(of: t)
+    if let person = inTheWay(r, t, look: look) { throw person }
+    if let held = underHold(r, t, foreground, window: true, look: look) { throw held }
     // A browser may come in front of the person's app as it makes the window: watched from here, not from when
     // the call began.
     if !r.activate {
       watchFront()
       // Starting the watch can wait for an earlier handback. Recheck before creating a window.
       if let stop = halted() { throw stop }
-      if let person = inTheWay(r, t) { throw person }
-      if let held = underHold(r, t, foreground, window: true) { throw held }
+      look = self.front(of: t)
+      if let person = inTheWay(r, t, look: look) { throw person }
+      if let held = underHold(r, t, foreground, window: true, look: look) { throw held }
     }
     // From here a request for a window goes out. Whatever comes back, the window list decides what is said.
     var made: ScriptingID?    // Chromium: the id the browser gave the window it made
@@ -572,29 +711,46 @@ public final class BrowserOpener {
       window = there[0]; scriptingID = made
     }
     let own = OwnedWindow(window: window.id, agent: r.agent, pid: t.pid, bundle: t.bundle, scripting: scriptingID, opened: desk.now())
-    return Made(own: own, front: front?.id, frontID: frontID, wasFront: wasFront)
+    return Made(own: own, front: front?.id, frontID: frontID, look: look)
   }
 
   /// Puts the window that was the browser's front one back in front of the new one, in a browser that is the app
-  /// in front. What it answers is read from the window list, not taken on the browser's word. Nil when there was
-  /// no window to put back; false when the new window is in front of it still.
-  private func restore(_ m: Made, in t: Target) -> Bool? {
-    guard let front = m.front, front != m.own.window else { return nil }
+  /// in front, and says how the browser lies once the new window is there. What it answers is read from the
+  /// window list and from the app in front, not taken on the browser's word.
+  ///
+  /// `restored`: nil when there was no window to put back; false when the window that was in front is not in
+  /// front again. `cameForward`: an agent holds the foreground (`held`), and the browser is the app in front now
+  /// though another app was at the last look before it was asked for the window, with the new window its front
+  /// one (`Opened.cameForward`).
+  private func restore(_ m: Made, in t: Target, held: Bool) -> (restored: Bool?, cameForward: Bool) {
+    let showing = desk.windows(pid: t.pid).filter(\.onscreen).map(\.id)
+    let inFront = desk.frontPid() == t.pid
+    // A browser that was behind another app and is the app in front now, with the new window first: it came
+    // forward as it made the window, or the person or the agent that holds the foreground brought it forward in
+    // that moment. The window behind the new one had the keyboard only in the second case, and nothing says which
+    // it was. So nothing is moved. Under a hold nothing else says that the browser came forward, so it is said
+    // here. A front that could not be told at that look says nothing of where the browser was.
+    let came = held && inFront && m.look == .another && showing.first == m.own.window
+    guard let front = m.front, front != m.own.window else { return (nil, came) }
     // The new window came up behind it, or on another desktop: it is in front as it was, and nothing is moved.
-    if desk.windows(pid: t.pid).first(where: \.onscreen)?.id == front { return true }
+    if showing.first == front { return (true, false) }
     // A window is put in front through the system's own ordering, which by a note in the Chromium source lays it
     // over the windows of every app, whether or not its own app is the one in front. For a person in another app
     // that is their own browser window on top of what they are working in. So the order is put back only in a
     // browser that was the app in front when the window was asked for and still is. Any other keeps the new
     // window in front of its others, and the reply says so.
-    guard m.wasFront, desk.frontPid() == t.pid else { return false }
+    //
+    // And only the window that lies directly behind the new one is put back. That is where the window that was
+    // in front is when nothing but the new window has moved. With another window between them, or in front of
+    // the new one, somebody has changed the order since the windows were read: what they put there stays.
+    guard m.look == .browser, inFront, showing.first == m.own.window, showing.dropFirst().first == front else { return (false, came) }
     if let id = m.frontID { try? scripting.bringToFront(pid: t.pid, window: id) }
     // It had the keyboard in that window too.
     desk.raise(pid: t.pid, window: front)
     let deadline = desk.now().addingTimeInterval(restoreWait)
     while true {
-      if desk.windows(pid: t.pid).first(where: \.onscreen)?.id == front { return true }
-      if desk.now() >= deadline { return false }
+      if desk.windows(pid: t.pid).first(where: \.onscreen)?.id == front { return (true, false) }
+      if desk.now() >= deadline { return (false, false) }
       desk.pause(poll)
     }
   }

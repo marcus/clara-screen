@@ -686,6 +686,14 @@ export interface OpenResult {
   activated: boolean
   /** Whether one of the app's windows is the frontmost one now, from the window list. True with `activated: false` means the app or macOS brought it forward by itself. Missing when the list does not say. */
   front?: boolean
+  /**
+   * The app came forward though it was not asked to. With `tookFocus` and `focusRestored` the helper's watch saw
+   * it, and `focusRestored` says whether the app the person was in has the front again. With `url` and without
+   * them, an agent held the foreground, so nothing watched and nothing gave the front back: the browser was the
+   * app in front once it had made the window, and another app was when it was asked for one. Nothing says then
+   * whether it came forward by itself or somebody switched to it in that moment. `front` says whether the window
+   * is in front still.
+   */
   unexpectedActivation?: true
   tookFocus?: boolean
   focusRestored?: boolean
@@ -706,7 +714,9 @@ export interface OpenResult {
   started?: true
   /**
    * With `url`: false when the new window is in front of the window that was the browser's front one, a person's.
-   * A browser that is not the app in front is left that way; one that is did not put the window back.
+   * A browser that is not the app in front is left that way. One that is did not put the window back, or was not
+   * asked to: it was behind when it was asked for the window, or another of its windows had been brought in
+   * front by then. It says nothing of where the browser is among the apps: `front` does.
    */
   frontRestored?: false
   /** With `url`: the window is wholly covered by the windows in `occludedBy`, as a capture of it would say. */
@@ -1551,8 +1561,11 @@ export class DesktopSession {
     } catch { /* the audit trail never breaks a call */ }
   }
 
-  /** Policy says yes, or this throws the refusal. `approvedEarlier` is one intent's memory of what a person said yes to, so each class is asked about once. */
-  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts, approvedEarlier?: Set<ActionClass>, beforeAsking?: () => void): Promise<void> {
+  /**
+   * Policy says yes, or this throws the refusal. `approvedEarlier` is one intent's memory of what a person said yes to, so each class is asked about once.
+   * `beforeAsking` runs when policy says to ask, before anybody is: what it throws is the refusal, and nobody is asked.
+   */
+  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts, approvedEarlier?: Set<ActionClass>, beforeAsking?: () => unknown): Promise<void> {
     // A person is not asked about an act on behalf of a caller that is stopped. Reads go on.
     if (isActClass(actionClass)) this.refuseStopped(caller)
     // When the live helper owns foreground handoff prompting, let `lease_set` decide (auto-pass if idle, show the
@@ -1575,7 +1588,11 @@ export class DesktopSession {
       ...(userActive !== undefined ? { userActive } : {}),
       ...(facts ? { facts } : targetDescription ? { targetDescription } : {}),
     }
-    if (beforeAsking && this.policy.evaluate(request).effect === 'prompt') beforeAsking()
+    if (beforeAsking && this.policy.evaluate(request).effect === 'prompt') {
+      // One that asks the helper something is waited for. One that does not runs as it did, in the same turn.
+      const asked = beforeAsking()
+      if (asked instanceof Promise) await asked
+    }
     const decision = await this.policy.authorize(request)
     if (decision.effect === 'allow') {
       // A person may have been asked, and takes as long as they take. A yes given after a stop came sends nothing.
@@ -2212,13 +2229,22 @@ export class DesktopSession {
    * (by its source the Chromium family does), so the helper refuses a new window `user_active` while the person is
    * in its way, and watches for the browser under this call's launch watch from right before it asks for the
    * window: what the watch saw is in the reply, and in the refusal of a call that got that far. Only a browser
-   * that is the app in front has its own front window put back in front of the new one. While an agent holds the
-   * foreground nothing watches for an app that comes forward, so the helper refuses a new window in the Chromium
-   * family then (`busy`, `detail.reason: "foreground_held"`), the caller's own hold included. With `activate` the
+   * that is the app in front has its own front window put back in front of the new one, and only while that
+   * window lies directly behind the new one. While an agent holds the foreground nothing watches for an app that
+   * comes forward, so the helper refuses a new window then (`busy`, `detail.reason: "foreground_held"`), the
+   * caller's own hold included: in the Chromium family under any hold, and in the Safari family while that
+   * browser is the app in front, or while the app in front cannot be told. A browser that is the app in front
+   * once it has made the window under a hold, and was behind another app when it was asked for one, came forward
+   * with nothing watching: the helper says so, and the reply says `unexpectedActivation`. With `activate` the
    * browser comes forward with the page, under the foreground lease: the lease is taken before the browser is
    * started or asked, so under another caller's hold the call waits for it and is refused `busy` without it. A
-   * browser that is not running is started first, as `open` starts any app; the windows it shows by itself are a
-   * person's.
+   * browser that is not running is started first, as `open` starts any app; the windows it shows by itself are
+   * a person's.
+   *
+   * A hold is asked about before a person is. Where policy says to ask a person about the page, the helper is
+   * asked first whether a hold refuses it as things are (`openUrlGuard`), and what it refuses is refused with
+   * nobody asked: a yes is not kept from one call to the next, so each retry would ask again. With `activate`
+   * that call is then refused at once under another caller's hold, where one that asks nobody waits for the lease.
    */
   private async openPage(caller: Caller, request: OpenRequest): Promise<OpenResult> {
     // Read first, with nothing looked up: what is no address a browser opens asks nothing of anyone.
@@ -2261,7 +2287,18 @@ export class DesktopSession {
     try { await refuseNamedHost(address, protectedBy, this.options.addressProbe) } catch (error) { throw unopened(error) }
     // Whether it is a browser a page can be opened in comes before anybody is asked to approve it.
     const browser = await helper.browserInfo(bundle)
-    await this.authorize(caller, decided, target, what)
+    // So does an agent that holds the foreground and holds the page back. A person's yes is not kept from one
+    // call to the next, so a page that the helper refused for the hold after they said yes would have them asked
+    // again at each retry, for nothing. Where policy says to ask, the helper is asked about the hold first, and
+    // what it refuses is refused here, on the audit trail as any page that was not opened, with nobody asked.
+    const holdFirst = async (): Promise<void> => {
+      try { await helper.openUrlGuard({ bundle, app, agent: caller, reuse: request.reuse !== false, activate }) } catch (error) {
+        const refusal = unconfirmedOpen(error)
+        this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: refusalAudit(refusal), detail: { app, ...host, activate } })
+        throw refusal
+      }
+    }
+    await this.authorize(caller, decided, target, what, undefined, undefined, holdFirst)
     const started = this.now()
     const asked = this.options.ownWindows
     const cap = typeof asked === 'number' && Number.isFinite(asked) ? Math.min(64, Math.max(1, Math.floor(asked))) : OWN_WINDOWS
@@ -2344,7 +2381,9 @@ export class DesktopSession {
     const window: WindowInfo = { ...(now ?? opened.window), own: true }
     const activation = {
       ...(typeof window.front === 'boolean' ? { front: window.front } : {}),
-      ...(!activate && restored !== undefined ? { unexpectedActivation: true as const } : {}),
+      // The watch saw the browser come forward. Under an agent's hold the watch stands down and says nothing:
+      // there the helper says itself that the browser is in front once the window is made and was behind before.
+      ...(!activate && (restored !== undefined || opened.cameForward === true) ? { unexpectedActivation: true as const } : {}),
       ...(restored !== undefined ? { tookFocus: true, focusRestored: restored } : {}),
     }
     const covered = opened.occluded && !activate ? {
