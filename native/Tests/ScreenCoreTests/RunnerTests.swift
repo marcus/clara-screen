@@ -312,6 +312,12 @@ final class FakeMac: Platform {
   /// The attributes an element names as its own, whatever a read of their value answers.
   var listed: [String: Set<String>] = [:]
   func listsAttribute(_ e: String, _ attribute: String) -> Bool { listed[e]?.contains(attribute) == true }
+  /// Elements the app does not answer for when it is asked what they are inside, and elements whose list of
+  /// attribute names does not come. A read that failed is neither a yes nor a no.
+  var walkUnread: Set<String> = []
+  var listUnread: Set<String> = []
+  func webAreaAbove(_ e: String) -> Bool? { walkUnread.contains(e) ? nil : isInsideWebArea(e) }
+  func attributeListed(_ e: String, _ attribute: String) -> Bool? { listUnread.contains(e) ? nil : listsAttribute(e, attribute) }
   var onPaste: ((String) -> String?)?
   func pasteText(_ text: String, pid: Int32) -> String? {
     log.append("paste \(text)")

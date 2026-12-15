@@ -1963,6 +1963,67 @@ test('set_field does not type a text the field holds after a write: it sends the
   }
 })
 
+test('set_field with submit into a page of a WebKit browser that is behind ends in the foreground route, with the hold asked for', async () => {
+  // A field of a page in a WebKit browser that is not in front, and that does not have the keyboard. The focus a
+  // submit needs brings such a browser forward when it is written from the background, so the helper writes none on
+  // any route, and says that the same call works with the window in front (`takes_front`). These are its sentences.
+  const held = 'textField "Subject" does not have the keyboard, and a keyboard focus written to an element of this page from the background brings Mail to the front, '
+  const beforeTheValue = `${held}so it was not written and neither was the value, which is submitted only from a field that has the keyboard: nothing was sent; retry with method foreground, or click the field first and send this again`
+  const beforeTheKeys = `${held}so it was not written and no key was sent; retry with method foreground, or click the field first and send this again`
+  const beforeTheReturn = `nothing was submitted: the value is written, and the Return that submits it was not sent. ${held}so it was not written; retry with method foreground, or click the field first and send this again`
+  const takesFront = (detail: string, sent: boolean) => refusalFromHelper({ error: 'needs_foreground', detail, retryable: true, reason: 'takes_front', input_sent: sent })
+  const asked = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).map(l => l.reason)
+  const submit = (session: DesktopSession) => session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'tide tables', submit: true })
+
+  // Nothing is written from the background: the first route is refused before its value, and the keys route
+  // before its keys. With the window in front the value goes in and is submitted, which empties a search box.
+  const searches: string[] = []
+  const behind = wire(replacesByKeys(sessionFor()), '', (f, field) => {
+    if (f.method !== 'foreground') throw takesFront(f.method === 'ax' ? beforeTheValue : beforeTheKeys, false)
+    searches.push(f.text)
+    field.value = ''
+    return { method_used: 'foreground', effect: 'unknown', confirmed: 'return' }
+  })
+  const first = await submit(behind.session)
+  assert.deepEqual([first.ok, first.backendUsed, first.triedBackends, behind.desktop.acts(), searches],
+    [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:ax', 'set_value:event', 'set_value:foreground'], ['tide tables']])
+  assert.deepEqual(first.attempts.map(a => a.code ?? 'ok'), ['needs_foreground', 'needs_foreground', 'ok'])
+  assert.deepEqual(asked(behind.desktop), ['set_field in Mail'], 'the foreground was asked for once, for the route that needs it')
+  // An intent takes no method: the way its attempts name is the strategy.
+  assert.equal(first.attempts[0]!.message, beforeTheValue.replace('with method foreground', 'with strategy foreground'))
+  assert.equal(first.attempts[1]!.message, beforeTheKeys.replace('with method foreground', 'with strategy foreground'))
+  await behind.session.close()
+
+  // The field has the keyboard when the value is written, and the page moves its focus on as it takes the value:
+  // the Return is held back, and the helper says that the value is written. No route types it a second time. The
+  // same write goes out with the submit in front, once.
+  const sent: string[] = []
+  const moved = wire(replacesByKeys(sessionFor()), '', (f, field) => {
+    field.value = f.text
+    if (f.method !== 'foreground') throw takesFront(beforeTheReturn, true)
+    sent.push(field.value)
+    field.value = ''
+    return { method_used: 'foreground', effect: 'unknown', confirmed: 'return' }
+  })
+  const second = await submit(moved.session)
+  assert.deepEqual([second.ok, second.backendUsed, second.triedBackends, moved.desktop.acts(), sent],
+    [true, 'foreground', ['ax', 'window_event', 'foreground'], ['set_value:ax', 'set_value:event', 'set_value:foreground'], ['tide tables']])
+  assert.equal(moved.desktop.acts().some(a => a.startsWith('type:')), false, 'the text is not typed beside the value that is written')
+  assert.deepEqual(asked(moved.desktop), ['set_field in Mail'])
+  await moved.session.close()
+
+  // A person who says no to the foreground is the end of it: nothing was written, and nothing came forward.
+  const refused = wire(replacesByKeys(sessionFor()), '', f => {
+    if (f.method !== 'foreground') throw takesFront(f.method === 'ax' ? beforeTheValue : beforeTheKeys, false)
+    return { method_used: 'foreground', effect: 'unknown', confirmed: 'return' }
+  })
+  denyForeground(refused.desktop)
+  const denied = await submit(refused.session)
+  assert.deepEqual([denied.ok, denied.error?.code, denied.triedBackends, denied.attempts.map(a => a.code), refused.desktop.acts(), refused.field.value],
+    [false, 'user_denied', ['ax', 'window_event', 'foreground'], ['needs_foreground', 'needs_foreground', 'user_denied'], ['set_value:ax', 'set_value:event'], ''])
+  await refused.session.close()
+})
+
 test('set_field takes a field it could not read for neither empty nor filled: nothing is typed, and the answer is not ok', async () => {
   for (const [name, how] of Object.entries(UNREAD)) {
     // A field that holds text, ignores the write, and cannot be read. Ok would say that it holds the text, or that
@@ -5961,6 +6022,11 @@ test('a call that is refused before any of its input went out leaves no lease be
     }, 'unavailable'],
     ['a state that could not be read', async ({ desktop, session }) => {
       desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: "the element's state could not be read, so check sent nothing", retryable: true, reason: 'state_unknown' }) }
+      await session.act(alice, press)
+    }, 'unavailable'],
+    // Whether a keyboard focus would bring the element's app to the front could not be read, so none was written.
+    ['a focus whose way to the front could not be read', async ({ desktop, session }) => {
+      desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'whether a keyboard focus written to textField "Subject" from the background would bring Mail to the front is not known (Mail did not answer when the element was read), so it was not written and no key was sent; Mail may be busy, so send the call again, or retry with method foreground', retryable: true, reason: 'front_unknown' }) }
       await session.act(alice, press)
     }, 'unavailable'],
     // The same refusal named no reason before, and left the window free then too.

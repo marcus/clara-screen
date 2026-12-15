@@ -1772,7 +1772,13 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(other?.detail, "the field did not accept the text; nothing was submitted")
     XCTAssertEqual(mac.values["field"], "Pier 9 (east)")
     mac.firstKindLeaves = [:]
-    // In a web page the field is pressed for the page's focus before the write. The refusal still says so.
+    // In a web page the field is pressed for the page's focus before the write. The refusal still says so. The
+    // window is in front: behind others a value that is to be submitted is not written into such a page at all.
+    // It is in front from the start of a run of its own. After the acts above, an app that comes forward is taken
+    // for one that an act brought forward, and is sent back.
+    setUp()
+    mac.nodes["field"]!.actions = ["AXPress", "AXConfirm"]
+    mac.front = 200
     mac.values["field"] = "Ferry ticket"
     page(focus: nil)
     mac.writesLandIn = { _ in nil }   // the page takes the write and puts it nowhere
