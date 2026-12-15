@@ -913,7 +913,7 @@ test('a built-in profile written again stops the file, and so does a profile tha
   // A profile that cannot be read was dropped, and what named it fell to `readonly`.
   const rule = 'a profile\'s name is up to 128 letters, digits, ".", "_", ":", "/" and "-", and starts with a letter or digit'
   assert.equal(said({ profiles: { 'night desk': { effects: none } } }), `profile "night desk" cannot be read: ${rule}`)
-  assert.equal(said({ profiles: { _comment: 'profiles of the night desk' } }), `profile "_comment" cannot be read: ${rule}`)
+  assert.equal(said({ profiles: { _comment: { effects: none } } }), `profile "_comment" cannot be read: ${rule}`)
   assert.equal(said({ profiles: { ['p'.repeat(129)]: { effects: none } } }), `profile "${'p'.repeat(39)}... cannot be read: ${rule}`)
   for (const [value, what] of [['readonly', 'a text'], [null, 'null'], [['deny'], 'a list'], [7, 'a number'], [true, 'true or false']] as const) {
     assert.equal(said({ profiles: { blind: value } }), `profile blind in the policy file is an object, not ${what}`)
@@ -1057,6 +1057,42 @@ test('a warning names keys and nothing that a key holds, each key cut, and a fil
   assert.deepEqual([many.warnings.length, many.warnings[19], many.warnings[20], Object.keys(many.config.bundles).length], [21, `app com.example.app19 ${notAccess}`, 'and 10 more', 30])
   assert.deepEqual([parsePolicyConfig({ bundles: apps(20) }).warnings.length, parsePolicyConfig({ bundles: apps(21) }).warnings.at(-1)], [20, 'and 1 more'])
   assert.ok(JSON.stringify(parsePolicyConfig({ bundles: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`com.example.${'k'.repeat(200)}${i}`, big])) }).warnings).length < 3000)
+})
+
+test('a note among the profiles is passed over and said, by its key alone: nothing can name it, and among the callers the same key is a caller, which stops the file', () => {
+  const refused = (input: unknown): ScreenRefusal => { try { parsePolicyConfig(input) } catch (error) { assert.ok(badConfig(error), String(error)); return error as ScreenRefusal } return assert.fail(`read: ${JSON.stringify(input).slice(0, 200)}`) }
+  const said = (input: unknown): string => refused(input).message
+  const none = Object.fromEntries(ACTION_CLASSES.map(actionClass => [actionClass, 'deny']))
+  const builtins = 'readonly, supervised, concurrent, unattended'
+  const passed = (key: string): string => `profiles: ${key} is a key of your own that holds no profile; passing it over`
+
+  // A key that begins with `$` or `_` and holds no object is a note. It stopped the file as a profile whose name
+  // cannot be read. Whatever it holds that is no object, it is passed over, and what it holds is in no warning.
+  const noted = parsePolicyConfig({ defaultProfile: 'blind', profiles: { _comment: 'the night desk reads nothing '.repeat(200), $schema: 7, _reviewed: null, _by: ['a', 'b'], _done: true, blind: { effects: none } } })
+  assert.deepEqual(noted.warnings, ['_comment', '$schema', '_reviewed', '_by', '_done'].map(passed))
+  assert.deepEqual([Object.keys(noted.config.profiles), noted.config.defaultProfile], [['blind'], 'blind'])
+  // Its key is cut as every key is.
+  assert.deepEqual(parsePolicyConfig({ profiles: { [`_${'k'.repeat(5000)}`]: 'v'.repeat(5000) } }).warnings, [passed(`_${'k'.repeat(39)}...`)])
+  // It is never read looser. It is no profile, so what names it names a profile that is not there.
+  assert.equal(said({ defaultProfile: '_comment', profiles: { _comment: 'strict' } }), `defaultProfile names a profile that is not there. The profiles are ${builtins}`)
+  assert.equal(said({ callers: { 'night-desk': '_comment' }, profiles: { _comment: 'strict', blind: { effects: none } } }), `caller night-desk names a profile that is not there. The profiles are ${builtins}, blind`)
+  // An object under such a key reads like a profile, and stops the file as one whose name cannot be read.
+  const rule = 'a profile\'s name is up to 128 letters, digits, ".", "_", ":", "/" and "-", and starts with a letter or digit'
+  assert.equal(said({ profiles: { _strict: { effects: none } } }), `profile "_strict" cannot be read: ${rule}`)
+  assert.equal(said({ profiles: { $draft: {} } }), `profile "$draft" cannot be read: ${rule}`)
+  // Only its first character makes a key the writer's own, and any other name that holds a text stops as it did.
+  assert.equal(said({ profiles: { 'night desk': 'a note' } }), `profile "night desk" cannot be read: ${rule}`)
+  assert.equal(said({ profiles: { note_: 'a note' } }), 'profile note_ in the policy file is an object, not a text')
+  // Written twice it stops the file. Among the profiles such a key is looked at, where the file, a profile and its
+  // effects pass theirs over unread.
+  assert.deepEqual(refused('{"profiles":{"_comment":"a","_comment":"b"}}').detail, { reason: 'key_twice', key: '_comment', in: ['profiles'], lines: [1, 1] })
+
+  // Among the callers and the tiers a note is a caller or a tier, as it was. A caller's name is free, and a binding
+  // that is passed over is a caller left on the default profile.
+  assert.equal(said({ callers: { _comment: 'the night desk reads' } }), `caller _comment names a profile that is not there. The profiles are ${builtins}`)
+  assert.equal(said({ trustTiers: { $note: 'callers on site' } }), `trust tier $note names a profile that is not there. The profiles are ${builtins}`)
+  const bound = parsePolicyConfig({ callers: { _agent: 'readonly' }, trustTiers: { $site: 'supervised' } }).config
+  assert.deepEqual([bound.callers, bound.trustTiers], [{ _agent: 'readonly' }, { $site: 'supervised' }])
 })
 
 // Preferences

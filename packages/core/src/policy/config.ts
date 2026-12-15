@@ -36,6 +36,9 @@
  * A warning names keys alone, each cut as a stop cuts it, and a file is read with twenty at most and a count of
  * the rest: they ride every answer that lists them.
  *
+ * Among the profiles a key of the writer's own that holds no object is a note: it is passed over, with a warning.
+ * It is looked at, so it is not one of the places above where such a key may be written twice.
+ *
  * Every one of those stops goes through one function (`unreadable` in parsePolicyConfig), so whether such a file
  * stops or loads without the part and with a warning is decided in one place.
  *
@@ -176,6 +179,10 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     // A built-in name written again was dropped, and the built-in applied: written stricter, the session ran looser
     // than the file. A profile that cannot be read was dropped too, and what named it fell to `readonly`.
     if (Object.hasOwn(BUILTIN_PROFILES, name)) { unreadable(`profiles in the policy file holds ${name}, which is a built-in profile: a built-in is not written again. Give yours another name`); continue }
+    // A key of the writer's own that holds no object is a note among the profiles: passed over, and said. It is
+    // never read looser. No profile's name begins so, and what names it names a profile that is not there, which
+    // stops the file. An object under such a key reads like a profile, and stops as a name that cannot be read.
+    if (ownKey(name) && !isObject(value)) { warnings.push(`profiles: ${cut(name)} is a key of your own that holds no profile; passing it over`); continue }
     if (!NAME.test(name)) { unreadable(`profile ${shown(name)} cannot be read: a profile's name is up to 128 letters, digits, ".", "_", ":", "/" and "-", and starts with a letter or digit`); continue }
     if (!isObject(value)) { unreadable(`profile ${cut(name)} in the policy file is an object, not ${kind(value)}`); continue }
     if (value.name !== undefined && value.name !== name) { unreadable(`profile ${cut(name)} has another name inside: its name is its key, and name is left out or says the same`); continue }
