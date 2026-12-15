@@ -331,6 +331,7 @@ final class TextReplacementTests: XCTestCase {
     // 4. Secure fields never touch the pasteboard (targeted or untargeted).
     mac.posted = []
     pasted = []
+    mac.takesFocus = ["pw"]   // the app names the password field once the focus is written to it
     _ = try act(.type, ref("pw")) { $0.text = "abc@example.test" }
     XCTAssertTrue(pasted.isEmpty)
 

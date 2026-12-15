@@ -260,8 +260,12 @@ Commands
                                         closed, so nothing shows where those keys would go
                                         a click by point or pointer event that only moved keyboard focus stops too: the keys would go
                                         wherever the keyboard is. Each of these stops names detail.reason click_unseen
+                                        an action before such keys (not scroll_to), a choose or a menu command is held to the rule as well:
+                                        it stops with that reason when it read back the other state, or changed nothing
                                         a step between the click and those keys changes nothing of it unless it places the keyboard:
-                                        a click, a press, or a focus, type or keys with a target. A scroll or a set_value places none
+                                        a click, a press, or a focus, type or keys on an element. A scroll or a set_value takes none over
+                                        type with method ax takes none over either, unless it says confirm: it writes no keyboard focus
+                                        keys/type with a point in a window are untargeted too: the point is not clicked for them
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too
                                         a state verb goes by the state it read back instead: the one it names passes both (already: true,
@@ -269,8 +273,10 @@ Commands
                                         --continue-on-error runs the steps after a failed one, except after input that went out and is not
                                         known to have done what was asked: delivery_unknown, wrong_field, focus_changed, a count in typedChars
                                         or combosSent, or error inconclusive. A step that a password field stopped (secure_field) ends it too
-                                        so does a failed click or press that untargeted keys/type follow, unless its error says
-                                        sent false: those keys are held back with or without it
+                                        so does a failed step that untargeted keys/type after it were planned on (a click, a press,
+                                        a focus, type or keys on an element, a set_value, a set_field, an action but scroll_to, a choose,
+                                        a menu command), whatever it sent: those keys are held back with or without it, and its error
+                                        says so (detail.keysHeld). Give them an element as target, or send that step in a call of its own
                                         ok covers delivery and checks. unverified lists steps without observed changes,
                                         clicks that said stillClosed, and choices that said verified false
                                         a gone wait that never saw what it waited for is listed there too
