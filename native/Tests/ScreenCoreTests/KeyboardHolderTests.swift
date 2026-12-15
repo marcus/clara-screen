@@ -308,4 +308,52 @@ final class KeyboardHolderTests: XCTestCase {
       }
     }
   }
+
+  // MARK: 5. a sheet of the window in an app that names no focused window
+
+  /// An app that does not say which window has its keyboard is held to what stands in front of the window, and
+  /// what it says of its focus reads the same for a sheet of the window as for a dialog in front of it. So a sheet
+  /// of window 7 that is marked modal is the dialog in front of it: keys for window 7 are refused, where an app
+  /// that names its key window gets them into the sheet. The refusal sends nothing and names the sheet, and the
+  /// sheet takes the keys by its own number.
+  func testInAnAppThatNamesNoFocusedWindowASheetOfTheWindowMarkedModalIsTheDialogInFront() throws {
+    let sheet = WindowInfo(id: 55, pid: 200, bundle: "com.example.target", app: "Target", title: "Save", frame: CGRect(x: 200, y: 120, width: 400, height: 200))
+    // What else such an app says of its focus: its focused element, which is in the sheet and so counts as window 7's.
+    let inTheSheet = KeyFocus(element: .id(7), focused: .none, main: .id(7), onScreen: [7, 55])
+    func unnamed(modal: Bool, appInFront: Bool) {
+      setUp(); inFront((sheet, modal: modal))
+      mac.keyWindow = nil; mac.raiseTakesKey = false; mac.keyFocusReply = inTheSheet
+      mac.frontToBack = [55, 7]
+      if appInFront { mac.front = 200 }
+    }
+    let stands = "window 55 \"Save\" (Target) is a dialog in front of window 7, so keys would not reach window 7"
+    for foreground in [false, true] {
+      for c in keyActs(foreground ? .foreground : .auto) {
+        let name = "\(c.name), \(foreground ? "in front" : "behind")"
+        unnamed(modal: true, appInFront: foreground)
+        let e = refusal(c.run)
+        let code: ErrorCode = foreground ? .failed : .needsForeground
+        XCTAssertEqual(e?.code, code, name)
+        XCTAssertEqual(e?.extra["reason"] as? String, "blocked", name)
+        XCTAssertEqual(e?.retryable, false, name)
+        XCTAssertEqual(blockedBy(e), 55, name)
+        XCTAssertEqual(e?.detail, foreground ? "\(stands); act in window 55 instead" : "\(stands) in front either; act in window 55 instead", name)
+        XCTAssertEqual(sent(e), false, name)
+        XCTAssertTrue(mac.posted.isEmpty, name)
+        XCTAssertFalse(raised(), "\(name): \(mac.log)")
+        // A sheet that is not marked modal is no dialog: the keys go, as they do for an app that names its key window.
+        unnamed(modal: false, appInFront: foreground)
+        XCTAssertNil(refusal(c.run), name)
+        XCTAssertEqual(keysDown, c.name == "keys" ? 1 : 2, name)
+      }
+    }
+    // The way on that the refusal names: the sheet by its own number. In front it is the app's frontmost window,
+    // nothing stands in front of it, and it takes the keys.
+    unnamed(modal: true, appInFront: true)
+    mac.blockerList = []
+    try leases.set(Lease(id: "S", agent: Agent(name: "clara", colour: "#0a0"), window: 55, expires: t0.addingTimeInterval(600)))
+    var a = ActRequest(op: .keys, window: 55); a.lease = "S"; a.keys = keys("return"); a.method = .foreground
+    _ = try sentChecked(runner, mac, a)
+    XCTAssertEqual(keysDown, 1)
+  }
 }
