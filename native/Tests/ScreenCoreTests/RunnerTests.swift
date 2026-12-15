@@ -219,7 +219,23 @@ final class FakeMac: Platform {
   func appIdentity(pid: Int32) -> (app: String, bundle: String)? { apps[pid] }
   /// The app in front cannot be read (a look that is not answered).
   var frontUnread = false
-  func focusedPid() -> Int32? { frontUnread ? nil : front }
+  /// What the real platform does on the main thread: it asks there which app is in front and which has the
+  /// keyboard, brings an app forward, moves the agent's cursor and asks the person about the foreground. A call
+  /// from another thread waits for the main thread. The stop key and the person's Stop on an agent are handled on
+  /// the main thread too, and take locks there (`StopLock`). So a call that waits for the main thread while its
+  /// caller holds one of those locks can wait for ever, and the stop with it. The fake refuses such a call: a
+  /// change that makes one fails every test that reaches it. A test that stands in for the main thread hears of
+  /// each of these calls here (`PointerStopTests`).
+  var onMainThread: (() -> Void)?
+  /// What the fake does with a call it refuses: it fails the test. The test of the rule itself counts them.
+  var refuses: (String) -> Void = { XCTFail($0) }
+  private func mainThread(_ call: String) {
+    if StopLock.heldHere {
+      refuses("\(call) waits for the main thread, and its caller holds a lock that a stop takes there (StopLock): a stop that came now would wait for ever, and the helper with it")
+    }
+    onMainThread?()
+  }
+  func focusedPid() -> Int32? { mainThread("focusedPid"); return frontUnread ? nil : front }
   var frontToBack: [UInt32] = []
   func frontmostWindow(pid: Int32) -> UInt32? {
     frontToBack.compactMap { windows[$0] }.first { $0.pid == pid && $0.onscreen && !$0.minimized }?.id
@@ -233,7 +249,7 @@ final class FakeMac: Platform {
   func keyFocus(pid: Int32) -> KeyFocus { keyFocusReply ?? .unreadable }
   var raiseTakesKey = true
   var activateWorks = true                    // false: the app never comes forward
-  func activate(pid: Int32) -> Bool { log.append("activate \(pid)"); if activateWorks { front = pid }; return activateWorks }
+  func activate(pid: Int32) -> Bool { mainThread("activate"); log.append("activate \(pid)"); if activateWorks { front = pid }; return activateWorks }
   func raise(window: WindowInfo) -> Bool {
     log.append("raise \(window.id)")
     if raiseTakesKey { keyWindow = window.id }
@@ -254,7 +270,7 @@ final class FakeMac: Platform {
   /// Time passing beside the pauses, for a test that steps a clock: the cursor's travel takes `glideTakes` seconds.
   var elapse: ((Double) -> Void)?
   var glideTakes = 0.0
-  func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String) { glides.append(global); log.append("glide \(agent.name): \(label)"); elapse?(glideTakes) }
+  func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String) { mainThread("glide"); glides.append(global); log.append("glide \(agent.name): \(label)"); elapse?(glideTakes) }
   func finishCursor(agent: Agent, interrupted: Bool) { cursorInterruptions.append(interrupted) }
   var onPause: (() -> Void)?
   /// Every pause in order, by its length in seconds: what was waited for, and how long. Kept under a lock: a test
@@ -355,12 +371,13 @@ final class FakeMac: Platform {
   func blockers(_ w: WindowInfo) -> [Blocker] { log.append("blockers?"); elapse?(blockersTake); return blockerList }
   /// The process owning keyboard focus; the front app unless a test says otherwise (an Open panel's service).
   var keyboardPid: Int32?
-  func keyboardFocusPid() -> Int32? { keyboardPid ?? front }
+  func keyboardFocusPid() -> Int32? { mainThread("keyboardFocusPid"); return keyboardPid ?? front }
   /// The user's answer at the foreground prompt, and every prompt and completion note shown.
   var foregroundAnswer: ForegroundDecision = .allowOnce
   var prompts: [(agent: String, reason: String?, timeout: TimeInterval)] = []
   var onPrompt: (() -> Void)?
   func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision {
+    mainThread("requestForegroundApproval")
     prompts.append((agent.name, reason, timeout)); log.append("prompt \(agent.name)"); onPrompt?()
     return foregroundAnswer
   }

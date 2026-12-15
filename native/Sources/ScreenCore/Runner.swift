@@ -613,7 +613,7 @@ public final class Runner<P: Platform> {
   /// A window raised over the key window of its own app, in the app where the user was: `over` is that key window,
   /// `raised` the window the agent raised last, `at` when the first one came up.
   private struct KeyBack { let pid: Int32; var raised: UInt32; let over: UInt32; let at: Date }
-  private let foregroundLock = NSLock()
+  private let foregroundLock = StopLock()        // the stop key and a Stop on an agent take it
   private let promptLock = NSLock()              // one prompt on screen at a time
   private var foregroundGrants: [String: Date] = [:]      // agent id -> when its "Allow 60s" runs out
   private var foregroundHolds: [String: ForegroundHold] = [:]   // by lease id
@@ -2050,7 +2050,15 @@ public final class Runner<P: Platform> {
   /// How often a live pointer re-queries the window server between button-downs, so 30 Hz motion stays off the
   /// window-server lock while an active SCStream is running. Button-downs and window changes always check immediately.
   public var pointerRefreshInterval: TimeInterval = 0.5
-  private let pointerLock = NSRecursiveLock()   // a step, a release and a lease ending never interleave
+  /// The live pointers, and every change of one: a step's events with the buttons they leave, a release, the end
+  /// of a lease. The stop key and the person's Stop on an agent take it on the main thread to let the buttons go
+  /// (StopLock), so nothing under it waits for the main thread: a step gives it up to look at the front and to
+  /// bring its window forward.
+  private let pointerLock = StopLock(recursive: true)
+  /// One step at a time, in the order they came, from its first look at its lease to its last event. It is held
+  /// across the step's look at the front and its raise, which wait for the main thread, so it is the steps' own:
+  /// no stop, no release and no end of a lease takes it.
+  private let stepLock = NSLock()
   private var pointerSessions: [String: PointerSession] = [:]   // by lease id
 
   /// The buttons a lease's live pointer holds, for tests and status.
@@ -2064,17 +2072,27 @@ public final class Runner<P: Platform> {
   /// `lease` is the foreground lease's id, the key `pointer_release` and the lease ending use too. `scrollDY` scrolls
   /// like `act scroll`: positive toward the end of the content, in `scrollUnit` (lines by default).
   public func pointerStep(lease leaseID: String?, window id: UInt32, x: Double, y: Double, left: Bool, right: Bool, scrollDY: Int = 0, scrollUnit: ScrollUnit = .line) throws -> JSON {
-    do { return try pointerStepChecked(lease: leaseID, window: id, x: x, y: y, left: left, right: right, scrollDY: scrollDY, scrollUnit: scrollUnit) }
-    catch let e as ScreenError {
+    stepLock.lock(); defer { stepLock.unlock() }   // one step at a time, with what a refused one lets go
+    // What became of the front, where the end of the step's hold left it to the step (bringForward).
+    let d = Delivery()
+    do { return try pointerStepChecked(lease: leaseID, window: id, x: x, y: y, left: left, right: right, scrollDY: scrollDY, scrollUnit: scrollUnit, d) }
+    catch var e as ScreenError {
       // Any refusal that says the pointer may no longer be used (the user took over, the lease or window went, the Mac
       // locked or was stopped) lets go of what the lease holds: a refused step never leaves a button down.
       let ends: Set<ErrorCode> = [.userActive, .notLeased, .stopped, .locked, .noWindow, .minimized, .hiddenApp]
       if ends.contains(e.code), let leaseID { releasePointer(forLease: leaseID, warp: e.code != .userActive) }
+      // A hold that ended as the step brought its window forward left the front to the step, which handed it back
+      // as it left the raise. The refusal says what became of it, as an act's does.
+      if let front = d.front {
+        e.extra["took_focus"] = true
+        e.extra["focus_restored"] = front.restored
+        if let note = front.note { e.extra["focus_note"] = note }
+      }
       throw e
     }
   }
 
-  private func pointerStepChecked(lease leaseID: String?, window id: UInt32, x: Double, y: Double, left: Bool, right: Bool, scrollDY: Int, scrollUnit: ScrollUnit) throws -> JSON {
+  private func pointerStepChecked(lease leaseID: String?, window id: UInt32, x: Double, y: Double, left: Bool, right: Bool, scrollDY: Int, scrollUnit: ScrollUnit, _ d: Delivery) throws -> JSON {
     guard leases.armed else { throw ScreenError(.stopped, "Screen control is stopped. The user can re-arm it") }
     if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
     let lease = try leases.check(lease: leaseID, window: id, foreground: true, now: now())
@@ -2101,7 +2119,8 @@ public final class Runner<P: Platform> {
     let global = WindowSpace.toGlobal(CGPoint(x: x, y: y), frame: w.frame)
     guard inWindow(global, w) else { throw ScreenError(.badRequest, "(\(x), \(y)) is outside window \(id)", retryable: false) }
 
-    return try pointerLock.withLock {
+    // The step's pointer, opened or found.
+    let opened: PointerSession = try pointerLock.withLock {
       var s = pointerSessions[lease.id]
       if let old = s, old.window.id != id { releasePointer(forLease: lease.id, warp: true); s = nil }
       if let cur = s, leases.userInputSince(cur.startedAt, window: id, foreground: true) {
@@ -2111,14 +2130,28 @@ public final class Runner<P: Platform> {
       var session = s ?? PointerSession(window: w, lastGlobalPoint: global, pointerBefore: platform.pointer(), startedAt: stamp, checkedAt: stamp)
       session.window = w
       if needsRefresh { session.checkedAt = stamp }
-      var tookFocus = false
-      let pressingNow = (left && !session.leftDown) || (right && !session.rightDown)
-      let shouldBringForward = session.broughtWindowId != id || (needsRefresh && !session.leftDown && !session.rightDown && !isFront(w, keyboard: false))
-      if shouldBringForward {
-        pointerSessions[lease.id] = session   // from here a failure still leaves the session to release
-        tookFocus = try bringForward(w, keyboard: false, Delivery(), agent: lease.agent.id, since: stamp) || saysInherited(agent: lease.agent.id)
-        session.broughtWindowId = id
+      pointerSessions[lease.id] = session   // from here a failure still leaves the session to release
+      return session
+    }
+    // The look at the front and the raise wait for the main thread, where the stop key and a Stop on an agent are
+    // handled, and both take pointerLock there to let the buttons go. So the lock is free from here to the step's
+    // events: a stop that comes now is done at once, and the step hears of it below. No button is down meanwhile:
+    // a pointer that holds one has brought its window forward, and is not looked at.
+    var tookFocus = false
+    let shouldBringForward = opened.broughtWindowId != id || (needsRefresh && !opened.leftDown && !opened.rightDown && !isFront(w, keyboard: false))
+    if shouldBringForward {
+      tookFocus = try bringForward(w, keyboard: false, d, agent: lease.agent.id, since: stamp) || saysInherited(agent: lease.agent.id)
+    }
+    return try pointerLock.withLock {
+      // A stop, a release or the end of the lease may have let the pointer go meanwhile. Only a step opens one, and
+      // steps take turns (stepLock), so one that is still there is this step's. With none, nothing is sent and none
+      // is opened again. The lease says why where a stop or its end did it. What is left is its caller's release.
+      guard var session = pointerSessions[lease.id] else {
+        _ = try leases.check(lease: lease.id, window: id, foreground: true, now: now())
+        throw ScreenError(.failed, "the pointer was released while this step was under way; nothing was sent", retryable: true)
       }
+      if shouldBringForward { session.broughtWindowId = id }
+      let pressingNow = (left && !session.leftDown) || (right && !session.rightDown)
       if pressingNow, !w.systemChrome, let top = platform.topWindow(at: global), top.pid != w.pid {
         pointerSessions[lease.id] = session
         throw ScreenError(.failed, "\(top.app) is in front of that point; nothing was pressed", retryable: true)

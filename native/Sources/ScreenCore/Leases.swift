@@ -61,7 +61,7 @@ public final class LeaseTable {
   /// and a holder that has gone this long without renewing gives way to another client.
   public static let longestHold: TimeInterval = 60
 
-  private let lock = NSLock()
+  private let lock = StopLock()   // the stop key and a Stop on an agent take it
   private var leases: [String: Lease] = [:]
   /// The client (a socket connection) that set each lease last, and until when the lease keeps other clients out.
   /// `also`: the other clients that set it before and are still there. None: nobody said.
