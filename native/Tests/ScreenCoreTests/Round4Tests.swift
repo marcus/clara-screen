@@ -144,6 +144,22 @@ final class Round4Tests: XCTestCase {
 
   // MARK: user takeover and release
 
+  func testAStepWhoseHoldEndedSinceItBeganBringsNothingForward() throws {
+    var asked = 0
+    // A step reads the clock twice before it brings its window forward: for its first look at the lease, and to
+    // stamp the step. The hold ends at the second read, with the first look passed.
+    runner.now = { [unowned self] in
+      asked += 1
+      if asked == 2, let l = leases.clear("F") { _ = runner.foregroundHandback(l) }
+      return t
+    }
+    XCTAssertEqual(code { try step(10, 10) }, .notLeased)
+    XCTAssertTrue(asked >= 2, "the hold ended under the step")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") }, "nothing comes forward with no hold left to hand it back")
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertTrue(mice.isEmpty)
+  }
+
   func testFirstPressRechecksTheLeaseAfterTheWindowCameForward() throws {
     mac.onPause = { [unowned self] in _ = leases.clear("F") }
     XCTAssertEqual(code { try step(10, 10, left: true) }, .notLeased)

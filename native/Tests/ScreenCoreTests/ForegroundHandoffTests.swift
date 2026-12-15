@@ -1009,6 +1009,383 @@ final class ForegroundHandoffTests: XCTestCase {
     XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), false)
   }
 
+  // MARK: a hold that ends while an act of its agent brings a window forward
+
+  /// A hold as a session takes one for an act in front: a lease on the window, and the foreground lease.
+  private func takeHold() throws {
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+    _ = try runner.setForegroundLease(fg(), prompt: false)
+  }
+  /// An act in front in window 7, under the window's lease.
+  private func inFront(_ op: ActOp, _ change: (inout ActRequest) -> Void = { _ in }) -> ActRequest {
+    var a = ActRequest(op: op, window: 7)
+    a.lease = "L"; a.method = .foreground
+    change(&a)
+    return a
+  }
+  private func clickInFront() -> ActRequest { inFront(.click) { $0.target = .point(CGPoint(x: 10, y: 10)) } }
+  /// A second app, with a window the caller holds, and a click in front in it.
+  private func clickInSecond() throws -> ActRequest {
+    mac.windows[9] = WindowInfo(id: 9, pid: 300, bundle: "com.example.second", app: "Second", frame: CGRect(x: 800, y: 100, width: 400, height: 300))
+    try leases.set(Lease(id: "L9", agent: clara, window: 9, expires: t.addingTimeInterval(600)))
+    var a = ActRequest(op: .click, window: 9)
+    a.lease = "L9"; a.target = .point(CGPoint(x: 10, y: 10)); a.method = .foreground
+    return a
+  }
+  /// Ends a lease the way the helper does: out of the table, then the runner's hand-back, whose answer is the reply.
+  private func endHold(_ id: String = "F") -> ForegroundHandback? { leases.clear(id).map { runner.foregroundHandback($0) } }
+  /// A release of everything the caller holds, as the helper hears it: the window's lease, then the foreground's.
+  private func releaseAll() -> ForegroundHandback? { _ = leases.clear("L"); return endHold() }
+  /// Which apps were asked forward and what the person was told, in order.
+  private func fronts() -> [String] { mac.log.filter { $0.hasPrefix("activate") || $0.hasPrefix("done-note") } }
+  /// `then`, once, after an act's last look at its leases on the way to its raise.
+  private func beforeTheRaise(_ then: @escaping () -> Void) {
+    mac.elapse = { [unowned self] _ in
+      guard mac.log.last == "blockers?" else { return }
+      mac.elapse = nil
+      then()
+    }
+  }
+  /// `then`, once, while an act waits for the app it asked forward: it asked for its leases right before.
+  private func asTheWindowComesForward(_ pid: Int32 = 200, _ then: @escaping () -> Void) {
+    mac.onPause = { [unowned self] in
+      guard mac.log.contains("activate \(pid)") else { return }
+      mac.onPause = nil
+      then()
+    }
+  }
+  /// `then`, once, as the act asks for its leases again with its window up: the question reads the clock first.
+  private func asTheActAsksAgain(_ then: @escaping () -> Void) {
+    runner.now = { [unowned self] in
+      runner.now = { [unowned self] in t }
+      then()
+      return t
+    }
+  }
+
+  func testAnActWhoseHoldEndedSinceItLastAskedBringsNothingForward() throws {
+    for allowed in [false, true] {
+      setUp()
+      let what = allowed ? "a hold the person allowed" : "a hold nobody was asked about"
+      if allowed { userIsHere(); mac.foregroundAnswer = .allowOnce }
+      try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+      _ = try runner.setForegroundLease(fg(), prompt: allowed)
+      var said: ForegroundHandback?
+      beforeTheRaise { [unowned self] in said = releaseAll() }
+      let refused = refusal { try sentChecked(runner, mac, clickInFront()) }
+      let e = try XCTUnwrap(refused)
+      XCTAssertEqual(said, ForegroundHandback(), "\(what) had taken nothing, and says nothing of the front")
+      XCTAssertEqual(e.code, .notLeased, what)
+      XCTAssertEqual(e.detail, "foreground input needs the foreground lease", what)
+      XCTAssertEqual(e.retryable, true, "\(what): nothing was done, so the same call can be made again")
+      XCTAssertEqual(e.extra["input_sent"] as? Bool, false, what)
+      XCTAssertNil(e.extra["took_focus"], "\(what): nothing came forward")
+      // The person is told that a hold they allowed is over, and no app comes forward after that.
+      XCTAssertEqual(fronts(), allowed ? ["done-note Clara"] : [], what)
+      XCTAssertEqual(mac.front, 100, what)
+    }
+  }
+
+  func testAHoldThatEndsAsItsActRaisesTheWindowLeavesTheFrontToTheAct() throws {
+    for allowed in [false, true] {
+      setUp()
+      let what = allowed ? "a hold the person allowed" : "a hold nobody was asked about"
+      if allowed { userIsHere(); mac.foregroundAnswer = .allowOnce }
+      try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+      _ = try runner.setForegroundLease(fg(), prompt: allowed)
+      var said: ForegroundHandback?
+      asTheWindowComesForward { [unowned self] in said = releaseAll() }
+      let refused = refusal { try sentChecked(runner, mac, clickInFront()) }
+      let e = try XCTUnwrap(refused)
+      XCTAssertEqual(said, ForegroundHandback(), "\(what) hands nothing back under a window that is on its way, and says nothing of the front")
+      XCTAssertEqual(e.code, .notLeased, what)
+      XCTAssertEqual(e.detail, "foreground input needs the foreground lease", what)
+      XCTAssertTrue(mac.posted.isEmpty, "\(what): nothing was sent to the app that came forward")
+      XCTAssertEqual(e.extra["input_sent"] as? Bool, false, what)
+      XCTAssertEqual(e.retryable, false, "\(what): its window came forward")
+      XCTAssertEqual(e.extra["took_focus"] as? Bool, true, what)
+      XCTAssertEqual(e.extra["focus_restored"] as? Bool, true, what)
+      XCTAssertNil(e.extra["focus_note"], what)
+      XCTAssertEqual(mac.front, 100, "\(what): the app the person was in is in front again")
+      // The person is told that it is over once their app is back, and not before the window came.
+      XCTAssertEqual(fronts(), ["activate 200", "activate 100", "done-note Clara"], what)
+    }
+  }
+
+  func testAnActThatSendsNothingAfterItsRaiseIsRefusedOnceItsHoldIsGone() throws {
+    try takeHold()
+    asTheWindowComesForward { [unowned self] in _ = endHold() }
+    // Focus with no target only brings the window forward: it has no key or click before which it would ask again.
+    let refused = refusal { try sentChecked(runner, mac, inFront(.focus)) }
+    let e = try XCTUnwrap(refused)
+    XCTAssertEqual(e.code, .notLeased)
+    XCTAssertEqual(e.extra["took_focus"] as? Bool, true)
+    XCTAssertEqual(e.extra["focus_restored"] as? Bool, true)
+    XCTAssertEqual(mac.front, 100)
+  }
+
+  func testAHoldThatHadTheFrontAndEndsUnderALaterRaiseHandsBackToWhereThePersonWas() throws {
+    try takeHold()
+    _ = try sentChecked(runner, mac, clickInFront())   // Target over the person's app
+    XCTAssertEqual(mac.front, 200)
+    let second = try clickInSecond()
+    mac.keyWindow = 9
+    var said: ForegroundHandback?
+    asTheWindowComesForward(300) { [unowned self] in said = endHold() }
+    let refused = refusal { try sentChecked(runner, mac, second) }
+    let e = try XCTUnwrap(refused)
+    XCTAssertEqual(said, ForegroundHandback(), "handing Target's front back now would let Second come over the person's app with nobody to hand it back")
+    XCTAssertEqual(e.code, .notLeased)
+    XCTAssertEqual(e.extra["took_focus"] as? Bool, true)
+    XCTAssertEqual(e.extra["focus_restored"] as? Bool, true)
+    XCTAssertEqual(mac.front, 100, "the person's app, and not Target, which the agent itself had brought forward")
+    XCTAssertEqual(fronts(), ["activate 200", "activate 300", "activate 100", "done-note Clara"], "handed back once")
+  }
+
+  func testAHoldThatEndsAsTheActAsksForItBeforeTheRaiseLeavesItsFrontToTheAct() throws {
+    try takeHold()
+    _ = try sentChecked(runner, mac, clickInFront())   // Target over the person's app
+    let second = try clickInSecond()
+    mac.keyWindow = 9
+    var said: ForegroundHandback?
+    // The act is counted as raising before it asks for the hold, and the question reads the clock first: the hold
+    // ends between the two. Whichever of the act and the end of its hold comes second knows of the other.
+    beforeTheRaise { [unowned self] in asTheActAsksAgain { [unowned self] in said = endHold() } }
+    let refused = refusal { try sentChecked(runner, mac, second) }
+    let e = try XCTUnwrap(refused)
+    XCTAssertEqual(said, ForegroundHandback(), "the hold leaves its front to the act that is about to raise a window")
+    XCTAssertEqual(e.code, .notLeased)
+    XCTAssertEqual(e.retryable, true, "Second was never asked forward")
+    XCTAssertEqual(e.extra["took_focus"] as? Bool, true)
+    XCTAssertEqual(e.extra["focus_restored"] as? Bool, true)
+    XCTAssertEqual(mac.front, 100, "the act hands back what the hold had taken")
+    XCTAssertEqual(fronts(), ["activate 200", "activate 100", "done-note Clara"])
+  }
+
+  func testAnActLeftWithTheFrontHandsItBackByTheRulesOfAHoldsEnd() throws {
+    func left(_ what: String, _ note: String, after change: @escaping () -> Void) throws {
+      setUp()
+      try takeHold()
+      asTheWindowComesForward { [unowned self] in _ = endHold(); change() }
+      // Focus with no target sends nothing, so only the question after the raise can end it.
+      let refused = refusal { try sentChecked(runner, mac, inFront(.focus)) }
+      let e = try XCTUnwrap(refused)
+      XCTAssertEqual(e.code, .notLeased, what)
+      XCTAssertEqual(e.extra["took_focus"] as? Bool, true, what)
+      XCTAssertEqual(e.extra["focus_restored"] as? Bool, false, what)
+      XCTAssertEqual(e.extra["focus_note"] as? String, note, what)
+      XCTAssertEqual(mac.front, 200, what)
+      XCTAssertEqual(mac.log.filter { $0.hasPrefix("activate") }, ["activate 200"], what)
+    }
+    try left("a shortcut or swipe of the person's since the act began",
+             "the user clicked, pressed a shortcut or swiped during the hold, so the app in front was left there") { [unowned self] in
+      leases.noteSwitchInput(now: t.addingTimeInterval(0.1))
+    }
+    // The foreground lease of another caller is no hold of this act's.
+    try left("another caller took the foreground", "another foreground hold began, so the front was left to it") { [unowned self] in
+      _ = try? runner.setForegroundLease(fg("G", other), prompt: false)
+    }
+    try left("the screen locked", "the screen is locked, so nothing was brought back to the front") { [unowned self] in
+      mac.locked = true
+    }
+  }
+
+  func testAHoldWhoseTermRanOutAsItsActRaisedTheWindowHandsBackAsItEnds() throws {
+    try takeHold()
+    asTheWindowComesForward { [unowned self] in t.addTimeInterval(601) }
+    let refused = refusal { try sentChecked(runner, mac, inFront(.focus)) }
+    let e = try XCTUnwrap(refused)
+    XCTAssertEqual(e.code, .notLeased)
+    XCTAssertEqual(e.detail, "foreground input needs the foreground lease")
+    XCTAssertNil(e.extra["took_focus"], "the hold has not ended yet: its end hands the front back and says so")
+    XCTAssertEqual(mac.front, 200)
+    // The helper's next look at the leases ends it.
+    XCTAssertEqual(endHold(), ForegroundHandback(restored: true))
+    XCTAssertEqual(mac.front, 100)
+  }
+
+  func testAfterAStopAnActLeftWithTheFrontHandsNothingBack() throws {
+    // The stop has ended every lease, and the helper is about to forget its holds.
+    try takeHold()
+    asTheWindowComesForward { [unowned self] in _ = endHold(); _ = leases.stop() }
+    var refused = refusal { try sentChecked(runner, mac, clickInFront()) }
+    var e = try XCTUnwrap(refused)
+    XCTAssertEqual(e.code, .stopped)
+    XCTAssertNil(e.extra["took_focus"], "as at the end of a hold after a stop: nothing is said of the front")
+    XCTAssertEqual(mac.front, 200, "and nothing is brought forward")
+    XCTAssertEqual(fronts(), ["activate 200"])
+    // The stop is over before the act has left: it was a stop all the same.
+    setUp()
+    try takeHold()
+    asTheWindowComesForward { [unowned self] in
+      _ = endHold()
+      asTheActAsksAgain { [unowned self] in _ = leases.stop(); runner.foregroundStopped(); leases.arm() }
+    }
+    refused = refusal { try sentChecked(runner, mac, clickInFront()) }
+    e = try XCTUnwrap(refused)
+    XCTAssertEqual(e.code, .notLeased)
+    XCTAssertNil(e.extra["took_focus"])
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertEqual(fronts(), ["activate 200"])
+  }
+
+  func testAWindowRaisedOverThePersonsKeyWindowIsGivenBackByTheActThatWasLeftWithIt() throws {
+    anotherDocumentIsKey()
+    try takeHold()
+    asTheWindowComesForward { [unowned self] in _ = endHold() }
+    let refused = refusal { try sentChecked(runner, mac, inFront(.focus)) }
+    let e = try XCTUnwrap(refused)
+    XCTAssertEqual(e.code, .notLeased)
+    XCTAssertEqual(e.extra["took_focus"] as? Bool, true)
+    XCTAssertEqual(e.extra["focus_restored"] as? Bool, true)
+    XCTAssertEqual(mac.keyWindow, 8, "the document the person was in has the keyboard again")
+    XCTAssertEqual(raises(), ["activate 200", "raise 7", "raise 8", "done-note Clara"])
+  }
+
+  func testAHoldOfTheSameCallerThatBeganMeanwhileTakesTheFrontOver() throws {
+    for document in [false, true] {
+      setUp()
+      let what = document ? "a key window in the app the person was in" : "an app over the person's"
+      if document { anotherDocumentIsKey() }
+      leases.noteSwitchInput(now: t.addingTimeInterval(-5))   // a shortcut of the person's, well before the act
+      try takeHold()
+      asTheWindowComesForward { [unowned self] in
+        _ = endHold()
+        // A hold of the same caller begins once the raise is noted, and before the act has asked again.
+        asTheActAsksAgain { [unowned self] in _ = try? runner.setForegroundLease(fg("F2"), prompt: false) }
+      }
+      let reply = try sentChecked(runner, mac, document ? inFront(.focus) : clickInFront())
+      XCTAssertEqual(reply["took_focus"] as? Bool, !document, what)
+      XCTAssertNil(reply["focus_restored"], "\(what): the new hold has the front, and its end says what became of it")
+      XCTAssertEqual(mac.front, 200, what)
+      XCTAssertEqual(mac.keyWindow, 7, what)
+      XCTAssertEqual(endHold("F2"), ForegroundHandback(restored: true), what)
+      XCTAssertEqual(mac.front, document ? 200 : 100, "\(what): the new hold hands back to where the person was before the raise, as of the raise")
+      if document { XCTAssertEqual(mac.keyWindow, 8, what) }
+    }
+  }
+
+  func testAHoldThatBeginsAsTheActRaisesHandsBackToWhereThePersonWas() throws {
+    try takeHold()
+    _ = try sentChecked(runner, mac, clickInFront())   // Target over the person's app
+    let second = try clickInSecond()
+    mac.keyWindow = 9
+    // As Second comes forward over Target the hold ends, and the same caller takes a new one. The new hold sees
+    // Second come over Target, which is not where the person was.
+    asTheWindowComesForward(300) { [unowned self] in
+      _ = endHold()
+      _ = try? runner.setForegroundLease(fg("F2"), prompt: false)
+    }
+    let reply = try sentChecked(runner, mac, second)
+    XCTAssertEqual(reply["took_focus"] as? Bool, true)
+    XCTAssertNil(reply["focus_restored"], "the new hold has the front, and its end says what became of it")
+    XCTAssertEqual(mac.front, 300)
+    XCTAssertEqual(endHold("F2"), ForegroundHandback(restored: true))
+    XCTAssertEqual(mac.front, 100, "the person's app, and not Target, which the first hold had brought forward")
+  }
+
+  func testASecondHoldThatEndsUnderTheSameRaiseLeavesTheActWhatTheFirstHadTaken() throws {
+    try takeHold()
+    _ = try sentChecked(runner, mac, clickInFront())   // Target over the person's app
+    let second = try clickInSecond()
+    mac.keyWindow = 9
+    var first: ForegroundHandback?, last: ForegroundHandback?
+    asTheWindowComesForward(300) { [unowned self] in
+      first = endHold()
+      _ = try? runner.setForegroundLease(fg("F2"), prompt: false)
+      asTheActAsksAgain { [unowned self] in last = endHold("F2") }
+    }
+    let refused = refusal { try sentChecked(runner, mac, second) }
+    let e = try XCTUnwrap(refused)
+    XCTAssertEqual(first, ForegroundHandback())
+    XCTAssertEqual(last, ForegroundHandback())
+    XCTAssertEqual(e.code, .notLeased)
+    XCTAssertEqual(e.extra["took_focus"] as? Bool, true)
+    XCTAssertEqual(e.extra["focus_restored"] as? Bool, true)
+    XCTAssertEqual(mac.front, 100, "where the person was when the first hold took the front")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("activate") }, ["activate 200", "activate 300", "activate 100"])
+  }
+
+  func testTheLastOfTwoActsThatRaiseAtOnceHandsTheFrontBack() throws {
+    try takeHold()
+    let second = try clickInSecond()
+    var inner: ScreenError?
+    // Target is slow to come forward. While its act waits, a click of the same caller brings Second forward, and
+    // the hold ends under that raise.
+    mac.activateWorks = false
+    asTheWindowComesForward { [unowned self] in
+      mac.activateWorks = true
+      mac.keyWindow = 9
+      asTheWindowComesForward(300) { [unowned self] in _ = endHold() }
+      inner = refusal { try runner.act(second) }
+    }
+    let refused = refusal { try sentChecked(runner, mac, clickInFront()) }
+    let outer = try XCTUnwrap(refused)
+    XCTAssertEqual(inner?.code, .notLeased)
+    XCTAssertNil(inner?.extra["took_focus"], "Target was still on its way: nothing is handed back under it")
+    XCTAssertEqual(outer.code, .notLeased)
+    XCTAssertEqual(outer.extra["took_focus"] as? Bool, true)
+    XCTAssertEqual(outer.extra["focus_restored"] as? Bool, true)
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("activate") }, ["activate 200", "activate 300", "activate 200", "activate 100"])
+  }
+
+  func testAnActThatGoesOnUnderALeaseSetMeanwhileSaysThatTheFrontWasLeftToIt() throws {
+    try takeHold()
+    asTheWindowComesForward { [unowned self] in
+      _ = endHold()
+      // The table has the caller's new lease before the helper has a hold behind it: nothing takes the front over.
+      asTheActAsksAgain { [unowned self] in _ = try? leases.set(fg("F2")) }
+    }
+    let reply = try sentChecked(runner, mac, clickInFront())
+    XCTAssertEqual(reply["input_sent"] as? Bool, true)
+    XCTAssertEqual(reply["took_focus"] as? Bool, true)
+    XCTAssertEqual(reply["focus_restored"] as? Bool, false)
+    XCTAssertEqual(reply["focus_note"] as? String, "another foreground hold began, so the front was left to it")
+    XCTAssertEqual(mac.front, 200, "nothing is brought forward under an act that goes on in front")
+  }
+
+  func testAHoldThatEndsOnceTheWindowIsUpHandsBackAtOnce() throws {
+    try takeHold()
+    var said: ForegroundHandback?
+    // The pointer's move has gone, which presses nothing: the hold ends before the button goes down.
+    mac.onPost = { [unowned self] _ in mac.onPost = nil; said = endHold() }
+    let refused = refusal { try sentChecked(runner, mac, clickInFront()) }
+    let e = try XCTUnwrap(refused)
+    XCTAssertEqual(said, ForegroundHandback(restored: true), "no window is on its way: the hold hands back what it took, and says so")
+    XCTAssertEqual(e.code, .notLeased)
+    XCTAssertEqual(mac.posted.count, 1, "the button never went down")
+    XCTAssertEqual(e.extra["input_sent"] as? Bool, false)
+    XCTAssertEqual(e.retryable, false)
+    XCTAssertNil(e.extra["took_focus"], "the end of the hold has said what became of the front")
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(fronts(), ["activate 200", "activate 100", "done-note Clara"], "handed back once, and the person is told once")
+  }
+
+  func testAHoldThatEndsInTheMiddleOfATextHandsBackAtOnceAndTheActSaysWhatWent() throws {
+    try takeHold()
+    var said: ForegroundHandback?
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down else { return }
+      mac.onPost = nil
+      said = endHold()
+      // The person goes on to another app before the act has left.
+      mac.front = 300
+    }
+    let refused = refusal { try sentChecked(runner, mac, inFront(.type) { $0.text = "abc" }) }
+    let e = try XCTUnwrap(refused)
+    XCTAssertEqual(said, ForegroundHandback(restored: true))
+    XCTAssertEqual(e.code, .notLeased)
+    XCTAssertEqual(mac.posted.count, 2, "the first key went down and came up, and no other went down")
+    // What went is named as it is after a stop (testStoppedMidTypingCountsToo).
+    XCTAssertEqual(e.extra["typed_chars"] as? Int, 1)
+    XCTAssertEqual(e.extra["input_sent"] as? Bool, true)
+    XCTAssertEqual(e.retryable, false)
+    XCTAssertNil(e.extra["took_focus"], "the end of the hold has said what became of the front")
+    XCTAssertEqual(mac.front, 300, "the act brings nothing forward over where the person went since")
+    XCTAssertEqual(fronts(), ["activate 200", "activate 100", "done-note Clara"])
+  }
+
   func testPromptForegroundAndSystemChromeAreBooleansOrRefused() throws {
     XCTAssertTrue(try Request(["op": "lease_set"]).flag("prompt_foreground", default: true))
     XCTAssertFalse(try Request(["prompt_foreground": false]).flag("prompt_foreground", default: true))

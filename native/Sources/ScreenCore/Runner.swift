@@ -597,6 +597,18 @@ public final class Runner<P: Platform> {
     /// The hold found `brought` in front by the doing of such an act and took the hand-back over. Until an act in
     /// front under the hold has said so.
     var inherited = false
+    /// This hold with the front that an earlier one of its agent left to the agent's acts as it ended (leftFronts).
+    /// As within one hold, the first app that was come over is where the user was, and the first key window that
+    /// was raised over is the one to give back.
+    func after(_ earlier: ForegroundHold) -> ForegroundHold {
+      var h = self
+      if earlier.took {
+        if !h.took { h.brought = earlier.brought }
+        h.took = true; h.back = earlier.back; h.tookAt = earlier.tookAt
+      }
+      h.keyBack = earlier.keyBack ?? h.keyBack
+      return h
+    }
   }
   /// A window raised over the key window of its own app, in the app where the user was: `over` is that key window,
   /// `raised` the window the agent raised last, `at` when the first one came up.
@@ -605,6 +617,10 @@ public final class Runner<P: Platform> {
   private let promptLock = NSLock()              // one prompt on screen at a time
   private var foregroundGrants: [String: Date] = [:]      // agent id -> when its "Allow 60s" runs out
   private var foregroundHolds: [String: ForegroundHold] = [:]   // by lease id
+  /// The front that a hold left to the acts of its agent as it ended, by agent id: one of them was bringing a
+  /// window forward just then, and the hold could not answer for what was still on its way (foregroundHandback).
+  private var leftFronts: [String: ForegroundHold] = [:]
+  private var raising: [String: Int] = [:]   // agent id -> how many of its acts are bringing a window forward now
   public init(platform: P, leases: LeaseTable, refs: RefTable<P.Element>) {
     self.platform = platform; self.leases = leases; self.refs = refs
   }
@@ -682,6 +698,13 @@ public final class Runner<P: Platform> {
       if let status = d.restoration { reply["restoration"] = status }
       // An act that was kept from pasting says so, and so does not read like one that had no need to.
       if d.pasteWithheld { reply["paste_withheld"] = true }
+      // A hold that ended as this act raised its window left the front to it, and the act went on under a lease
+      // that took the hold's place: it says what became of the front, as its refusal would have.
+      if let front = d.front {
+        reply["took_focus"] = true
+        reply["focus_restored"] = front.restored
+        if let note = front.note { reply["focus_note"] = note }
+      }
       reply["input_sent"] = d.sent
       return reply
     } catch var e as ScreenError {
@@ -880,7 +903,8 @@ public final class Runner<P: Platform> {
         if !replied {
           restoreFocus()
           // The refusal says it as a reply would. Not for an act in front: its front belongs to the foreground
-          // lease, and only the end of that lease reports the hand-back.
+          // lease, and the end of that lease reports the hand-back. A lease that ended while the act was raising
+          // its window left the front to the act, which hands back and says so there (bringForward).
           if !foreground, focusReport.took { d.front = (focusReport.restored, focusLeft?.note) }
         }
         if let focusBefore, !focusReport.took || focusReport.restored {
@@ -1717,6 +1741,16 @@ public final class Runner<P: Platform> {
       if panel { return isFront(w, keyboard: keyboard) }
       return platform.focusedPid() == w.pid && (!keyboard || otherKeyWindow(w) == nil)
     }
+    // A window is asked forward only under a foreground hold of the agent's, which hands the front back as it
+    // ends. The looks an act takes on its way here take time in which that hold can end, so it is asked for right
+    // before the raise, and nothing is brought forward without it. That narrows the gap and does not close it, so
+    // it is asked for again once the app has come, before anything is done in it. A hold that ends in between
+    // cannot hand back a window that is still on its way, and leaves the front to this act (foregroundHandback):
+    // counted from here, the act hands the front back as it leaves, and its own answer says what became of it
+    // (`Delivery.front`), since the end of the hold said nothing.
+    raiseBegan(agent)
+    defer { if let said = raiseEnded(agent), let restored = said.restored { d.front = (restored, said.note) } }
+    try askForHold(of: agent)
     d.left = true
     _ = platform.activate(pid: w.pid)
     _ = platform.raise(window: w)
@@ -1745,6 +1779,7 @@ public final class Runner<P: Platform> {
     // Even a failed keyboard raise may already have activated the process. Record it before the key-window check.
     if before != w.pid { noteForegroundTook(agent: agent, brought: w.pid, over: before, since: start) }
     if let keyBefore { noteKeyWindowTaken(agent: agent, pid: w.pid, raised: w.id, over: keyBefore, front: before, since: start) }
+    try askForHold(of: agent)
     if keyboard, let k = otherKeyWindow(w) {
       if let b = Blocker.holdingKeys(platform.blockers(w), keyWindow: k) {
         // A modal window keeps the keyboard however often the window behind it is raised: the same call would end
@@ -1849,20 +1884,58 @@ public final class Runner<P: Platform> {
   public func foregroundStopped() {
     // A stopped helper never leaves a button held down.
     releaseAllPointers()
-    foregroundLock.withLock { foregroundGrants = [:]; foregroundHolds = [:] }
+    foregroundLock.withLock { foregroundGrants = [:]; foregroundHolds = [:]; leftFronts = [:] }
   }
 
   /// A foreground act by `agent` brought `brought` forward over `over`. The first app it came over is kept: that is
   /// where the user was.
   private func noteForegroundTook(agent: String, brought: Int32, over: Int32?, since start: Date) {
     foregroundLock.withLock {
-      for (id, var h) in foregroundHolds where h.agent.id == agent {
+      noteRaise(by: agent) { h in
         if !h.took { h.back = over; h.tookAt = start }
         // The act that raised this says `took_focus`, which covers a front the hold took over from a watch.
         h.took = true; h.brought = brought; h.inherited = false
-        foregroundHolds[id] = h
       }
     }
+  }
+
+  /// Notes a raise wherever the front of `agent` is kept: in its holds, and in the front that a hold left to its
+  /// acts as it ended (foregroundHandback). Called under foregroundLock.
+  private func noteRaise(by agent: String, _ note: (inout ForegroundHold) -> Void) {
+    for (id, var h) in foregroundHolds where h.agent.id == agent { note(&h); foregroundHolds[id] = h }
+    if var left = leftFronts[agent] { note(&left); leftFronts[agent] = left }
+  }
+
+  /// Refuses where no foreground lease of `agent` stands at this moment, in the words of the lease check that an
+  /// event in front is sent under.
+  private func askForHold(of agent: String) throws {
+    let at = now()
+    guard leases.armed else { throw ScreenError(.stopped, "Screen control is stopped. The user can re-arm it") }
+    guard let held = leases.foregroundLease, held.agent.id == agent, held.expires > at else {
+      throw ScreenError(.notLeased, "foreground input needs the foreground lease")
+    }
+  }
+
+  /// An act of `agent` is about to ask a window forward. Counted before it asks for the foreground hold the last
+  /// time, so that of the act's question and the end of the hold, whichever comes second knows of the other.
+  private func raiseBegan(_ agent: String) { foregroundLock.withLock { raising[agent, default: 0] += 1 } }
+
+  /// An act of `agent` is done bringing its window forward, come or not. The last such act answers for a front
+  /// that a hold left to them as it ended (foregroundHandback). A hold of the agent's that began meanwhile takes
+  /// it over, and hands back as it ends. With none, the act hands it back by the rules of a hold's end. Answers
+  /// what became of the front, for the act's own answer, or nil where there is nothing to say. After a stop
+  /// nothing is brought forward and nothing is said of the front, as at the end of a hold.
+  private func raiseEnded(_ agent: String) -> ForegroundHandback? {
+    let left = foregroundLock.withLock { () -> ForegroundHold? in
+      let others = (raising[agent] ?? 1) - 1
+      raising[agent] = others > 0 ? others : nil
+      guard others <= 0, let front = leftFronts.removeValue(forKey: agent) else { return nil }
+      let standing = foregroundHolds.filter { $0.value.agent.id == agent }
+      for (id, h) in standing { foregroundHolds[id] = h.after(front) }
+      return standing.isEmpty ? front : nil
+    }
+    guard let left, leases.armed else { return nil }
+    return giveBack(left)
   }
 
   /// A foreground act by `agent` raised `raised` over `over`, the key window of its app `pid`. That is the user's
@@ -1872,10 +1945,10 @@ public final class Runner<P: Platform> {
   /// putting a window back inside an app in the background would raise it over the app the user is in.
   private func noteKeyWindowTaken(agent: String, pid: Int32, raised: UInt32, over: UInt32, front: Int32?, since start: Date) {
     foregroundLock.withLock {
-      for (id, var h) in foregroundHolds where h.agent.id == agent && (h.took ? h.back : front) == pid {
+      noteRaise(by: agent) { h in
+        guard (h.took ? h.back : front) == pid else { return }
         if h.keyBack?.pid == pid { h.keyBack?.raised = raised }
         else if h.keyBack == nil { h.keyBack = KeyBack(pid: pid, raised: raised, over: over, at: start) }
-        foregroundHolds[id] = h
       }
     }
   }
@@ -1915,12 +1988,29 @@ public final class Runner<P: Platform> {
   /// in front is left behind when the user chose where to be (another app, a click in the one the hold brought
   /// forward), which is no failure of the hand-back, and the note tells that from one that was tried and did not
   /// work. Where the app is back, the note is the key window's (keyWindowBack). The lease_clear reply carries both.
+  ///
+  /// A hold can end while an act of its agent is bringing a window forward: the act asked for the hold right
+  /// before, and hears of its end only once the window has come. Handing back now would put the user's app in
+  /// front first and let that window come over it, with no hold left to hand it back. So this hands nothing back
+  /// and says nothing of the front. The front goes to the act (leftFronts), which notes its raise there and hands
+  /// back as it leaves the raise, to where the user was when the hold first took the front (raiseEnded).
   public func foregroundHandback(_ l: Lease) -> ForegroundHandback {
     // Before anything else: a dropped or expired lease never leaves a button held down.
     if l.foreground { releasePointer(forLease: l.id) }
     // A hold that sent nothing in front still hands back what it took over from a watch as it began.
     if l.foreground { claimOwedFront(agent: l.agent.id) }
-    guard l.foreground, let h = foregroundLock.withLock({ foregroundHolds.removeValue(forKey: l.id) }) else { return ForegroundHandback() }
+    guard l.foreground, let h = foregroundLock.withLock({ () -> ForegroundHold? in
+      guard let h = foregroundHolds.removeValue(forKey: l.id) else { return nil }
+      guard raising[h.agent.id] != nil else { return h }
+      leftFronts[h.agent.id] = leftFronts[h.agent.id].map(h.after) ?? h
+      return nil
+    }) else { return ForegroundHandback() }
+    return giveBack(h)
+  }
+
+  /// Gives back the front and the key window that `h` took, by the rules of a hold's end (foregroundHandback), and
+  /// tells the user that it is over.
+  private func giveBack(_ h: ForegroundHold) -> ForegroundHandback {
     guard h.took || h.keyBack != nil || h.approved else { return ForegroundHandback() }
     defer { platform.notifyForegroundDone(agent: h.agent, reason: h.reason) }
     guard h.took || h.keyBack != nil else { return ForegroundHandback() }
