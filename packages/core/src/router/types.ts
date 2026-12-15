@@ -166,7 +166,10 @@ export interface RouteContext {
    * a host that guards reads of the tree checks the caller here.
    */
   pageFrame?(): Promise<PageFrame | undefined>
-  /** Told each time a scroll_until route has scrolled the window, so a host can retire what it knew about where things were. */
+  /**
+   * Told each time a route has scrolled the window, so a host can retire what it knew about where things were: a
+   * step of scroll_until, an element the tree brought into view, and one a page scrolled into view to find it.
+   */
   scrolled?(): void
   /**
    * False keeps the pasteboard out of every act a route sends with text (ActRequest.paste): a host sets it for a
