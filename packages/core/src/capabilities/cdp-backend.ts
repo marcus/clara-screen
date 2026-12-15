@@ -420,6 +420,11 @@ const PAGE_VALUE = `value => typeof value === 'string' ? value : typeof value ==
  *   checkbox, a radio button and a select, which is what a form sends for them: `on` for a checkbox the page
  *   gave none. It says nothing of the element, so a read does not print it either. (An option holds one too,
  *   and a read lists no option.)
+ *
+ * The `name` attribute is no label either. It is the page's own word for a control, shown nowhere, and radio
+ * buttons share one. A target finds only a field that takes text by it (the `textfield` role), where it often
+ * stands for a label that the page shows beside the field without linking the two: by the whole of it, after
+ * every element that shows the words and after one that a number names, and before what only has the words in it.
  */
 const PAGE_LISTED = 'a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label'
 /** Whether an element's `value` is one it never shows: that of a list item, a button, a select, a checkbox or a radio button. Evaluates to the function. */
@@ -521,7 +526,7 @@ const LOCATE = `(q => {
   const visible = el => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
   let listed = null;
   const named = e => !unshown(e) && !secret(e) && !e.getAttribute('aria-label') && !e.innerText && (listed || (listed = new Set(document.querySelectorAll('${PAGE_LISTED}')))).has(e);
-  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('alt'), typeof el.value === 'string' && el.value && !range(el) && named(el) ? el.value : null, el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
+  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('alt'), typeof el.value === 'string' && el.value && !range(el) && named(el) ? el.value : null, el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
   let el = null;
   if (q.selector) el = document.querySelector(q.selector);
   else {
@@ -532,7 +537,8 @@ const LOCATE = `(q => {
     const pool = Array.from(document.querySelectorAll(role && tags[role] ? tags[role] : role ? '[role=' + role + ']' : '*')).filter(visible);
     const own = e => secret(e) ? '' : norm(Array.from(e.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join(' '));
     const number = e => (typeof e.value === 'number' || range(e)) && named(e) ? norm(String(e.value)) : '';
-    const tests = [e => label(e).some(v => norm(v) === want), e => own(e) === want, e => norm(e.innerText) === want, e => number(e) === want, e => label(e).some(v => norm(v).includes(want)), e => own(e).includes(want), e => norm(e.innerText).includes(want)];
+    const fieldName = e => { const n = e.getAttribute('name'); return n && typeof e.matches === 'function' && e.matches(tags.textfield) ? norm(n) : ''; };
+    const tests = [e => label(e).some(v => norm(v) === want), e => own(e) === want, e => norm(e.innerText) === want, e => number(e) === want, e => fieldName(e) === want, e => label(e).some(v => norm(v).includes(want)), e => own(e).includes(want), e => norm(e.innerText).includes(want)];
     for (const t of tests) {
       const hits = pool.filter(t);
       if (hits.length) { el = hits.reduce((a, b) => (a.contains(b) ? b : a)); break; }

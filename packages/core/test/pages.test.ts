@@ -2598,6 +2598,75 @@ test('a real page: words find the button that shows them and not a checkbox, a r
   } finally { await chrome.stop() }
 })
 
+test('the name attribute finds a field that takes text, as a whole and after what shows the words, and it finds no checkbox, radio button, button, select or range', async () => {
+  const button = (text: string) => holding('', 'button', {}, text)
+  // A form whose labels are not linked to its fields: the word Email is shown beside a field, and only the
+  // field's name attribute ties the two.
+  const mail = () => holding('', 'input', { name: 'email' })
+  const form = answering([element('span', {}, 'Email'), mail()])
+  assert.deepEqual([await rowOf(form, { name: 'Email' }), await rowOf(form, { name: 'Email', role: 'textfield' }), await rowOf(answering([mail()]), { name: 'email' })], ['span 0', 'input 1', 'input 0'])
+  // As a whole only. A text area is found as an input is, and so is a field whose content is withheld.
+  assert.deepEqual([await rowOf(answering([mail()]), { name: 'mail' }), await rowOf(answering([holding('', 'textarea', { name: 'notes' })]), { name: 'Notes' }), await rowOf(answering([holding('tide-4-kelp', 'input', { type: 'password', name: 'passphrase' })]), { name: 'passphrase' })],
+    [undefined, 'textarea 0', 'input 0'])
+  // After a label that equals the words and after an element that a number names, and before a label that only
+  // has the words in it.
+  assert.equal(await rowOf(answering([mail(), holding('', 'input', { placeholder: 'Email' })]), { name: 'email' }), 'input 1')
+  assert.equal(await rowOf(answering([holding('', 'input', { name: '5' }), holding(5, 'ferry-slider', { role: 'slider' })]), { name: '5' }), 'ferry-slider 1')
+  assert.equal(await rowOf(answering([holding('', 'input', { placeholder: 'Your email address' }), mail()]), { name: 'email' }), 'input 1')
+  // What takes no text is never found by its name attribute. Radio buttons share one, and a checkbox named save
+  // is not the button that says Save.
+  const never: [kind: string, part: () => ReturnType<typeof holding>][] = [
+    ['a checkbox', () => holding('on', 'input', { type: 'checkbox', name: 'save' })],
+    ['a radio button', () => holding('on', 'input', { type: 'radio', name: 'save' })],
+    ['a button', () => holding('', 'button', { name: 'save' }, 'Keep')],
+    ['an input that is a button', () => holding('Keep', 'input', { type: 'submit', name: 'save' })],
+    ['a select', () => holding('0', 'select', { name: 'save' }, 'All routes')],
+    ['a range', () => holding('3', 'input', { type: 'range', name: 'save' })],
+  ]
+  for (const [kind, part] of never) {
+    assert.deepEqual([await rowOf(answering([part()]), { name: 'save' }), await rowOf(answering([part(), button('Save')]), { name: 'Save' })], [undefined, 'button 1'], kind)
+  }
+})
+
+test('a real page: words find the button that shows them and not a checkbox, a radio button or a button of that name attribute, and a field whose label is not linked to it is still found and filled by its name attribute', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0; font: 16px/24px sans-serif">
+      <div><span id="word">Email</span> <input id="mail" name="email"></div>
+      <div><input id="keep" type="checkbox" name="save"> <button id="save" type="button">Save</button></div>
+      <div><input id="lower" type="radio" name="deck"> <input id="upper" type="radio" name="deck"> <button id="deck" type="button">Deck</button></div>
+      <div><button id="go" type="button" name="search">Go</button> <button id="search" type="button">Search</button></div>
+      <div><select id="route" name="line"><option>All routes</option></select></div>
+      <script>
+        const clicks = []
+        window.__clicks = () => clicks.splice(0)
+        document.addEventListener('click', event => clicks.push(event.target.id || event.target.tagName.toLowerCase()))
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    const clicks = () => page.evaluate<string[]>('window.__clicks()')
+    const click = async (target: { name?: string; role?: string }) => {
+      const result = await session.intent(agent, { verb: 'click', window, target, strategy: 'cdp' })
+      return [result.ok, result.sent, result.error?.detail?.reason, await clicks()]
+    }
+    // The words are on a button, and it hears the click: not the checkbox named save, not the first of the radio
+    // buttons named deck, not the button named search that says Go.
+    assert.deepEqual(await click({ name: 'Save' }), [true, true, undefined, ['save']])
+    assert.deepEqual(await click({ name: 'Deck' }), [true, true, undefined, ['deck']])
+    assert.deepEqual(await click({ name: 'Search' }), [true, true, undefined, ['search']])
+    // A select is not found by its name attribute, and nothing is sent.
+    assert.deepEqual(await click({ name: 'Line' }), [false, false, 'target_not_found', []])
+    // The word Email is shown beside its field and is not linked to it. A click by it goes to the word, and with
+    // the role of a text field to the field, which only its name attribute ties to the word.
+    assert.deepEqual(await click({ name: 'Email' }), [true, true, undefined, ['word']])
+    assert.deepEqual(await click({ name: 'Email', role: 'textfield' }), [true, true, undefined, ['mail']])
+    // So text for the field by that word still goes into the field.
+    const set = await session.intent(agent, { verb: 'set_field', window, target: { name: 'Email' }, text: 'ada@ferry.example', strategy: 'cdp' })
+    assert.deepEqual([set.ok, await page.evaluate('document.getElementById("mail").value')], [true, 'ada@ferry.example'])
+  } finally { await chrome.stop() }
+})
+
 // A click over DevTools looks at its point first
 
 test('a click over DevTools asks the page what is at its point before the press: one that would land on something else, or on a password field, is not sent', async () => {
