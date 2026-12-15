@@ -20,7 +20,7 @@ import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
 import type { AxTreeOptions, AxTreeReply, FrontTaken, HelperReadTextReply, OpenUrlReply, TextRow } from '../capabilities/helper-port.ts'
 import type { NoPage } from '../capabilities/helper-port.ts'
 import { withoutPage } from '../capabilities/helper-port.ts'
-import { CONNECTION_LOST, HelperVlaSurface, bounded, windowFromHelper } from '../capabilities/helper-port.ts'
+import { CONNECTION_LOST, HelperVlaSurface, bounded, heldRole, windowFromHelper } from '../capabilities/helper-port.ts'
 import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
 import { countingSent, sentSoFar } from '../capabilities/sent.ts'
@@ -976,12 +976,17 @@ const ACTED_LABEL_BYTES = AX_ONLY_MATCH_BYTES
  * characters, with `labelLeft` for the bytes that leaves out, as the element of a read says it (axElement). An
  * element whose label fits is returned as it is, with no new key. This is done where an answer leaves the session
  * and not where the helper's reply is read: core itself uses the whole label, for the audit line's check that a
- * label does not show the text that was typed, and to find a field again by its name.
+ * label does not show the text that was typed, and to find a field again by its name. Its role is held too, to
+ * the limit of a role in a refusal (heldRole): the app says it, at any length, and it is no label, so nothing
+ * counts what a cut left out.
  */
 function heldActed<T>(acted: T): T {
-  if (!isObject(acted) || typeof acted.label !== 'string') return acted
-  const { text, left } = bounded(acted.label, ACTED_LABEL_BYTES)
-  return left ? { ...acted, label: text, labelLeft: left } : acted
+  if (!isObject(acted)) return acted
+  const role = typeof acted.role === 'string' ? heldRole(acted.role) : undefined
+  const label = typeof acted.label === 'string' ? bounded(acted.label, ACTED_LABEL_BYTES) : undefined
+  const cut = role !== undefined && role !== acted.role
+  if (!cut && !label?.left) return acted
+  return { ...acted, ...(cut ? { role } : {}), ...(label?.left ? { label: label.text, labelLeft: label.left } : {}) }
 }
 
 /** How a command went: whether it ended well, what it printed, and whether it was stopped for taking too long. */
