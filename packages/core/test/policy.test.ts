@@ -400,6 +400,57 @@ test('authorize records every outcome, and a broken sink cannot break a decision
   }
 })
 
+test('a decision\'s line keeps a description on one line and as far as 256 characters, and the person who approves is handed it as it came', async () => {
+  const entries: AuditEntry[] = [], shown: (string | undefined)[] = []
+  const engine = new PolicyEngine({ defaultProfile: 'supervised' }, { audit: { record: e => { entries.push(e) } }, approvals: { requestApproval: async asked => { shown.push(asked.targetDescription); return { approved: true } } } })
+  const kept = async (targetDescription: string | undefined, auditDescription?: string): Promise<unknown> => {
+    await engine.authorize({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, ...(targetDescription !== undefined ? { targetDescription } : {}), ...(auditDescription !== undefined ? { auditDescription } : {}) })
+    return entries.at(-1)!.detail?.targetDescription
+  }
+  // A description that fits is on the line as it came, one of exactly 256 characters included.
+  assert.deepEqual([await kept('click "Send" in Mail'), await kept('x'.repeat(256))], ['click "Send" in Mail', 'x'.repeat(256)])
+  // One line: a break, a tab and a run of spaces are each one space, and none stands at either end. The person who
+  // approves is handed the words as they came.
+  const broken = '  click\n"Send"\r\n\tin   Mail \n'
+  assert.deepEqual([await kept(broken), shown.at(-1)], ['click "Send" in Mail', broken])
+  // A description of any length is a line of 256 characters and a mark, whoever wrote it and whatever it is made
+  // of. One character over is cut too.
+  assert.equal(await kept('Ledger '.repeat(149_797)), `${'Ledger '.repeat(37).slice(0, 256)}…`)
+  assert.equal(await kept('x'.repeat(257)), `${'x'.repeat(256)}…`)
+  assert.ok(entries.every(e => JSON.stringify(e).length < 2048), String(entries.map(e => JSON.stringify(e).length)))
+  // Characters are counted, not the places they take in a string, and half of one is never kept: here the part that
+  // is read ends in the middle of a character.
+  const ship = '\u{1F6A2}'
+  assert.equal(await kept(ship.repeat(300)), `${ship.repeat(256)}…`)
+  const halved = await kept(`x${' '.repeat(1000)}${'y'.repeat(22)}${ship}${'z'.repeat(50)}`)
+  assert.deepEqual([halved, /[\uD800-\uDFFF]/.test(String(halved))], [`x ${'y'.repeat(22)}…`, false])
+
+  // Whoever asks may hand the line a text of its own. The line keeps that one, held the same way, and the person
+  // who approves is shown the other and never this one.
+  assert.deepEqual([await kept('reload in Timetable for the north pier', 'reload in Harbor Browser'), shown.at(-1)], ['reload in Harbor Browser', 'reload in Timetable for the north pier'])
+  assert.equal(await kept('reload in Timetable for the north pier', `reload in ${'Harbor '.repeat(100)}`), `${`reload in ${'Harbor '.repeat(100)}`.slice(0, 256)}…`)
+  assert.equal(await kept(undefined, 'reload in Harbor Browser'), 'reload in Harbor Browser')
+  assert.equal(shown.at(-1), undefined)
+  // An empty one: the line has no description, and does not fall back on what the person was shown.
+  assert.equal(await kept('reload in Timetable for the north pier', ''), undefined)
+  assert.deepEqual(['targetDescription' in entries.at(-1)!.detail!, shown.at(-1)], [false, 'reload in Timetable for the north pier'])
+  assert.equal(entries.some(e => 'auditDescription' in e.detail! || JSON.stringify(e).includes('auditDescription')), false, 'the line has one key for it, the one it always had')
+
+  // A request with target facts has no description on its line, whichever text it came with: there a line keeps
+  // no words about the target at all.
+  const facts = { act: 'press', method: 'ax', bundle: MAIL, window: 11, generation: 1, title: 'Compose', role: 'AXButton', label: 'Send', secure: false, ref: 'e3' } as const
+  await engine.authorize({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, targetDescription: 'press "Send" in Compose', auditDescription: 'press in Mail', facts })
+  assert.deepEqual([entries.at(-1)!.effect, 'targetDescription' in entries.at(-1)!.detail!], ['allow', false])
+
+  // A denial that was made before any app was looked up is held the same way: what was asked for is on its line as
+  // it was typed, as far as a line goes.
+  const looking = new PolicyEngine({ defaultProfile: 'readonly' }, { audit: { record: e => { entries.push(e) } } })
+  const path = `/Applications/${'Harbor Ledger '.repeat(40)}.app`
+  looking.deniedWhateverApp(agent, 'act.background', 'open /Applications/Calculator.app')
+  looking.deniedWhateverApp(agent, 'act.background', `open ${path}`)
+  assert.deepEqual(entries.slice(-2).map(e => e.detail?.targetDescription), ['open /Applications/Calculator.app', `${`open ${path}`.slice(0, 256)}…`])
+})
+
 test('a profile that denies a class whatever the app is says so before any app is known', () => {
   const entries: AuditEntry[] = []
   const engine = new PolicyEngine(

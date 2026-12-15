@@ -39,6 +39,7 @@ import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, Shot
 import { actAudit, actRefusal, awayAudit, refusalAudit, shotAudit } from './act-audit.ts'
 import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIntent, pasteboardOf, revealAndTrack, unchangedHeader } from './router.ts'
 import { refuseNamedHost, refuseWrittenHost, shownHost, webAddress, type AddressProbe } from './web-address.ts'
+import { keptName, keptPath, keptSentence } from './act-audit.ts'
 import type { CheckedRoute } from './router.ts'
 import type { AfterShot, Intent, IntentResult, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 
@@ -1307,6 +1308,16 @@ function namesInput(refusal: ScreenRefusal): boolean {
     || (Array.isArray(d.tried) && d.tried.some(way => way?.delivered === true))
 }
 
+/**
+ * What is asked for, in two texts. `shown` is what a person who approves is told. `kept` is what the decision's
+ * line on the audit trail holds (PolicyRequest.auditDescription), and it names nothing a window shows beyond what
+ * the rules for a label let through: not a title, not a pointer model's instruction, a DevTools method cut as a
+ * ref is, and a menu's items as a label is kept (act-audit.ts).
+ */
+interface Described { shown: string; kept: string }
+/** Where an act goes, as the audit trail keeps it: the app's name, or the window's number. Never a title, which is what the window shows. */
+const keptWhere = (info: WindowInfo, window: number = info.window): string => info.app || `window ${window}`
+
 type LeaveForeground = () => Promise<boolean | undefined>
 /** A foreground hand-back as a reply reports it: the helper's answer, and its reason beside a false when it gave one. */
 export interface HandbackFields { focusRestored: boolean; focusNote?: string }
@@ -1552,9 +1563,11 @@ export class DesktopSession {
   }
 
   /** Policy says yes, or this throws the refusal. `approvedEarlier` is one intent's memory of what a person said yes to, so each class is asked about once. */
-  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, targetDescription?: string, facts?: TargetFacts, approvedEarlier?: Set<ActionClass>, beforeAsking?: () => void): Promise<void> {
+  private async authorize(caller: Caller, actionClass: ActionClass, info?: WindowInfo, described?: string | Described, facts?: TargetFacts, approvedEarlier?: Set<ActionClass>, beforeAsking?: () => void): Promise<void> {
     // A person is not asked about an act on behalf of a caller that is stopped. Reads go on.
     if (isActClass(actionClass)) this.refuseStopped(caller)
+    // What is asked for, as one text or as two: the one a person is shown, and the one the decision's line keeps.
+    const targetDescription = typeof described === 'string' ? described : described?.shown, kept = typeof described === 'string' ? undefined : described?.kept
     // When the live helper owns foreground handoff prompting, let `lease_set` decide (auto-pass if idle, show the
     // non-activating pill if the user is active) rather than pre-blocking or sleeping idleMs before asking.
     const foregroundHandoff = actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
@@ -1574,6 +1587,7 @@ export class DesktopSession {
       ...(foregroundHandoff ? { foregroundHandoff: true } : {}),
       ...(userActive !== undefined ? { userActive } : {}),
       ...(facts ? { facts } : targetDescription ? { targetDescription } : {}),
+      ...(!facts && kept !== undefined ? { auditDescription: kept } : {}),
     }
     if (beforeAsking && this.policy.evaluate(request).effect === 'prompt') beforeAsking()
     const decision = await this.policy.authorize(request)
@@ -3699,6 +3713,9 @@ export class DesktopSession {
     const answering = request.act === 'dialog' ? this.registry.cdpFor(request.window)?.dialog : undefined
     const what = request.act === 'dialog' && (rest.name === 'accept' || rest.name === 'dismiss') ? `${rest.name} ${answering?.type ?? 'dialog'}` : request.act
     const describe = targetDescription ?? `${what} in ${info.app ?? info.title ?? `window ${request.window}`}`
+    // What the decision's line keeps of that: never the window's title, and the words an embedding host gave only
+    // where they do not read like an address or a path. The person who approves is shown `describe`.
+    const described: Described = { shown: describe, kept: keptSentence(targetDescription) ?? `${what} in ${keptWhere(info, request.window)}` }
     // An answer may name the kind of dialog it is for. With another kind open it is for a dialog that is not there:
     // nothing is answered, and nobody is asked to approve it.
     const otherKind = (open: PageDialog | undefined): ScreenRefusal | undefined => request.act !== 'dialog' || meant === undefined || !open || open.type === meant ? undefined
@@ -3727,10 +3744,10 @@ export class DesktopSession {
       await this.authorize(caller, 'observe.ax', info)
     } else {
       if (request.borrowFocus === true && actionClass === 'act.sensitive') {
-        await this.authorize(caller, 'act.foreground', info, describe)
+        await this.authorize(caller, 'act.foreground', info, described)
       }
       // A picture that went stale, or a point that is a pixel of one, is refused before a person is asked to approve the click.
-      await this.authorize(caller, actionClass, info, describe, undefined, undefined, () => {
+      await this.authorize(caller, actionClass, info, described, undefined, undefined, () => {
         try {
           stillGood()
           const other = otherKind(answering)
@@ -3985,7 +4002,8 @@ export class DesktopSession {
    * window's accessibility tree, so the caller must be allowed to read that, as for any other read of it.
    */
   private async pageFrame(caller: Caller, info: WindowInfo): Promise<PageFrame | undefined> {
-    if (info.window >= 0 && this.registry.cdpFor(info.window)) await this.authorize(caller, 'observe.ax', info, `Find where the page shows in ${info.app ?? info.title ?? `window ${info.window}`}, to place a point in it`)
+    const find = (where: string): string => `Find where the page shows in ${where}, to place a point in it`
+    if (info.window >= 0 && this.registry.cdpFor(info.window)) await this.authorize(caller, 'observe.ax', info, { shown: find(info.app ?? info.title ?? `window ${info.window}`), kept: find(keptWhere(info)) })
     return this.registry.pageFrame(info.window, info.frame)
   }
 
@@ -4114,7 +4132,10 @@ export class DesktopSession {
     const page = this.registry.cdpFor(request.window)
     if (!page) throw new ScreenRefusal('unavailable', `no DevTools target is attached to window ${request.window}`)
     const actionClass = this.actClass(info, false)
-    await this.authorize(caller, actionClass, info, `${request.method} in ${info.title ?? 'a page'}`)
+    // A person who approves is told the title of the page or the window, which is theirs to see. The audit trail
+    // keeps the method and the app, as it does of an act there: a title is what the page shows, and one with none
+    // is listed by its address.
+    await this.authorize(caller, actionClass, info, { shown: `${request.method} in ${info.title ?? 'a page'}`, kept: `${keptName(request.method)} in ${info.app || 'a page'}` })
     const lease = await this.lease(caller, request.window)
     // An answer to a dialog that is sent by its method name leaves the words a dialog act leaves: which answer, to what kind.
     const answer = request.method === 'Page.handleJavaScriptDialog' ? { answer: request.params?.accept === true ? 'accept' : 'dismiss', ...(page.dialog ? { dialog: page.dialog.type } : {}) } : {}
@@ -4131,7 +4152,7 @@ export class DesktopSession {
       this.windowCache.delete(request.window)
     })
     this.leases.touch(request.window)
-    this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: request.method, ...answer } })
+    this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: keptName(request.method), ...answer } })
     return result
   }
 
@@ -4147,7 +4168,9 @@ export class DesktopSession {
     const info = await this.windowInfo(request.window)
     const actionClass = this.actClass(info, foreground)
     await this.authorize(caller, 'observe.pixels', info)
-    await this.authorize(caller, actionClass, info, `pointer model: ${instructions[0]}`)
+    // A person who approves reads the instruction. The audit trail keeps none of it, here as on the call's own
+    // line: it is the caller's own text at any length, and it can say what to type.
+    await this.authorize(caller, actionClass, info, { shown: `pointer model: ${instructions[0]}`, kept: `pointer model in ${keptWhere(info, request.window)}` })
     const vla = this.registry.vla
     if (!vla?.configured) throw new ScreenRefusal('vla_unavailable', 'no pointer model endpoint is configured', { detail: { reason: 'unconfigured' } })
     const health = await vla.health()
@@ -4248,7 +4271,11 @@ export class DesktopSession {
     const describe = guarded ? intent.verb : describeIntent(intent, info.app ?? info.title ?? `window ${intent.window}`)
     // What a person is asked about a route that takes the front. The rule that asks and the class can be the same as
     // for the background routes, so the words say what is new. A menu path is walked through accessibility there too.
-    const describeInFront = `${describe}, brought to the front${intent.verb === 'menu' ? '' : ', with the real pointer or keyboard'}`
+    const inFront = (text: string): string => `${text}, brought to the front${intent.verb === 'menu' ? '' : ', with the real pointer or keyboard'}`
+    const describeInFront = inFront(describe)
+    // What the decision's line keeps of either: a menu's path as a label is kept, and never the window's title.
+    const keptPathOf = intent.verb === 'menu' ? keptPath((intent as { path?: unknown }).path) : undefined
+    const kept = guarded ? intent.verb : `${intent.verb}${keptPathOf ? ` ${keptPathOf}` : ''} in ${keptWhere(info, intent.window)}`
     const allow = (actionClass: ActionClass) => this.authorize(caller, actionClass, info, undefined, undefined, approved)
     // The pictures this intent aims by are checked again each time a route waited for a person: what the owner did
     // to the window meanwhile makes them stale. The points were made from them once, above, and stay as they are.
@@ -4300,7 +4327,7 @@ export class DesktopSession {
           if (pictures) current = await this.windowInfo(intent.window)
           // Before a person is asked, as for an act, and again after the answer, against the window as it is then.
           let asked = false
-          await this.authorize(caller, this.actClass(info, foreground), info, foreground ? describeInFront : describe, undefined, foreground ? approvedInFront : approved, () => { stillGood(); asked = true })
+          await this.authorize(caller, this.actClass(info, foreground), info, foreground ? { shown: describeInFront, kept: inFront(kept) } : { shown: describe, kept }, undefined, foreground ? approvedInFront : approved, () => { stillGood(); asked = true })
           if (asked && pictures) current = await this.windowAgain(intent.window)
           stillGood()
         }
