@@ -34,6 +34,16 @@ native/proof/background.sh
 
 The script opens Clara Screen Test behind other windows, drives controls and a canvas, and checks the app’s own events, pointer position and focus. The agent cursor and outline are visible. The test app starts a new event log for each run.
 
+## Hosted runner
+
+The `Hosted proofs` workflow runs [`hosted/run.sh`](hosted/run.sh) on a GitHub-hosted macOS runner, a disposable Mac with a logged-in desktop and nobody at it. It starts when a pull request changes something under `native/proof/hosted` or the workflow file, and when started by hand with a choice of runner image. No other pull request starts it.
+
+The workflow is not turned on yet. Its file is kept at [`hosted/workflow/hosted-proofs.yml`](hosted/workflow/hosted-proofs.yml) until a maintainer who may change workflow files moves it to `.github/workflows/`; [the note beside it](hosted/workflow/README.md) has the three commands.
+
+The workflow file is a fixed shell. It checks out the repository, sets up Node, calls that one script and keeps its results directory as the `hosted-proofs` artifact. What runs on the runner is decided by the script and the files beside it. Each of them refuses to run anywhere but a hosted runner. Never run them on a personal Mac. A hosted run’s log and artifact are public: they hold facts about the runner image and pictures of the runner’s own desktop.
+
+The script runs one part today, the [probe](hosted/probe.sh), which reports what the runner offers these proofs and changes nothing on it. It prints the macOS version and model, whether System Integrity Protection is on, the console session and its user, whether a program started by the job may use Accessibility and Screen Recording, the displays and the apps with windows on screen, and it keeps one screenshot of the runner’s desktop. The permission checks are the read-only ones the helper makes about itself. The report is on the run’s summary page and in the artifact as `probe/report.txt`, beside `probe/desktop.png`.
+
 ## Evidence
 
 Both runners accept an output directory as the first argument. Defaults are dated directories under `~/Library/Caches/clara-screen/proofs/`. Read `verdict.json` first. Logs, frames and captures can contain private data. Keep them local and remove them when finished. The [eval suite](../../evals/README.md) uses the same guest setup for comparisons.
