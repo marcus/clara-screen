@@ -4178,6 +4178,20 @@ test('a check on a browser window read without its page is inconclusive for what
   await session.close()
 })
 
+test('a word target cannot pick a toolbar match or claim absence without the page', async () => {
+  const { desktop, session, run } = browserRig()
+  for (const [name, raw, expected, matches] of [['Send order', PAGE_ASKED, PAGE_ASKED, 0], ['Back', PAGE_HIDDEN_RAW, PAGE_HIDDEN, 1]] as const) {
+    run([{ noPage: raw }])
+    await assert.rejects(session.act(alice, { window: MAIL, act: 'press', target: { name } }), (e: any) => {
+      assert.deepEqual([e.code, e.sent, e.retryable, e.detail.matches, e.detail.noPage, e.detail.reason],
+        ['stale_ref', false, expected.retryable, matches, expected, expected.reason])
+      return true
+    })
+  }
+  assert.deepEqual(desktop.acts(), [])
+  await session.close()
+})
+
 test('an act by name on a browser window read without its page is refused with why the page is not there, and nothing is sent', async () => {
   const { desktop, registry, session, toolbar, run } = browserRig()
   const press = (exactName: string) => session.act(alice, { window: MAIL, act: 'press', target: { exactName } })
@@ -4204,7 +4218,7 @@ test('an act by name on a browser window read without its page is refused with w
   const router = new IntentRouter(registry, { scrollSettleMs: 0, focusSettleMs: 0 })
   run([{ noPage: PAGE_ASKED }])
   const asked = await router.click(MAIL, { exactName: 'Send order' })
-  assert.deepEqual([asked.ok, asked.error?.code, asked.error?.retryable, asked.error?.detail?.reason, asked.error?.detail?.noPage, asked.triedBackends], [false, 'not_found', undefined, 'page_asked', PAGE_ASKED, []])
+  assert.deepEqual([asked.ok, asked.error?.code, asked.error?.retryable, asked.error?.detail?.reason, asked.error?.detail?.noPage, asked.triedBackends], [false, 'not_found', true, 'page_asked', PAGE_ASKED, []])
   assert.match(asked.error!.message, /^No element is named "Send order" in what was read, and the window's page was not in it: /)
   run([{ noPage: PAGE_HIDDEN_RAW }])
   const hidden = await router.click(MAIL, { exactName: 'Back' })

@@ -266,7 +266,7 @@ export interface AxUnresolved { message: string; retryable: boolean; detail: { r
  * The matches of a search, best first. `truncated`: the read that listed them was cut short or ran out of time, so
  * there may be more. `timedOut`: it ran out of time, which the next read may not.
  */
-interface AxSearch { found: AxNode[]; truncated: boolean; timedOut: boolean }
+interface AxSearch { noPage?: NoPage; found: AxNode[]; truncated: boolean; timedOut: boolean }
 /** A read by exact name, as the helper answered it. */
 export interface AxNamedRead { window: number; text: string; refs: number; truncated: boolean; uniqueRef?: string; generation?: number; cached?: boolean; timedOut?: boolean; offscreen?: number; noPage?: NoPage }
 
@@ -618,7 +618,7 @@ export class AxBackend implements CapabilityBackend {
     // What a write prefers is told to the order here too: it leaves out what only holds the words beside an exact
     // match, and the title bar's button must not be that exact match where a field holds them.
     const how: AxMatchOptions = { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}) }
-    const match = (reply: AxTreeReply): AxSearch => ({ found: matchAxNodes(parseAxText(reply.text), query, how), truncated: reply.truncated || reply.raw.timed_out === true, timedOut: reply.raw.timed_out === true })
+    const match = (reply: AxTreeReply): AxSearch => ({ ...(reply.noPage ? { noPage: reply.noPage } : {}), found: matchAxNodes(parseAxText(reply.text), query, how), truncated: reply.truncated || reply.raw.timed_out === true, timedOut: reply.raw.timed_out === true })
     const reply = await read(false)
     return { ...match(reply), ...(reply.offscreen ? { past: async () => match(await read(true)) } : {}) }
   }
@@ -698,7 +698,7 @@ export class AxBackend implements CapabilityBackend {
     // A role alone names nothing more exactly than the element in view that has it.
     const settled = (nodes: readonly AxNode[]) => exact(nodes) && (!words || tier(nodes[0]!) === 0)
     const inView = await this.search(window, query, options)
-    let alike = best(inView.found), truncated = inView.truncated, timedOut = inView.timedOut, cut = false
+    let noPage = inView.noPage, alike = best(inView.found), truncated = inView.truncated, timedOut = inView.timedOut, cut = false
     const titleBar = alike.length > 0 && alike.every(n => n.titleBar)
     if (options.offscreen && inView.past && (!settled(alike) || titleBar)) {
       const past = await inView.past()
@@ -709,10 +709,18 @@ export class AxBackend implements CapabilityBackend {
         // What a cut read brought may be one of several. Where its best is what matched in view already (the title
         // bar's own button), it brought nothing, and that answer stands as the whole read in view gave it.
         cut = past.truncated && there.some(n => !alike.some(seen => seen.ref === n.ref))
-        alike = there; truncated = past.truncated; timedOut = past.timedOut
+        noPage = past.noPage; alike = there; truncated = past.truncated; timedOut = past.timedOut
       }
     }
     const first = alike[0]
+    // An act needs one definite match. A toolbar match can have a namesake on the missing page.
+    if (options.unsure && noPage && alike.length <= 1) {
+      return {
+        message: `The window's page was missing from the read: ${withoutPage(noPage)}. ${first ? 'Use the ref if you meant the visible match.' : 'Read the page before choosing a target.'}`,
+        retryable: noPage.retryable,
+        detail: { reason: noPage.reason, noPage, matches: alike.length, truncated, ...(first ? { candidates: [axLine(first)] } : {}) },
+      }
+    }
     if (!first) {
       // No match in a whole read is none. In one that fell short it is not known, and a caller that asked is told
       // so, in the words an exact name gets (exactAxTarget). Only a read that ran out of time may be whole the next time.

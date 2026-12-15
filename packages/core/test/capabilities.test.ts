@@ -4863,11 +4863,11 @@ test("an exact name in a read of a browser's window without its page is neither 
   const twins = 'e31 AXButton "Back" press @6,46 34×34\ne40 AXButton "Back" press @6,86 34×34'
   assert.deepEqual(exactAxTarget({ ...read, text: twins, refs: 2, noPage: asked }, { window: 11, exactName: 'Back' }), {
     message: '2 elements are named "Back". Aim at one by its ref, or narrow by role.',
-    detail: { matches: 2, truncated: false, candidates: twins.split('\n') },
+    retryable: false, detail: { reason: 'target_ambiguous', matches: 2, truncated: false, candidates: twins.split('\n') },
   })
   assert.deepEqual(exactAxTarget({ ...read, text: '', refs: 0, truncated: true, noPage: asked }, { window: 11, exactName: 'Back' }), {
     message: 'No unique AX target: the read was cut short and may not list every match. Read the window and narrow by role or use a ref.',
-    detail: { matches: 0, truncated: true },
+    retryable: false, detail: { reason: 'target_unknown', matches: 0, truncated: true },
   })
 
   // The backend's lookup passes on what the helper said of the page.
