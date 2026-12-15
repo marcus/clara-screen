@@ -5682,6 +5682,9 @@ test('a click or a press between a click and keys with no target takes them over
     ['a click with Control held whose menu the app names, the keyboard on another element', controlClick, { ...menuUp, context_menu: true, keyboard: 'elsewhere' }],
     ['a right click after which a window came up and the read found no menu, the keyboard on another element', rightClick, { method_used: 'event', effect: 'changed', basis: ['chrome'], chrome_opened: [92], context_menu: false, keyboard: 'elsewhere' }],
     ['a right click after which a window came up, with no word on the menu, the keyboard on none', rightClick, { method_used: 'event', effect: 'changed', basis: ['chrome'], chrome_opened: [92], keyboard: 'none' }],
+    // The app's word on the menu is read in an intent's detail too. No window was seen to come up here, so the
+    // word alone says that the menu is up.
+    ['a right click through an intent whose menu the app names, with no window seen to come up and the keyboard on another element', intent({ verb: 'click', target: 'point:10,20', strategy: 'event', button: 'right' }), { method_used: 'event', effect: 'changed', basis: ['menu'], context_menu: true, keyboard: 'elsewhere' }],
   ]
   for (const [name, between, reply] of takes) {
     const { batch, oks, followed } = await go([click, between, keys], [missed, reply])
