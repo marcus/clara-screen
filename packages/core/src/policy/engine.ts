@@ -99,6 +99,13 @@ export class PolicyEngine {
 
   get requiresFacts(): boolean { return this.ports.classify !== undefined }
 
+  /**
+   * Whether a person can be asked where the answer is `prompt`: an approval handler is set up. Without one
+   * `authorize` refuses such a request as `approval_unavailable`. A handler that fails when it is called is found
+   * out only by calling it.
+   */
+  get asks(): boolean { return this.ports.approvals !== undefined }
+
   profiles(): RiskProfile[] { return [...this.profileMap.values()] }
 
   /** The profile that applies to a caller, and why. */

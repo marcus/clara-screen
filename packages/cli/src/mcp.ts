@@ -315,7 +315,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   {
     name: 'desktop_look',
     description: 'Screenshot a window. Returns a shot id and the image path. When occluded is true, the windows in occludedBy cover the entire image region. Pixels may be stale, so prefer desktop_ax. Shot pixels can be used as targets in this process or a later one. edge sets the longest side in pixels, and the result\'s edge says when the image came back smaller (clamped). crop takes only part of the window, and the result\'s crop says whether it was applied. ms and bytes say what the picture cost: the helper\'s time and the file\'s size.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side of the image in pixels (default 1280; the helper has a ceiling).' }, crop: { description: 'Part of the window in window points from its top left: {x, y, width, height} or "x,y,w,h". Or a rectangle seen in an earlier look, in that image\'s pixels, whatever its crop and scale: {shot, x, y, width, height} or "shot:<id>:x,y,w,h". Past that image\'s edge it is cut, and the result\'s crop says cut.', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image.' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side of the image in pixels (default 1280; the helper has a ceiling).' }, crop: { description: 'Part of the window in window points from its top left: {x, y, width, height} or "x,y,w,h". Or a rectangle seen in an earlier look, in that image\'s pixels, whatever its crop and scale: {shot, x, y, width, height} or "shot:<id>:x,y,w,h". Past that image\'s edge it is cut, and the result\'s crop says cut.', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image (ax, or axWithheld).' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
   },
   {
     name: 'desktop_read_text',
@@ -390,7 +390,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   },
   {
     name: 'desktop_health',
-    description: 'Which backends work right now (ax, window_event, foreground_event, cdp, vla), the helper version and buildVersion in backends.ax.detail, any blocker (locked, tcc_modal, auth_sheet, verification_gate), leases, and the pointer model endpoints.',
+    description: 'Which backends work right now (ax, window_event, foreground_event, cdp, vla), the helper version and buildVersion in backends.ax.detail, any blocker (locked, tcc_modal, auth_sheet, verification_gate), leases, the pointer model endpoints, and afterShot: true where the session takes a picture after every act and intent.',
     inputSchema: { type: 'object', additionalProperties: false, properties: { force: { type: 'boolean', description: 'Probe again, ignoring cached results and open circuits.' } } },
   },
   {

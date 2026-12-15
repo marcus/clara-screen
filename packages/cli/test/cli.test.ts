@@ -5289,6 +5289,107 @@ test('over MCP an orient call with look attaches its picture, and the server and
   await rt.session.close()
 })
 
+test('over MCP, in a batch, from the tool table and in an orient call, an annotated look gives its legend only to a caller that may read the tree', async () => {
+  type Sent = { content: { type: string; text?: string }[]; structuredContent: any; isError: boolean }
+  const call = async (rt: Runtime, name: string, args: object) =>
+    (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!.result as Sent
+  const look = { window: 4800, annotate: true }
+  // The helper sends the window's tree with an annotated picture (FerryHelper): a line for each element.
+  const OF_TREE = /AXButton|Sailing/
+
+  // The tool list names both keys where it says what annotate does, and the skill says what they are.
+  const annotate = (TOOLS.find(t => t.name === 'desktop_look')!.inputSchema.properties as Record<string, { description?: string }>).annotate!
+  assert.match(annotate.description!, /\(ax, or axWithheld\)/)
+  assert.ok(skillSource.includes('The result has `ax`, the list of them, or `axWithheld`, which says why policy keeps that text from you'))
+
+  // A caller that may read the tree gets the legend over MCP, as before.
+  const reader = await ferry()
+  const told = await call(reader.rt, 'desktop_look', look)
+  assert.deepEqual([told.isError, told.structuredContent.ax, 'axWithheld' in told.structuredContent], [false, FERRY_TREE, false])
+  await reader.rt.session.close()
+
+  // A caller that may look and may not read the tree: by a rule that denies the read, and by one that needs a
+  // person's yes for it. The stock runtime has nothing set up to ask, so that read is refused there, and the word
+  // is the code it is refused with.
+  for (const [ax, word] of [['deny', 'policy_denied'], ['prompt', 'approval_unavailable']] as const) {
+    const made = await ferry({ profile: 'pictures', effects: { 'observe.ax': ax } })
+    // tools/call: the picture with its marks and the word, and no line of the tree in what the server says.
+    const seen = await call(made.rt, 'desktop_look', look)
+    assert.deepEqual([seen.isError, seen.structuredContent.path, seen.structuredContent.axWithheld, 'ax' in seen.structuredContent, seen.content.map(c => c.type)], [false, SHOT, word, false, ['text', 'image']], ax)
+    assert.doesNotMatch(seen.content[0]!.text!, OF_TREE)
+    // A step of a batch.
+    const batch = await call(made.rt, 'desktop_batch', { steps: [{ tool: 'desktop_look', args: look }] })
+    const step = batch.structuredContent.results[0] as { ok: boolean; result: Record<string, unknown> }
+    assert.deepEqual([batch.isError, step.ok, step.result.axWithheld, 'ax' in step.result], [false, true, word, false], ax)
+    assert.doesNotMatch(JSON.stringify(batch.structuredContent), OF_TREE)
+    // The tool table, which the CLI's look command calls.
+    assert.deepEqual(toolCall(['look'], { window: '4800', annotate: true }), { name: 'desktop_look', args: look })
+    const direct = await callTool(made.rt, 'desktop_look', look) as Record<string, unknown>
+    assert.deepEqual([direct.axWithheld, 'ax' in direct, OF_TREE.test(JSON.stringify(direct))], [word, false, false], ax)
+    // An orient call with look: its picture has the word, and the read beside it is refused with that code.
+    const oriented = await made.orient({ app: 'Ferry', look: true })
+    assert.deepEqual([oriented.orient.look?.axWithheld, 'ax' in oriented.orient.look!, oriented.orient.ax?.error?.code], [word, false, word], ax)
+    assert.doesNotMatch(JSON.stringify(oriented), OF_TREE)
+    // The helper drew the marks each time, and was asked for no read.
+    assert.deepEqual([made.helper.of('capture').map(f => f.annotate), made.helper.of('ax_tree').length], [[true, true, true, true], 0], ax)
+    await made.rt.session.close()
+  }
+})
+
+test('over MCP, in a batch and from the tool table, an act names what it acted on only to a caller that may read the tree', async () => {
+  // A helper that names what it acted on, as the real one does: the element's role and label, and the line of what was pressed.
+  const SAILING = 'Sailing 3 to Island'
+  const OF_ELEMENT = /Sailing|button/
+  const naming = (made: Awaited<ReturnType<typeof ferry>>) => {
+    const request = made.helper.request.bind(made.helper)
+    made.helper.request = async (op, fields) => {
+      const reply = await request(op, fields)
+      return op === 'act' ? { ...reply, effect: 'changed', acted: { role: 'button', label: SAILING }, picked: `button "${SAILING}"` } : reply
+    }
+    return made
+  }
+  const press = { act: 'press', window: 4800, target: { ref: 'e3' } }
+  const call = async (rt: Runtime, name: string, args: object) =>
+    (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!.result as { isError: boolean; structuredContent: any }
+
+  // A caller that may read the tree is told the element over MCP, as before.
+  const reader = naming(await ferry())
+  const told = await call(reader.rt, 'desktop_act', press)
+  assert.deepEqual([told.isError, told.structuredContent.acted, 'axWithheld' in told.structuredContent], [false, { role: 'button', label: SAILING }, false])
+  await reader.rt.session.close()
+
+  // A caller that may act and may not read the tree: by a rule that denies the read, and by one that needs a
+  // person's yes for it. The stock runtime has nothing set up to ask, so that read is refused there, and the word
+  // is the code it is refused with.
+  for (const [ax, word] of [['deny', 'policy_denied'], ['prompt', 'approval_unavailable']] as const) {
+    const made = naming(await ferry({ profile: 'acts', effects: { 'observe.ax': ax } }))
+    // tools/call: the answer has the word, and neither the role nor the label is in anything the server sends.
+    const done = await call(made.rt, 'desktop_act', press)
+    assert.deepEqual([done.isError, done.structuredContent.axWithheld, 'acted' in done.structuredContent, done.structuredContent.effect, done.structuredContent.sent], [false, word, false, 'changed', true], ax)
+    // The steps of a batch, whole and compact, by a ref and by a point.
+    for (const compact of [false, true]) {
+      const batch = await call(made.rt, 'desktop_batch', { compact, steps: [{ tool: 'desktop_act', args: press }, { tool: 'desktop_act', args: { act: 'click', window: 4800, target: { point: { x: 60, y: 80 } } } }] })
+      const results = batch.structuredContent.results as { ok: boolean; result?: { axWithheld?: string } }[]
+      assert.deepEqual([batch.isError, results.map(step => [step.ok, step.result?.axWithheld])], [false, [[true, word], [true, word]]], `${ax}, compact ${compact}`)
+      assert.doesNotMatch(JSON.stringify(batch), OF_ELEMENT)
+    }
+    // A refusal: its code and whether it can be sent again reach the client, and the helper's sentence does not.
+    made.helper.refuse.act = refusalFromHelper({ error: 'stale_ref', detail: `e3 changed since it was read: its name was "Sailing 2 to Island" and is now "${SAILING}"; read it again`, retryable: true })
+    const refused = await call(made.rt, 'desktop_act', press)
+    const error = refused.structuredContent.error as { code: string; retryable?: boolean; sent?: boolean; detail: Record<string, unknown> }
+    assert.deepEqual([refused.isError, error.code, error.retryable, error.sent, error.detail.axWithheld], [true, 'stale_ref', true, false, word], ax)
+    assert.doesNotMatch(JSON.stringify([done, refused]), OF_ELEMENT)
+    // The tool table, which the CLI's act command calls, answers the same.
+    delete made.helper.refuse.act
+    assert.equal(toolCall(['act', 'press'], { window: '4800', target: 'e3' }).name, 'desktop_act')
+    const direct = await callTool(made.rt, 'desktop_act', press) as Record<string, unknown>
+    assert.deepEqual([direct.axWithheld, 'acted' in direct, OF_ELEMENT.test(JSON.stringify(direct))], [word, false, false], ax)
+    // Nothing was read for any of it.
+    assert.equal(made.helper.of('ax_tree').length, 0, ax)
+    await made.rt.session.close()
+  }
+})
+
 test('batch reports its final handback and leaves an explicit replacement foreground lease alone', async () => {
   const { helper, rt } = await runtime()
   const request = helper.request.bind(helper)
@@ -10219,6 +10320,8 @@ test('--after-shot on takes a picture after every act and intent, in a batch too
   const { helper, rt } = await runtime({ afterShot: true, auditPath })
   const without = await runtime()
   assert.deepEqual([rt.session.afterShots, without.rt.session.afterShots], [true, false])
+  // desktop_health says that the option is on, and has no word of it where it is off.
+  assert.deepEqual([(await callTool(rt, 'desktop_health') as { afterShot?: boolean }).afterShot, 'afterShot' in (await callTool(without.rt, 'desktop_health') as object)], [true, false])
   await without.rt.session.close()
   const said = await callTool(rt, 'desktop_act', pressIn(11).args) as Pictured
   const no = await callTool(rt, 'desktop_act', { ...pressIn(11).args, afterShot: false }) as Pictured
@@ -10267,4 +10370,16 @@ test('--after-shot on takes a picture after every act and intent, in a batch too
     assert.deepEqual((await callTool(unread.rt, 'desktop_health') as { warnings: string[] }).warnings, ['after shot: CLARA_SCREEN_AFTER_SHOT is "yes", not on or off, and was not used'])
     for (const made of [byVariable, byOption, unread]) await made.rt.session.close()
   } finally { delete process.env.CLARA_SCREEN_AFTER_SHOT }
+})
+
+test('the picture a batch asked for is on the trail by its own look line, with its file: a batch writes no line of its own', async () => {
+  const auditPath = join(scratch, 'batch-shot-audit.jsonl')
+  const { helper, rt } = await runtime({ auditPath })
+  // The batch reads after its last act, so the picture it asked for is one more than any step's, and no act's line has it.
+  const batch = await callTool(rt, 'desktop_batch', { afterShot: true, steps: [pressIn(11), { tool: 'desktop_ax', args: { window: 11 } }] }) as PicturedBatch
+  assert.deepEqual([actsAndPictures(helper), batch.afterShot], [['act 11', 'capture 11'], pictureOf(batch.afterShot?.shot)])
+  const lines = readFileSync(auditPath, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.deepEqual(lines.filter(l => l.event === 'screen.look').map(l => l.detail), [{ window: 11, shot: batch.afterShot?.shot, path: SHOT, after: true }])
+  assert.deepEqual(lines.filter(l => l.event === 'screen.act').map(l => ['shot' in l.detail, 'path' in l.detail, 'noShot' in l.detail]), [[false, false, false]])
+  await rt.session.close()
 })
