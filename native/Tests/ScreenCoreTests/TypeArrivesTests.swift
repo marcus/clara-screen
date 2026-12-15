@@ -1480,6 +1480,88 @@ final class TypeArrivesTests: XCTestCase {
     }
   }
 
+  /// The write that repairs typed keys follows the time they are given to show and the looks at the field. A stop,
+  /// the person's own key in the window, the lock or the end of the lease in that time holds it: the refusal is the
+  /// one of what came, it counts the keys that went and says that the field holds other text, and the field stays
+  /// as it reads.
+  func testWhatComesAfterTheKeysOfATypeHoldsTheWriteThatRepairsThem() {
+    let notRepaired = ". Keys of this act went before that and the field holds other text than the one sent; it was left as it is, so read the field before sending anything again"
+    let interruptions: [(what: String, code: ErrorCode)] = [
+      ("a stop", .stopped), ("the person's own key", .userActive), ("the lock", .locked), ("the end of the lease", .notLeased),
+    ]
+    for (what, code) in interruptions {
+      setUp()
+      mac.values["field"] = ""
+      mac.focused = "field"
+      mac.selectionResult = .ok
+      var downs = 0
+      mac.onPost = { [unowned self] e in
+        guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+        downs += 1
+        if downs != 2 { self.mac.values["field", default: ""] += s }   // one key is dropped
+      }
+      mac.onPause = { [unowned self] in
+        guard downs == 9 else { return }
+        switch what {
+        case "a stop": _ = self.leases.stop(now: self.t0.addingTimeInterval(1))
+        case "the person's own key": _ = self.leases.noteUserInput(window: 7, now: self.t0.addingTimeInterval(1), kind: "key")
+        case "the lock": self.mac.locked = true
+        default: self.runner.now = { [unowned self] in self.t0.addingTimeInterval(61) }
+        }
+      }
+      let e = error { try self.act(.type, self.ref("field")) { $0.text = "Aft cabin" } }
+      XCTAssertEqual(e?.code, code, what)
+      XCTAssertEqual(e?.detail.hasSuffix(notRepaired), true, "\(what): \(e?.detail ?? "no refusal")")
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, true, what)
+      XCTAssertEqual(e?.extra["typed_chars"] as? Int, 9, what)
+      XCTAssertEqual(e?.retryable, false, what)
+      XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") }, "\(what): the whole text was written over what the field holds")
+      XCTAssertEqual(mac.values["field"], "At cabin", what)
+    }
+    // No key of the act is lost here. The person's own key in the field is what makes it read otherwise, the tap
+    // sees a key that is not the act's, and the field stays as the person left it.
+    setUp()
+    mac.values["field"] = ""
+    mac.focused = "field"
+    mac.selectionResult = .ok
+    keysLand { "field" }
+    var typed = false
+    mac.onPause = { [unowned self] in
+      guard !typed, self.keysPosted == "Aft cabin" else { return }
+      typed = true
+      self.mac.values["field", default: ""] += "!"
+      _ = self.leases.noteUserInput(window: 7, now: self.t0.addingTimeInterval(1), kind: "key")
+    }
+    let e = error { try self.act(.type, self.ref("field")) { $0.text = "Aft cabin" } }
+    XCTAssertEqual(e?.code, .userActive)
+    XCTAssertEqual(e?.detail.hasSuffix(notRepaired), true, e?.detail ?? "no refusal")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") })
+    XCTAssertEqual(mac.values["field"], "Aft cabin!", "what the person typed is still there")
+  }
+
+  /// The repair goes only on the app's word that the keyboard is on the field, at a look taken just before it. A
+  /// look that the app does not answer is no such word: nothing is written on top of the keys, and the mismatch
+  /// is reported as it is.
+  func testALookThatFailsJustBeforeTheRepairIsNotTheFieldHavingTheKeyboard() {
+    mac.values["field"] = ""
+    mac.focused = "field"
+    mac.selectionResult = .ok
+    var downs = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      downs += 1
+      if downs != 2 { self.mac.values["field", default: ""] += s }   // one key is dropped
+    }
+    mac.onPause = { [unowned self] in if downs == 9 { self.mac.focusUnread = true } }   // the app stops answering after the last key
+    let e = error { try self.act(.type, self.ref("field")) { $0.text = "Aft cabin" } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") }, "the text is not written a second time")
+    XCTAssertEqual(mac.values["field"], "At cabin")
+  }
+
   func testUnseenPasteNeverConfirmsATextArea() throws {
     mac.values["area"] = "$ "
     mac.focused = "area"
