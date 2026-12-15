@@ -356,4 +356,39 @@ final class KeyboardHolderTests: XCTestCase {
     _ = try sentChecked(runner, mac, a)
     XCTAssertEqual(keysDown, 1)
   }
+
+  // MARK: 6. the focus a toolbar's search field is given before its value is written
+
+  /// A toolbar's search field is given the keyboard before its value is written, so that its editor takes the
+  /// write, and only in the app's key window. In an app that does not say which window that is, a dialog of the app
+  /// in front of the window has the keyboard: the field is not focused and nothing is written, and the refusal is
+  /// the dialog's. With no dialog in front the same app's field is focused and written.
+  func testAToolbarSearchFieldIsNotFocusedBehindADialogOfAnAppThatNamesNoFocusedWindow() throws {
+    func search(dialogUp: Bool) {
+      setUp()
+      mac.nodes["field"]!.subrole = "AXSearchField"
+      mac.nodes["field"]!.actions = ["AXConfirm"]
+      mac.nodes["group"] = NodeInfo(role: "AXGroup")
+      mac.nodes["toolbar"] = NodeInfo(role: "AXToolbar")
+      mac.parents = ["field": "group", "group": "toolbar"]
+      mac.onFocus = { [unowned self] e in self.mac.states[e] = AXState(focused: true) }
+      // What such an app says of its focus: its focused element, in window 7.
+      mac.keyWindow = nil; mac.keyFocusReply = KeyFocus(element: .id(7), focused: .none, main: .id(7), onScreen: [7, 9])
+      mac.frontToBack = [7]
+      if dialogUp { inFront((dialog, modal: true)); mac.frontToBack = [9, 7] }
+    }
+    search(dialogUp: true)
+    let e = refusal { try self.act(.setValue, self.ref("field")) { $0.text = "find" } }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.extra["reason"] as? String, "blocked")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(blockedBy(e), 9)
+    XCTAssertEqual(e?.detail, "window 9 \"Save changes?\" (Target) is a dialog in front of window 7, so keys would not reach window 7 in front either; act in window 9 instead")
+    XCTAssertEqual(sent(e), false)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("focus ") || $0.hasPrefix("set ") }, "\(mac.log)")
+    search(dialogUp: false)
+    let reply = try act(.setValue, ref("field")) { $0.text = "find" }
+    XCTAssertEqual(reply["effect"] as? String, "changed")
+    XCTAssertEqual(mac.log.filter { $0.contains("field") }, ["focus field", "set field find"])
+  }
 }
