@@ -636,7 +636,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           const state = stateRead(call.tool, call.args, result)
           const missed = intercepted
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
-            : call.requireEffect ? effectMissed(i, result, call.requireEffect, state, beforeKeys.get(call), keysAfter.get(call)) : undefined
+            : call.requireEffect ? effectMissed(i, result, call.requireEffect, state, beforeKeys.get(call), keysAfter.get(call), call.args.button === 'right') : undefined
           if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
           // A click that left its control closed is listed whatever else was seen to change: that does not show
           // that the click did what it was sent for.
@@ -789,6 +789,12 @@ function basisOf(result: unknown): string[] | undefined {
   const basis = r?.basis ?? r?.detail?.basis
   return Array.isArray(basis) ? basis.filter((kind): kind is string => typeof kind === 'string') : undefined
 }
+/** Whether a window above the app came up during the step: `chromeOpened` on an act result, `detail.chromeOpened` on an intent's. */
+function cameUp(result: unknown): boolean {
+  const r = result as { chromeOpened?: unknown; detail?: { chromeOpened?: unknown } } | null
+  const opened = r?.chromeOpened ?? r?.detail?.chromeOpened
+  return Array.isArray(opened) && opened.length > 0
+}
 /** The ways of a click that the app answers itself: a press through accessibility, and the key of a control in a page. */
 const PRESSED: ReadonlySet<string> = new Set(['ax', 'ax_focus_key'])
 /** How keys or text that name no element are written: with no target at all, or with a point in a window. */
@@ -886,9 +892,9 @@ function aimsByPoint(tool: string, args: Args): boolean {
  * click that left its control closed, and a click of which nothing was seen to change at its target but keyboard
  * focus, if that, unless it named an element and was pressed through accessibility. A step that opens or selects
  * is not held to those: it moves no keyboard, and one that found its control already as it was to leave it has
- * done what it is for.
+ * done what it is for. `right`: the step is a click with the right button, whose menu is a window above the app.
  */
-function effectMissed(step: number, result: unknown, required: true | 'changed', state?: StateRead, keysNext?: BeforeKeys, keys: Unaimed = 'bare'): ScreenRefusal | undefined {
+function effectMissed(step: number, result: unknown, required: true | 'changed', state?: StateRead, keysNext?: BeforeKeys, keys: Unaimed = 'bare', right = false): ScreenRefusal | undefined {
   const effect = effectOf(result) ?? 'unknown'
   const unseen = keysNext ? { reason: 'click_unseen' } : {}
   const click = keysNext === 'point' || keysNext === 'element'
@@ -919,9 +925,19 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
     // for a click aimed by a point however it was sent, and for one that named an element and went to it as a
     // pointer event. An element pressed through accessibility is answered by the app, and the helper names focus
     // for it only when focus went somewhere else than that element.
-    const at = basisOf(result)?.filter(kind => !ELSEWHERE.has(kind))
+    //
+    // A window above the app that came or went is elsewhere too, unless it is what the click was for. The session
+    // has marked every click whose verdict rests on such a window alone as incidental (clickEvidence), which ended
+    // the step above, but for two: a right click, whose menu is such a window, and a click in system chrome, whose
+    // panel is one. So a verdict that reaches this line resting on such a window and on nothing nearer than the
+    // window's picture is one of those two, and the window is the click's own: the keys after it were written for
+    // it. A right click is known by its button too. Its menu counts beside keyboard focus that moved as well, and
+    // for it only a window that came up counts: one that went is no menu.
+    const basis = basisOf(result)
+    const own = basis !== undefined && basis.includes('chrome') && (right ? cameUp(result) : basis.every(kind => ELSEWHERE.has(kind)))
+    const at = basis?.filter(kind => kind === 'chrome' ? own : !ELSEWHERE.has(kind))
     if (click && !closed && effect === 'changed' && (keysNext === 'point' || !PRESSED.has(how ?? '')) && at !== undefined && at.every(kind => kind === 'focus')) {
-      const seen = at.length ? 'keyboard focus moved' : 'what changed is elsewhere in the window'
+      const seen = at.length ? 'keyboard focus moved' : basis?.includes('chrome') ? 'no window came up for it and what changed is elsewhere' : 'what changed is elsewhere in the window'
       return new ScreenRefusal('no_effect', `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing where it clicked: ${seen}, which does not show that the click arrived. The keys after it ${keys === 'point' ? unaimedSaid(keys) : 'have no target'} and go wherever the keyboard is: look at the window first, or set requireEffect false on the click to let them follow.`,
         { retryable: false, detail: { step, effect, ...unseen, basis: basisOf(result), ...(how ? { methodUsed: how } : {}) } })
     }

@@ -5257,6 +5257,96 @@ test('keys with no target do not follow a click at a point that was seen only el
   await rt.session.close()
 })
 
+test('keys with no target follow a right click whose menu came up and a click in system chrome whose panel did, and no other window above the app carries them', async () => {
+  const helper = new ScriptedHelper()
+  // An app's item in the menu bar: a window of system chrome, driven like any other.
+  helper.extraWindows = [{ window: 61, pid: 5300, bundle: 'com.example.ferrydesk', app: 'Ferry Desk', title: '', frame: { x: 900, y: 0, width: 30, height: 24 }, onscreen: true, generation: 1, system_chrome: true }]
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const keys = (window = 11) => ({ tool: 'desktop_act', args: { window, act: 'keys', keys: ['down'] } })
+  const click = (args: object = {}, window = 11) => ({ tool: 'desktop_act', args: { window, act: 'click', target: 'point:10,20', ...args } })
+  const routed = (args: object = {}) => ({ tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'point:10,20', strategy: 'event', ...args } })
+  const right = { button: 'right' }
+  const count = (...acts: string[]): number => helper.of('act').filter(f => acts.includes(String(f.act))).length
+  // What the helper says of the click: what its verdict rests on, and the windows above the app that came or went.
+  let said: Record<string, unknown> = {}
+  helper.act = f => f.act === 'click' ? { method_used: 'event', effect: 'changed', ...said } : { method_used: 'event', effect: 'changed' }
+  const run = async (steps: unknown[], reply: Record<string, unknown>) => {
+    said = reply
+    const sent = count('keys')
+    const batch = await callTool(rt, 'desktop_batch', { steps }) as any
+    return { batch, followed: count('keys') - sent, error: batch.results[0].error }
+  }
+  const cameUp = { chrome_opened: [92] }, went = { chrome_closed: [92] }
+  const carried = (batch: any, followed: number, label: string) => assert.deepEqual([batch.ok, batch.completed, batch.unverified, followed], [true, 2, undefined, 1], label)
+  const held = (how: string, basis: string[]) => ({ step: 0, effect: 'changed', reason: 'click_unseen', basis, methodUsed: how })
+  const incidental = { step: 0, effect: 'unknown', reason: 'click_unseen', incidentalChange: true }
+
+  // A right click is sent for its menu, which is a window above the app. Where one came up the keys after it are
+  // the menu's: they follow, with keyboard focus that moved beside it or the window's picture, by point, by ref
+  // and through an intent.
+  for (const basis of [['chrome'], ['chrome', 'focus'], ['window_pixels', 'chrome']]) {
+    for (const first of [click(right), click({ ...right, target: 'ref:e3' }), routed(right)]) {
+      const { batch, followed } = await run([first, keys()], { basis, ...cameUp })
+      carried(batch, followed, `${basis} ${first.tool} ${JSON.stringify(first.args.target)}`)
+    }
+  }
+  // A window that went is no menu. With none that came up the right click is held like any click of which nothing
+  // was seen where it went: the window's picture alone, a window above the app that only went, and keyboard focus
+  // beside either.
+  const elsewhere = /^steps\[0\] was delivered by event and changed nothing where it clicked: what changed is elsewhere in the window, which does not show that the click arrived\. The keys after it have no target and go wherever the keyboard is: look at the window first, or set requireEffect false on the click to let them follow\.$/
+  const noMenu = /^steps\[0\] was delivered by (event|window_event) and changed nothing where it clicked: no window came up for it and what changed is elsewhere, which does not show that the click arrived\. The keys after it have no target and go wherever the keyboard is: look at the window first, or set requireEffect false on the click to let them follow\.$/
+  const picture = await run([click(right), keys()], { basis: ['window_pixels'] })
+  assert.deepEqual([picture.batch.ok, picture.batch.failedAt, picture.batch.results.length, picture.followed, picture.error.code, picture.error.detail], [false, 0, 1, 0, 'no_effect', held('event', ['window_pixels'])])
+  assert.match(picture.error.message, elsewhere)
+  for (const basis of [['chrome'], ['window_pixels', 'chrome']]) {
+    for (const first of [click(right), routed(right)]) {
+      const { batch, followed, error } = await run([first, keys()], { basis, ...went })
+      assert.deepEqual([batch.ok, batch.failedAt, batch.results.length, followed, error.code, error.retryable, error.detail],
+        [false, 0, 1, 0, 'no_effect', false, held(first.tool === 'desktop_act' ? 'event' : 'window_event', basis)], `${basis} ${first.tool}`)
+      assert.match(error.message, noMenu, `${basis} ${first.tool}`)
+    }
+  }
+  for (const reply of [{ basis: ['focus'] }, { basis: ['chrome', 'focus'], ...went }]) {
+    const { batch, followed, error } = await run([click(right), keys()], reply)
+    assert.deepEqual([batch.failedAt, followed, error.detail], [0, 0, held('event', reply.basis)], String(reply.basis))
+    assert.match(error.message, /changed nothing where it clicked: keyboard focus moved, which does not show that the click arrived/, String(reply.basis))
+  }
+  // The caller's own word lets the keys follow such a click, as it does after any.
+  const waived = await run([{ ...click(right), requireEffect: false }, keys()], { basis: ['chrome'], ...went })
+  assert.deepEqual([waived.batch.ok, waived.batch.completed, waived.followed], [true, 2, 1])
+
+  // A click in system chrome is sent for the panel or the menu of its item, which the session does not call
+  // incidental either. A verdict that rests on such a window, with the window's picture or alone, carries the
+  // keys as it did, whether the window came or went.
+  for (const reply of [{ basis: ['chrome'], ...cameUp }, { basis: ['chrome'], ...went }, { basis: ['window_pixels', 'chrome'], ...cameUp }]) {
+    const { batch, followed } = await run([click({}, 61), keys(61)], reply)
+    carried(batch, followed, `system chrome ${JSON.stringify(reply)}`)
+  }
+  // Keyboard focus beside it holds them there as it did, and so does the window's picture alone, as for any click.
+  for (const reply of [{ basis: ['chrome', 'focus'], ...cameUp }, { basis: ['window_pixels'] }]) {
+    const { batch, followed, error } = await run([click({}, 61), keys(61)], reply)
+    assert.deepEqual([batch.ok, batch.failedAt, followed, error.code, error.detail], [false, 0, 0, 'no_effect', held('event', reply.basis)], `system chrome ${reply.basis}`)
+  }
+
+  // A left click in an ordinary window was not sent for a window above the app. One that came or went and nothing
+  // nearer is what the session calls incidental, a tooltip or a banner as much as a menu, and the batch stops
+  // there: by point, by ref and through an intent, with the window's picture beside it or not.
+  for (const reply of [{ basis: ['chrome'], ...cameUp }, { basis: ['chrome'], ...went }, { basis: ['window_pixels', 'chrome'], ...cameUp }]) {
+    for (const first of [click(), click({ target: 'ref:e3' }), routed()]) {
+      const { batch, followed, error } = await run([first, keys()], reply)
+      assert.deepEqual([batch.ok, batch.failedAt, batch.results.length, followed, error.code, error.retryable, error.detail],
+        [false, 0, 1, 0, 'no_effect', false, incidental], `${JSON.stringify(reply)} ${first.tool} ${JSON.stringify(first.args.target)}`)
+      assert.match(error.message, /^steps\[0\] changed the title or chrome\. Verify the target before continuing\.$/)
+    }
+  }
+  // With keyboard focus beside it the click stays changed, and the keys are held for the focus: the window above
+  // the app is not the click's own there.
+  const beside = await run([click(), keys()], { basis: ['chrome', 'focus'], ...cameUp })
+  assert.deepEqual([beside.batch.ok, beside.batch.failedAt, beside.followed, beside.error.detail], [false, 0, 0, held('event', ['chrome', 'focus'])])
+  assert.match(beside.error.message, /changed nothing where it clicked: keyboard focus moved, which does not show that the click arrived/)
+  await rt.session.close()
+})
+
 test('keys with no target stay the click\'s to answer for past a step that leaves the keyboard where it is, and a step that places it takes them over', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })
