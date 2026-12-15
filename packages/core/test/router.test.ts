@@ -446,6 +446,30 @@ test('an act with borrowFocus that the helper would drop is refused before anyon
   await silent.session.close()
 })
 
+test('borrowFocus on a click that is not plain is refused before the window is asked for, and nobody is asked for the foreground', async () => {
+  // A helper that reads the word, and a profile under which a person approves an act in front.
+  const people: string[] = []
+  const approvals = { requestApproval: async (request: ApprovalRequest) => { people.push(request.actionClass); return { approved: true } } }
+  const { desktop, session } = sessionFor({ config: { defaultProfile: 'supervised' }, approvals })
+  desktop.hello = { ...desktop.hello, capabilities: { ...(desktop.hello.capabilities as object), borrow_focus: true } }
+  const click = { act: 'click', window: MAIL, target: { ref: 'e3' } } as const
+  // A click that is not plain has no key to send, and the helper would send it as a click with none, after the
+  // foreground was asked for on its account. With the word it is refused as a click at a point is.
+  const notPlain: Array<{ button?: 'right'; count?: number; mods?: string[] }> = [{ button: 'right' }, { count: 2 }, { mods: ['cmd'] }]
+  for (const extra of notPlain) {
+    await assert.rejects(session.act(alice, { ...click, borrowFocus: true, ...extra }),
+      (e: unknown) => refusal('bad_request')(e) && /^borrowFocus goes with a plain click or press: /.test((e as ScreenRefusal).message) && (e as ScreenRefusal).sent === false, JSON.stringify(extra))
+  }
+  assert.deepEqual([people, desktop.calls.length], [[], 0])
+  // The same click said plainly takes the word: the person is asked, and the act goes out with it.
+  await session.act(alice, { ...click, borrowFocus: true, button: 'left', count: 1, mods: [] })
+  assert.deepEqual([people, desktop.of('act').map(a => a.borrow_focus)], [['act.foreground'], [true]])
+  // Without the word each of the others is the click it always was.
+  await session.act(alice, { ...click, button: 'right' })
+  assert.deepEqual(desktop.of('act').map(a => [a.button, a.borrow_focus]), [['left', true], ['right', undefined]])
+  await session.close()
+})
+
 test('an act is told the word that sends the key a click left out behind other apps, and an intent, which takes no such word, is not', async () => {
   // Focus plus the control's key is left out while the app is behind others, and `tried` says so. Only an act can
   // allow it (borrowFocus), so the session adds the word to an act's refusal. The helper's sentence has none, and
@@ -503,6 +527,16 @@ test('an act is told the word that sends the key a click left out behind other a
     assert.match(borrowRefused({ ...click, ...no }) ?? '', /^borrowFocus goes with a click or press on an element, under method auto or ax: /, JSON.stringify(no))
   }
   for (const page of [{ method: 'cdp' }, { window: -1 }, { act: 'dialog' }]) assert.match(borrowRefused({ ...click, ...page }) ?? '', /^an act on a page over DevTools /, JSON.stringify(page))
+  // Nor by a click that is not plain. The key stands in for a press of the left button, once, with no modifier
+  // held, and the helper sends any other click with no key. Left, once and no modifier are plain, said or not.
+  for (const plain of [{ button: 'left' }, { count: 1 }, { mods: [] }, { button: 'left', count: 1, mods: [] }, { button: undefined, count: undefined, mods: undefined }]) {
+    assert.equal(borrowRefused({ ...click, ...plain }), undefined, JSON.stringify(plain))
+  }
+  for (const no of [{ button: 'right' }, { button: 'middle' }, { count: 2 }, { mods: ['cmd'] }, { act: 'press', button: 'right' }, { mods: 'cmd' }]) {
+    assert.equal(borrowRefused({ ...click, ...no }), 'borrowFocus goes with a plain click or press: the left button, once, with no modifier. It allows keyboard focus and the key that stands in for that press behind other apps, and a right click, a double click or a click with a modifier has no such key', JSON.stringify(no))
+  }
+  // Where a click is refused for two reasons, the one that names the place comes first.
+  assert.match(borrowRefused({ ...click, method: 'event', button: 'right' }) ?? '', /^borrowFocus goes with a click or press on an element, /)
 })
 
 /** A page whose Filters button shows and hides a panel on every activation and never updates aria-expanded. */

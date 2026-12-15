@@ -1665,7 +1665,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       // The session refuses it for a page. Said here in the same words, so that a batch knows before its first step.
       if (picked.generation !== undefined && (toPage(args) || args.act === 'dialog')) throw bad(PAGE_GENERATION_ERROR)
       if (picked.borrowFocus === true) {
-        const why = borrowRefused({ act: String(args.act), window: Number(args.window), method: typeof picked.method === 'string' ? picked.method : undefined, target: picked.target })
+        const why = borrowRefused({ act: String(args.act), window: Number(args.window), method: typeof picked.method === 'string' ? picked.method : undefined, target: picked.target, button: picked.button, count: picked.count, mods: picked.mods })
         if (why) throw bad(why)
       }
       const request = { ...picked, window: windowOf(args) } as unknown as SessionActRequest

@@ -7774,6 +7774,22 @@ test('borrowFocus goes with a click or press on a window to a helper that reads 
   assert.deepEqual([held.code, held.message, helper.calls.length], ['bad_request', nowhere, asked])
   const early = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: press }, { tool: 'desktop_act', args: { ...press, method: 'foreground', borrowFocus: true } }] }))
   assert.deepEqual([early.code, early.message, helper.calls.length], ['bad_request', `steps[1]: ${nowhere}`, asked])
+  // Nor does a click that is not plain have a key to send: the key stands in for a press of the left button, once,
+  // with no modifier held. The helper would send such a click with no key, after the foreground was asked for.
+  const plainly = 'borrowFocus goes with a plain click or press: the left button, once, with no modifier. It allows keyboard focus and the key that stands in for that press behind other apps, and a right click, a double click or a click with a modifier has no such key'
+  for (const call of [{ button: 'right' }, { count: 2 }, { mods: ['shift'] }, { act: 'press', button: 'right' }]) {
+    const refused = await refusal(callTool(rt, 'desktop_act', { ...press, act: 'click', ...call, borrowFocus: true }))
+    assert.deepEqual([refused.code, refused.message, refused.sent, helper.calls.length], ['bad_request', plainly, false, asked], JSON.stringify(call))
+  }
+  const twice = await refusal(rt.session.act(rt.caller, { act: 'click', window: 11, target: { ref: 'e3' }, count: 2, borrowFocus: true }))
+  assert.deepEqual([twice.code, twice.message, helper.calls.length], ['bad_request', plainly, asked])
+  const later = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: press }, { tool: 'desktop_act', args: { ...press, button: 'right', borrowFocus: true } }] }))
+  assert.deepEqual([later.code, later.message, helper.calls.length], ['bad_request', `steps[1]: ${plainly}`, asked])
+  const flagged = await run(...OFF, 'act', 'click', '--window', '11', '--target', 'e3', '--button', 'right', '--borrow-focus')
+  assert.deepEqual([flagged.code, flagged.json.error.code, flagged.json.error.message], [1, 'bad_request', plainly])
+  // Left, once and no modifier are plain, as a client says them that writes every key out.
+  await callTool(rt, 'desktop_act', { ...press, button: 'left', count: 1, mods: [], borrowFocus: true })
+  assert.deepEqual([helper.of('act').length, last().borrow_focus], [sent + 1, true])
   // The list of what a press takes does not name it: with it the sentence would pass its 200 bytes and lose the
   // name it says back.
   assert.match((await refusal(callTool(rt, 'desktop_act', { ...press, name: 'Save' }))).message, /^act press does not take name \(action, dialog take it, to aim by name give target "name:Save"\)\. It takes expect, window, target, method, button, count, mods, sensitive, generation, settleMs$/)
