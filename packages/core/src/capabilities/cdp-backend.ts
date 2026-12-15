@@ -403,6 +403,24 @@ const SECRET_FIELD = `(() => {
 const PAGE_VALUE = `value => typeof value === 'string' ? value : typeof value === 'number' ? String(value) : ''`
 
 /**
+ * A number as the name of an element. A page read prints the number an element holds as its name where nothing
+ * else names it (OUTLINE): a slider, a progress bar, a control the page built, zero included. A target finds such
+ * an element by that number (LOCATE), on three conditions, so that a name that is a number never goes to an
+ * element its caller cannot have meant:
+ *
+ * - Only where a read names the element so. It is one that a read lists (PAGE_LISTED), it has no `aria-label`
+ *   and no text, and it is no credential field. A progress bar or a meter with no role is not listed, and a slider
+ *   with a label is named by the label.
+ * - Only by the whole number, and only after every element that shows the words, as a label or as its text: `0`
+ *   is the button that says 0 before it is a slider at zero.
+ * - Never a list item. Its `value` is its place in a list: a number on every `li` of every page, 0 where the
+ *   page gave it none. It says nothing of the item, so a read does not print it either (PAGE_ORDINAL).
+ */
+const PAGE_LISTED = 'a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label'
+/** Whether an element's `value` is its place in a list and not what it holds. Evaluates to the function. */
+const PAGE_ORDINAL = `e => /^li$/i.test(e.tagName || '')`
+
+/**
  * Text as it is typed on a keyboard, which is how the helper compares a query and an exact name with what a window
  * shows (AXTree.foldPunctuation): curly quotes straight, the typographic hyphens a plain "-", no-break and thin
  * spaces a plain space, direction marks gone. A page writes "Don’t save" with a curly apostrophe and "Wi-Fi" with a
@@ -490,9 +508,10 @@ const LOOK = `(secret => {
 const LOCATE = `(q => {
   const secret = ${SECRET_FIELD};
   const valueText = ${PAGE_VALUE};
+  const ordinal = ${PAGE_ORDINAL};
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   const visible = el => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
-  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('alt'), secret(el) ? null : valueText(el.value), el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
+  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('name'), el.getAttribute('alt'), secret(el) ? null : el.value, el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
   let el = null;
   if (q.selector) el = document.querySelector(q.selector);
   else {
@@ -502,7 +521,9 @@ const LOCATE = `(q => {
     const tags = ${ROLE_TAGS};
     const pool = Array.from(document.querySelectorAll(role && tags[role] ? tags[role] : role ? '[role=' + role + ']' : '*')).filter(visible);
     const own = e => secret(e) ? '' : norm(Array.from(e.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join(' '));
-    const tests = [e => label(e).some(v => norm(v) === want), e => own(e) === want, e => norm(e.innerText) === want, e => label(e).some(v => norm(v).includes(want)), e => own(e).includes(want), e => norm(e.innerText).includes(want)];
+    let listed = null;
+    const number = e => typeof e.value === 'number' && !ordinal(e) && !secret(e) && !e.getAttribute('aria-label') && !e.innerText && (listed || (listed = new Set(document.querySelectorAll('${PAGE_LISTED}')))).has(e) ? norm(String(e.value)) : '';
+    const tests = [e => label(e).some(v => norm(v) === want), e => own(e) === want, e => norm(e.innerText) === want, e => number(e) === want, e => label(e).some(v => norm(v).includes(want)), e => own(e).includes(want), e => norm(e.innerText).includes(want)];
     for (const t of tests) {
       const hits = pool.filter(t);
       if (hits.length) { el = hits.reduce((a, b) => (a.contains(b) ? b : a)); break; }
@@ -523,6 +544,10 @@ const LOCATE = `(q => {
  * read does: a target by its name is scrolled into view first. A role attribute is shown to 40 characters: a longer
  * one would take the bytes of the elements after it.
  *
+ * An element with no `aria-label` and no text is named by what it holds: the text of a field, the number of a
+ * slider or a progress bar, zero included. Not by the number of a list item, which is its place in the list
+ * (PAGE_ORDINAL): one with a role and no text has no name.
+ *
  * The filters are applied to every element before the cut, and they compare as the helper's do (PAGE_FOLD, PAGE_ROLE).
  * `query` is text in what a line says of its element: the role, the name, whole even where the line cuts it, and
  * the words for a credential field. Never in the place and size, which are numbers on every line: a wait for `24`
@@ -538,6 +563,7 @@ const LOCATE = `(q => {
 const OUTLINE = `(o => {
   const secret = ${SECRET_FIELD};
   const valueText = ${PAGE_VALUE};
+  const ordinal = ${PAGE_ORDINAL};
   const tags = ${ROLE_TAGS};
   const fold = ${PAGE_FOLD};
   const bytes = s => { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 0x80) n += 1; else if (c < 0x800) n += 2; else if (c >= 0xd800 && c < 0xdc00) { n += 4; i++; } else n += 3; } return n; };
@@ -548,12 +574,12 @@ const OUTLINE = `(o => {
   const exact = typeof o.exactName === 'string' ? fold(o.exactName) : null;
   const wide = globalThis.innerWidth, high = globalThis.innerHeight;
   const lines = [], cuts = []; let total = 0, used = 0;
-  for (const e of document.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label')) {
+  for (const e of document.querySelectorAll('${PAGE_LISTED}')) {
     const r = e.getBoundingClientRect();
     if (!(r.width > 0 && r.height > 0)) continue;
     if (kind && !e.matches(kind)) continue;
     const hidden = secret(e);
-    const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : valueText(e.value)) || e.getAttribute('placeholder') || (hidden && e.labels && e.labels[0] && e.labels[0].innerText) || '').replace(/\\s+/g, ' ').trim();
+    const name = (e.getAttribute('aria-label') || e.innerText || (hidden || ordinal(e) ? '' : valueText(e.value)) || e.getAttribute('placeholder') || (hidden && e.labels && e.labels[0] && e.labels[0].innerText) || '').replace(/\\s+/g, ' ').trim();
     if (exact !== null && (!exact || fold(name) !== exact)) continue;
     const label = name.length > 80 ? Array.from(name.slice(0, 162)).slice(0, 80).join('') : name;
     const cut = label.length < name.length;

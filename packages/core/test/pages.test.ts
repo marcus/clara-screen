@@ -2393,6 +2393,118 @@ test('a real page: a filter takes a name as it is typed and a role as a window r
   } finally { await chrome.stop() }
 })
 
+/** A page that is not there whose document answers a selector: a page read asks it for the elements it lists, and a target's lookup for those of a role. */
+const answering = (parts: ReturnType<typeof element>[]) => {
+  const world = formWorld(parts)
+  return formPage(parts, { ...world, document: { ...world.document, querySelectorAll: (selector: string) => parts.filter(part => part.matches(selector)) } })
+}
+/** An element that holds something, as a browser answers for its `value`: a number for a slider, a progress bar, a meter and a list item, a string for a button. */
+const holding = (value: unknown, tag: string, attrs: Record<string, string> = {}, text = '') => Object.assign(element(tag, attrs, text), { value })
+/** What a target finds on such a page: the tag of the element and its row, counted from 0. */
+const rowOf = async (page: CdpBackend, query: Parameters<CdpBackend['locate']>[0]) => { const found = await page.locate(query); return found && `${found.tag} ${(found.y - 22) / 30}` }
+
+test('a name that is a number finds the element that shows the number, and one that only holds it where a page read names it by the number: by the whole of it, with no label and no text, and nothing that a read leaves out', async () => {
+  const item = (text: string) => holding(0, 'li', {}, text), button = (text: string) => holding('', 'button', {}, text)
+  const slider = (value = 50, attrs: Record<string, string> = {}) => holding(value, 'ferry-slider', { role: 'slider', ...attrs })
+  // A list of pages above a keypad. Every list item holds a number, 0, and none of them is the 0 that was asked for.
+  const keypad = answering([item('Timetable'), item('Fares'), button('1'), button('0')])
+  assert.deepEqual([await rowOf(keypad, { name: '0' }), await rowOf(keypad, { text: '0' }), await rowOf(keypad, { name: '1' })], ['button 3', 'button 3', 'button 2'])
+  // A meter at 3 beside the button that says 3, and a slider at 50 beside the button that says 50: what shows the
+  // words goes first. Where the slider is meant, its role says so.
+  assert.equal(await rowOf(answering([holding(3, 'meter'), button('3')]), { name: '3' }), 'button 1')
+  const beside = answering([slider(), button('50')])
+  assert.deepEqual([await rowOf(beside, { name: '50' }), await rowOf(beside, { text: '50' }), await rowOf(beside, { name: '50', role: 'slider' })], ['button 1', 'button 1', 'ferry-slider 0'])
+  // Alone, the slider is found by the number a read prints as its name, and only by the whole of it.
+  const alone = answering([slider()])
+  assert.deepEqual(await namesOf(alone, {}), ['50'])
+  assert.deepEqual([await rowOf(alone, { name: '50' }), await rowOf(alone, { text: '50' }), await rowOf(alone, { name: '5' }), await rowOf(alone, { name: '0' })], ['ferry-slider 0', 'ferry-slider 0', undefined, undefined])
+  assert.deepEqual([await rowOf(answering([slider(0.5)]), { name: '0.5' }), await rowOf(answering([slider(0.5)]), { name: '.5' })], ['ferry-slider 0', undefined])
+  // A whole name goes before a text that only has the words in it, as a label does.
+  const loading = answering([element('p', {}, '10 cars on deck'), holding(0, 'progress', { role: 'progressbar' })])
+  assert.deepEqual([await rowOf(loading, { name: '0' }), await rowOf(loading, { name: '10' })], ['progress 1', 'p 0'])
+  // What a read names otherwise, or does not list, is not found by the number it holds. Each is alone on its page,
+  // so nothing else there has the number, and the read and the lookup say the same of every one.
+  const cases: [what: string, part: () => ReturnType<typeof holding>, number: string, named: boolean][] = [
+    ['a slider that nothing else names', () => slider(), '50', true],
+    ['a progress bar with a role, at zero', () => holding(0, 'progress', { role: 'progressbar' }), '0', true],
+    ['a slider with a label', () => slider(50, { 'aria-label': 'Volume' }), '50', false],
+    ['a control with a text of its own', () => holding(2, 'ferry-step', { role: 'spinbutton' }, 'Cars'), '2', false],
+    ['a meter with no role, which a read does not list', () => holding(3, 'meter'), '3', false],
+    ['a progress bar with no role', () => holding(0, 'progress'), '0', false],
+    ['a list item', () => item('Timetable'), '0', false],
+    ['a control for a one-time code', () => holding(737, 'ferry-code', { role: 'spinbutton', autocomplete: 'one-time-code' }), '737', false],
+  ]
+  for (const [what, part, number, named] of cases) {
+    const page = answering([part()])
+    assert.deepEqual([(await namesOf(page, { exactName: number })).length === 1, await rowOf(page, { name: number }) !== undefined], [named, named], what)
+  }
+  // Its label and its text are what such an element is found by.
+  assert.deepEqual([await rowOf(answering([slider(50, { 'aria-label': 'Volume' })]), { name: 'volume' }), await rowOf(answering([holding(2, 'ferry-step', { role: 'spinbutton' }, 'Cars')]), { name: 'cars' })], ['ferry-slider 0', 'ferry-step 0'])
+})
+
+test('the number of a list item is its place in the list and names nothing: a page read gives an item with a role and no text no name, and no target finds an item by a number', async () => {
+  // A menu as a list: a rule between its items, an item that shows a picture and no text, to which the page gave
+  // the place 3, and an item with a text. Below it a progress bar at zero, which a read does name by its number.
+  const page = answering([holding(0, 'li', { role: 'separator' }), holding(3, 'li', { role: 'menuitem' }), holding(0, 'li', { role: 'menuitem' }, 'Fares'), holding(0, 'progress', { role: 'progressbar' })])
+  assert.deepEqual(listed((await page.outline()).text), ['separator "" 10,10 200x24', 'menuitem "" 10,40 200x24', 'menuitem "Fares" 10,70 200x24', 'progressbar "0" 10,100 200x24'])
+  assert.deepEqual([await namesOf(page, { exactName: '0' }), await namesOf(page, { exactName: '3' }), await namesOf(page, { query: '3' })], [['0'], [], []])
+  // A target by a number finds the bar, and no item: not by its role either, and not alone on a page.
+  assert.deepEqual([await rowOf(page, { name: '0' }), await rowOf(page, { name: '0', role: 'progressbar' }), await rowOf(page, { name: '0', role: 'separator' }), await rowOf(page, { name: '3' }), await rowOf(page, { name: '3', role: 'menuitem' })],
+    ['progress 3', 'progress 3', undefined, undefined, undefined])
+  assert.equal(await rowOf(answering([holding(0, 'li', { role: 'separator' })]), { name: '0' }), undefined)
+})
+
+test('a real page: a click by a name that is a number is heard by the button that shows it, on a page with list items, a progress bar and meters, and only what a read names by a number is found by one', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0; font: 16px/24px sans-serif">
+      <ul style="margin: 0"><li><a href="#timetable" style="display: block">Timetable</a></li><li>Fares</li></ul>
+      <ol style="margin: 0"><li value="3">Car deck</li></ol>
+      <div><button id="one" type="button">1</button> <button id="zero" type="button">0</button> <button id="three" type="button">3</button></div>
+      <div><progress id="load" value="0" max="10"></progress> <meter id="tide" value="3" max="10"></meter> <meter id="swell" value="6" max="10"></meter></div>
+      <ul role="menu" style="margin: 0; padding: 0; list-style: none"><li role="menuitem">Day ticket</li><li id="rule" role="separator" style="height: 4px; background: gray"></li></ul>
+      <ferry-slider id="cars" role="slider" style="display: block; width: 200px; height: 24px"></ferry-slider>
+      <ferry-slider id="bikes" role="slider" aria-label="Bikes" style="display: block; width: 200px; height: 24px"></ferry-slider>
+      <script>
+        const clicks = []
+        window.__clicks = () => clicks.splice(0)
+        document.addEventListener('click', event => clicks.push(event.target.id || event.target.tagName.toLowerCase()))
+        document.getElementById('zero').addEventListener('click', () => { document.title = 'Zero pressed' })
+        document.getElementById('cars').value = 50
+        document.getElementById('bikes').value = 7
+      </script>`)
+    // What the page itself answers for `value`: a number for every list item, 0 where the page gave it no place,
+    // as for the bar and the meters.
+    assert.deepEqual(await page.evaluate('Array.from(document.querySelectorAll("li,progress,meter"), e => e.tagName.toLowerCase() + " " + typeof e.value + " " + e.value)'),
+      ['li number 0', 'li number 0', 'li number 3', 'progress number 0', 'meter number 3', 'meter number 6', 'li number 0', 'li number 0'])
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    const clicks = () => page.evaluate<string[]>('window.__clicks()')
+    const click = async (target: { name?: string; text?: string }) => {
+      const result = await session.intent(agent, { verb: 'click', window, target, strategy: 'cdp' })
+      return [result.ok, result.sent, result.error?.detail?.reason, await clicks()]
+    }
+    // The number that was asked for is on a button, and that button hears the click: not the first list item, whose
+    // middle is on its link, and no meter. The page is where it was, and the button did what it does.
+    assert.deepEqual(await click({ name: '0' }), [true, true, undefined, ['zero']])
+    assert.deepEqual(await click({ text: '0' }), [true, true, undefined, ['zero']])
+    assert.deepEqual([await page.evaluate('location.hash'), await page.evaluate('document.title')], ['', 'Zero pressed'])
+    assert.deepEqual(await click({ name: '3' }), [true, true, undefined, ['three']])
+    assert.deepEqual(await click({ name: '1' }), [true, true, undefined, ['one']])
+    // The slider that a read names 50 is found by it. The slider with a label is not found by the 7 it holds, nor a
+    // meter by its 6, nor the first slider by a part of its number: nothing is sent.
+    assert.deepEqual(await click({ name: '50' }), [true, true, undefined, ['cars']])
+    for (const name of ['7', '6', '5']) assert.deepEqual(await click({ name }), [false, false, 'target_not_found', []], name)
+    assert.deepEqual(await click({ name: 'Bikes' }), [true, true, undefined, ['bikes']])
+    // A read lists the link, the buttons, the menu and the sliders. The rule of the menu has no name, where its
+    // place in the list would be one, and the slider with a label is named by the label. No target finds the rule by
+    // a 0, where nothing else of its role is on the page.
+    assert.deepEqual(await namesOf(page, {}), ['Timetable', '1', '0', '3', 'Day ticket', 'Day ticket', '', '50', 'Bikes'])
+    assert.equal(await page.locate({ name: '0', role: 'separator' }), undefined)
+  } finally { await chrome.stop() }
+})
+
 // A click over DevTools looks at its point first
 
 test('a click over DevTools asks the page what is at its point before the press: one that would land on something else, or on a password field, is not sent', async () => {
