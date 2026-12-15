@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12571,6 +12571,166 @@ test('the picture after an act that took the foreground is taken before the fore
   assert.equal(session.leases.holds(MAIL, alice.id), true)
   shotOf(await session.lookAfter(bob, MAIL))
   assert.equal(session.leases.holds(MAIL, alice.id), true)
+})
+
+test('a picture taken while its caller holds the foreground is given a short time: the foreground goes back without it, and nothing is kept of one that comes late', async t => {
+  // A look that lost against its time ends with nobody waiting for it. That must not be an error of the process.
+  const unhandled: unknown[] = []
+  const noted = (reason: unknown): void => { unhandled.push(reason) }
+  process.on('unhandledRejection', noted)
+  t.after(() => { process.off('unhandledRejection', noted) })
+  /** A helper whose pictures take their time: each capture waits until it is let go. `asked` is what it was asked, as it was asked. */
+  const slowPictures = (desktop: Desktop) => {
+    const asked: string[] = [], waiting: (() => void)[] = []
+    const answer = desktop.request.bind(desktop)
+    desktop.request = async (op, fields, timeoutMs) => {
+      if (op === 'act' || op === 'capture' || op === 'lease_clear') asked.push(op)
+      if (op === 'capture') await new Promise<void>(go => waiting.push(go))
+      return answer(op, fields, timeoutMs)
+    }
+    const letGo = (): void => { for (const go of waiting.splice(0)) go() }
+    /** For a picture that is waited for: it is let go once it has been asked for. */
+    const letGoOnceAsked = async (): Promise<void> => {
+      for (let i = 0; i < 2_000 && !waiting.length; i++) await sleep(5)
+      assert.ok(waiting.length > 0, 'a picture was asked for')
+      letGo()
+    }
+    return { asked, letGo, letGoOnceAsked }
+  }
+  const late = (seconds: number) => ({ error: { code: 'timeout', message: `the picture after the act was not there in ${seconds} s, and its caller holds the foreground, which is not kept for a picture. A look of your own waits for it` } })
+  const looks = (lines: AuditEntry[]): number => lines.filter(e => e.event === 'screen.look').length
+  const changed = (f: Record<string, any>): HelperReply => ({ method_used: f.method ?? 'ax', effect: 'changed' })
+  const click = { window: MAIL, act: 'click', target: { ref: 'e3' }, method: 'foreground', afterShot: true } as const
+  const press = { window: MAIL, act: 'press', target: { ref: 'e3' }, afterShot: true } as const
+
+  const { desktop, session, audit } = sessionFor({ afterShotFrontMs: 60 })
+  desktop.onAct = changed
+  const pictures = slowPictures(desktop)
+  // An act that took the foreground itself, and a picture that does not come. The act answers when the picture's
+  // time is over, the foreground has gone back, and its line says why it has no picture.
+  const clicked = await session.act(alice, click)
+  assert.deepEqual([clicked.methodUsed, clicked.afterShot], ['foreground', late(0.06)])
+  assert.deepEqual(pictures.asked, ['act', 'capture', 'lease_clear'], 'the picture was asked for in front, and the foreground went back without it')
+  assert.equal(session.leases.holds('foreground', alice.id), false)
+  assert.deepEqual(audit.filter(e => e.event === 'screen.look' || e.event === 'screen.act').map(e => [e.event, (e.detail as { noShot?: string }).noShot, 'shot' in e.detail!]), [['screen.act', 'timeout', false]])
+  // The picture comes at last, and is not kept: it is on no line, and there is no shot of it to aim by.
+  pictures.letGo()
+  await sleep(20)
+  assert.deepEqual([desktop.of('capture').length, looks(audit), session.shots.size], [1, 0, 0])
+
+  // With no foreground held a picture waits as a look does, for longer than one in front is given.
+  const pressed = session.act(alice, press)
+  await sleep(150)
+  await pictures.letGoOnceAsked()
+  shotOf((await pressed).afterShot)
+  assert.deepEqual([looks(audit), session.shots.size], [1, 1])
+
+  // A batch that holds the foreground takes its pictures inside the hold: a step's, one for a step the helper
+  // refused, and the batch's own. Each is given the same short time, and the batch goes on.
+  await session.withForegroundHold(alice, async () => {
+    assert.equal(session.leases.holds('foreground', alice.id), true)
+    assert.deepEqual((await session.act(alice, press)).afterShot, late(0.06))
+    desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true, detail: { helper: true } }) }
+    const refused = await session.act(alice, press).then(() => undefined, (e: unknown) => e)
+    assert.ok(refused instanceof ScreenRefusal)
+    assert.deepEqual([refused.code, refused.detail?.afterShot], ['needs_foreground', late(0.06)])
+    assert.deepEqual(await session.lookAfter(alice, MAIL), late(0.06))
+  }, undefined, MAIL)
+  pictures.letGo()
+  await sleep(20)
+  assert.deepEqual([looks(audit), session.shots.size], [1, 1], 'still the one picture that was waited for')
+  await session.close()
+
+  // The time is two seconds unless the session was given another.
+  const usual = sessionFor()
+  usual.desktop.onAct = changed
+  const waited = slowPictures(usual.desktop)
+  const from = Date.now()
+  assert.deepEqual((await usual.session.act(alice, click)).afterShot, late(2))
+  assert.ok(Date.now() - from >= 1_900, `two seconds were waited: ${Date.now() - from} ms`)
+  waited.letGo()
+  await usual.session.close()
+
+  // A session that was given a time without end has its picture waited for in front as anywhere.
+  const patient = sessionFor({ afterShotFrontMs: Infinity })
+  patient.desktop.onAct = changed
+  const awaited = slowPictures(patient.desktop)
+  const patiently = patient.session.act(alice, click)
+  await sleep(80)
+  await awaited.letGoOnceAsked()
+  shotOf((await patiently).afterShot)
+  assert.deepEqual(awaited.asked, ['act', 'capture', 'lease_clear'])
+  await patient.session.close()
+
+  // A picture whose time is over before it can be asked for is not asked for. Here the helper is slow to tell
+  // of the window, which is read before its picture is taken.
+  const cold = sessionFor({ afterShotFrontMs: 60 })
+  let list!: () => void
+  const listed = new Promise<void>(go => { list = go })
+  let listSlowly = false
+  const tell = cold.desktop.request.bind(cold.desktop)
+  cold.desktop.request = async (op, fields, timeoutMs) => {
+    if (listSlowly && op === 'windows') await listed
+    return tell(op, fields, timeoutMs)
+  }
+  await cold.session.hold(alice, 'foreground')
+  listSlowly = true
+  assert.deepEqual(await cold.session.lookAfter(alice, MAIL), late(0.06))
+  list()
+  await sleep(50)
+  assert.deepEqual([cold.desktop.of('windows').length > 0, cold.desktop.of('capture').length], [true, 0], 'the window was told of after the time was over, and no picture of it was asked for')
+  await cold.session.close()
+
+  // A page with no window of its own writes its picture itself.
+  const dir = await mkdtemp(join(tmpdir(), 'cs-late-'))
+  try {
+    const filesIn = (folder: string): string[] => existsSync(folder) ? readdirSync(folder) : []
+    /** A session for one page, whose caller holds the foreground. `picture` is what the page answers a screenshot with. */
+    const pageSession = async (folder: string, afterShotFrontMs: number, picture: () => Promise<Uint8Array>) => {
+      const { cdp } = fakePage()
+      Object.assign(cdp, { screenshot: picture })
+      const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
+      const page = registry.attachCdp(cdp)
+      const lines: AuditEntry[] = []
+      const pages = new DesktopSession({ registry, shotDir: folder, afterShotFrontMs, audit: { record: e => { lines.push(e) } } })
+      await pages.hold(alice, 'foreground')
+      return { pages, page, lines }
+    }
+    const jpeg = (): Uint8Array => new Uint8Array([0xff, 0xd8, 0xff, 0xd9])
+
+    // One that comes late is not written: not its file, and not the folder for it.
+    let show!: () => void
+    const shown = new Promise<void>(go => { show = go })
+    const unseen = join(dir, 'unseen')
+    const slow = await pageSession(unseen, 60, async () => { await shown; return jpeg() })
+    assert.deepEqual(await slow.pages.lookAfter(alice, slow.page), late(0.06))
+    show()
+    await sleep(100)
+    assert.deepEqual([existsSync(unseen), looks(slow.lines), slow.pages.shots.size], [false, 0, 0])
+    await slow.pages.close()
+
+    // One whose time runs out while its file is written: the file goes too. The stand-in hands its picture over in
+    // two pieces, so that the test says when the file is done.
+    let finish!: () => void
+    const finished = new Promise<void>(go => { finish = go })
+    const inPieces = async function* (): AsyncGenerator<Uint8Array> { yield new Uint8Array([0xff, 0xd8]); await finished; yield new Uint8Array([0xff, 0xd9]) }
+    const halfway = join(dir, 'halfway')
+    const writing = await pageSession(halfway, 200, async () => inPieces() as unknown as Uint8Array)
+    assert.deepEqual(await writing.pages.lookAfter(alice, writing.page), late(0.2))
+    finish()
+    for (let i = 0; i < 300 && filesIn(halfway).length > 0; i++) await sleep(10)
+    await sleep(20)
+    assert.deepEqual([filesIn(halfway), looks(writing.lines), writing.pages.shots.size], [[], 0, 0])
+    await writing.pages.close()
+
+    // In time, it is written and kept as ever.
+    const kept = join(dir, 'kept')
+    const quick = await pageSession(kept, 30_000, async () => jpeg())
+    const taken = await quick.pages.lookAfter(alice, quick.page) as { shot: string; path: string }
+    assert.deepEqual([filesIn(kept).map(name => join(kept, name)), looks(quick.lines), quick.pages.shots.get(taken.shot).after], [[taken.path], 1, true])
+    await quick.pages.close()
+  } finally { await rm(dir, { recursive: true, force: true }) }
+  assert.deepEqual(unhandled, [], 'each look that came late ended quietly')
 })
 
 test('the picture after an act is a look to policy and nobody is asked for it: where a look is denied or needs approval there is none, and the act stands', async () => {
