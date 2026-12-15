@@ -143,9 +143,13 @@ public protocol Platform: AnyObject {
   /// The text selected in a field, empty when only a caret is there; nil when it cannot be read. Never asked of a
   /// secure field. Read before keys go, to tell text typed over an identical selection from keys that were dropped.
   func selectedText(_ e: Element) -> String?
-  /// Puts the caret after the last character of a field's text through accessibility and reads it back: true only
-  /// when the app then says the caret is there. Never asked of a secure field.
+  /// Writes a caret after the last character of a field's text through accessibility: true when the app took the
+  /// write. Where the field then reports its caret is read apart (caretAtEnd), since an app can show it a moment
+  /// later. Never asked of a secure field.
   func caretToEnd(_ e: Element) -> Bool
+  /// Whether a field reports its caret after the last character of its text, with nothing selected. False for a
+  /// field that reports no selected range. Never asked of a secure field.
+  func caretAtEnd(_ e: Element) -> Bool
   /// Writes the whole of a field's text as its selected range through accessibility: true when the app took the
   /// write. What the field reports afterwards is read apart (selectionCovers), since an app can show it a moment
   /// later. Never asked of a secure field.
@@ -413,6 +417,7 @@ public extension Platform {
   func selectionReading(of e: Element, in container: Element) -> SelectionReading { .unread }
   func selectedText(_ e: Element) -> String? { nil }
   func caretToEnd(_ e: Element) -> Bool { false }
+  func caretAtEnd(_ e: Element) -> Bool { false }
   func selectWholeText(_ e: Element) -> Bool { false }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
   func chromeWindows() -> Set<UInt32> { [] }
@@ -3020,7 +3025,7 @@ public final class Runner<P: Platform> {
         if clicked {
           switch platform.value(e) {
           case nil: extra["caret_at_end"] = false
-          case let held? where !held.isEmpty: extra["caret_at_end"] = platform.caretToEnd(e)
+          case let held? where !held.isEmpty: extra["caret_at_end"] = caretPutAtEnd(e)
           default: break
           }
         }
@@ -3757,6 +3762,20 @@ public final class Runner<P: Platform> {
     return focus
   }
 
+  /// Puts the caret after the last character of what a field holds, and says whether the field then reports it
+  /// there. The write answers yes or no, and an app can report the caret a moment after it took the write, as it
+  /// can a selection (selectOwnText): the field is asked up to six times, a twentieth of a second apart. False for
+  /// a field that does not take the write, where nothing is waited for, and for one that never reports the caret at
+  /// its end.
+  private func caretPutAtEnd(_ e: P.Element) -> Bool {
+    guard platform.caretToEnd(e) else { return false }
+    for look in 0..<FieldRange.looks {
+      if platform.caretAtEnd(e) { return true }
+      if look < FieldRange.looks - 1 { platform.pause(FieldRange.looksApart) }
+    }
+    return false
+  }
+
   /// Selects what the field holds, so that a paste, keys or Delete replace it. Select All goes to whatever has the
   /// keyboard, and what follows it replaces everything there, so that has to be shown to be this field, in one of
   /// two ways.
@@ -3784,7 +3803,7 @@ public final class Runner<P: Platform> {
       case nil: throw Self.selectionUnconfirmed(w, info, .unreported)
       case true?:
         d.left = true
-        guard platform.caretToEnd(e), platform.selectionCovers(e) == false else { throw Self.selectionUnconfirmed(w, info, .kept) }
+        guard caretPutAtEnd(e), platform.selectionCovers(e) == false else { throw Self.selectionUnconfirmed(w, info, .kept) }
       case false?: break
       }
     }
@@ -3825,7 +3844,7 @@ public final class Runner<P: Platform> {
     case nil: return false
     case true?:
       d.left = true
-      guard platform.caretToEnd(e), platform.selectionCovers(e) == false else { return false }
+      guard caretPutAtEnd(e), platform.selectionCovers(e) == false else { return false }
     case false?: break
     }
     // A selection that is written is input: the text it covers is what the next key replaces. The write answers yes
@@ -3834,9 +3853,9 @@ public final class Runner<P: Platform> {
     guard platform.selectWholeText(e) else { return false }
     // An app can report a selection a moment after it took the write.
     var shown = false
-    for look in 0..<6 {
+    for look in 0..<FieldRange.looks {
       if platform.selectionCovers(e) == true { shown = true; break }
-      if look < 5 { platform.pause(0.05) }
+      if look < FieldRange.looks - 1 { platform.pause(FieldRange.looksApart) }
     }
     guard shown else { return false }
     var watch = FieldWatch<P.Element>()

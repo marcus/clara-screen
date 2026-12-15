@@ -129,10 +129,10 @@ final class MacPlatform: Platform {
     guard AX.settable(e.e, kAXSelectedTextRangeAttribute), AX.settable(e.e, kAXSelectedTextAttribute) else {
       return .unsupported("the selection is not settable")
     }
-    let count = (AX.string(AX.attr(e.e, kAXValueAttribute)) ?? "").utf16.count
-    var range = CFRange(location: 0, length: count)
-    guard let rv = AXValueCreate(.cfRange, &range) else { return .unsupported("no range value") }
-    let r = AXCode.grade(AXUIElementSetAttributeValue(e.e, kAXSelectedTextRangeAttribute as CFString, rv).rawValue, write: true)
+    let whole = FieldRange.whole(of: Self.rangedText(e) ?? "")
+    let count = whole.length
+    guard let wrote = Self.writeSelectedRange(e, whole) else { return .unsupported("no range value") }
+    let r = AXCode.grade(wrote.rawValue, write: true)
     guard r == .ok else { return r }
     var back = CFRange(location: -1, length: -1)
     guard let got = AX.attr(e.e, kAXSelectedTextRangeAttribute), CFGetTypeID(got) == AXValueGetTypeID(),
@@ -142,15 +142,33 @@ final class MacPlatform: Platform {
     return AXCode.grade(AXUIElementSetAttributeValue(e.e, kAXSelectedTextAttribute as CFString, s as CFString).rawValue, write: true)
   }
 
-  /// Whether a field reports the whole of its text as selected: its selected range starts at 0 and is as long as
-  /// its text, which is not empty. nil when it reports no selected range. A password field is never asked.
-  func selectionCovers(_ e: El) -> Bool? {
-    if AX.isSecure(e.e) { return nil }
+  /// The three accessibility calls under a field's selected range. What is written and what a read means is worked
+  /// out apart from them, in FieldRange. None of them is made for a password field: the callers below turn it away
+  /// first.
+  ///
+  /// The text a range is counted in: the field's value as it reads.
+  private static func rangedText(_ e: El) -> String? { AX.string(AX.attr(e.e, kAXValueAttribute)) }
+  /// The selected range a field reports; nil when it reports none.
+  private static func selectedRange(_ e: El) -> FieldRange.Span? {
     var range = CFRange(location: -1, length: -1)
     guard let got = AX.attr(e.e, kAXSelectedTextRangeAttribute), CFGetTypeID(got) == AXValueGetTypeID(),
           AXValueGetValue(got as! AXValue, .cfRange, &range) else { return nil }
-    let count = (AX.attr(e.e, kAXNumberOfCharactersAttribute) as? Int) ?? (AX.string(AX.attr(e.e, kAXValueAttribute)) ?? "").utf16.count
-    return count > 0 && range.location == 0 && range.length >= count
+    return FieldRange.Span(location: range.location, length: range.length)
+  }
+  /// Writes a field's selected range: what the app answered, or nil when no range value could be made.
+  private static func writeSelectedRange(_ e: El, _ span: FieldRange.Span) -> AXError? {
+    var range = CFRange(location: span.location, length: span.length)
+    guard let rv = AXValueCreate(.cfRange, &range) else { return nil }
+    return AXUIElementSetAttributeValue(e.e, kAXSelectedTextRangeAttribute as CFString, rv)
+  }
+
+  /// Whether a field reports the whole of its text as selected: its selected range starts at 0 and is as long as
+  /// its text, which is not empty (FieldRange.covers). nil when it reports no selected range. A password field is
+  /// never asked.
+  func selectionCovers(_ e: El) -> Bool? {
+    if AX.isSecure(e.e) { return nil }
+    guard let selected = Self.selectedRange(e) else { return nil }
+    return FieldRange.covers(selected, characters: AX.attr(e.e, kAXNumberOfCharactersAttribute) as? Int, text: Self.rangedText(e))
   }
 
   /// Where an element sits: the sheet, dialog or window above it, inside a menu or popover (whose own windows are
@@ -214,18 +232,19 @@ final class MacPlatform: Platform {
     AX.isSecure(e.e) ? nil : AX.attr(e.e, kAXSelectedTextAttribute) as? String
   }
 
-  /// Sets AXSelectedTextRange to an empty range after the last character and reads it back. The count is the
-  /// value's, as in replaceTextViaSelection. False for a field that does not take the range, or answers another.
+  /// Sets AXSelectedTextRange to an empty range after the last character. The count is the value's, as in
+  /// replaceTextViaSelection. False for a password field and a field that does not take the range. Where the field
+  /// reports its caret afterwards is read apart (caretAtEnd), since an app can show it a moment later.
   func caretToEnd(_ e: El) -> Bool {
     guard !AX.isSecure(e.e), AX.settable(e.e, kAXSelectedTextRangeAttribute) else { return false }
-    let count = (AX.string(AX.attr(e.e, kAXValueAttribute)) ?? "").utf16.count
-    var range = CFRange(location: count, length: 0)
-    guard let rv = AXValueCreate(.cfRange, &range),
-          AXUIElementSetAttributeValue(e.e, kAXSelectedTextRangeAttribute as CFString, rv) == .success else { return false }
-    var back = CFRange(location: -1, length: -1)
-    guard let got = AX.attr(e.e, kAXSelectedTextRangeAttribute), CFGetTypeID(got) == AXValueGetTypeID(),
-          AXValueGetValue(got as! AXValue, .cfRange, &back) else { return false }
-    return back.location == count && back.length == 0
+    return Self.writeSelectedRange(e, FieldRange.end(of: Self.rangedText(e) ?? "")) == .success
+  }
+
+  /// Whether the field's selected range is the empty one after the last character of its value, which is what
+  /// caretToEnd writes. False for a password field and for a field that reports no selected range.
+  func caretAtEnd(_ e: El) -> Bool {
+    guard !AX.isSecure(e.e), let selected = Self.selectedRange(e) else { return false }
+    return FieldRange.isEnd(selected, of: Self.rangedText(e) ?? "")
   }
 
   /// Sets AXSelectedTextRange to the whole of the field's text. The count is the value's, as in caretToEnd. False
@@ -233,11 +252,9 @@ final class MacPlatform: Platform {
   /// afterwards is read apart (selectionCovers), since an app can show it a moment later.
   func selectWholeText(_ e: El) -> Bool {
     guard !AX.isSecure(e.e), AX.settable(e.e, kAXSelectedTextRangeAttribute) else { return false }
-    let count = (AX.string(AX.attr(e.e, kAXValueAttribute)) ?? "").utf16.count
-    guard count > 0 else { return false }
-    var range = CFRange(location: 0, length: count)
-    guard let rv = AXValueCreate(.cfRange, &range) else { return false }
-    return AXUIElementSetAttributeValue(e.e, kAXSelectedTextRangeAttribute as CFString, rv) == .success
+    let whole = FieldRange.whole(of: Self.rangedText(e) ?? "")
+    guard whole.length > 0 else { return false }
+    return Self.writeSelectedRange(e, whole) == .success
   }
 
   /// The option an element names as its active one (AXActiveElement, as WebKit has it for a field with an active

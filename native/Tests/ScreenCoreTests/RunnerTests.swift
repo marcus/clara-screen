@@ -199,14 +199,20 @@ final class FakeMac: Platform {
   /// The text selected in a field. A field the test says nothing about cannot be read, as before this was asked.
   var selections: [String: String] = [:]
   func selectedText(_ e: String) -> String? { nodes[e]?.secure == true ? nil : selections[e] }
-  /// Moving the caret to the end of a field's text: what the app answers, and anything the test does with it.
+  /// Moving the caret to the end of a field's text: what the app answers to the write (refused unless a test allows
+  /// it), and anything the test does with it.
   var onCaretToEnd: ((String) -> Bool)?
+  var caretsAtEnd: Set<String> = []
   func caretToEnd(_ e: String) -> Bool {
     log.append("caret-to-end \(e)")
     let took = onCaretToEnd?(e) ?? false
-    if took { allSelected = false; wholeSelected.remove(e) }
+    if took { allSelected = false; wholeSelected.remove(e); caretsAtEnd.insert(e) }
     return took
   }
+  /// Whether a field reports its caret at the end of its text. A test can answer for it, as for an app that shows
+  /// the caret a moment after the write. Without that, a field that took the write reports it there at once.
+  var caretShown: ((String) -> Bool)?
+  func caretAtEnd(_ e: String) -> Bool { log.append("caret? \(e)"); return caretShown.map { $0(e) } ?? caretsAtEnd.contains(e) }
   func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { candidates }
   func post(_ e: InputEvent, pid: Int32, window: WindowInfo, foreground: Bool) {
     posted.append(e); log.append(foreground ? "fg-event" : "event")
