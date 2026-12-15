@@ -1177,10 +1177,10 @@ test('desktop_cdp and a page act say when the browser took the front, beside wha
   /** A helper that keeps a watch on the front and answers each read of one with `found`. */
   class WatchingHelper extends ScriptedHelper {
     found: HelperReply = {}
-    override state(): HelperState { return { connected: true, socket: 'memory', hello: { helper_version: '1.0.0', armed: true, capabilities: { watch_front: true } } } }
+    override state(): HelperState { return { connected: true, socket: 'memory', hello: { helper_version: '1.0.0', armed: true, capabilities: { watch_front: true, watch_front_window: true } } } }
     override async request(op: string, fields: Record<string, unknown> = {}): Promise<HelperReply> {
       const reply = await super.request(op, fields)
-      return op === 'watch_front' && fields.bundle === undefined ? this.found : reply
+      return op === 'watch_front' && fields.window === undefined && fields.renew !== true ? this.found : reply
     }
   }
   const helper = new WatchingHelper()
@@ -1203,7 +1203,11 @@ test('desktop_cdp and a page act say when the browser took the front, beside wha
   // Or could not put it back.
   helper.found = { took_focus: true, focus_restored: false }
   assert.deepEqual([(await raw()).focusRestored, (await click()).focusRestored], [false, false])
-  assert.deepEqual(helper.of('watch_front').filter(w => w.bundle !== undefined).map(w => [w.bundle, typeof w.agent?.id, typeof w.watch]).slice(0, 1), [['org.chromium.Chromium', 'string', 'string']])
+  // Or left it in front on purpose, and both replies say why in the helper's words.
+  helper.found = { took_focus: true, focus_restored: false, focus_note: 'left where the person may have brought it' }
+  assert.deepEqual([(await raw()).focusNote, (await click()).focusNote], ['left where the person may have brought it', 'left where the person may have brought it'])
+  // The watch is asked for by the act's window: the helper watches the process that owns it, and no other of its bundle id.
+  assert.deepEqual(helper.of('watch_front').filter(w => w.window !== undefined).map(w => [w.window, w.bundle, typeof w.agent?.id, typeof w.watch]).slice(0, 1), [[40, undefined, 'string', 'string']])
   rt.session.close()
 })
 

@@ -78,18 +78,34 @@ export interface HelperHello {
 }
 export interface HelperState { connected: boolean; socket: string; hello?: HelperHello; buildVersion?: string; error?: string }
 
-/** An app that took the front during an act which reached it past the helper, and whether the front was handed back. */
-export interface FrontTaken { tookFocus: true; focusRestored: boolean }
+/**
+ * An app that took the front during an act which reached it past the helper, and whether the front was handed back.
+ * `focusNote` is the helper's reason beside a false: the front is left where it is when the person's own input may
+ * have brought the app forward, when they had moved on, after the act's time, and while nothing may be brought
+ * forward (a stop, a locked screen, another caller's hold).
+ */
+export interface FrontTaken { tookFocus: true; focusRestored: boolean; focusNote?: string }
 /** The helper's watch on the front for one such act (`HelperClient.watchFront`). */
 export interface FrontWatch {
   /**
-   * What the watch found, asked before the act's reply: nothing when the app stayed behind, or when the person's own
-   * input may have brought it forward. It never throws: a watch that cannot be read says nothing.
+   * What the watch found, asked before the act's reply: nothing when the app stayed behind, or when the person
+   * clicked it themselves. It never throws: a watch that cannot be read says nothing.
+   *
+   * `byAct`: the act itself says that it brought its app forward (a dialog it raised, a bring-to-front it sent).
+   * The helper then hands the front back even when a click or a key of the person's came just before.
    */
-  read(): Promise<FrontTaken | undefined>
+  read(byAct?: boolean): Promise<FrontTaken | undefined>
 }
 /** How long a request about a front watch may take. A read waits for a hand-back, which is given a second. */
 const FRONT_WATCH_MS = 5_000
+/**
+ * How often a client says that the act of a front watch is still running, until it reads the watch. The helper hands
+ * the front back for ten seconds after the last such word, so one of them may be lost or late. A watch whose client
+ * has gone, or forgot it, stops handing back then: an app that comes forward later is left where it is.
+ */
+export const FRONT_RENEW_MS = 4_000
+/** The longest a client goes on saying so for a watch that is not read: the helper keeps such a watch two minutes. */
+const FRONT_UNREAD_MS = 120_000
 /** How long after a read the helper still watches (two seconds), and a little more for its event to arrive. */
 const FRONT_TAIL_MS = 2_500
 
@@ -840,6 +856,8 @@ export class HelperClient {
   private openers = new Map<number, string>()
   /** Helpers that said they keep a front watch and then refused one, by what their hello said they can do. */
   private noFrontWatch = new WeakSet<object>()
+  /** The front watches of this client that have not been read, with the caller each is for. */
+  private unreadFronts = new Map<string, string>()
   /**
    * Asked before an act whose text may go by keys, with the time those keys may take (`keysMs`): whoever told the
    * helper about the act's lease has it last that long there, and the foreground lease too for an act in front.
@@ -952,29 +970,42 @@ export class HelperClient {
   }
 
   /**
-   * Asks the helper to watch the front while an act reaches `bundle` past it, as a page act over DevTools reaches a
-   * browser. The helper alone sees which app is in front and what the person does: it looks while the act runs,
-   * hands the front back to where the person was, and says what it found when it is read. After the read it looks
-   * for two seconds more, and `late` hears what it finds then.
+   * Asks the helper to watch the front while an act reaches the app of `window` past it, as a page act over
+   * DevTools reaches a browser. The helper alone sees which app is in front and what the person does: it looks
+   * while the act runs, hands the front back to where the person was, and says what it found when it is read.
+   * After the read it looks for two seconds more, and `late` hears what it finds then. Until the read, the helper
+   * is told every `FRONT_RENEW_MS` that the act is still running: it hands back only for an act that is.
    *
    * Nothing is asked of a helper that is not connected, or that does not say it keeps such a watch, as an older one
    * does not: the act goes on as it always did. One that says it does and then refuses is not asked again over the
    * same connection. An act never fails for its watch.
    */
-  async watchFront(bundle: string, caller: Caller, late: (found: { focusRestored: boolean }) => void): Promise<FrontWatch | undefined> {
+  async watchFront(window: number, caller: Caller, late: (found: { focusRestored: boolean }) => void): Promise<FrontWatch | undefined> {
     const state = this.port.state()
     const can = state.connected ? state.hello?.capabilities : undefined
-    if (!can || can.watch_front !== true || this.noFrontWatch.has(can)) return undefined
+    // `watch_front_window`: the helper watches for the process that owns the act's window. One that watches by
+    // bundle id, as 0.3.2 to 0.3.4 do, would also hand the front back from the person's own browser: not asked.
+    if (!can || can.watch_front_window !== true || this.noFrontWatch.has(can)) return undefined
     const watch = randomUUID()
     try {
-      await this.request('watch_front', { watch, bundle, agent: { id: caller.id, name: caller.name } }, FRONT_WATCH_MS)
+      await this.request('watch_front', { watch, window, agent: { id: caller.id, name: caller.name } }, FRONT_WATCH_MS)
     } catch (error) {
       // A refusal is the helper's answer about itself. A request that was lost says nothing about it.
       if (error instanceof ScreenRefusal && error.detail?.helper === true) this.noFrontWatch.add(can)
       return undefined
     }
+    this.unreadFronts.set(watch, caller.id)
+    // The act is still running: said until the watch is read. Never a reason for a one-shot command to stay alive.
+    let said = 0
+    const renew = setInterval(() => {
+      // A watch that nobody reads, as when its act threw before its reply, is not spoken for for ever.
+      if ((said += 1) * FRONT_RENEW_MS > FRONT_UNREAD_MS) { clearInterval(renew); this.unreadFronts.delete(watch); return }
+      void this.request('watch_front', { watch, renew: true }, FRONT_WATCH_MS).catch(() => {})
+    }, FRONT_RENEW_MS)
+    renew.unref()
     return {
-      read: async () => {
+      read: async byAct => {
+        clearInterval(renew)
         // The helper can emit a hand-back between reading the watch and writing its reply.
         // Subscribe first and fold those events into this act, never its next one.
         let reading = true
@@ -982,16 +1013,20 @@ export class HelperClient {
         const unsubscribe = this.port.onEvent(event => {
           if (event.event !== 'took_focus' || event.user_input || typeof event.restored !== 'boolean') return
           if (!Array.isArray(event.watches) || !event.watches.includes(watch)) return
-          if (reading) during = { tookFocus: true, focusRestored: event.restored }
-          else late({ focusRestored: event.restored })
+          if (reading) during = { tookFocus: true, focusRestored: event.restored, ...(!event.restored && typeof event.note === 'string' ? { focusNote: event.note } : {}) }
+          // One hand-back answers every watch for the app. When it also names a watch of this caller that has not
+          // been read, the reply of that act tells it: said here too it would be told twice.
+          else if (!event.watches.some((other: unknown) => typeof other === 'string' && other !== watch && this.unreadFronts.get(other) === caller.id)) late({ focusRestored: event.restored })
         })
         try {
-          const reply = await this.request('watch_front', { watch }, FRONT_WATCH_MS)
-          return during ?? (reply.took_focus === true && typeof reply.focus_restored === 'boolean' ? { tookFocus: true, focusRestored: reply.focus_restored } : undefined)
+          const reply = await this.request('watch_front', { watch, ...(byAct ? { by_act: true } : {}) }, FRONT_WATCH_MS)
+          const note = !reply.focus_restored && typeof reply.focus_note === 'string' ? { focusNote: reply.focus_note } : {}
+          return during ?? (reply.took_focus === true && typeof reply.focus_restored === 'boolean' ? { tookFocus: true, focusRestored: reply.focus_restored, ...note } : undefined)
         } catch {
           return during
         } finally {
           reading = false
+          this.unreadFronts.delete(watch)
           // Never a reason for a one-shot command to stay alive.
           setTimeout(unsubscribe, FRONT_TAIL_MS).unref()
         }
@@ -1175,6 +1210,7 @@ export class HelperClient {
       ...(reply.target_already_front === true ? { targetAlreadyFront: true } : {}),
       ...(ACT_EFFECTS.includes(reply.effect) ? { effect: reply.effect as ActEffect } : {}),
       ...(typeof reply.focus_restored === 'boolean' ? { focusRestored: reply.focus_restored } : {}),
+      ...(reply.focus_restored === false && typeof reply.focus_note === 'string' ? { focusNote: reply.focus_note } : {}),
       // Lifted so that a caller that drops `raw` (a compact batch step, an intent's detail, the audit) still has them.
       ...(reply.focus_click === true ? { focusClick: true } : {}),
       ...(reply.focus_confirmed === false ? { focusConfirmed: false } : {}),

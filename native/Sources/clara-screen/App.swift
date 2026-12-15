@@ -63,6 +63,7 @@ final class Helper {
     tap.anyLease = { [unowned self] in !leases.isEmpty }
     tap.onSwitchInput = { [unowned self] at, click in leases.noteSwitchInput(now: at, click: click) }
     tap.onSwitchPlaced = { [unowned self] at, pid in leases.placeSwitchInput(at: at, pid: pid) }
+    tap.onOpenInput = { [unowned self] at in leases.noteOpenInput(now: at) }
     tap.onActivity = { [unowned self] at in leases.noteUserActivity(now: at) }
     tap.onOwnControls = { [unowned self] p in overlay.promptContains(p) }
     runner.trace = { log($0) }
@@ -151,12 +152,17 @@ final class Helper {
       return [:]
     case "watch_front":
       let token = try r.require(r.string("watch"), "watch")
-      if let bundle = r.string("bundle") {
+      // Armed for the process that owns the act's window. A client that names a bundle and no window, as an older
+      // one does, is given no watch: any process of that bundle would count, the person's own browser included.
+      if let window = r.windowID("window") {
         let agent = try r.require(Agent.parse(r.raw["agent"]), "agent")
-        runner.watchFront(bundle: bundle, token: token, agent: agent)
+        runner.watchFront(window: window, token: token, agent: agent, client: client)
         return [:]
       }
-      return runner.readFront(token: token)
+      if r.string("bundle") != nil { return [:] }
+      // The act is still running, by its client's word.
+      if try r.flag("renew", default: false) { runner.renewFront(token: token); return [:] }
+      return runner.readFront(token: token, byAct: try r.flag("by_act", default: false))
     case "describe":
       guard AXIsProcessTrusted() else { throw ScreenError(.noGrant, "Accessibility is not granted") }
       // Reuse act parsing without transporting typed content or requiring scroll deltas.
@@ -237,7 +243,7 @@ final class Helper {
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
-                             "set_value_keys": true, "watch_launch": true, "watch_front": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true,
+                             "set_value_keys": true, "watch_launch": true, "watch_front": true, "watch_front_window": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true,
                              "ax_menubar_dialog": true, "open_url": true, "changes": true,
                              // An act request's `paste: false` is read: such an act never puts text on the pasteboard.
                              "act_no_paste": true,
@@ -869,6 +875,9 @@ final class Helper {
   func clientGone(_ client: String) {
     // What it asked the change log about: a window it was the last to ask about is observed no longer.
     changeWatch.gone(client: client)
+    // The watches on the front that it armed and had not read end with it, as its leases do: nothing is brought
+    // forward for an act nobody is there to answer for.
+    runner.endWatches(client: client)
     let gone = leases.clear(client: client)
     guard !gone.isEmpty else { return }
     log("a client went away; ended \(gone.count) leases")
