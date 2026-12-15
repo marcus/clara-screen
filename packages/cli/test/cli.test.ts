@@ -3927,6 +3927,82 @@ test('a cancelled tools/call ends a wait that is in flight', async t => {
   rt.session.close()
 })
 
+test('in a batch a step whose expect a stop kept from being checked says that stop, and the batch ends there, told to go on or not', async () => {
+  for (const continueOnError of [false, true]) {
+    const helper = new EventfulHelper()
+    // What the check waits for never shows, so it waits until the stop comes: 60 ms after the press went.
+    helper.tree = () => ({ refs: 0, text: '' })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    helper.act = f => { timer ??= setTimeout(() => { helper.hello = { ...helper.hello, armed: false }; helper.emit({ event: 'stop_key', reason: 'key' }) }, 60); return { method_used: f.method ?? 'auto' } }
+    const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+    const steps = [
+      { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3', expect: { ax: { exactName: 'Sent', exists: true }, waitMs: 2_000 } } },
+      // Neither of the steps after it is keys for what the press was to open: those would end the batch by themselves.
+      { tool: 'desktop_ax', args: { window: 12 } },
+      { tool: 'desktop_act', args: { act: 'press', window: 12, target: 'ref:e3' } },
+    ]
+    const began = performance.now()
+    const batch = await callTool(rt, 'desktop_batch', { steps, ...(continueOnError ? { continueOnError } : {}) }) as any
+    const took = performance.now() - began
+    clearTimeout(timer)
+    await rt.session.close()
+    // The step says the stop, by its code and its reason, and that its input went: not a check that was not made.
+    const stopped = { code: 'stopped', retryable: false, detail: { reason: 'all_stopped', expect: 'not_checked' },
+      message: 'Screen control is stopped. The user can re-arm it. The press had been delivered by auto before the stop and its expect was not checked: read the window before sending more input' }
+    assert.deepEqual([batch.results[0].result.error, batch.results[0].result.sent, batch.results[0].result.verification.reason], [stopped, true, 'not_held'], `continueOnError ${continueOnError}`)
+    // The batch ends there, as at any check that could not be made: the read and the press after it were planned
+    // for what the first press was to do, and neither ran.
+    assert.deepEqual([batch.ok, batch.completed, batch.total, batch.failedAt, batch.stopped, batch.results.length], [false, 0, 3, 0, true, 1], `continueOnError ${continueOnError}`)
+    // It was a person's stop that ended it, and no client's cancel.
+    assert.equal('cancelled' in batch, false, `continueOnError ${continueOnError}`)
+    assert.deepEqual([helper.of('act').map(a => a.act), helper.of('ax_tree').filter(t => t.window === 12).length], [['press'], 0], `continueOnError ${continueOnError}`)
+    assert.ok(took < 1_500, 'the wait ended at the stop, not at its limit')
+  }
+  // The help and the skill say it where they say what an expect answers, and the help where it lists what ends a
+  // batch that was told to go on.
+  const help = (await run('help')).out.replace(/\s+/g, ' ')
+  for (const words of ['a stop that ended the hold on the window before the check is error stopped, with the stop\'s reason and detail.expect not_checked: the input went (sent true), and a batch ends there.',
+    'focus_changed, an expect that a stop kept from being checked (detail.expect not_checked), a count in typedChars']) assert.ok(help.includes(words), words)
+  assert.ok(skillSource.includes('A stop that ended the hold on the window before the check is not that error: it is `stopped` with the stop\'s reason and `error.detail.expect: "not_checked"`, the input went (`sent: true`), and a batch ends there.'))
+})
+
+test('a batch its client cancelled with steps still to run is not ok and says that it was cancelled, and the step the cancel ended is not looked at for what is in the way: the helper is asked nothing more', async () => {
+  const type = (text: string) => ({ tool: 'desktop_act', args: { act: 'type', window: 11, text } })
+  const read = { tool: 'desktop_ax', args: { window: 11 } }
+  // Cancelled as the reply of an act comes home.
+  const cancelledAfter = async (steps: object[]) => {
+    const helper = new ScriptedHelper()
+    const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+    const cancel = new AbortController()
+    helper.act = f => { cancel.abort(); return { method_used: f.method ?? 'auto' } }
+    const batch = await callTool(rt, 'desktop_batch', { steps }, cancel.signal) as any
+    await rt.session.close()
+    return { batch, typed: helper.of('act').map(a => a.text) }
+  }
+  // Between two steps: no step failed, and two were not run.
+  const between = await cancelledAfter([type('one'), read, type('two')])
+  assert.deepEqual([between.batch.ok, between.batch.completed, between.batch.total, between.batch.failedAt, between.batch.stopped, between.batch.cancelled, between.batch.results.length, between.typed],
+    [false, 1, 3, undefined, true, true, 1, ['one']])
+  // A batch whose last step had run when the cancel came did all it was asked, and says nothing of it.
+  const last = await cancelledAfter([type('one')])
+  assert.deepEqual([last.batch.ok, last.batch.completed, last.batch.total, 'stopped' in last.batch, 'cancelled' in last.batch], [true, 1, 1, false, false])
+  // Cancelled inside a step that waits.
+  const helper = new ScriptedHelper()
+  helper.tree = () => ({ refs: 0, text: '' })
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const cancel = new AbortController()
+  const waiting = callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_ax', args: { window: 11, query: 'never there', waitMs: 20_000 } }, type('never typed')] }, cancel.signal) as Promise<any>
+  await new Promise(resolve => setTimeout(resolve, 40))
+  const asked = helper.calls.length
+  cancel.abort()
+  const ended = await waiting
+  assert.deepEqual([ended.ok, ended.completed, ended.failedAt, ended.stopped, ended.cancelled, ended.results.map((r: any) => [r.error?.code, r.error?.detail?.reason])],
+    [false, 0, 0, true, true, [['stopped', 'cancelled']]])
+  // The step the cancel ended says the cancel and is not looked at for what is in the way: that look asks the helper.
+  assert.deepEqual(helper.calls.slice(asked).map(c => c.op), [], 'nothing is asked of the helper after the cancel')
+  await rt.session.close()
+})
+
 test('an AX gone wait takes a closed window for gone, not one it cannot read, and a locked screen ends any wait at once', async () => {
   const helper = new ScriptedHelper()
   const rt = await createRuntime({ helper, policyPath: POLICY })

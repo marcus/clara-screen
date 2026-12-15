@@ -231,6 +231,8 @@ Commands
          page_asked or page_hidden for a browser window read without its page, a refused read), and the act may
          have worked. expect reads the act's own window: one that closed verifies closed and an ax check with
          exists false, and nothing else.
+         a stop that ended the hold on the window before the check is error stopped, with the stop's reason and
+         detail.expect not_checked: the input went (sent true), and a batch ends there.
          intent set_field --submit with no --expect looks for a sign that the submit was taken: detail.submitted
          with detail.sign, or error inconclusive (submit_not_seen) when nothing shows. --expect replaces that look.
          the signs: window_closed (its owner no longer lists it), title_changed (since the confirm went out, from a
@@ -267,7 +269,8 @@ Commands
                                         a state verb goes by the state it read back instead: the one it names passes both (already: true,
                                         or visible: true after scroll_to, which always asks), the other (checked: false after check) fails both
                                         --continue-on-error runs the steps after a failed one, except after input that went out and is not
-                                        known to have done what was asked: delivery_unknown, wrong_field, focus_changed, a count in typedChars
+                                        known to have done what was asked: delivery_unknown, wrong_field, focus_changed, an expect that
+                                        a stop kept from being checked (detail.expect not_checked), a count in typedChars
                                         or combosSent, or error inconclusive. A step that a password field stopped (secure_field) ends it too
                                         so does a failed click or press that untargeted keys/type follow, unless its error says
                                         sent false: those keys are held back with or without it

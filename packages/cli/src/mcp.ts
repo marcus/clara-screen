@@ -390,6 +390,8 @@ export interface BatchResult {
   total: number
   /** Index of the first step that failed. */
   failedAt?: number
+  /** True when the client cancelled the call with steps still to run. The batch is not ok then, also where no step of it failed. */
+  cancelled?: boolean
   /** True when steps after the failure were not run. */
   stopped?: boolean
   /** Delivered acts and intents with no observed change, including unknown effects. A state verb goes by the state it read back: listed when that is the other one. */
@@ -582,6 +584,11 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   await runtime.session.withForegroundHold(runtime.caller, async (beforeStep, taken) => {
     tookFocus = taken
     for (const [i, call] of calls.entries()) {
+      // A step whose expect a stop kept from being checked ends the batch, also one that was told to go on: its
+      // input went, and the steps after it were planned for what it was to do, as after a check that could not be
+      // made. The step says so itself (`expect: "not_checked"`).
+      const before = results.at(-1)?.result
+      if (isObject(before) && isObject(before.error) && isObject(before.error.detail) && before.error.detail.expect === 'not_checked') break
       // The client cancelled this call: the steps it had left are not run, reads and waits included.
       if (cancelled?.aborted) break
       const t0 = Date.now()
@@ -677,6 +684,9 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   })
   // A batch that could not take the focus it was to hold ran no step: its own error says what is in the way.
   if (focusError && !namesBlocker(focusError)) focusError = naming(focusError, await lookForBlocker(runtime, focusWindow))
+  // The client cancelled the call with steps still to run: the batch did not do what it was asked, though it may be
+  // that no step of it failed. It is not ok then, and says why.
+  const cut = cancelled?.aborted === true && results.length < calls.length
   return {
     ...(focusWindow !== undefined ? { tookFocus, focusRestored: focusRestored ?? null } : focusRestored !== undefined ? { focusRestored } : {}),
     ...(focusNote !== undefined ? { focusNote } : {}),
@@ -684,6 +694,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     ...(verification ? { verification } : {}),
     ...(afterShot ? { afterShot } : {}),
     ok: !focusError && failedAt === undefined, completed: results.filter(r => r.ok).length, total: calls.length,
+    ...(cut ? { ok: false, cancelled: true } : {}),
     ...(unverified.length ? { unverified } : {}),
     ...(failedAt !== undefined ? { failedAt } : {}), ...(results.length < calls.length ? { stopped: true } : {}), results,
   }
@@ -931,6 +942,9 @@ async function blockerOnFailedStep(runtime: Runtime, entry: BatchStepResult, win
   if (whole) { result.blocker = whole; tellBlocker(runtime, whole) }
   if (isObject(result?.blocker) || namesBlocker(result?.error) || namesBlocker(entry.error)) return entry
   if (result && (entry.tool === 'desktop_intent' || ((entry.tool === 'desktop_act' || entry.tool === 'desktop_vla') && toolFailed(entry.tool, result)))) return entry
+  // A step that its client's cancel ended says so, and is not looked at: the look asks the helper, and a call that
+  // was cancelled asks it nothing more.
+  if (entry.error?.detail?.reason === 'cancelled') return entry
   const blocker = await lookForBlocker(runtime, entry.window ?? window)
   if (!blocker) return entry
   return entry.error ? { ...entry, error: naming(entry.error, blocker) } : result ? { ...entry, result: { ...result, blocker } } : entry
