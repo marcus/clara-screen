@@ -279,9 +279,9 @@ final class SetupController: NSObject, NSApplicationDelegate, NSWindowDelegate, 
   }
 
   private nonisolated static func runSkillInstaller() -> String {
-    let process = Process(), output = Pipe()
-    process.executableURL = URL(fileURLWithPath: SetupDiagnostics.launcher)
-    process.arguments = ["install-skill"]
+    // The bundled tool, in a named environment: it finds the person's folders by their account, and nothing
+    // this process was started with reaches it.
+    let process = ChildEnvironment.process(SetupDiagnostics.launcher, ["install-skill"]), output = Pipe()
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = output
     process.standardError = FileHandle.nullDevice

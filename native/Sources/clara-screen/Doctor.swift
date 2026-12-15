@@ -15,7 +15,7 @@ let approvalsPlist = NSHomeDirectory() + "/Library/Group Containers/group.com.ap
 
 @discardableResult
 func run(_ path: String, _ args: [String]) -> (status: Int32, out: String) {
-  let p = Process(); p.executableURL = URL(fileURLWithPath: path); p.arguments = args
+  let p = ChildEnvironment.process(path, args)
   let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
   do { try p.run() } catch { return (-1, "\(error)") }
   let data = pipe.fileHandleForReading.readDataToEndOfFile()
