@@ -86,12 +86,13 @@ extension Runner {
   /// pasted something other than the text, because the pasteboard no longer held the text when the app read it, or
   /// the field rewrote what it was given, as one that turns an address into a token or completes an entry does.
   /// Which of the two cannot be told from the field. Lengths only, as for keys (valueMismatch), and never what the
-  /// field holds: that can be what somebody copied.
+  /// field holds: that can be what somebody copied. The second length is the text's, the one that was meant: how
+  /// much the app pasted is not known.
   static func pastedMismatch(expected: String, actual: String, _ wrong: TypedReadback.Mismatch) -> ScreenError {
     var extra = valueMismatch(expected: expected, actual: actual, wrong).extra
     extra["fallback"] = "paste"
-    let now = normalizeLineEnds(actual).count, pasted = normalizeLineEnds(expected).count
-    return ScreenError(.failed, "Edit > Paste was pressed and the field changed, but not to what it held with the text in it (\(now) chars now, \(pasted) pasted); the clipboard did not hold the text when the app read it, or the field rewrote what was pasted, so read the field before sending anything more",
+    let now = normalizeLineEnds(actual).count, meant = normalizeLineEnds(expected).count
+    return ScreenError(.failed, "Edit > Paste was pressed and the field changed, but not to what it held with the text in it (\(now) chars now, \(meant) in the text); the clipboard did not hold the text when the app read it, or the field rewrote what was pasted, so read the field before sending anything more",
                        retryable: false, extra: extra)
   }
 

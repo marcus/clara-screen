@@ -168,7 +168,7 @@ final class PasteReadbackTests: XCTestCase {
       XCTAssertEqual(e?.extra["actual_length"] as? Int, copied.count, what)
       XCTAssertEqual(e?.extra["input_sent"] as? Bool, true, what)
       XCTAssertEqual(e?.extra["restoration"] as? String, "skippedChanged", what)
-      XCTAssertEqual(e?.detail, "\(mismatch) (\(copied.count) chars now, \(address.count) pasted); the clipboard did not hold the text when the app read it, or the field rewrote what was pasted, so read the field before sending anything more", what)
+      XCTAssertEqual(e?.detail, "\(mismatch) (\(copied.count) chars now, \(address.count) in the text); the clipboard did not hold the text when the app read it, or the field rewrote what was pasted, so read the field before sending anything more", what)
       XCTAssertEqual(pastes, ["paste \(address)"], what)
       XCTAssertEqual(keysPosted, "", "no key follows a paste that was pressed: \(what)")
       XCTAssertEqual(mac.values["field"], copied, "and nothing puts the field right: \(what)")
@@ -218,7 +218,7 @@ final class PasteReadbackTests: XCTestCase {
         XCTAssertEqual(e?.extra["expected_length"] as? Int, 6 + address.count, "the most it can hold: what it held and the text: \(what)")
         XCTAssertEqual(e?.extra["actual_length"] as? Int, 6 + left.count, what)
         XCTAssertEqual(e?.extra["typed_length"] as? Int, address.count, what)
-        XCTAssertTrue(e?.detail.hasPrefix("\(mismatch) (\(6 + left.count) chars now, \(address.count) pasted)") == true, "\(what): \(e?.detail ?? "ok")")
+        XCTAssertTrue(e?.detail.hasPrefix("\(mismatch) (\(6 + left.count) chars now, \(address.count) in the text)") == true, "\(what): \(e?.detail ?? "ok")")
         XCTAssertFalse(e?.detail.contains("Dock") ?? true, "what the field holds is never in the sentence: \(what)")
         XCTAssertEqual(keysPosted, "", what)
       }
