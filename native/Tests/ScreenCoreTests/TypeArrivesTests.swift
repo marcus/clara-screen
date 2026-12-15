@@ -191,6 +191,127 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(front?.extra["typed_chars"] as? Int, 8)
   }
 
+  /// A page can move the keyboard into a password field as a key arrives, with no Tab or Return in the text. The
+  /// looks between the characters ask, and the rest of the text does not follow it there. The refusal says how
+  /// many of the characters may be in that field, and never the text.
+  func testAPasswordFieldThatTakesTheKeyboardWhileTheTextGoesGetsNoMoreOfIt() throws {
+    let text = "Pier 9, Gate 2, 7 pm"
+    // `hop`: the key at which the page has its keyboard in the password field. `strays`: the characters typed
+    // since the keyboard was last seen outside one, at a look or after a Tab.
+    let cases: [(what: String, byRef: Bool, text: String, hop: Int, typed: Int, strays: Int)] = [
+      ("a field by ref, at the first key", true, text, 1, 8, 8),
+      ("no target, at the first key", false, text, 1, 8, 8),
+      ("a field by ref, at the twelfth key", true, text, 12, 16, 8),
+      ("after a Tab that left the keyboard outside one", true, "ab\tPier 9, Gate 2", 6, 8, 5),
+      ("one key after such a Tab", true, "abcdef\tPier 9, Gate 2", 8, 8, 1),
+    ]
+    for c in cases {
+      setUp()
+      mac.values["field"] = ""
+      mac.focused = "field"
+      var downs = 0
+      mac.onPost = { [unowned self] e in if case .key(let k) = e, k.down { downs += 1; if downs == c.hop { self.mac.focused = "pw" } } }
+      mac.focusedSecure = { downs >= c.hop }
+      keysLand { [unowned self] in self.mac.focused }
+      let e = error { try self.act(.type, c.byRef ? self.ref("field") : nil) { $0.text = c.text; $0.method = .event } }
+      XCTAssertEqual(e?.code, .failed, c.what)
+      XCTAssertEqual(e?.extra["reason"] as? String, "secure_field", c.what)
+      XCTAssertEqual(e?.retryable, false, "\(c.what): the same call would go the same way")
+      XCTAssertEqual(e?.extra["typed_chars"] as? Int, c.typed, "\(c.what): held back at the next look")
+      XCTAssertEqual(downs, c.typed, c.what)
+      XCTAssertEqual(mac.posted.count, 2 * c.typed, "\(c.what): every key that went down came up")
+      let there = c.strays == 1 ? "the last one may be in that field" : "the last \(c.strays) or fewer may be in that field"
+      XCTAssertEqual(e?.detail, "keyboard focus went into a password field while the text was typed, so typing stopped after \(c.typed) characters; "
+                       + "\(there), and nothing more was typed. Read the window before sending anything more", c.what)
+      XCTAssertFalse(e?.detail.contains("Pier") == true || e?.detail.contains("Gate") == true, "\(c.what): the text is never repeated")
+      XCTAssertFalse(e?.detail.contains("Passphrase") == true, "\(c.what): a password field is never named by its label")
+      XCTAssertEqual(mac.values["pw"]?.count, c.typed - c.hop + 1, "\(c.what): what went on after the keyboard moved, and no more")
+    }
+  }
+
+  func testAPasswordFieldNamedByItsRefTakesTheWholeOfItsText() throws {
+    // Typing goes into a password field only when the field is named. Then the keyboard is in one all along, and
+    // no look between the characters stops the text, however long it is.
+    mac.candidates = [("pw", mac.nodes["pw"]!, false, true, 7)]
+    mac.focusedSecure = { true }
+    let phrase = "a synthetic phrase of some length"
+    XCTAssertGreaterThan(phrase.count, 4 * TypingWatch.every, "several looks fall inside it")
+    let r = try act(.type, ref("pw")) { $0.text = phrase; $0.method = .event }
+    XCTAssertEqual(keysPosted, phrase)
+    XCTAssertEqual(r["effect"] as? String, "unknown", "and nothing is read back from it")
+  }
+
+  /// Keys that leave a one-line field as it was went somewhere else or nowhere. Where a look found the keyboard on
+  /// another element, the refusal names it: the one the app names now, or one it named while the keys went.
+  func testKeysThatDoNotShowInTheFieldNameWhereALookFoundTheKeyboard() throws {
+    // The keyboard moves at the first key and stays. The text is shorter than the gap between two looks, so it is
+    // typed whole, and the look after the last key and the read-back find the other field.
+    mac.values["field"] = ""; mac.values["other"] = ""
+    mac.focused = "field"
+    var downs = 0
+    mac.onPost = { [unowned self] e in if case .key(let k) = e, k.down { downs += 1; if downs == 1 { self.mac.focused = "other" } } }
+    keysLand { [unowned self] in self.mac.focused }
+    let moved = error { try self.act(.type, self.ref("field")) { $0.text = "Deck 4"; $0.method = .event } }
+    XCTAssertEqual(moved?.code, .failed)
+    XCTAssertEqual(moved?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(moved?.retryable, false)
+    XCTAssertEqual(moved?.extra["typed_chars"] as? Int, 6)
+    XCTAssertEqual(moved?.detail, "the keys were sent and the field reads as it did before: Target now has its keyboard focus on textField \"Search\", so the text may have gone there; read the window before typing again")
+    XCTAssertEqual(mac.values["other"], "Deck 4")
+    XCTAssertEqual(mac.values["field"], "")
+
+    // The keyboard is back on the field when it is read. A look in between named the other field.
+    setUp()
+    mac.values["field"] = ""; mac.values["other"] = ""
+    mac.focused = "field"
+    downs = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      downs += 1
+      if downs == 1 { self.mac.focused = "other" }
+      if downs < 12 { self.mac.values["other", default: ""] += s }   // the keys after that arrive nowhere
+      if downs == 12 { self.mac.focused = "field" }
+    }
+    let strayed = error { try self.act(.type, self.ref("field")) { $0.text = "Pier 9, Gate 2, 7 pm"; $0.method = .event } }
+    XCTAssertEqual(strayed?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(strayed?.extra["typed_chars"] as? Int, 20)
+    XCTAssertEqual(strayed?.detail, "the keys were sent and the field reads as it did before: Target had its keyboard focus on textField \"Search\" while the text was typed, so the text may have gone there; read the window before typing again")
+
+    // A password field is called that and nothing else.
+    setUp()
+    mac.values["field"] = ""
+    mac.focused = "field"
+    downs = 0
+    mac.onPost = { [unowned self] e in if case .key(let k) = e, k.down { downs += 1; if downs == 1 { self.mac.focused = "pw" } } }
+    let secure = error { try self.act(.type, self.ref("field")) { $0.text = "Deck 4"; $0.method = .event } }
+    XCTAssertEqual(secure?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(secure?.detail, "the keys were sent and the field reads as it did before: Target now has its keyboard focus on a password field, so the text may have gone there; read the window before typing again")
+    XCTAssertFalse(secure?.detail.contains("Passphrase") ?? true, "a password field is never named by its label")
+    XCTAssertFalse(secure?.extra.values.contains { "\($0)".contains("Passphrase") } ?? true)
+
+    // No look named another element: the keys were dropped, or went where the app does not say. The words are as
+    // they were.
+    setUp()
+    mac.values["field"] = ""
+    mac.focused = "field"
+    let dropped = error { try self.act(.type, self.ref("field")) { $0.text = "Deck 4"; $0.method = .event } }
+    XCTAssertEqual(dropped?.detail, "the keys were sent and the field reads as it did before: the text went somewhere else or was dropped; read the window before typing again")
+
+    // A text area need not show what is typed into it, so the keys may be in it. With a submit asked for, nothing
+    // is submitted on keys it does not show, and where a look named another element that refusal names it too.
+    setUp()
+    mac.values["area"] = "$ "
+    mac.focused = "area"
+    downs = 0
+    mac.onPost = { [unowned self] e in if case .key(let k) = e, k.down { downs += 1; if downs == 1 { self.mac.focused = "other" } } }
+    let held = error { try self.act(.type, self.ref("area")) { $0.text = "xyz"; $0.confirm = true } }
+    XCTAssertEqual(held?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(held?.extra["typed_chars"] as? Int, 3)
+    XCTAssertEqual(held?.detail, "nothing was submitted: the keys were sent and textArea \"Log\" reads as it did before; not every control shows what is typed into it, "
+                     + "but Target had its keyboard focus on textField \"Search\" while the text was typed and the text may have gone there, so read the window before sending anything more")
+    XCTAssertEqual(keysPosted, "xyz", "no Return followed")
+  }
+
   /// A look the app does not answer is not a keyboard that moved: the reply says it could not look, and how far
   /// the text got.
   func testALookThatIsNotAnsweredMidwayIsNotReportedAsTheKeyboardLeaving() throws {

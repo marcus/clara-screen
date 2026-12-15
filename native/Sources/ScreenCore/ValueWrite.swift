@@ -196,12 +196,17 @@ extension Runner {
 
   /// The refusal for keys, or a paste, that went to a text view or a stepper's field which reads as it did before.
   /// Such a control need not show what goes into it, so the text may be there; nothing may send it again. It names
-  /// what was sent: the paste where one was pressed (never keys after it), and a Select All that went first.
-  static func keysUnseen(_ info: NodeInfo, pasted: Bool = false, selectedFirst: FieldSelection? = nil) -> ScreenError {
+  /// what was sent: the paste where one was pressed (never keys after it), and a Select All that went first. For
+  /// keys, `movedTo` and `strayedTo` are what a look found (keyboardSeen): the refusal then also names the other
+  /// place the text may be. The control may hold it all the same, so both are said.
+  static func keysUnseen(_ info: NodeInfo, pasted: Bool = false, selectedFirst: FieldSelection? = nil, app: String = "", movedTo: String? = nil,
+                         strayedTo: String? = nil) -> ScreenError {
     var extra: JSON = ["reason": "delivery_unknown"]
     if pasted { extra["fallback"] = "paste" }
+    let seen = pasted ? nil : keyboardSeen(app: app, movedTo: movedTo, strayedTo: strayedTo)
     let what = pasted ? "Edit > Paste was pressed and \(called(info)) reads as it did before; not every control shows what is pasted into it"
                       : "the keys were sent and \(called(info)) reads as it did before; not every control shows what is typed into it"
+                        + (seen.map { ", but \($0) and the text may have gone there" } ?? "")
     return ScreenError(.failed, "\(what), so read the window before sending anything more\(Self.selectedFirst(selectedFirst))", retryable: false, extra: extra)
   }
 

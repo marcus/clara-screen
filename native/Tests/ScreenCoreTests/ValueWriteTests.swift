@@ -942,6 +942,25 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertFalse(e?.detail.contains("Boarding") ?? true)
   }
 
+  func testKeysOfAValueThatATextViewDoesNotShowNameTheOtherPlaceTheyMayBe() {
+    // A text view need not show what is typed into it, so the keys may be in it. The app has its keyboard on
+    // another field by the time the view is read, so they may be there: the refusal says both, and what was
+    // selected first.
+    mac.values = ["area": "Draft", "other": "Ada"]
+    mac.focused = "area"
+    selectAllInTheMenu()
+    mac.onPost = { [unowned self] e in if case .key(let k) = e, k.down { self.mac.focused = "other" } }
+    let e = error { try self.set("area", "Boarding at nine", .event) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(e?.extra["typed_chars"] as? Int, 16)
+    XCTAssertEqual(e?.detail, "the keys were sent and \(AXTree.shortRole("AXTextArea")) \"Notes\" reads as it did before; not every control shows what is typed into it, "
+                     + "but Target now has its keyboard focus on \(AXTree.shortRole("AXTextField")) \"Name\" and the text may have gone there, "
+                     + "so read the window before sending anything more; Select All was pressed first, so what it selected was replaced by what followed or is still selected")
+    XCTAssertFalse(e?.detail.contains("Boarding") ?? true)
+  }
+
   func testAValueTypedWithAReturnIsUnknownWhereTheFieldReadsAsItDidBefore() throws {
     // A field that sends its text on Return and empties reads, after the keys, as it did before them. A Return
     // moves on from the field, so its value says nothing, and that is not a sign that nothing happened.
@@ -1167,6 +1186,139 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(e?.extra["reason"] as? String, "delivery_unknown")
     XCTAssertTrue(e?.detail.hasSuffix("; what the field holds was selected first through the field itself, and may still be selected") == true, e?.detail ?? "")
     XCTAssertEqual(mac.values, ["field": "Ferry ticket", "other": "let a = 1Pier 9"])
+  }
+
+  /// The keys of a value go where the keyboard is. A page that moves it as the first key arrives gets the whole of
+  /// the value in another field, and the refusal names that field. Where it is a password field, the keys stop at
+  /// the next look, and the refusal says how many may be in it and that what the field held was selected first.
+  func testAValueWhoseKeysTheKeyboardLeftNamesWhereTheyWentAndStopsAtAPasswordField() throws {
+    let text = "Pier 9, Gate 2, 7 pm"
+    let selectedFirst = "; what the field holds was selected first through the field itself, and may still be selected"
+    func keyboardMoves(to place: String) {
+      setUp()
+      mac.values = ["field": "Ferry ticket", "other": "Ada", "pw": ""]
+      mac.focused = "field"
+      takesItsOwnSelection()
+      keysLand { [unowned self] in self.mac.focused }
+      let land = mac.onPost
+      var moved = false
+      mac.onPost = { [unowned self] e in
+        if !moved, case .key(let k) = e, k.down { moved = true; self.mac.focused = place }
+        land?(e)
+      }
+      mac.focusedSecure = { [unowned self] in self.mac.focused == "pw" }
+    }
+
+    // Another text field: all of it goes there, added to what that field held, and the refusal names the field.
+    keyboardMoves(to: "other")
+    let other = error { try self.set("field", text, .event) }
+    XCTAssertEqual(other?.code, .failed)
+    XCTAssertEqual(other?.retryable, false)
+    XCTAssertEqual(other?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(other?.extra["typed_chars"] as? Int, 20)
+    XCTAssertEqual(other?.detail, "the keys were sent and the field reads as it did before: Target now has its keyboard focus on textField \"Name\", so the text may have gone there; "
+                     + "read the window before typing again" + selectedFirst)
+    XCTAssertEqual(mac.values["field"], "Ferry ticket")
+    XCTAssertEqual(mac.values["other"], "Ada" + text)
+
+    // A password field: no more of the value follows than had gone at the look before the ninth character.
+    keyboardMoves(to: "pw")
+    let secure = error { try self.set("field", text, .event) }
+    XCTAssertEqual(secure?.code, .failed)
+    XCTAssertEqual(secure?.retryable, false)
+    XCTAssertEqual(secure?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(secure?.extra["typed_chars"] as? Int, 8)
+    XCTAssertEqual(secure?.detail, "keyboard focus went into a password field while the text was typed, so typing stopped after 8 characters; the last 8 or fewer may be in that field, "
+                     + "and nothing more was typed. Read the window before sending anything more" + selectedFirst)
+    XCTAssertEqual(mac.values["field"], "Ferry ticket", "none of the keys reached the field")
+    XCTAssertEqual(mac.values["pw"]?.count, 8, "the keys up to the look, and no more")
+    XCTAssertFalse(secure?.detail.contains("Pier") == true || secure?.detail.contains("Passphrase") == true, "neither the text nor the label of a password field")
+    XCTAssertFalse(secure?.extra.values.contains { "\($0)".contains("Pier") || "\($0)".contains("Passphrase") } ?? true)
+  }
+
+  /// Keys of a value that end before the first of them goes leave what the field held selected: the next key that
+  /// reached the field would replace it. The refusal that ended them says so, whatever it is.
+  func testKeysOfAValueThatEndEarlyNameTheSelectionThatWentFirst() throws {
+    let selectedFirst = "; what the field holds was selected first through the field itself, and may still be selected"
+    // The stop key is pressed while the field's own selection is written. Nothing follows it: not the keys of a
+    // text, not the Delete of an empty value, and not the paste of a repair under auto.
+    let stops: [(what: String, text: String, method: InputMethod, repair: Bool)] = [
+      ("the keys of a text", "Pier 9", .event, false),
+      ("the Delete of an empty value", "", .event, false),
+      ("the paste of a repair", "Pier 9", .auto, true),
+    ]
+    for c in stops {
+      setUp()
+      mac.values = ["field": "Ferry ticket", "other": "Ada"]
+      mac.focused = "field"
+      mac.ignoreSetValue = c.repair
+      mac.onSelectWhole = { [unowned self] e in _ = self.leases.stop(); return e == "field" }
+      mac.onPaste = { _ in XCTFail("\(c.what): nothing is pasted after a stop"); return "Edit > Paste" }
+      let stopped = error { try self.set("field", c.text, c.method) }
+      XCTAssertEqual(stopped?.code, .stopped, c.what)
+      XCTAssertNil(stopped?.extra["typed_chars"], "\(c.what): no key went")
+      XCTAssertNil(stopped?.extra["combos_sent"], c.what)
+      XCTAssertTrue(mac.posted.isEmpty, c.what)
+      XCTAssertEqual(mac.wholeSelected, ["field"], "\(c.what): what the field holds is still selected")
+      XCTAssertEqual(stopped?.detail, "Screen control is stopped. The user can re-arm it" + selectedFirst, c.what)
+    }
+
+    // Another window of the app takes the keyboard at the fourth key: the keys before it replaced what the field
+    // held, and the refusal still names what was selected for them.
+    setUp()
+    mac.values = ["field": "Ferry ticket", "other": "Ada"]
+    mac.focused = "field"
+    takesItsOwnSelection()
+    keysLand { "field" }
+    let land = mac.onPost
+    var downs = 0
+    mac.onPost = { [unowned self] e in
+      land?(e)
+      if case .key(let k) = e, k.down { downs += 1; if downs == 4 { self.mac.keyWindow = 8 } }
+    }
+    let left = error { try self.set("field", "Pier 9, Gate 2, 7 pm", .event) }
+    XCTAssertEqual(left?.extra["reason"] as? String, "focus_changed")
+    XCTAssertEqual(left?.extra["typed_chars"] as? Int, 8)
+    XCTAssertEqual(left?.detail, "keyboard focus left window 7 during input, so the remaining keys were not sent" + selectedFirst)
+
+    // A field that read empty had nothing selected, and nothing is said of a selection.
+    setUp()
+    mac.values = ["field": "", "other": "Ada"]
+    mac.focused = "field"
+    mac.onPost = { [unowned self] e in if case .key(let k) = e, k.down { self.mac.keyWindow = 8 } }
+    let empty = error { try self.set("field", "Pier 9, Gate 2, 7 pm", .event) }
+    XCTAssertEqual(empty?.extra["reason"] as? String, "focus_changed")
+    XCTAssertEqual(empty?.detail, "keyboard focus left window 7 during input, so the remaining keys were not sent")
+  }
+
+  /// What was selected for the keys of a value is named once: by the refusal that ends them early, or by the one
+  /// that follows them. So it is after a Delete that does not show, which names no element either, since no text
+  /// went, and after a paste that was pressed and does not show.
+  func testTheSelectionForTheKeysOfAValueIsNamedOnce() {
+    // An empty value is a Delete over what the field held. The app has its keyboard on another field by the read.
+    mac.values = ["field": "Ferry ticket", "other": "Ada"]
+    mac.focused = "field"
+    takesItsOwnSelection()
+    mac.onPost = { [unowned self] e in if case .key(let k) = e, k.down { self.mac.focused = "other" } }
+    let deleted = error { try self.set("field", "", .event) }
+    XCTAssertEqual(deleted?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(deleted?.extra["combos_sent"] as? Int, 1)
+    XCTAssertEqual(deleted?.detail, "the keys were sent and the field reads as it did before: the text went somewhere else or was dropped; read the window before typing again"
+                     + "; what the field holds was selected first through the field itself, and may still be selected")
+    // A paste that was pressed, under auto, after a Select All in the menu.
+    setUp()
+    mac.ignoreSetValue = true
+    mac.values = ["field": "Ferry ticket", "other": "Ada"]
+    mac.focused = "field"
+    selectAllInTheMenu()
+    mac.onPaste = { _ in "Edit > Paste" }
+    let pasted = error { try self.set("field", "Pier 9") }
+    XCTAssertEqual(pasted?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(pasted?.extra["fallback"] as? String, "paste")
+    XCTAssertEqual(pasted?.detail, "Edit > Paste was pressed and the field reads as it did before: the text went somewhere else or was not taken; "
+                     + "read the window, and send it again with method event only if the text is nowhere in it"
+                     + "; Select All was pressed first, so what it selected was replaced by what followed or is still selected")
+    XCTAssertTrue(mac.posted.isEmpty, "no key followed the paste")
   }
 
   func testAFieldsOwnSelectionIsNotWrittenWhereSelectAllCanBePressedOrTheWindowIsInFront() throws {

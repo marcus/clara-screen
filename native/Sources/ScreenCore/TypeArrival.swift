@@ -423,9 +423,13 @@ extension Runner {
   /// so nothing sends it again by another path, and the caller reads the window first. After a paste the reply
   /// names the one route that does not paste, for a field that takes keys and no paste. `selectedFirst`: what the
   /// field held was selected before it, as for a value that replaces what the field holds, and how (selectedFirst).
-  static func typedNowhere(pasted: Bool, selectedFirst: FieldSelection? = nil) -> ScreenError {
+  /// For keys, `movedTo` and `strayedTo` are what a look found (keyboardSeen): the refusal then names where the
+  /// text may be in place of "somewhere else".
+  static func typedNowhere(pasted: Bool, selectedFirst: FieldSelection? = nil, app: String = "", movedTo: String? = nil,
+                           strayedTo: String? = nil) -> ScreenError {
+    let seen = pasted ? nil : keyboardSeen(app: app, movedTo: movedTo, strayedTo: strayedTo)
     let what = pasted ? "Edit > Paste was pressed and the field reads as it did before: the text went somewhere else or was not taken"
-                      : "the keys were sent and the field reads as it did before: the text went somewhere else or was dropped"
+                      : "the keys were sent and the field reads as it did before: " + (seen.map { "\($0), so the text may have gone there" } ?? "the text went somewhere else or was dropped")
     let next = pasted ? "read the window, and send it again with method event only if the text is nowhere in it"
                       : "read the window before typing again"
     var extra: JSON = ["reason": "delivery_unknown"]
@@ -462,9 +466,17 @@ extension Runner {
       e = ScreenError(.failed, "the field changed and does not hold the typed text (\(now) chars now, \(typed) typed); keys were dropped, or input formatting or macOS Text Replacement altered them",
                       retryable: false, extra: ["reason": "value_mismatch", "expected_length": most, "actual_length": now, "typed_length": typed])
     }
-    guard let other = movedTo ?? strayedTo, let cut = e.detail.range(of: "; ") else { return e }
-    let seen = movedTo != nil ? "now has its keyboard focus on \(other)" : "had its keyboard focus on \(other) while the text was typed"
-    let cause = "\(app) \(seen), so part of the text may have gone there; read the window before typing again"
+    guard let seen = keyboardSeen(app: app, movedTo: movedTo, strayedTo: strayedTo), let cut = e.detail.range(of: "; ") else { return e }
+    let cause = "\(seen), so part of the text may have gone there; read the window before typing again"
     return ScreenError(e.code, String(e.detail[..<cut.upperBound]) + cause, retryable: e.retryable, extra: e.extra)
+  }
+
+  /// Where a look found the keyboard when it was not on the field the text was for, in the words of a refusal:
+  /// `movedTo` is the element the app names as its keyboard focus now, `strayedTo` one it named at a look while the
+  /// keys went. Each is named by role and label, a password field only as that. Nil when no look named another
+  /// element.
+  static func keyboardSeen(app: String, movedTo: String?, strayedTo: String?) -> String? {
+    guard let other = movedTo ?? strayedTo else { return nil }
+    return movedTo != nil ? "\(app) now has its keyboard focus on \(other)" : "\(app) had its keyboard focus on \(other) while the text was typed"
   }
 }

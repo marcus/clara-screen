@@ -433,6 +433,11 @@ final class Delivery {
   var look: (() -> String?)?
   /// What such a look named in place of the field, the first time one did. Part of the text may be there.
   var strayed: String?
+  /// How what a field held was selected for the keyboard way of a value, while that way's input goes: set before
+  /// it and taken back once the paste is pressed or the last key has gone. A refusal that ends it early names the
+  /// selection (selectedFirst), since what was selected is still selected where nothing reached the field, and the
+  /// next key there would replace it.
+  var selectedForKeys: FieldSelection?
 }
 
 public final class Runner<P: Platform> {
@@ -685,6 +690,8 @@ public final class Runner<P: Platform> {
         e = ScreenError(.failed, "keyboard focus left window \(a.window) during input, so the remaining keys were not sent",
                         retryable: false, extra: extra)
       }
+      // The keyboard way of a value ended before its input had gone: the refusal names what was selected for it.
+      if let how = d.selectedForKeys { e = ScreenError(e.code, e.detail + Self.selectedFirst(how), retryable: e.retryable, extra: e.extra) }
       if d.combosSent > 0 { e.extra["combos_sent"] = d.combosSent }
       if e.retryable == nil { e.retryable = !d.left }
       if d.typed > 0, e.extra["typed_chars"] == nil { e.extra["typed_chars"] = d.typed }
@@ -1359,7 +1366,13 @@ public final class Runner<P: Platform> {
         if d.typed > 0, unchanged(), !over, mirrors {
           // A slow app gets half a second to show the keys before they count as lost.
           after = waitForChange(target.element, from: before) ?? after
-          if unchanged() { throw Self.typedNowhere(pasted: false) }
+          if unchanged() {
+            // The refusal names what a look found: the element the app names as its keyboard focus now, or one it
+            // named while the keys went. That is where the text may be.
+            var watch = FieldWatch<P.Element>()
+            let movedTo = fieldFocus(target.element, pid: w.pid, &watch) == .elsewhere ? watch.other.flatMap { platform.info($0) }.map(Self.called) : nil
+            throw Self.typedNowhere(pasted: false, app: w.app, movedTo: movedTo, strayedTo: d.strayed)
+          }
         }
         if (methodUsed == "event" || methodUsed == "foreground"),
            let current = after, !unchanged(),
@@ -1390,7 +1403,7 @@ public final class Runner<P: Platform> {
       // says what is known: the keys went.
       // Pasting skips key readback. Without a visible change, neither AXConfirm nor Return is safe.
       if unshown == element || (pastedType && axEffect == nil) {
-        let unseen = Self.keysUnseen(info, pasted: pastedType)
+        let unseen = Self.keysUnseen(info, pasted: pastedType, app: w.app, strayedTo: d.strayed)
         throw ScreenError(unseen.code, "nothing was submitted: \(unseen.detail)", retryable: unseen.retryable, extra: unseen.extra)
       }
       if axEffect == .noEffect || (a.op == .setValue && !info.secure && !Self.sameValue(platform.value(element) ?? "", a.text ?? "", role: info.role)) {
@@ -3660,16 +3673,23 @@ public final class Runner<P: Platform> {
     }
     /// Keys or a paste went and the field reads as before. A one-line field shows what goes into it, so that is a
     /// miss; a text view or a stepper's field need not, so there it is only not known. The refusal names all that
-    /// was sent: what the field held was selected first, unless it read empty (setValue).
-    func unseen(pasted: Bool = false) -> ScreenError {
-      mirrorsTyping(e, info) ? Self.typedNowhere(pasted: pasted, selectedFirst: selected)
-                             : Self.keysUnseen(info, pasted: pasted, selectedFirst: selected)
+    /// was sent: what the field held was selected first, unless it read empty (setValue). After typed text
+    /// (`afterText`) it also names what a look found: the element the app names as its keyboard focus now, or one it
+    /// named while the keys went, which is where the text may be.
+    func unseen(pasted: Bool = false, afterText: Bool = false) -> ScreenError {
+      var watch = FieldWatch<P.Element>()
+      let movedTo = afterText && fieldFocus(e, pid: w.pid, &watch) == .elsewhere ? watch.other.flatMap { platform.info($0) }.map(Self.called) : nil
+      let strayedTo = afterText ? d.strayed : nil
+      return mirrorsTyping(e, info) ? Self.typedNowhere(pasted: pasted, selectedFirst: selected, app: w.app, movedTo: movedTo, strayedTo: strayedTo)
+                                    : Self.keysUnseen(info, pasted: pasted, selectedFirst: selected, app: w.app, movedTo: movedTo, strayedTo: strayedTo)
     }
 
     if text.isEmpty {
       guard let delete = (try? Keys.parseSequence("delete"))?.first else { return (plain, .ignored) }
       var keys = a; keys.op = .keys; keys.keys = [delete]
+      d.selectedForKeys = selected
       try sendEvents(keys, w, element: e, globalPoint: point, start: start, foreground: foreground, d)
+      d.selectedForKeys = nil
       if repair { extra["fallback"] = "events" }
       platform.pause(a.settle)
       let verdict = readValue(e, info, wanted: text, since: held, looks: 10)
@@ -3682,9 +3702,15 @@ public final class Runner<P: Platform> {
     // there would paste (an address, a letter outside ASCII). Never under event, and never for a request that keeps
     // the pasteboard out of the act (`paste`): the keys below carry the text then.
     let pastes = a.method == .auto || (foreground && text.count > 1 && text.contains(where: { $0 == "@" || !$0.isASCII }))
+    // From here until the paste is pressed or the last key has gone, a refusal ends the keyboard way early. What
+    // the field held was selected for it and is still selected where nothing reached the field, and the next key
+    // there would replace it. So the refusal that ends it names the selection too (Delivery.selectedForKeys), as
+    // the ones after the input do.
+    d.selectedForKeys = selected
     if pastes, !movesFocus, foreground || (try? checkKeyWindow(w)) != nil {
       try checkCancelled(start, a, foreground)
       if let path = paste(text, a, w, d) {
+        d.selectedForKeys = nil
         d.went()
         extra["fallback"] = "paste"; extra["menu_item"] = path
         // No key follows a paste that was pressed, as for a `type`. One that does not show went to whatever has
@@ -3697,12 +3723,13 @@ public final class Runner<P: Platform> {
     // No paste was pressed: the keys carry the text.
     var typed = a; typed.op = .type
     try sendEvents(typed, w, element: e, globalPoint: point, start: start, foreground: foreground, d)
+    d.selectedForKeys = nil
     platform.pause(a.settle)
     extra["fallback"] = repair ? "events" : nil
     // A Tab or a Return moves on from the field, so its value says nothing then.
     if movesFocus { return (plain, .unreadable) }
     let verdict = readValue(e, info, wanted: text, since: held, looks: 10)
-    if verdict == .ignored { throw unseen() }
+    if verdict == .ignored { throw unseen(afterText: true) }
     return try settle(verdict, method: plain)
   }
 
@@ -4191,10 +4218,20 @@ public final class Runner<P: Platform> {
 
   /// Typing stopped because keyboard focus is in a password field. The text is never repeated, and the same call
   /// would stop again, so it is not retryable: typing goes into a password field only when the field is named.
-  private func secureFocus(_ d: Delivery) -> ScreenError {
-    ScreenError(.failed, "keyboard focus is in a password field, so typing stopped" + (d.typed > 0 ? " after \(d.typed) characters" : "")
-                  + "; nothing more was typed. Name the field you mean by its ref to type into it",
-                retryable: false, extra: ["reason": "secure_field"])
+  /// `strays` is given where the field took the keyboard while the text went, at a look between two characters:
+  /// so many characters were typed since the keyboard was last seen outside a password field, and up to that many
+  /// are in it. That is one at least, since a look comes after a character, and eight at most. The sentence says
+  /// so and sends the caller to the window, since what is in a password field cannot be read back.
+  private func secureFocus(_ d: Delivery, strays: Int? = nil) -> ScreenError {
+    guard let strays else {
+      return ScreenError(.failed, "keyboard focus is in a password field, so typing stopped" + (d.typed > 0 ? " after \(d.typed) characters" : "")
+                           + "; nothing more was typed. Name the field you mean by its ref to type into it",
+                         retryable: false, extra: ["reason": "secure_field"])
+    }
+    let there = strays <= 1 ? "the last one may be in that field" : "the last \(strays) or fewer may be in that field"
+    return ScreenError(.failed, "keyboard focus went into a password field while the text was typed, so typing stopped after \(d.typed) characters; "
+                         + "\(there), and nothing more was typed. Read the window before sending anything more",
+                       retryable: false, extra: ["reason": "secure_field"])
   }
 
   /// Returns, for keys, the menu item each combination pressed (nil for one sent as events).
@@ -4227,11 +4264,22 @@ public final class Runner<P: Platform> {
       if !foreground { try checkKeyWindow(w) }
       // Typing into wherever the app's focus is, rather than a named field, never starts in a password field.
       if element == nil, platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
+      // A password field that was named by its ref takes the whole of its text. For any other target the looks
+      // below also ask whether the keyboard is in a password field by now: a page can move it there as a key
+      // arrives, and the rest of the text would follow it. `clear` is how many characters had gone when the
+      // keyboard was last seen outside one, so the refusal can say how many may be in it.
+      let intoPassword = element.map { platform.info($0)?.secure == true || platform.state($0)?.secure == true } ?? false
+      var clear = d.typed
       var moved = false
       for (i, ch) in (a.text ?? "").enumerated() {
         // Every few characters too: a dialog that opens midway takes the keyboard without a Tab or Return.
         if TypingWatch.looks(before: i, afterFocusMove: moved) {
           try checkContinuation()
+          // A Tab or a Return was asked about as it went, below.
+          if !intoPassword, !moved {
+            if platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d, strays: d.typed - clear) }
+            clear = d.typed
+          }
           // The same look asks which element has the keyboard, where a text field was named. Nothing stops on the
           // answer, since an app can name a popup of the field's for a moment while the keys still reach the
           // field. It is kept for the read-back, which repairs nothing once another element was named.
@@ -4248,9 +4296,12 @@ public final class Runner<P: Platform> {
         if moved {
           platform.pause(0.03)
           if platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
+          clear = d.typed
         }
       }
-      // And once after the last key, so that a text shorter than the gap between two looks gets one too.
+      // And once after the last key, so that a text shorter than the gap between two looks gets one too. Nothing
+      // is left to hold back by then, so this look only names what it finds, a password field too, for the
+      // refusal of a field that does not show the text.
       if d.typed > 0, d.strayed == nil { d.strayed = d.look?() }
     case .keys:
       // Checked before the menu route too: a menu command acts on the app's key window (cmd+w closes it).
