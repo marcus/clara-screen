@@ -311,6 +311,86 @@ final class WebContentTests: XCTestCase {
     XCTAssertEqual(probe(browser, maxElements: 8).found, .unknown)
   }
 
+  // MARK: looking for a page under the middle of the window
+
+  typealias Laid = [String: (role: String, frame: CGRect?, kids: [String])]
+  /// The window above with so many tabs open, as it is laid out: the tabs lie in a strip along the top, the toolbar
+  /// under them, and the page fills the rest. Level by level the tabs come before the page.
+  func crowded(tabs: Int = 900, page: Bool = true) -> Laid {
+    let f = window.frame, x = f.minX, y = f.minY
+    let below = CGRect(x: x, y: y + 80, width: f.width, height: f.height - 80)
+    var tree: Laid = [:]
+    func put(_ id: String, _ role: String, _ frame: CGRect, _ kids: [String] = []) { tree[id] = (role, frame, kids) }
+    put("w", "AXWindow", f, ["close", "root"])
+    put("close", "AXButton", CGRect(x: x + 7, y: y + 6, width: 14, height: 16))
+    put("root", "AXGroup", f, ["tabs", "bar", "view"])
+    put("tabs", "AXTabGroup", CGRect(x: x, y: y, width: f.width, height: 40), (0..<tabs).map { "tab\($0)" })
+    for i in 0..<tabs { put("tab\(i)", "AXRadioButton", CGRect(x: x + CGFloat(i), y: y, width: 1, height: 40)) }
+    put("bar", "AXToolbar", CGRect(x: x, y: y + 40, width: f.width, height: 40), ["back", "address"])
+    put("back", "AXButton", CGRect(x: x + 6, y: y + 46, width: 28, height: 28))
+    put("address", "AXTextField", CGRect(x: x + 80, y: y + 46, width: 600, height: 28))
+    put("view", "AXGroup", below, page ? ["web"] : [])
+    put("web", "AXWebArea", below, ["h1", "pass"])
+    put("h1", "AXHeading", CGRect(x: x + 20, y: y + 100, width: 400, height: 30))
+    put("pass", "AXTextField", CGRect(x: x + 20, y: f.midY - 12, width: 400, height: 24))
+    return tree
+  }
+  var middle: CGPoint { CGPoint(x: window.frame.midX, y: window.frame.midY) }
+  /// The look through the whole of `tree`, as `probe` above.
+  func whole(_ tree: Laid) -> WebContent.Probe {
+    WebContent.probe(root: "w", role: { tree[$0]!.role }, children: { tree[$0]!.kids })
+  }
+  /// The look for a page under the middle of the window, with the elements it asked for their role and frame.
+  /// `silent` do not answer.
+  func under(_ tree: Laid, at point: CGPoint? = nil, maxElements: Int = WebContent.pointElements, maxDepth: Int = WebContent.pointDepth,
+             silent: Set<String> = []) -> (found: Bool, read: [String]) {
+    var read: [String] = []
+    let found = WebContent.pageCovers(point ?? middle, under: "w", maxElements: maxElements, maxDepth: maxDepth, box: { e in
+      read.append(e)
+      guard !silent.contains(e), let node = tree[e] else { return nil }
+      return (node.role, node.frame)
+    }, children: { tree[$0]!.kids })
+    return (found, read)
+  }
+
+  func testAPageUnderTheMiddleIsFoundBesideMoreTabsThanTheWholeLookReads() {
+    let tree = crowded()
+    XCTAssertEqual(whole(tree), .unknown, "the look through the whole tree ends among the tabs")
+    XCTAssertEqual(whole(crowded(page: false)), .unknown, "and so it does with the page gone: the two look the same to it")
+    let look = under(tree)
+    XCTAssertTrue(look.found)
+    XCTAssertEqual(look.read, ["close", "root", "tabs", "bar", "view", "web"], "only what covers the middle is gone into: no tab, and nothing of the page")
+    // A window with few tabs is no other.
+    XCTAssertEqual(whole(crowded(tabs: 3)), .found)
+    XCTAssertEqual(under(crowded(tabs: 3)).read, look.read)
+  }
+
+  func testNoPageUnderTheMiddleIsFoundWhereThereIsNone() {
+    let gone = crowded(page: false)
+    XCTAssertFalse(under(gone).found)
+    XCTAssertEqual(under(gone).read, ["close", "root", "tabs", "bar", "view"])
+    // A page that lies beside the middle is not one under it: this look says nothing of the rest of the window.
+    var beside = crowded()
+    beside["web"]!.frame = CGRect(x: window.frame.maxX - 200, y: window.frame.minY + 80, width: 200, height: window.frame.height - 80)
+    XCTAssertFalse(under(beside).found)
+    XCTAssertTrue(under(beside, at: CGPoint(x: window.frame.maxX - 100, y: window.frame.midY)).found)
+    // Nor is one that the look does not come to within its bounds: the page is the sixth element read, three levels down.
+    XCTAssertTrue(under(crowded(), maxElements: 6).found)
+    XCTAssertFalse(under(crowded(), maxElements: 5).found)
+    XCTAssertTrue(under(crowded(), maxDepth: 3).found)
+    XCTAssertFalse(under(crowded(), maxDepth: 2).found)
+    // An element that did not answer is not gone into.
+    XCTAssertFalse(under(crowded(), silent: ["view"]).found)
+    XCTAssertFalse(under(crowded(), silent: ["view"]).read.contains("web"))
+    XCTAssertTrue(under(crowded(), silent: ["tabs", "bar", "close"]).found, "one beside the way down does not matter")
+    // One that reports no frame is followed: nothing rules it out.
+    var frameless = crowded()
+    frameless["view"]!.frame = nil
+    XCTAssertTrue(under(frameless).found)
+    frameless["web"]!.frame = nil
+    XCTAssertTrue(under(frameless).found)
+  }
+
   // MARK: what a read without its page says
 
   let asked = WebContent.Look(applies: true, asked: true, settling: true, page: false, seconds: WebContent.settle)
@@ -359,7 +439,7 @@ final class WebContentTests: XCTestCase {
   }
 
   func testEachNoteIsOneClosingLine() {
-    for why in [WebContent.Missing.asked, .hidden(covered: true), .hidden(covered: false)] {
+    for why in [WebContent.Missing.asked, .hidden(covered: true), .hidden(covered: false), .unseen(covered: true), .unseen(covered: false)] {
       let note = why.note(app: "Ferry Desk")
       XCTAssertTrue(note.hasPrefix("… no page in this read: "), note)
       XCTAssertEqual(note.filter { $0 == "\n" }.count, 1, note)
@@ -370,7 +450,7 @@ final class WebContentTests: XCTestCase {
 
   func testTheClosingLineIsSaidOnlyWhereItFitsInTheBytesAskedFor() {
     let text = "e1 AXButton \"Back\" press @6,46 34×34\n"
-    for why in [WebContent.Missing.asked, .hidden(covered: true), .hidden(covered: false)] {
+    for why in [WebContent.Missing.asked, .hidden(covered: true), .hidden(covered: false), .unseen(covered: true), .unseen(covered: false)] {
       let line = why.note(app: "Ferry Desk"), whole = text.utf8.count + line.utf8.count
       XCTAssertEqual(why.closing(text, app: "Ferry Desk", maxBytes: 8192), text + line)
       XCTAssertEqual(why.closing(text, app: "Ferry Desk", maxBytes: whole), text + line, "a text that fills its bytes exactly is whole")
@@ -407,6 +487,100 @@ final class WebContentTests: XCTestCase {
     XCTAssertEqual(probed, 4)
     // The flag is on and the window is showing: a window that never had a page says nothing new.
     XCTAssertNil(why(givesPages, covered: false))
+  }
+
+  // MARK: before text that names no element
+
+  /// The look an act hands on when its own ask had waited for the page.
+  let waited = WebContent.Look(applies: true, settling: true)
+
+  func testBeforeTextATreeThatWasSeenWholeIsAnsweredAsForARead() {
+    var askedTheMiddle = false
+    for look in [givesPages, waited, asked] { for onscreen in [true, false] { for covered in [true, false] { for tree in [WebContent.Probe.found, .absent] {
+      let before = WebContent.missingBeforeText(look: look, onscreen: onscreen, probe: { tree }, middle: { askedTheMiddle = true; return false }, covered: { covered })
+      let read = WebContent.missing(look: look, metPage: false, onscreen: onscreen, probe: { tree }, covered: { covered })
+      XCTAssertEqual(before, read, "\(look) on screen \(onscreen) covered \(covered) \(tree)")
+    } } } }
+    XCTAssertFalse(askedTheMiddle, "the second look is for a tree the first could not see all of")
+    XCTAssertEqual(WebContent.missingBeforeText(look: givesPages, onscreen: true, probe: { .absent }, middle: { false }, covered: { true }), .hidden(covered: true))
+    XCTAssertEqual(WebContent.missingBeforeText(look: waited, onscreen: true, probe: { .absent }, middle: { false }, covered: { true }), .asked)
+    // An app of neither kind, and a look that saw the page come: nothing is looked at.
+    var looked = 0
+    for look in [WebContent.Look(), WebContent.Look(applies: true, asked: true, settling: true, page: true, seconds: 2.75)] {
+      XCTAssertNil(WebContent.missingBeforeText(look: look, onscreen: false, probe: { looked += 1; return .unknown }, middle: { looked += 1; return false }, covered: { looked += 1; return true }))
+    }
+    XCTAssertEqual(looked, 0)
+  }
+
+  func testBeforeTextATreeThatCouldNotBeSeenWholeGoesByThePageUnderTheMiddle() {
+    var askedWhatCovers = 0
+    func why(_ look: WebContent.Look, onscreen: Bool = true, middle: Bool, covered: Bool = true) -> WebContent.Missing? {
+      WebContent.missingBeforeText(look: look, onscreen: onscreen, probe: { .unknown }, middle: { middle }, covered: { askedWhatCovers += 1; return covered })
+    }
+    // A web area under the middle: the window's page is in the tree, whatever else is so. Nothing is said, and the
+    // text goes on to the look at what has the keyboard.
+    for look in [givesPages, waited, asked] { for onscreen in [true, false] { for covered in [true, false] {
+      XCTAssertNil(why(look, onscreen: onscreen, middle: true, covered: covered), "\(look) on screen \(onscreen) covered \(covered)")
+    } } }
+    XCTAssertEqual(askedWhatCovers, 0)
+    // None there right after the app was asked: the page may be on its way, covered or not.
+    for look in [waited, asked] { for onscreen in [true, false] {
+      XCTAssertEqual(why(look, onscreen: onscreen, middle: false), .asked)
+    } }
+    XCTAssertEqual(askedWhatCovers, 0)
+    // None there in a window that is not showing, while the app gives its pages: the window may have kept its page
+    // or have none built, and neither look can say which.
+    XCTAssertEqual(why(givesPages, onscreen: false, middle: false), .unseen(covered: false))
+    XCTAssertEqual(askedWhatCovers, 0, "a window that is not on screen is not asked what covers it")
+    XCTAssertEqual(why(givesPages, middle: false, covered: true), .unseen(covered: true))
+    // None there in a window that is showing: a page it has is in the tree, so there is nothing to say, as a read
+    // of such a window says nothing.
+    XCTAssertNil(why(givesPages, middle: false, covered: false))
+    XCTAssertEqual(askedWhatCovers, 2)
+  }
+
+  func testAWindowWhosePageIsInTheTreeIsNotRefusedTextHoweverManyTabsItHas() {
+    /// What an act that would send text with no element named is told of a window whose tree is `tree`.
+    func before(_ tree: Laid, _ look: WebContent.Look, onscreen: Bool = true, covered: Bool = true) -> WebContent.Missing? {
+      WebContent.missingBeforeText(look: look, onscreen: onscreen, probe: { self.whole(tree) }, middle: { self.under(tree).found }, covered: { covered })
+    }
+    // Nine hundred tabs and the page: the first look cannot finish, and the second finds the page. Covered, off
+    // screen or just asked, the window is not refused.
+    let kept = crowded()
+    XCTAssertEqual(whole(kept), .unknown)
+    for look in [givesPages, waited, asked] {
+      XCTAssertNil(before(kept, look), "\(look)")
+      XCTAssertNil(before(kept, look, onscreen: false), "\(look)")
+      XCTAssertNil(before(kept, look, covered: false), "\(look)")
+    }
+    // The same window with its page out of the tree, where the first look cannot finish either.
+    let gone = crowded(page: false)
+    XCTAssertEqual(whole(gone), .unknown)
+    XCTAssertEqual(before(gone, givesPages), .unseen(covered: true))
+    XCTAssertEqual(before(gone, givesPages, onscreen: false), .unseen(covered: false))
+    XCTAssertEqual(before(gone, waited), .asked)
+    XCTAssertNil(before(gone, givesPages, covered: false), "showing, while the app gives its pages: a page it had would be in the tree")
+    // With few tabs the first look sees the whole tree, and the answer is a read's.
+    XCTAssertEqual(before(crowded(tabs: 3, page: false), givesPages), .hidden(covered: true))
+    XCTAssertNil(before(crowded(tabs: 3), givesPages))
+  }
+
+  func testAPageThatMayBeOutOfATreeTheLookCouldNotFinishHasAReasonOfItsOwn() {
+    let covered = WebContent.Missing.unseen(covered: true), away = WebContent.Missing.unseen(covered: false)
+    for why in [covered, away] {
+      XCTAssertEqual(why.reason, "page_unknown")
+      XCTAssertEqual(why.retryable, false, "the same call would be refused again while the window is not showing")
+      XCTAssertEqual(why.json["reason"] as? String, "page_unknown")
+      XCTAssertEqual(why.json["retryable"] as? Bool, false)
+    }
+    XCTAssertEqual(covered.unseenKeyboard(app: "Ferry Desk", window: 7, held: "nothing was typed"),
+                   "other windows cover window 7, and whether its page is in the accessibility tree is not known: Ferry Desk builds no page's tree while a window is not showing, and the look for a page could not see all of this window's tree (too many elements beside the page, or one that did not answer) and found none under the middle of it. So the field that has the keyboard may be out of the tree, and it may be a password field; nothing was typed. Show part of the window, or read the window and send the text to the field by its ref")
+    XCTAssertEqual(away.unseenKeyboard(app: "Ferry Desk", window: 7, held: "no key was sent"),
+                   "window 7 is not on screen, and whether its page is in the accessibility tree is not known: Ferry Desk builds no page's tree while a window is not showing, and the look for a page could not see all of this window's tree (too many elements beside the page, or one that did not answer) and found none under the middle of it. So the field that has the keyboard may be out of the tree, and it may be a password field; no key was sent. Bring the window on screen, or read the window and send the text to the field by its ref")
+    XCTAssertEqual(covered.note(app: "Ferry Desk"),
+                   "… no page in this read: other windows cover this window, and its accessibility tree could not be looked through to its end, so whether a page of Ferry Desk is in it is not known; show part of the window, or read the page over DevTools\n")
+    XCTAssertEqual(away.note(app: "Ferry Desk"),
+                   "… no page in this read: this window is not on screen, and its accessibility tree could not be looked through to its end, so whether a page of Ferry Desk is in it is not known; bring the window on screen, or read the page over DevTools\n")
   }
 
   func testAFallThenAReadWithoutItsPageThenAReadOfACoveredWindow() {
@@ -603,6 +777,49 @@ final class WebContentActTests: XCTestCase {
     XCTAssertEqual(aimed?.extra["reason"] as? String, "page_asked")
     XCTAssertEqual(aimed?.detail, WebContent.Missing.asked.unseenKeyboard(app: "Target", window: 7, held: "nothing was clicked or typed"))
     XCTAssertTrue(mac.posted.isEmpty, "no click and no key went")
+  }
+
+  func testTextWithNoElementNamedIsNotSentWhereThePageMayBeOutOfATreeTheLookCouldNotFinish() throws {
+    // A window that is not showing, with more beside its page than the look for a page reads, and no page under
+    // its middle: the page may be out of the tree, and a password field of it may have the keyboard.
+    pageOut(.unseen(covered: true))
+    let e = error { try self.act(.type, nil) { $0.text = "hunter2" } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "page_unknown")
+    XCTAssertEqual(e?.retryable, false, "the same call would be refused again while the window is covered")
+    XCTAssertEqual((e?.extra["no_page"] as? JSON)?["reason"] as? String, "page_unknown")
+    XCTAssertEqual((e?.extra["no_page"] as? JSON)?["retryable"] as? Bool, false)
+    XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, "and it says that nothing went into the app")
+    XCTAssertEqual(e?.detail, WebContent.Missing.unseen(covered: true).unseenKeyboard(app: "Target", window: 7, held: "nothing was typed"))
+    XCTAssertNil(e?.extra["typed_chars"])
+    // Keys that make text are held back the same way, and so is a click that a point would have put before the text.
+    let key = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("x") } }
+    XCTAssertEqual(key?.extra["reason"] as? String, "page_unknown")
+    XCTAssertEqual(key?.detail, WebContent.Missing.unseen(covered: true).unseenKeyboard(app: "Target", window: 7, held: "no key was sent"))
+    XCTAssertTrue(mac.posted.isEmpty, "no key went")
+    // Keys that make no text go as before.
+    _ = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("escape") }
+    XCTAssertFalse(mac.posted.isEmpty)
+    mac.posted = []
+    // The window is on no screen and the app names nothing as its keyboard focus: no other answer.
+    pageOut(.unseen(covered: false), focus: nil)
+    let aimed = error { try self.act(.type, .point(CGPoint(x: 60, y: 60))) { $0.text = "hunter2"; $0.method = .event } }
+    XCTAssertEqual(aimed?.extra["reason"] as? String, "page_unknown")
+    XCTAssertEqual(aimed?.detail, WebContent.Missing.unseen(covered: false).unseenKeyboard(app: "Target", window: 7, held: "nothing was clicked or typed"))
+    XCTAssertTrue(mac.posted.isEmpty, "no click and no key went")
+    // A field of the app's own that has the keyboard is typed at as ever.
+    pageOut(.unseen(covered: true), focus: "address")
+    mac.nodes["address"] = NodeInfo(role: "AXTextField", label: "Address and search bar", frame: CGRect(x: 180, y: 130, width: 300, height: 24))
+    mac.posted = []
+    let sent = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("x") }
+    XCTAssertEqual(sent["method_used"] as? String, "event")
+    XCTAssertFalse(mac.posted.isEmpty)
+    // And a password field the app does name stops the text for its own reason.
+    pageOut(.unseen(covered: true))
+    mac.focusedSecure = { true }
+    mac.posted = []
+    XCTAssertEqual(error { try self.act(.type, nil) { $0.text = "hunter2" } }?.extra["reason"] as? String, "secure_field")
+    XCTAssertTrue(mac.posted.isEmpty)
   }
 
   func testKeysThatMakeTextAreNotSentWhileThePageIsOutOfTheTree() throws {

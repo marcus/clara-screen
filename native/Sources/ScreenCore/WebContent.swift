@@ -92,6 +92,36 @@ public enum WebContent {
     return whole ? .absent : .unknown
   }
 
+  /// The most elements the look for a web area under a point reads, and how many levels down it goes.
+  public static let pointElements = 200
+  public static let pointDepth = 12
+
+  /// Whether a web area lies under `root` and covers `point`, for a tree that the look above could not see all of.
+  /// The way down goes level by level and follows only what covers the point, so the tabs and the bookmarks beside
+  /// a page are not read through, however many they are: a browser's page sits a few levels below its window and
+  /// fills the middle of it. It ends at the first web area and reads nothing of the page. An element that reports
+  /// no frame is followed, since nothing rules it out, and one that does not answer is not gone into. False says
+  /// only that none was found within the bounds: a page may lie elsewhere in the window, or deeper.
+  public static func pageCovers<E>(_ point: CGPoint, under root: E, maxElements: Int = pointElements, maxDepth: Int = pointDepth,
+                                   box: (E) -> (role: String, frame: CGRect?)?, children: (E) -> [E]) -> Bool {
+    var level = [root], read = 0
+    for _ in 0..<maxDepth {
+      var next: [E] = []
+      for above in level {
+        for child in children(above) {
+          read += 1
+          if read > maxElements { return false }
+          guard let seen = box(child), seen.frame?.contains(point) != false else { continue }
+          if seen.role == "AXWebArea" { return true }
+          next.append(child)
+        }
+      }
+      if next.isEmpty { return false }
+      level = next
+    }
+    return false
+  }
+
   /// Why the page of a browser's or an Electron app's window is not in a read of the window.
   public enum Missing: Equatable {
     /// The app was not giving its pages to accessibility. It was asked, and the page had not come into the tree
@@ -102,10 +132,21 @@ public enum WebContent {
     /// the same read would find the same. `covered`: other windows hide all of it; false: it is not on screen at
     /// all.
     case hidden(covered: Bool)
+    /// The window is not showing, and whether its page is in the tree is not known: the look for a web area could
+    /// not see all of the tree, and found none under the middle of the window. Said only to an act that would send
+    /// text to wherever the keyboard is (missingBeforeText). A read is never given this: `missing` says nothing of
+    /// a tree it could not see all of, since the window may have its page. `covered` as for `hidden`.
+    case unseen(covered: Bool)
 
-    /// The reason as a caller reads it: `page_asked`, or `page_hidden` as for a point that cannot be placed in a
-    /// page that is not showing.
-    public var reason: String { self == .asked ? "page_asked" : "page_hidden" }
+    /// The reason as a caller reads it: `page_asked`, `page_hidden` as for a point that cannot be placed in a page
+    /// that is not showing, or `page_unknown`.
+    public var reason: String {
+      switch self {
+      case .asked: return "page_asked"
+      case .hidden: return "page_hidden"
+      case .unseen: return "page_unknown"
+      }
+    }
     /// Whether the same read may find the page.
     public var retryable: Bool { self == .asked }
     /// The closing line of the read. Like every line that starts with an ellipsis it is no element. It says what
@@ -119,6 +160,10 @@ public enum WebContent {
         let why = covered ? "other windows cover this window" : "this window is not on screen"
         let way = covered ? "show part of the window" : "bring the window on screen"
         return "… no page in this read: \(why), and \(app) does not build a page's accessibility tree while its window is not showing; \(way), or read the page over DevTools\n"
+      case .unseen(let covered):
+        let why = covered ? "other windows cover this window" : "this window is not on screen"
+        let way = covered ? "show part of the window" : "bring the window on screen"
+        return "… no page in this read: \(why), and its accessibility tree could not be looked through to its end, so whether a page of \(app) is in it is not known; \(way), or read the page over DevTools\n"
       }
     }
     /// A read's text with the closing line after it, where the line fits in what the text leaves of `maxBytes`: a
@@ -142,6 +187,10 @@ public enum WebContent {
         let why = covered ? "other windows cover window \(window)" : "window \(window) is not on screen"
         let way = covered ? "Show part of the window" : "Bring the window on screen"
         return "\(why), and \(app) does not build a page's accessibility tree while its window is not showing, \(unseen). \(way), or act on the page over DevTools"
+      case .unseen(let covered):
+        let why = covered ? "other windows cover window \(window)" : "window \(window) is not on screen"
+        let way = covered ? "Show part of the window" : "Bring the window on screen"
+        return "\(why), and whether its page is in the accessibility tree is not known: \(app) builds no page's tree while a window is not showing, and the look for a page could not see all of this window's tree (too many elements beside the page, or one that did not answer) and found none under the middle of it. So the field that has the keyboard may be out of the tree, and it may be a password field; \(held). \(way), or read the window and send the text to the field by its ref"
       }
     }
   }
@@ -160,6 +209,28 @@ public enum WebContent {
     if look.asked || look.settling { return .asked }
     if !onscreen { return .hidden(covered: false) }
     return covered() ? .hidden(covered: true) : nil
+  }
+
+  /// Why text that names no element may not be sent into a window of a Chromium or Electron app: what `missing`
+  /// answers where the look for a web area saw all of the tree, and an answer where it could not. A read says
+  /// nothing then, since the window may have its page. An act that sends text to wherever the keyboard is cannot
+  /// leave it at that: with the page out of the tree a password field that has the keyboard is not seen, and a look
+  /// that could not finish is not a look that found the page. So `middle` is asked: whether a web area lies under
+  /// the middle of the window (pageCovers), a second look that does not read through what lies beside a page. A
+  /// web area there shows that the window's page is in the tree, and nothing is said. Without one the answer goes
+  /// by what can keep a page out of the tree, as `missing` does: `asked` right after the app was asked, when the
+  /// same call may find the page; `unseen` for a window that is not showing, which may have kept its page or have
+  /// none built; and nothing for a window that is showing while the app gives its pages, since a page it has is in
+  /// the tree then. `middle` and `covered` are asked only when the answer depends on them.
+  public static func missingBeforeText(look: Look, onscreen: Bool, probe: () -> Probe, middle: () -> Bool, covered: () -> Bool) -> Missing? {
+    guard look.applies, look.page != true else { return nil }
+    let whole = probe()
+    if whole == .found || (whole == .unknown && middle()) { return nil }
+    if look.asked || look.settling { return .asked }
+    let seen = whole == .absent
+    if !onscreen { return seen ? .hidden(covered: false) : .unseen(covered: false) }
+    guard covered() else { return nil }
+    return seen ? .hidden(covered: true) : .unseen(covered: true)
   }
 }
 

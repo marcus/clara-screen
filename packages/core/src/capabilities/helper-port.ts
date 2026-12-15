@@ -711,6 +711,11 @@ export interface AxTreeOptions {
  * `page_hidden`, `retryable: false`: the app is giving its pages and the window is not showing, covered by the
  * windows in `occludedBy` or not on screen at all. The same read would find the same: show part of the window, for
  * which a move is enough, or read the page over DevTools.
+ *
+ * A read says no other. The refusal of text that names no element (`detail.noPage`) has one more:
+ * `page_unknown`, `retryable: false`: the window is not showing, and the helper's look for a page could not see
+ * all of the window's tree and found no page under the middle of the window, so it does not know whether the page
+ * is in the tree. Show part of the window, or read the window and send the text to the field by its ref.
  */
 export interface NoPage { reason: string; retryable: boolean; occludedBy?: number[] }
 /**

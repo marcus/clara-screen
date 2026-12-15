@@ -3228,8 +3228,9 @@ public final class Runner<P: Platform> {
   }
 
   /// The refusal for text, or keys that make text, sent with no element named into a browser's window whose page is
-  /// out of the accessibility tree. Nothing was sent. `reason` and `no_page` are the ones a read of the window gives
-  /// (`page_asked`, `page_hidden`), and `retryable` says whether the same call may go through.
+  /// out of the accessibility tree, or may be. Nothing was sent. `reason` and `no_page` are the ones a read of the
+  /// window gives (`page_asked`, `page_hidden`) or, for a window that is not showing and whose tree could not be
+  /// looked through for a page, `page_unknown`. `retryable` says whether the same call may go through.
   static func keyboardUnseen(_ w: WindowInfo, _ missing: WebContent.Missing, _ a: ActRequest) -> ScreenError {
     let held = a.op == .keys ? "no key was sent" : a.target == nil ? "nothing was typed" : "nothing was clicked or typed"
     return ScreenError(.failed, missing.unseenKeyboard(app: w.app, window: w.id, held: held), retryable: missing.retryable,

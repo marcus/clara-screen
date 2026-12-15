@@ -5955,6 +5955,10 @@ test('a call that is refused before any of its input went out leaves no lease be
       desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'other windows cover window 11; nothing was typed', retryable: false, input_sent: false, reason: 'page_hidden', no_page: { reason: 'page_hidden', retryable: false } }) }
       await session.act(alice, press)
     }, 'unavailable'],
+    ['text with no element named while the window is covered and the look for its page could not finish', async ({ desktop, session }) => {
+      desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'other windows cover window 11, and whether its page is in the accessibility tree is not known; nothing was typed', retryable: false, input_sent: false, reason: 'page_unknown', no_page: { reason: 'page_unknown', retryable: false } }) }
+      await session.act(alice, press)
+    }, 'unavailable'],
     ['a ref that something covers', async ({ desktop, session }) => {
       desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'a sheet is over the middle of e3; nothing was clicked', retryable: true, reason: 'covered' }) }
       await session.act(alice, press)
