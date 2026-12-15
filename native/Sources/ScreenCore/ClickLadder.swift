@@ -77,6 +77,7 @@ public enum ClickLadder {
     /// The element's middle is outside the window.
     case outsideWindow = "outside_window"
     /// The element is out of view: its middle is inside the window, and a scroll area above it does not show it.
+    /// Said where the look under that place names nothing else (`secureField` and `covered` come first).
     case offscreen
     /// A password field is under the element's middle.
     case secureField = "secure_field"

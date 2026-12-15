@@ -266,19 +266,124 @@ final class PointerOutOfViewTests: XCTestCase {
     let shown = refused(.click, "pier")
     XCTAssertEqual(shown?.code, .needsForeground)
     XCTAssertEqual(shown?.extra["reason"] as? String, "still_closed")
-    // Out of view no pointer click reaches it, in front either: the click ends there and names the scroll.
+    // Out of view no pointer click reaches it, in front either: the click ends there and names the scroll. A press
+    // and a key went out before that, so the refusal has the code a caller ends at whatever the reason, it says
+    // that input went, and its sentence begins with what was delivered and never says that nothing was sent.
     forget()
     mac.nodes["pier"]!.frame = CGRect(x: 500, y: 430, width: 150, height: 24)
     mac.nodes["pier"]!.actions = ["AXPress", "AXScrollToVisible"]
     let e = refused(.click, "pier")
-    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.code, .badRequest)
     XCTAssertEqual(e?.extra["reason"] as? String, "offscreen")
     XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["input_sent"] as? Bool, true)
     XCTAssertEqual(tried(e?.extra), ["ax no_change", "ax_focus_key no_change"])
     XCTAssertEqual(e?.detail, "a press and focus plus its key were delivered to comboBox \"Pier\" and nothing in the window changed: it still reads closed. "
-                   + "comboBox \"Pier\" is out of view: a pointer event would go to whatever is drawn in its place, in the background or in front, so none was sent. "
+                   + "comboBox \"Pier\" is out of view, so no pointer event followed: it would go to whatever is drawn in its place, in the background or in front. "
                    + "Read the window before sending more. A pointer click needs it in view: the action scroll_to on its ref, or a scroll of what holds it")
+    XCTAssertFalse(e?.detail.contains("none was sent") == true, e?.detail ?? "")
     XCTAssertTrue(downs.isEmpty)
+    // Behind other apps the key is left out and the pointer event is the way that was held: the same end, after
+    // the one press.
+    forget()
+    mac.front = 100
+    mac.focused = nil
+    let behind = refused(.click, "pier")
+    XCTAssertEqual(behind?.code, .badRequest)
+    XCTAssertEqual(behind?.extra["reason"] as? String, "offscreen")
+    XCTAssertEqual(behind?.retryable, false)
+    XCTAssertEqual(behind?.extra["input_sent"] as? Bool, true)
+    XCTAssertEqual(tried(behind?.extra), ["ax no_change", "ax_focus_key not_in_front", "event offscreen"])
+    XCTAssertEqual(behind?.detail, "a press was delivered to comboBox \"Pier\" and nothing in the window changed: it still reads closed. "
+                   + "comboBox \"Pier\" is out of view, so no pointer event followed: it would go to whatever is drawn in its place, in the background or in front. "
+                   + "Read the window before sending more. A pointer click needs it in view: the action scroll_to on its ref, or a scroll of what holds it")
+    XCTAssertEqual(presses, ["perform pier AXPress"])
+    XCTAssertTrue(downs.isEmpty)
+  }
+
+  func testAfterAWayThatWentWhatIsOverThePlaceIsNamedBeforeTheView() throws {
+    // The picker is out of view, and accessibility names another control at the place where it would be clicked.
+    // A click that ran out of ways has always named that control and ended there, and it still does: what is over
+    // the place is asked before the view. In front, after a press and the key.
+    inFront(focus: "pier")
+    mac.nodes["pier"]!.frame = CGRect(x: 500, y: 430, width: 150, height: 24)
+    mac.candidates = [("send", mac.nodes["send"]!, false, false, 7)]
+    let e = refused(.click, "pier")
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "covered")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["input_sent"] as? Bool, true)
+    XCTAssertEqual(tried(e?.extra), ["ax no_change", "ax_focus_key no_change"])
+    let cover = try XCTUnwrap((e?.extra["cover"] as? JSON)?["ref"] as? String)
+    XCTAssertEqual(try runner.refs.resolve(cover, window: 7), "send")
+    XCTAssertEqual(e?.detail, "a press and focus plus its key were delivered to comboBox \"Pier\" and nothing in the window changed: it still reads closed. "
+                   + "button \"Send order\" (\(cover)) is over the middle of comboBox \"Pier\", so a pointer click there would go to it, in the background or in front: none was sent. "
+                   + "Read the window first. Click that instead if it is what you mean, or scroll comboBox \"Pier\" clear of it")
+    XCTAssertTrue(downs.isEmpty)
+    // Behind other apps, after the one press: the pointer event is the way that looked, and the list and the
+    // reason say the same.
+    forget()
+    mac.front = 100
+    mac.focused = nil
+    let behind = refused(.click, "pier")
+    XCTAssertEqual(behind?.code, .failed)
+    XCTAssertEqual(behind?.extra["reason"] as? String, "covered")
+    XCTAssertEqual(behind?.extra["input_sent"] as? Bool, true)
+    XCTAssertEqual(tried(behind?.extra), ["ax no_change", "ax_focus_key not_in_front", "event covered"])
+    XCTAssertEqual(try runner.refs.resolve(try XCTUnwrap((behind?.extra["cover"] as? JSON)?["ref"] as? String), window: 7), "send")
+    XCTAssertTrue(downs.isEmpty)
+    // A password field at that place is the reason, as ever, and is not named.
+    forget()
+    let vault = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", label: "Passphrase", frame: CGRect(x: 500, y: 420, width: 150, height: 40))
+    mac.nodes["vault"] = vault
+    mac.parents["vault"] = "win"
+    mac.candidates = [("vault", vault, false, true, 7)]
+    let secret = refused(.click, "pier")
+    XCTAssertEqual(secret?.code, .failed)
+    XCTAssertEqual(secret?.extra["reason"] as? String, "secure_field")
+    XCTAssertNil(secret?.extra["cover"])
+    XCTAssertFalse(secret?.detail.contains("Passphrase") == true, secret?.detail ?? "")
+    XCTAssertTrue(downs.isEmpty)
+  }
+
+  func testThePagesPointerEventNamesWhatIsUnderThePlaceBeforeTheView() throws {
+    // Nothing was sent yet. A button below what the page's view shows, with another control named at the place: the
+    // pointer event is left out as it is for a ref in view, and the click names the control.
+    mac.candidates = [("send", mac.nodes["send"]!, false, false, 7)]
+    let e = refused(.click, "more") { $0.method = .event }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "covered")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["input_sent"] as? Bool, false)
+    let cover = try XCTUnwrap((e?.extra["cover"] as? JSON)?["ref"] as? String)
+    XCTAssertEqual(try runner.refs.resolve(cover, window: 7), "send")
+    XCTAssertEqual(e?.detail, "button \"Send order\" (\(cover)) is over the middle of button \"More sailings\", so a click there would go to it; nothing was clicked. "
+                   + "Click that instead if it is what you mean, or scroll button \"More sailings\" clear of it")
+    XCTAssertTrue(mac.posted.isEmpty)
+    // Under method auto the ways before it are tried, and the list says for the last one what the reason says.
+    forget()
+    mac.performResults["AXPress"] = .unsupported("AXError -25206")
+    let auto = refused(.click, "more")
+    XCTAssertEqual(auto?.code, .failed)
+    XCTAssertEqual(auto?.extra["reason"] as? String, "covered")
+    XCTAssertEqual(auto?.extra["input_sent"] as? Bool, false)
+    XCTAssertEqual(tried(auto?.extra), ["ax refused", "ax_focus_key not_in_front", "event covered"])
+    XCTAssertTrue(mac.posted.isEmpty)
+    // A password field at that place is the reason, and is not named.
+    forget()
+    let vault = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", label: "Passphrase", frame: CGRect(x: 500, y: 420, width: 150, height: 40))
+    mac.nodes["vault"] = vault
+    mac.parents["vault"] = "win"
+    mac.candidates = [("vault", vault, false, true, 7)]
+    let secret = refused(.click, "more") { $0.method = .event }
+    XCTAssertEqual(secret?.code, .failed)
+    XCTAssertEqual(secret?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(secret?.extra["input_sent"] as? Bool, false)
+    XCTAssertNil(secret?.extra["cover"])
+    XCTAssertFalse(secret?.detail.contains("Passphrase") == true, secret?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+    // With nothing else named there the event is left out as out of view
+    // (testThePagesPointerEventIsLeftOutAtARefOutOfView).
   }
 
   func testARightClickThatBecomesAPointerEventInAPageIsHeld() throws {
