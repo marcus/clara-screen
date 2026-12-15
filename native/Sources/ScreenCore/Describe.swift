@@ -111,8 +111,14 @@ extension Runner {
       result["keys"] = a.keys.map(Keys.display)
       let commands = a.keys.filter { $0.mods.contains(.cmd) }
       guard commands.isEmpty || a.keys.count == 1 else { throw ScreenError(.badRequest, "send menu shortcuts separately") }
-      if let combo = commands.first, let hit = platform.menuEquivalent(pid: w.pid, combo: combo) {
-        result["menuPath"] = try hit.path.components(separatedBy: " > ").map(metadata)
+      if let combo = commands.first {
+        switch platform.menuEquivalent(pid: w.pid, combo: combo) {
+        case .item(let path, _): result["menuPath"] = try path.components(separatedBy: " > ").map(metadata)
+        case .unlisted: break
+        // What the keys would press is not known, so there is nothing to show whoever approves them, and nothing
+        // to hold the act to. The act itself would be refused for the same reason (Runner.menuUnread).
+        case .unread: throw ScreenError(.timeout, "the menu bar was not read to the end, so what the shortcut presses is not known")
+        }
       }
     }
     try checkTime()

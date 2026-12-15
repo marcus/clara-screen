@@ -166,6 +166,14 @@ export interface ActRequest {
   paste?: false
   generation?: number
   settleMs?: number
+  /**
+   * For a click or press on a ref, under method auto or ax: the helper may write keyboard focus to the control and
+   * send its key although the app is behind others. Without it that way is left out there, since the write can
+   * bring the app forward (a WebKit page answers it by activating its app). With it the app may come forward for the
+   * key, and the front is handed back when that way ends: `tookFocus` and `focusRestored` say what was taken.
+   * Refused for a helper whose hello lacks `capabilities.borrow_focus`.
+   */
+  borrowFocus?: boolean
 }
 
 export interface BlockedBy { window?: number; title?: string; app?: string; bundle?: string }
