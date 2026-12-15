@@ -1974,6 +1974,36 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") })
   }
 
+  /// A field whose browser may take a write through the selection is sent it on the way to a filter. One that
+  /// answers the write and does not show the selection was sent something: the refusal that follows is not the
+  /// one of a choose that sent nothing.
+  func testASelectionWriteAFieldAnsweredCountsAsSentOnTheWayToAFilter() {
+    // A page of neither kind: its field is sent the selection write, and takes no press and no focus from behind.
+    func page(_ selection: AXOutcome) {
+      comboPage(["Inside cabin", "Suite"], presses: false)
+      mac.listed["combo"] = []
+      mac.selectionResult = selection
+      mac.log = []
+    }
+    page(.unsupported("the selection is not settable"))
+    var e = error { try self.choose("combo", "Suite") }
+    XCTAssertTrue(mac.log.contains("replace-selection combo Suite"), "\(mac.log)")
+    XCTAssertEqual(e?.extra["reason"] as? String, "takes_front")
+    XCTAssertEqual(e?.retryable, true, "nothing was sent, and the same act works with the window in front")
+    XCTAssertEqual(e?.extra["input_sent"] as? Bool, false)
+    XCTAssertTrue(e?.detail.hasSuffix("Nothing was sent.") == true, e?.detail ?? "")
+
+    page(.answeredNotShown("the selection did not cover the text"))
+    e = error { try self.choose("combo", "Suite") }
+    XCTAssertTrue(mac.log.contains("replace-selection combo Suite"), "\(mac.log)")
+    XCTAssertEqual(e?.extra["reason"] as? String, "takes_front")
+    XCTAssertEqual(e?.retryable, false, "a write went")
+    XCTAssertEqual(e?.extra["input_sent"] as? Bool, true)
+    XCTAssertTrue(e?.detail.hasSuffix("Nothing was chosen.") == true, e?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.values["combo"], "")
+  }
+
   func testAFieldOfAWindowThatIsInFrontAlreadyIsGivenTheFocusAsBefore() throws {
     // The same field of a WebKit page, in a window that is the key window of the app in front: there is no front
     // left to take, so the route that asks for none gives the field the focus. The field then says that it has

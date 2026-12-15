@@ -83,6 +83,8 @@ public enum ElementRead { case ok(NodeInfo), gone, denied, unresponsive }
 
 /// An accessibility call's result. `unsupported`: certainly not delivered, so a fallback is safe. `failed`: it may have
 /// happened (kAXErrorFailure, cannotComplete), so nothing is sent again. `stillRunning`: it has not returned yet.
+/// One `unsupported` was delivered: a write the app answered with ok and did not show (answeredNotShown). The
+/// fallback is as safe after it, and it counts as input that went.
 public enum AXOutcome: Equatable { case ok, unsupported(String), failed(String), stillRunning }
 
 /// A table may reuse the very same row objects after a sort. Keep their visible
@@ -418,8 +420,10 @@ final class Delivery {
   /// An accessibility action or write, by what the app answered. An answer that proves it did not happen (the element
   /// does not take it, the attribute is read-only, the grant is gone) leaves `sent` as it was. Any other may have
   /// happened, an error after the call was made included.
+  /// A write the app answered with ok and did not show is one of those: it is carried as a refusal, so that the
+  /// next way follows it, and it went (AXOutcome.answeredNotShown).
   @discardableResult func went(_ r: AXOutcome) -> AXOutcome {
-    if case .unsupported = r { return r }
+    if r.sentNothing { return r }
     if !r.isDenied { went() }
     return r
   }
@@ -3387,10 +3391,11 @@ public final class Runner<P: Platform> {
       throw Self.wroteElsewhere(field: info, other: rival.info)
     }
     // A stop, a lock, the person's own input or a lease that ran out holds every write below, and says what went
-    // before it: a write by an earlier way, or the press alone.
+    // before it: a write by an earlier way, a selection the app answered and did not show, or the press alone.
     var wrote = false
+    var ranged = false
     func hold(pressed: Bool) throws {
-      try holdTheWrite(start, a, foreground, behind: wrote ? Self.writtenNotShown : pressed ? Self.pressedNotWritten : nil)
+      try holdTheWrite(start, a, foreground, behind: wrote ? Self.writtenNotShown : ranged ? Self.selectionNotShown : pressed ? Self.pressedNotWritten : nil)
     }
 
     var method = "ax"
@@ -3425,7 +3430,7 @@ public final class Runner<P: Platform> {
         // it, as nothing follows an uncertain value write: the next way's refusal would say that nothing was sent,
         // and keys would add to a write that lands late. Only a certain refusal goes on to the next way.
         let replaced = d.went(platform.replaceTextViaSelection(e, text))
-        if case .unsupported = replaced {} else { wrote = true }
+        if case .unsupported = replaced { ranged = ranged || replaced.wasAnswered } else { wrote = true }
         if case .failed = replaced { try write(replaced, "the text through its selection") }
         guard replaced == .ok else { continue }
         last = readValue(e, info, wanted: text, since: was, looks: 10)
@@ -3919,7 +3924,8 @@ public final class Runner<P: Platform> {
       var took = false   // the app accepted a write, whatever came of it
       var selectedViaRow = false
       func wrote(_ r: AXOutcome) throws -> Bool {
-        guard try settle(r, reached) else { return false }
+        // A write the app answered and did not show at once went all the same, and may show a moment later.
+        guard try r.wasAnswered || settle(r, reached) else { return false }
         took = true
         return waitFor(reached)
       }
@@ -4159,6 +4165,8 @@ public final class Runner<P: Platform> {
 
   /// What a refusal between a press for a page's focus and the first write says the act has left behind.
   static var pressedNotWritten: String { "The field was pressed for the page's focus before that, so that focus may now be on it, and nothing was written to it" }
+  /// And one after a selection that the app answered and did not show: no text went through it, and the write went.
+  static var selectionNotShown: String { "A write of the field's selection went before that and the field did not show it, so read the field before sending the value again" }
   /// And one between two ways of writing a value: the way before it went, and the field did not show the value.
   static var writtenNotShown: String { "A write of the value went before that and the field did not show it, so read the field before sending the value again" }
 

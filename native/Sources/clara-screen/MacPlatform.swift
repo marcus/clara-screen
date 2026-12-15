@@ -121,6 +121,8 @@ final class MacPlatform: Platform {
 
   /// Selects all of the field's text through AXSelectedTextRange, checks the selection took, then replaces it through
   /// AXSelectedText; no key window is needed. Follows vercel-labs/agent-desktop (Apache-2.0), cell_editor.rs.
+  /// A range the app answered with ok that does not read back as the whole text is a write that went: the text
+  /// is not written after it, and the outcome says that the write was answered (AXOutcome.answeredNotShown).
   func replaceTextViaSelection(_ e: El, _ s: String) -> AXOutcome {
     if Self.isFileName(e) { return Self.fileNameRefusal }
     if AX.isSecure(e.e) { return .unsupported("a password field is never read") }
@@ -135,7 +137,7 @@ final class MacPlatform: Platform {
     var back = CFRange(location: -1, length: -1)
     guard let got = AX.attr(e.e, kAXSelectedTextRangeAttribute), CFGetTypeID(got) == AXValueGetTypeID(),
           AXValueGetValue(got as! AXValue, .cfRange, &back), back.location == 0, back.length == count else {
-      return .unsupported("the selection did not cover the text")
+      return .answeredNotShown("the selection did not cover the text")
     }
     return AXCode.grade(AXUIElementSetAttributeValue(e.e, kAXSelectedTextAttribute as CFString, s as CFString).rawValue, write: true)
   }
@@ -266,6 +268,10 @@ final class MacPlatform: Platform {
   /// down). Only settable attributes are written, and a write counts once the selection reads back with the element.
   /// An uncertain write stops the walk, so nothing is selected twice. Follows vercel-labs/agent-desktop (Apache-2.0),
   /// select/container_select.rs and select/selection_write.rs.
+  ///
+  /// A write a container answered with ok and did not show lets the walk go on. Where no later write shows either,
+  /// the outcome says that a write was answered (AXOutcome.answeredNotShown): it went, and may have selected
+  /// something else.
   func selectChild(_ child: El, in parent: El) -> AXOutcome {
     func role(_ e: AXUIElement) -> String { AX.attr(e, kAXRoleAttribute) as? String ?? "" }
     func up(_ e: AXUIElement) -> AXUIElement? {
@@ -277,6 +283,7 @@ final class MacPlatform: Platform {
     var item = child.e
     var ancestor: AXUIElement? = parent.e
     var refusal = "no container takes its selection"
+    var answered: String?   // the first write a container answered with ok and did not show
     for _ in 0..<6 {
       guard let a = ancestor else { break }
       let ar = role(a)
@@ -293,12 +300,13 @@ final class MacPlatform: Platform {
         case .ok:
           if (AX.attr(a, attr) as? [AXUIElement])?.contains(where: { CFEqual($0, el) }) == true { return .ok }
           refusal = "\(attr) did not take it"
+          answered = answered ?? refusal
         }
       }
       item = a
       ancestor = up(a)
     }
-    return .unsupported(refusal)
+    return answered.map(AXOutcome.answeredNotShown) ?? .unsupported(refusal)
   }
   func openMenu(window: WindowInfo) -> El? { AX.openMenu(window: window).map(El.init) }
 
