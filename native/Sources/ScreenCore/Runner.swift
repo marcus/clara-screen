@@ -288,6 +288,23 @@ public protocol Platform: AnyObject {
   /// AppKit's service rather than the app in front; nil when it cannot be read.
   func keyboardFocusPid() -> Int32?
 
+  /// The Mac's own shortcuts as its list gives them, an entry for each, switched on or off; nil when the list could
+  /// not be read (SystemShortcuts.reading). Asked once for an act, before its first key in front. It has no default,
+  /// and neither have the three below: a platform that left one out would let keys and pointer events in front
+  /// reach the Mac's shortcuts and the Apple menu unasked.
+  func systemShortcuts() -> [SystemShortcuts.Entry]?
+  /// The process whose menu bar is on screen: the app in front, or the one that had the bar before an app with no
+  /// menu bar of its own came forward. Nil when it cannot be read.
+  func menuBarOwner() -> Int32?
+  /// The first item of the bar that app `pid` names as its menu bar, where macOS puts the Apple menu, whatever it is
+  /// titled. Not an item of the bar its status items hang from. `item` is nil for an app that names no menu bar
+  /// and for one that did not answer, and `answered` tells the two apart: an app too busy to say may have a menu
+  /// bar all the same.
+  func firstMenuBarItem(pid: Int32) -> (item: Element?, answered: Bool)
+  /// The element of app `pid` under a global point, by one hit test and with nothing else read, and whether the
+  /// app answered. `element` is nil where the app has nothing at the point and where it did not answer.
+  func element(at global: CGPoint, pid: Int32) -> (element: Element?, answered: Bool)
+
   /// Asks the user whether `agent` may take the foreground, without taking focus from what they are doing, and waits up
   /// to `timeout` seconds on the caller's thread for their answer.
   func requestForegroundApproval(agent: Agent, reason: String?, timeout: TimeInterval) -> ForegroundDecision
@@ -454,6 +471,9 @@ final class Delivery {
     return r
   }
   var restoration: String?
+  /// The Mac's own shortcuts as they were read for this act: once, before its first key in front, so that every
+  /// combination of the act is looked up in one reading (Runner.holdTheMacsShortcut).
+  var shortcuts: SystemShortcuts.Reading?
   /// The act came to a place where it pastes its text, and the request kept the pasteboard out of it (`paste: false`).
   var pasteWithheld = false
   /// What the app named as its keyboard focus when keys of the caller's own went with no target, for the reply to
@@ -782,6 +802,9 @@ public final class Runner<P: Platform> {
     if let g = a.generation, g != gen {
       throw ScreenError(.staleGeneration, "window \(a.window) is at generation \(gen), not \(g); look again")
     }
+    // A combination that the Mac would take as a shortcut of its own is not posted in front (SystemShortcuts). Said
+    // here for every key of the request, before the window comes forward and before any of them is sent.
+    if a.op == .keys, foreground { try holdTheMacsShortcuts(a.keys, w, d) }
 
     // The wait for another action in this app is that action's time: it is in no stage of this one's timing.
     let l = lock(for: w.pid); timing.waiting(l.lock); defer { l.unlock() }
@@ -953,7 +976,12 @@ public final class Runner<P: Platform> {
     var openMenu: P.Element?
     if !foreground, a.method == .auto, a.op == .keys, a.target == nil, a.keys.count == 1, a.keys[0].keyCode == Keys.escape, a.keys[0].mods.isEmpty {
       openMenu = platform.openMenu(window: w)
-      if openMenu != nil { plan = .axCancelMenu }
+      if openMenu != nil {
+        // Not while the app's Apple menu is open or has the keyboard: the person is in it then, and no key goes to
+        // the app behind them, this one included, in whichever form (holdKeysForAppleMenu).
+        try holdKeysForAppleMenu(w, foreground: false, combo: a.keys[0], d)
+        plan = .axCancelMenu
+      }
     }
     // Inside a web page AXShowMenu opens the browser's context menu (an HTML select opened it instead of its list),
     // so the right click goes as a window-targeted event there.
@@ -1186,6 +1214,9 @@ public final class Runner<P: Platform> {
       targeted = Self.toggles(c.info)
     case .pickThenEvents:
       let p = globalPoint!
+      // A point is not a way into the Apple menu, whichever way the click would go: as a press of the element under
+      // it here, or as a pointer event further down (holdPointerForAppleMenu).
+      try holdPointerForAppleMenu(at: p, w, foreground: foreground, sent: d.sent)
       let allCands = platform.pickCandidates(pid: w.pid, at: p)
       // Refuse a password field in this window, in its sheets, or whose window could not be read.
       try refuseSecure(allCands.filter { $0.window == nil || $0.window == w.id }.map(\.info))
@@ -2051,6 +2082,21 @@ public final class Runner<P: Platform> {
     if platform.isHidden(bundle: w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
     let global = WindowSpace.toGlobal(CGPoint(x: x, y: y), frame: w.frame)
     guard inWindow(global, w) else { throw ScreenError(.badRequest, "(\(x), \(y)) is outside window \(id)", retryable: false) }
+    // A button that goes down or comes up, a scroll, and a move with a button held go to whatever is under the
+    // point on screen: never to the Apple menu (holdPointerForAppleMenu). A move with no button presses nothing,
+    // and is not looked up. The look asks the main thread which app's menu bar is on screen and then asks apps
+    // what they have under the point, and a stop takes pointerLock on the main thread to let the buttons go. So
+    // the look is made here, with that lock free: under it a stop would wait for an app, and where the look waits
+    // for the main thread in its turn, the two would wait for each other for good. A refused step posts nothing
+    // and brings nothing forward, so what the pointer holds stays held where it was.
+    let held = existing.map { $0.leftDown || $0.rightDown } ?? false
+    let looked: AppleMenu.PointerLeft? = held ? .held : (pressing || scrollDY != 0 ? .nothing : nil)
+    if let looked {
+      try holdPointerForAppleMenu(at: global, w, foreground: true, looked, sent: false)
+      // An app can take its time over that answer: long enough for a stop, a lock or a takeover.
+      _ = try leases.check(lease: lease.id, window: id, foreground: true, now: now())
+      if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
+    }
 
     return try pointerLock.withLock {
       var s = pointerSessions[lease.id]
@@ -2078,6 +2124,17 @@ public final class Runner<P: Platform> {
       if needsRefresh || shouldBringForward {
         _ = try leases.check(lease: lease.id, window: id, foreground: true, now: now())
         if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
+      }
+      // What goes out now was looked up above, with the lock free, for what the pointer held then. A release or
+      // another step that came during the look has changed that: a button the look knew as held was let go, and
+      // this step would press it again where it is now. Then nothing is sent, and no look is made under the lock.
+      let holding = session.leftDown || session.rightDown
+      if holding || pressingNow || scrollDY != 0 {
+        pointerSessions[lease.id] = session
+        let sends: AppleMenu.PointerLeft = holding ? .held : .nothing
+        guard looked == sends else {
+          throw ScreenError(.failed, "what the pointer holds changed while this step was under way, so no pointer event was sent; send the step again", retryable: true)
+        }
       }
       let local = { (g: CGPoint) in WindowSpace.toLocal(g, frame: w.frame) }
       func mouse(_ k: MouseKind, _ b: Button, _ state: Int) {
@@ -2841,6 +2898,9 @@ public final class Runner<P: Platform> {
           guard let key = c.key, a.borrowFocus || (inFront && platform.focusedPid() == w.pid) else { return .skipped(.notInFront) }
           // Keys go to the app's key window. Checked before focusing, so a rung that cannot go moves nothing.
           guard (try? checkKeyWindow(w)) != nil else { return .skipped(.notKeyWindow) }
+          // And they go wherever the app's keyboard is: not while its Apple menu is open or has it, which ends the
+          // click before the focus is written (holdKeysForAppleMenu).
+          try holdKeysForAppleMenu(w, foreground: false, combo: Keys.Combo(mods: [], keyCode: key, char: nil), d)
           // A press often leaves keyboard focus on the control already. Focus is written only when it is not there.
           let held = platform.focusedElement(pid: w.pid)
           if held != c.control {
@@ -4593,6 +4653,9 @@ public final class Runner<P: Platform> {
       try sendPointer(a, w, p, start: start, foreground: foreground, d)
     case .type:
       if !foreground { try checkKeyWindow(w) }
+      // No text goes while the Apple menu is open or has the keyboard, where the keys would walk it
+      // (holdKeysForAppleMenu): asked before the first character, and again at every look after it.
+      try holdKeysForAppleMenu(w, foreground: foreground, combo: nil, d)
       // Typing into wherever the app's focus is, rather than a named field, never starts in a password field.
       if element == nil, platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
       // A password field that was named by its ref takes the whole of its text. For any other target the looks
@@ -4616,6 +4679,8 @@ public final class Runner<P: Platform> {
           // answer, since an app can name a popup of the field's for a moment while the keys still reach the
           // field. It is kept for the read-back, which repairs nothing once another element was named.
           if d.strayed == nil { d.strayed = d.look?() }
+          // And whether the Apple menu has taken the keyboard since the look before.
+          try holdKeysForAppleMenu(w, foreground: foreground, combo: nil, d)
         }
         // A key that went down always comes up, even when the action is cancelled between them.
         for k in Keys.textEvents(String(ch)) {
@@ -4656,6 +4721,11 @@ public final class Runner<P: Platform> {
           // As after a Tab in a text: a key that makes text does not follow a look that was not answered.
           if looksDecide, Keys.isTextKey(combo), try !keyboardLookAnswered(w, d) { throw Self.lookAfterAMoveUnanswered(w, d) }
         }
+        // In front a combination of the Mac's own is not posted (holdTheMacsShortcut). A request's keys were all
+        // asked before the window came forward: this asks for the ones an act makes itself. And no key goes into
+        // the Apple menu, in front or behind, which is asked before every combination (holdKeysForAppleMenu).
+        if foreground { try holdTheMacsShortcut(combo, w, d) }
+        try holdKeysForAppleMenu(w, foreground: foreground, combo: combo, d)
         // Checked once per combination; once its first key is down, every key in it is released.
         try checkCancelled(start, a, foreground)
         // A background app drops Cmd key events posted to it, so a Cmd combo its menu bar lists is pressed there.
@@ -4910,6 +4980,10 @@ public final class Runner<P: Platform> {
     }
     let flags = a.mods.reduce(CGEventFlags()) { $0.union($1.flag) }
     let local = { (g: CGPoint) in WindowSpace.toLocal(g, frame: w.frame) }
+    // The Apple menu is not the window's, and no pointer event goes to it (holdPointerForAppleMenu). Asked before
+    // anything is posted, for the point where a button goes down or a scroll goes and, below, for the points a
+    // drag is led over and the one where it lets go. A drag that is under way asks again at every step.
+    try holdPointerForAppleMenu(at: p, w, foreground: foreground, sent: d.sent)
     switch a.op {
     case .press, .click:
       // Peekaboo's sequence: a move primer, then down and up pairs with rising click state.
@@ -4930,6 +5004,7 @@ public final class Runner<P: Platform> {
           throw ScreenError(.badRequest, "drag point is outside the window; scroll it into view first", retryable: false)
         }
       }
+      for pt in path.dropFirst() { try holdPointerForAppleMenu(at: pt, w, foreground: foreground, sent: d.sent) }
       try post(.mouse(.move, .left, global: p, local: local(p), clickState: 0, flags: []), w, start, a, foreground: foreground, d)
       platform.pause(0.012)
       try post(.mouse(.down, a.button, global: p, local: local(p), clickState: 1, flags: flags), w, start, a, foreground: foreground, d)
@@ -4939,8 +5014,12 @@ public final class Runner<P: Platform> {
         for s in 1...12 {
           let t = CGFloat(s) / 12
           let q = CGPoint(x: seg.0.x + (seg.1.x - seg.0.x) * t, y: seg.0.y + (seg.1.y - seg.0.y) * t)
-          do { try post(.mouse(.drag, a.button, global: q, local: local(q), clickState: 1, flags: flags), w, start, a, foreground: foreground, d) }
-          catch {
+          do {
+            // With the button held the pointer does not cross the Apple menu either, where a press on another item
+            // of the bar would open it: every point on the way is asked for, as the two ends were.
+            try holdPointerForAppleMenu(at: q, w, foreground: foreground, .dragBack, sent: true)
+            try post(.mouse(.drag, a.button, global: q, local: local(q), clickState: 1, flags: flags), w, start, a, foreground: foreground, d)
+          } catch {
             // Cancelled partway: drag back to where it started and release there, so nothing drops on whatever is
             // under the pointer now. Follows vercel-labs/agent-desktop (Apache-2.0), mouse_drag.rs.
             platform.post(.mouse(.drag, a.button, global: p, local: local(p), clickState: 1, flags: flags), pid: w.pid, window: w, foreground: foreground)

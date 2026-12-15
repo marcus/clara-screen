@@ -201,6 +201,9 @@ Commands
 
          --keys takes combinations separated by commas or spaces. A comma straight after a plus is the comma key: "cmd+,"
          use space for the space bar. Page scroll requires a point and accepts --mods shift
+         with --method foreground a combination that is one of the Mac's own shortcuts is refused before anything
+         moves (reason system_shortcut), and so is cmd+tab: --method event posts keys to the window itself. No key
+         and no click, scroll or drag goes into the Apple menu (reason apple_menu): in front Escape closes it
          native scroll with no --target scrolls at the middle of the window
          --borrow-focus on a click or press by ref (method auto or ax) allows the way that takes the keyboard while
          the app is behind others: focus on a control that a press left closed, then its key. Without it that way

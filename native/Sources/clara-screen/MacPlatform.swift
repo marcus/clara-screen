@@ -481,6 +481,31 @@ final class MacPlatform: Platform {
     return (app.localizedName ?? "", app.bundleIdentifier ?? "")
   }
   func focusedPid() -> Int32? { Focus.focusedPid() }
+  func systemShortcuts() -> [SystemShortcuts.Entry]? { MacShortcuts.list() }
+  /// The app whose menu bar is on screen, as the workspace has it, or the app in front where it names none. Read on
+  /// the main thread, like the app in front (Focus.focusedPid).
+  func menuBarOwner() -> Int32? {
+    onMain { (NSWorkspace.shared.menuBarOwningApplication ?? NSWorkspace.shared.frontmostApplication)?.processIdentifier }
+  }
+  /// The first item of the bar that app `pid` names as its menu bar (AX.firstMenuBarItem). The helper is not asked:
+  /// off the main thread it does not ask accessibility about itself (OwnProcess), and no act is sent into its own
+  /// menu bar. It answers as an app that names no menu bar.
+  func firstMenuBarItem(pid: Int32) -> (item: El?, answered: Bool) {
+    guard pid > 0, pid != selfPid else { return (nil, true) }
+    let first = AX.firstMenuBarItem(pid: pid)
+    return (first.item.map(El.init), first.answered)
+  }
+  /// The element of app `pid` under a global point, by one hit test of that app and with nothing else read. An app
+  /// too busy to say (cannotComplete) has not answered. Any other failure is its answer: it has nothing there. The
+  /// helper is not asked, as above, and neither is the system as a whole: a hit test that lands in one of the
+  /// helper's own panels would run in the helper off the main thread.
+  func element(at p: CGPoint, pid: Int32) -> (element: El?, answered: Bool) {
+    guard pid > 0, pid != selfPid else { return (nil, true) }
+    var hit: AXUIElement?
+    let err = AXUIElementCopyElementAtPosition(AX.app(pid), Float(p.x), Float(p.y), &hit)
+    if AXCode.unanswered(err.rawValue) { return (nil, false) }
+    return (err == .success ? hit.map(El.init) : nil, true)
+  }
   func frontmostWindow(pid: Int32) -> UInt32? { Windows.frontmostWindow(pid: pid) }
   func focusedWindow(pid: Int32) -> UInt32? {
     guard let fw = AX.attr(AX.app(pid), kAXFocusedWindowAttribute), CFGetTypeID(fw) == AXUIElementGetTypeID() else { return nil }
