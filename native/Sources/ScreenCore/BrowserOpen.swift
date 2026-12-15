@@ -340,6 +340,9 @@ public final class BrowserOpener {
     // A page that goes into a window the agent has brings nothing up, so only a new window is held back.
     if let person = inTheWay(r, t) { throw person }
     if let held = underHold(r, t, foreground, window: true) { throw held }
+    // A window that has gone holds no place. One a person closed a moment ago may still be in the ledger, which is
+    // cleared of such windows on a timer: counted, it would refuse this window for one that is not there.
+    forgetGone(of: r.agent, in: t)
     guard ledger.reserve(agent: r.agent, cap: r.cap) else {
       throw Self.cap(r, has: ledger.windows(of: r.agent).map(\.window))
     }
@@ -391,6 +394,13 @@ public final class BrowserOpener {
     if r.activate { return own ? nil : Self.foregroundHeld(t, by: holder, own: false, forward: true) }
     let inFront = desk.frontPid() == t.pid
     return window && (inFront || t.family == .chromium) ? Self.foregroundHeld(t, by: holder, own: own, forward: false, inFront: inFront) : nil
+  }
+
+  /// Forgets the agent's windows in this process that the window server no longer has. Its windows in another
+  /// browser are not this process's to answer for: whoever keeps the ledger clears those (`WindowLedger.prune`).
+  private func forgetGone(of agent: String, in t: Target) {
+    let listed = Set(desk.windows(pid: t.pid).map(\.id))
+    for own in ledger.windows(of: agent) where own.pid == t.pid && !listed.contains(own.window) { ledger.forget(own.window) }
   }
 
   /// The agent's newest window in this process that it can still use, sent to the page. Nil: it has none, and a new one is opened.
