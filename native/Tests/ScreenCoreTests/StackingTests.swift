@@ -244,9 +244,26 @@ final class StackingTests: XCTestCase {
 
   func testTheBlockerHoldingTheKeyboard() {
     let sibling = blocker(57700, "Preferences", modal: false), alert = blocker(57729, "Alert", modal: true)
-    XCTAssertEqual(Blocker.holdingKeys([sibling, alert], keyWindow: 1), alert)
+    // The window the app names as its key window is the one that holds the keys, whatever else stands in front.
+    XCTAssertEqual(Blocker.holdingKeys([sibling, alert], keyWindow: 57729), alert, "the alert has the keyboard")
+    XCTAssertEqual(Blocker.holdingKeys([sibling, alert], keyWindow: 57700), sibling, "past an alert that only stands in front")
+    XCTAssertEqual(Blocker.holdingKeys([alert, sibling], keyWindow: 57700), sibling, "in either order")
+    XCTAssertNil(Blocker.holdingKeys([sibling, alert], keyWindow: 1), "the keyboard is in a window that is not in front, so the alert does not have it")
+    // Only where none is named is the modal window in front taken for it.
+    XCTAssertEqual(Blocker.holdingKeys([sibling, alert], keyWindow: nil), alert)
+    XCTAssertNil(Blocker.holdingKeys([sibling], keyWindow: nil))
     XCTAssertEqual(Blocker.holdingKeys([sibling], keyWindow: 57700), sibling)
     XCTAssertNil(Blocker.holdingKeys([sibling], keyWindow: 1))
+  }
+
+  func testAPanelThatKeptTheKeyboardThroughARaiseCountsAsADialog() {
+    let panel = Blocker(window: WindowInfo(id: 57773, pid: 30442, bundle: Stacking.openSavePanelBundle, app: "Open and Save Panel Service", title: "Open",
+                                           frame: CGRect(x: 300, y: 150, width: 600, height: 400)), modal: false)
+    XCTAssertEqual(panel.keptThroughRaise, Blocker(window: panel.window, modal: true))
+    // A window of the app is what its mark says: a second window may give the keyboard up the next time.
+    let sibling = blocker(57700, "Preferences", modal: false), alert = blocker(57729, "Alert", modal: true)
+    XCTAssertEqual(sibling.keptThroughRaise, sibling)
+    XCTAssertEqual(alert.keptThroughRaise, alert)
   }
 
   func testTheDialogOfTheAppThatStandsInFrontOfAWindow() {

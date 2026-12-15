@@ -1538,6 +1538,32 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(tried(r), ["ax no_change", "ax_focus_key secure_focus"])
   }
 
+  /// An app that does not say which window has its keyboard, with a dialog of the app in front of the window. The
+  /// dialog has the keys, so the key way is passed over with no focus written for it, as it is while another window
+  /// of the app is the key window. With no dialog in front the same app's control is asked for the focus.
+  func testNoKeyGoesToAControlBehindADialogOfAnAppThatNamesNoFocusedWindow() throws {
+    openPort(onPointer: true)
+    func again() { mac.states["port"]!.expanded = false; mac.posted = []; mac.log = []; inFront(focus: "book") }
+    // What such an app says of its focus: its focused element, in window 7.
+    mac.keyWindow = nil
+    mac.keyFocusReply = KeyFocus(element: .id(7), focused: .none, main: .id(7), onScreen: [7, 9])
+    let dialog = WindowInfo(id: 9, pid: 200, bundle: "com.example.browser", app: "Browser", title: "Leave this page?", frame: CGRect(x: 200, y: 200, width: 300, height: 120))
+    again()
+    mac.windows[9] = dialog; mac.frontToBack = [9, 7]; mac.blockerList = [Blocker(window: dialog, modal: true)]
+    var r = try click("port")
+    XCTAssertFalse(mac.log.contains("focus port"))
+    XCTAssertTrue(keysDown.isEmpty)
+    XCTAssertEqual(tried(r), ["ax no_change", "ax_focus_key not_key_window"])
+    XCTAssertEqual(r["method_used"] as? String, "event")
+
+    again()
+    mac.windows[9] = nil; mac.frontToBack = [7]; mac.blockerList = []
+    r = try click("port")
+    XCTAssertTrue(mac.log.contains("focus port"))
+    XCTAssertTrue(keysDown.isEmpty, "a key goes to whatever has the focus")
+    XCTAssertEqual(tried(r), ["ax no_change", "ax_focus_key focus_elsewhere"])
+  }
+
   /// A Fares button that offers no press: focus plus its key is the first way.
   private func fares() {
     mac.nodes["fares"] = NodeInfo(role: "AXButton", label: "Fares", frame: CGRect(x: 400, y: 320, width: 60, height: 24))
