@@ -2508,6 +2508,9 @@ test('a batch that a stop has reached sends nothing more of what changes somethi
   type Failure = { code: string; message: string; retryable?: boolean; sent?: boolean; detail?: Record<string, unknown> }
   type Batch = { ok: boolean; completed: number; failedAt?: number; stopped?: boolean; results: { ok: boolean; error?: Failure; result?: { error?: Failure } }[] }
   const type = (text: string) => ({ tool: 'desktop_act', args: { act: 'type', window: 11, text } })
+  // Text that names its element, for where a refused click comes before it: text with no target would be text
+  // planned on that click, and what is asked of it here is what a stop holds.
+  const typeIn = (text: string) => ({ tool: 'desktop_act', args: { act: 'type', window: 11, target: 'ref:e3', text } })
   // A read that is in flight while the person does something: the helper is asked, and `meanwhile` runs before it answers.
   const read = { tool: 'desktop_ax', args: { window: 11, query: 'Save' } }
   const ledger = { app: 'Ledger', timeoutMs: 0 }
@@ -2553,7 +2556,7 @@ test('a batch that a stop has reached sends nothing more of what changes somethi
     type('one'), read, type('two'), { tool: 'desktop_ax', args: { window: 11 } }, { tool: 'desktop_lease' }, { tool: 'desktop_lease', args: { action: 'release' } },
     { tool: 'desktop_open', args: ledger }, { tool: 'desktop_clipboard', args: { action: 'write', text: 'x' } }, { tool: 'desktop_clipboard', args: { action: 'read' } },
     { tool: 'desktop_window', args: { window: 11, x: 5 } }, { tool: 'desktop_lease', args: { action: 'hold', window: 11 } }, { tool: 'desktop_quit', args: ledger },
-    { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Save' } }, { tool: 'desktop_windows' }, type('three'),
+    { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Save' } }, { tool: 'desktop_windows' }, typeIn('three'),
   ] }) as Batch
   assert.deepEqual([went.ok, went.completed, went.failedAt, went.stopped, answers(went)],
     [false, 6, 2, undefined, ['ok', 'ok', unsent(stop), 'ok', 'ok', 'ok', stop, stop, stop, stop, stop, stop, unsent(stop), 'ok', unsent(stop)]])
@@ -2598,7 +2601,7 @@ test('a batch that a stop has reached sends nothing more of what changes somethi
   // with an intent as the step that was refused, which returns its refusal.
   const pilled = await setup(rearm)
   stopAgent(pilled.helper)
-  const told = await callTool(pilled.rt, 'desktop_batch', { continueOnError: true, steps: [{ tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Save' } }, read, type('two')] }) as Batch
+  const told = await callTool(pilled.rt, 'desktop_batch', { continueOnError: true, steps: [{ tool: 'desktop_intent', args: { verb: 'click', window: 11, target: 'Save' } }, read, typeIn('two')] }) as Batch
   assert.deepEqual([answers(told), typed(pilled.helper)], [[agentStopped, 'ok', unsent(over('tester', 'agent_stopped'))], []])
   await pilled.rt.session.close()
   // A batch that began under a stop and met none of it, because the person armed the helper before its first step
