@@ -1293,13 +1293,13 @@ const REFUSED_AGAIN: ReadonlySet<unknown> = new Set(['disabled', 'not_settable',
  */
 function leftNothing(error: unknown): boolean {
   if (!(error instanceof ScreenRefusal)) return false
+  // A refusal that says input went is taken at its word, whatever its flag and its reason say beside it: a value
+  // written before the window was asked forward for its Return comes with `retryable: true` and no reason.
+  if (error.sent === true) return false
   // The one refusal of the host's own that is read here: the act was not sent, because the helper that is running
   // would have pasted its text and the caller's policy keeps the clipboard out (HelperClient.act).
   if (error.detail?.helper !== true) return error.detail?.reason === 'needs_clipboard'
   if (error.code === 'needs_foreground') return false
-  // A helper that says that input went out is taken at its word, whatever the reason: a value can be written before
-  // a refusal of kind 3, as it is before a confirm's Return that was not sent (`focus_refused`, `sent: true`).
-  if (error.sent === true) return false
   const { reason, typedChars, combosSent, partialDelivery, focusClick, focusPress, tried } = error.detail
   if (typedChars || combosSent || partialDelivery === true || focusClick === true || focusPress === true) return false
   if (Array.isArray(tried) && tried.some(way => way?.delivered === true)) return false
