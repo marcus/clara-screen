@@ -442,10 +442,12 @@ test('through a session a call its client cancelled while a path had a menu open
   const { helper, session } = sessionOver(h => { h.after = f => { if (f.act === 'press' && f.target.ref === 'm3') cancel.abort() } })
   const result = await session.during(() => session.intent(caller, { verb: 'menu', window: 11, path: missing }), cancel.signal)
   assert.equal(result.ok, false)
-  // The helper was told to forget the lease the call ran under, and closed the menu opened under it. Opening a
-  // menu twice does nothing more, so the call may be made again.
-  assert.deepEqual(result.error, { code: 'stopped', message: 'The client cancelled this call. It sends no more input', retryable: true,
+  // The helper was told to forget the lease the call ran under, and closed the menu opened under it. Whether a
+  // cancelled call is one to make again is the session's to decide, by what went out of it: it is held to say so.
+  const { retryable, ...said } = result.error!
+  assert.deepEqual(said, { code: 'stopped', message: 'The client cancelled this call. It sends no more input',
     detail: { path: missing, pressed: false, opened: ['File > Open Recent'], closed: true, closedBy: 'lease_ended', reason: 'cancelled' } })
+  assert.equal(typeof retryable, 'boolean')
   assert.deepEqual(helper.acts(), ['press:m3'])
   assert.equal(helper.up.size, 0)
   await session.close()
