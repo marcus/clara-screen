@@ -6661,6 +6661,11 @@ test('a batch checks the keys of every step before step one: a typo in a later s
 
 // Strict values
 
+/** A helper that reads `borrow_focus`: its hello says so. The stock one stands for a helper from before that. */
+class BorrowingHelper extends MemoryHelper {
+  override hello: Record<string, unknown> = { ...new MemoryHelper().hello, capabilities: { act_no_paste: true, borrow_focus: true } }
+}
+
 /**
  * What each kind of act, verb of an intent and action of the clipboard reads, as calls that work. `always` is what
  * every kind takes, the `calls` of a kind use every key it reads between them, and `value` has one for each key that
@@ -6670,11 +6675,11 @@ test('a batch checks the keys of every step before step one: a typo in a later s
 const KINDS: Record<string, { by: string; always: string[]; base: Record<string, unknown>; value: Record<string, unknown>; idle: Record<string, unknown[]>; calls: Record<string, Record<string, unknown>[]> }> = {
   desktop_act: {
     by: 'act', always: ['act', 'window', 'method', 'expect', 'sensitive', 'generation', 'settleMs', 'afterShot'], base: { window: 11, sensitive: false, generation: 1, settleMs: 100, afterShot: false },
-    value: { target: 'ref:e3', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'right', count: 2, mods: ['shift'], text: 'Harbour', keys: ['return'], name: 'AXShowMenu', dx: 2, dy: 3, unit: 'pixel', confirm: true },
-    idle: { path: [[]], button: ['left'], count: [1], mods: [[]], text: [''], keys: [[], ''], name: [''], dx: [0], dy: [0], unit: ['line'], confirm: [false] },
+    value: { target: 'ref:e3', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'right', count: 2, mods: ['shift'], text: 'Harbour', keys: ['return'], name: 'AXShowMenu', dx: 2, dy: 3, unit: 'pixel', confirm: true, borrowFocus: true },
+    idle: { path: [[]], button: ['left'], count: [1], mods: [[]], text: [''], keys: [[], ''], name: [''], dx: [0], dy: [0], unit: ['line'], confirm: [false], borrowFocus: [false] },
     calls: {
-      press: [{ target: 'ref:e3', button: 'right', count: 2, mods: ['shift'] }],
-      click: [{ target: 'point:4,5', button: 'right', count: 2, mods: ['cmd'] }],
+      press: [{ target: 'ref:e3', button: 'right', count: 2, mods: ['shift'] }, { target: 'ref:e3', borrowFocus: true }],
+      click: [{ target: 'point:4,5', button: 'right', count: 2, mods: ['cmd'] }, { target: 'ref:e3', borrowFocus: true }],
       action: [{ target: 'ref:e3', name: 'AXShowMenu' }],
       // A dialog is answered on a page, where settleMs and generation are refused: every other kind here is sent to a window, which takes them.
       dialog: [{ name: 'accept', text: 'Island', window: -1, settleMs: undefined, generation: undefined }],
@@ -6708,7 +6713,8 @@ const KINDS: Record<string, { by: string; always: string[]; base: Record<string,
 }
 
 for (const [tool, { by, always, base, value, idle, calls }] of Object.entries(KINDS)) test(`${tool} takes for each ${by} the keys that one reads, and refuses the tool's other keys instead of dropping them`, async () => {
-  const { helper, rt } = await runtime({ ...noApps, profile: 'unattended' })
+  const helper = new BorrowingHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', ...noApps, profile: 'unattended' })
   const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties)
   // Every key of the tool is placed: one that is in neither list would be taken for every kind without a decision.
   assert.deepEqual(accepted.filter(key => !always.includes(key) && !(key in value)), [], `a new key of ${tool} goes in always or in the calls of the kinds that read it`)
@@ -6886,6 +6892,89 @@ test('settleMs is refused for an act on a page, where no effect is read: it is n
   // Both say which windows the wait is for, so that "a slow page" is not read as a page over DevTools, and what to do there.
   assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.settleMs as { description: string }).description, /such as a browser window, reads no_effect\. Over DevTools \(method cdp, or a headless page\) no effect is read, so a wait is refused there: use expect with waitMs\.$/)
   assert.match((await run('help')).out, /--settle-ms n waits[^\n]*\n +to show a change, such as a browser window\. Over DevTools \(--method cdp, or a headless page\) no effect is\n +read, so a wait is refused there: wait with --expect and its waitMs, or with ax --wait-ms afterwards\n/)
+})
+
+test('borrowFocus goes with a click or press on a window to a helper that reads it, and is refused for a page', async () => {
+  const helper = new BorrowingHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', ...noApps, profile: 'unattended' })
+  const press = { act: 'press', window: 11, target: 'ref:e3' }
+  const last = () => helper.of('act').at(-1)!
+  // The word reaches the helper under its own name, and only when it is true.
+  for (const act of ['press', 'click']) {
+    await callTool(rt, 'desktop_act', { ...press, act, borrowFocus: true })
+    assert.deepEqual([last().act, last().borrow_focus], [act, true])
+  }
+  await callTool(rt, 'desktop_act', { ...press, borrowFocus: false })
+  assert.equal('borrow_focus' in last(), false, 'false is left out')
+  await callTool(rt, 'desktop_act', press)
+  assert.equal('borrow_focus' in last(), false)
+  // As a batch step, over MCP and from the command line.
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { ...press, borrowFocus: true } }] }) as { ok: boolean }
+  assert.deepEqual([batch.ok, last().borrow_focus], [true, true])
+  const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: { ...press, borrowFocus: true } } })
+  assert.deepEqual([(reply!.result as any).isError, last().borrow_focus], [false, true])
+  assert.deepEqual(toolCall(['act', 'press'], { window: '11', target: 'e3', 'borrow-focus': true }).args, { act: 'press', window: 11, target: { ref: 'e3' }, borrowFocus: true })
+  assert.equal('borrowFocus' in toolCall(['act', 'press'], { window: '11', target: 'e3' }).args, false)
+  // On the command line it is a switch: on by being there, and a word after it is not its value.
+  const written = await run(...OFF, 'act', 'press', '--window', '11', '--target', 'e3', '--borrow-focus', 'true')
+  assert.deepEqual([written.code, written.out, written.err.split('\n')[0]], [2, '', 'clara-screen: --borrow-focus is a switch and takes no value: write it alone, or write --borrow-focus=true'])
+  // Only a click and a press read it. Another kind refuses it and is not sent.
+  const sent = helper.of('act').length
+  const typed = await refusal(callTool(rt, 'desktop_act', { act: 'type', window: 11, target: 'ref:e3', text: 'Harbour', borrowFocus: true }))
+  assert.deepEqual([typed.code, typed.message.split('.')[0], helper.of('act').length], ['bad_request', 'act type does not take borrowFocus (press, click take it)', sent])
+  // An intent has no such key: its foreground route is the one that brings the app forward.
+  const routed = await refusal(callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'ref:e3', borrowFocus: true }))
+  assert.deepEqual([routed.code, routed.detail?.unknown], ['bad_request', ['borrowFocus']])
+
+  // A page over DevTools gets no focus write through accessibility, so the word would be dropped there: refused.
+  const said = 'an act on a page over DevTools (method cdp, or a headless page) writes no keyboard focus through accessibility, so it takes no borrowFocus'
+  const pages: unknown[] = [], page = recordingPage(rt, pages)
+  const at = (x: number, y: number) => ({ point: { x, y } })
+  for (const act of ['press', 'click']) {
+    const refused = await refusal(callTool(rt, 'desktop_act', { act, window: page, target: at(4, 5), borrowFocus: true }))
+    assert.deepEqual([refused.code, refused.message, pages], ['bad_request', said, []], act)
+  }
+  assert.equal((await refusal(callTool(rt, 'desktop_act', { act: 'click', window: 11, method: 'cdp', target: at(4, 5), borrowFocus: true }))).message, said)
+  // The session says the same to a host that calls it without the tool table, and a batch knows before its first step.
+  const direct = await refusal(rt.session.act(rt.caller, { act: 'click', window: page, target: at(4, 5), borrowFocus: true }))
+  assert.deepEqual([direct.code, direct.message, pages], ['bad_request', said, []])
+  const acts = helper.of('act').length
+  const stopped = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: press }, { tool: 'desktop_act', args: { act: 'click', window: page, target: at(4, 5), borrowFocus: true } }] }))
+  assert.deepEqual([stopped.code, stopped.message, helper.of('act').length], ['bad_request', `steps[1]: ${said}`, acts])
+  // At false it asks for nothing, on a page as anywhere.
+  await callTool(rt, 'desktop_act', { act: 'click', window: page, target: at(4, 5), borrowFocus: false })
+  assert.ok(pages.length > 0)
+  // Where it would allow nothing it is refused before anything is asked of the desktop. A pointer event has no key
+  // to send and the real pointer brings the app forward itself. The helper refuses the same calls, but only once
+  // the window is leased and, for the real pointer, the foreground asked for.
+  const nowhere = 'borrowFocus goes with a click or press on an element, under method auto or ax: it allows keyboard focus and a key behind other apps. A click at a point or by method event is a pointer event alone, and method foreground brings the app forward itself'
+  const asked = helper.calls.length
+  for (const call of [{ method: 'event' }, { method: 'foreground' }, { target: 'point:4,5' }, { act: 'press', method: 'foreground' }]) {
+    const refused = await refusal(callTool(rt, 'desktop_act', { ...press, act: 'click', ...call, borrowFocus: true }))
+    assert.deepEqual([refused.code, refused.message, helper.calls.length], ['bad_request', nowhere, asked], JSON.stringify(call))
+  }
+  const held = await refusal(rt.session.act(rt.caller, { act: 'click', window: 11, target: { ref: 'e3' }, method: 'foreground', borrowFocus: true }))
+  assert.deepEqual([held.code, held.message, helper.calls.length], ['bad_request', nowhere, asked])
+  const early = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: press }, { tool: 'desktop_act', args: { ...press, method: 'foreground', borrowFocus: true } }] }))
+  assert.deepEqual([early.code, early.message, helper.calls.length], ['bad_request', `steps[1]: ${nowhere}`, asked])
+  // The list of what a press takes does not name it: with it the sentence would pass its 200 bytes and lose the
+  // name it says back.
+  assert.match((await refusal(callTool(rt, 'desktop_act', { ...press, name: 'Save' }))).message, /^act press does not take name \(action, dialog take it, to aim by name give target "name:Save"\)\. It takes expect, window, target, method, button, count, mods, sensitive, generation, settleMs$/)
+  await rt.session.close()
+
+  // A helper from before the word would drop it, and its click would pass for the one that was asked for.
+  const { helper: old, rt: rt2 } = await runtime({ ...noApps, profile: 'unattended' })
+  const unread = await refusal(callTool(rt2, 'desktop_act', { ...press, borrowFocus: true }))
+  assert.deepEqual([unread.code, unread.retryable, unread.detail?.reason, unread.detail?.helperVersion, old.of('act').length], ['unavailable', false, 'borrow_focus_unsupported', '1.0.0', 0])
+  assert.match(unread.message, /older than borrowFocus and would drop it, so nothing was sent\. Update the app, or send the click without it$/)
+  await callTool(rt2, 'desktop_act', { ...press, borrowFocus: false })
+  assert.equal(old.of('act').length, 1, 'without the word the same helper is sent the press')
+  await rt2.session.close()
+  // Where an agent reads it: the argument's description and the help.
+  assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.borrowFocus as { description: string }).description, /^For click or press on a ref, method auto or ax\..*not_in_front.*tookFocus and focusRestored/)
+  const help = (await run('help')).out
+  assert.match(help, /press, click --target P \[--button right\] \[--count 2\] \[--mods cmd,shift\] \[--borrow-focus\]/)
+  assert.match(help, /--borrow-focus on a click or press by ref \(method auto or ax\) allows the way that takes the keyboard/)
 })
 
 test('a key that changes what a page is sent is one its kind takes for a page: the table refuses nothing the page route reads', async () => {

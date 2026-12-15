@@ -224,7 +224,9 @@ final class Helper {
                              "set_value_keys": true, "watch_launch": true, "watch_front": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true,
                              "ax_menubar_dialog": true, "open_url": true,
                              // An act request's `paste: false` is read: such an act never puts text on the pasteboard.
-                             "act_no_paste": true]]
+                             "act_no_paste": true,
+                             // An act request's `borrow_focus` is read: a click may send its control's key behind other apps.
+                             "borrow_focus": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a

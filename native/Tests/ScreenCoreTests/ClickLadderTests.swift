@@ -966,7 +966,7 @@ final class ClickLadderRunnerTests: XCTestCase {
 
   func testMethodAxRunsOutWithoutAPointerEventAndMethodEventWithoutAPress() {
     let ax = error { try self.click("port") { $0.method = .ax } }
-    XCTAssertEqual(ax?.code, .failed)
+    XCTAssertEqual(ax?.code, .needsForeground, "the key was left out for the front, which is what the way not tried needs")
     XCTAssertEqual(ax?.extra["reason"] as? String, "still_closed", "a reason, so another route may still try")
     XCTAssertEqual(ax?.retryable, false)
     XCTAssertEqual(tried(ax?.extra), ["ax no_change", "ax_focus_key not_in_front"])
@@ -1056,6 +1056,155 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(mac.front, 200)
     XCTAssertEqual(e?.extra["took_focus"] as? Bool, true)
     XCTAssertEqual(e?.extra["focus_restored"] as? Bool, false)
+  }
+
+  // MARK: the key way behind other apps, when the caller allows it
+
+  func testAllowedByTheCallerTheKeyGoesToAnAppBehindOthers() throws {
+    // A page whose focus write leaves its app where it is, as Chromium's does: nothing comes forward.
+    for method in [InputMethod.auto, .ax] {
+      setUp()
+      mac.onFocus = { [unowned self] e in mac.focused = e }
+      openPort(onKey: 125)
+      let r = try click("port") { $0.method = method; $0.borrowFocus = true }
+      XCTAssertEqual(presses, ["perform port AXPress"], "\(method): pressed once")
+      XCTAssertTrue(mac.log.contains("focus port"), "\(method)")
+      XCTAssertEqual(keysDown, [125], "\(method): Down for a combo box")
+      XCTAssertEqual(mouseDowns, 0, "\(method)")
+      XCTAssertEqual(r["method_used"] as? String, "ax_focus_key", "\(method)")
+      XCTAssertEqual(r["effect"] as? String, "changed", "\(method)")
+      XCTAssertEqual(tried(r), ["ax no_change"], "\(method)")
+      XCTAssertEqual(mac.front, 100, "\(method)")
+      XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") }, "\(method): nothing came forward, so nothing is handed back")
+      XCTAssertEqual(r["took_focus"] as? Bool, false, "\(method)")
+      XCTAssertNil(r["focus_restored"], "\(method)")
+    }
+    // Not allowed, the same click sends no key: under auto it goes on to the pointer event.
+    setUp()
+    mac.onFocus = { [unowned self] e in mac.focused = e }
+    openPort(onKey: 125, onPointer: true)
+    let plain = try click("port") { $0.borrowFocus = false }
+    XCTAssertFalse(mac.log.contains("focus port"))
+    XCTAssertTrue(keysDown.isEmpty)
+    XCTAssertEqual(plain["method_used"] as? String, "event")
+    XCTAssertEqual(tried(plain), ["ax no_change", "ax_focus_key not_in_front"])
+  }
+
+  func testAllowedToComeForwardAPageGetsItsKeyAndTheFrontIsHandedBack() throws {
+    // The write brings this browser forward, as WebKit does, and the caller allowed that for this click.
+    for method in [InputMethod.auto, .ax] {
+      setUp()
+      mac.stealFocusOnFocus = true
+      mac.onFocus = { [unowned self] e in mac.focused = e }
+      openPort(onKey: 125)
+      let r = try click("port") { $0.method = method; $0.borrowFocus = true }
+      XCTAssertEqual(presses, ["perform port AXPress"], "\(method): pressed once")
+      XCTAssertEqual(keysDown, [125], "\(method)")
+      XCTAssertEqual(mouseDowns, 0, "\(method)")
+      XCTAssertEqual(r["method_used"] as? String, "ax_focus_key", "\(method)")
+      XCTAssertEqual(r["effect"] as? String, "changed", "\(method)")
+      XCTAssertEqual(tried(r), ["ax no_change"], "\(method)")
+      let write = mac.log.firstIndex(of: "focus port"), back = mac.log.firstIndex(of: "activate 100")
+      XCTAssertNotNil(write, "\(method)")
+      XCTAssertNotNil(back, "\(method): the front goes back to the app that had it")
+      if let write, let back { XCTAssertLessThan(write, back, "\(method)") }
+      XCTAssertEqual(mac.front, 100, "\(method)")
+      XCTAssertEqual(r["took_focus"] as? Bool, true, "\(method): the reply says what the click took")
+      XCTAssertEqual(r["focus_restored"] as? Bool, true, "\(method)")
+    }
+  }
+
+  func testAKeyWayGivenUpAfterItsFocusWriteHandsTheFrontBackBeforeThePointerEvent() throws {
+    // The write brought the browser forward and the keyboard stayed where it was, so no key goes. The pointer event
+    // that follows is not sent with the browser still in front on the click's account.
+    mac.stealFocusOnFocus = true
+    openPort(onPointer: true)
+    let r = try click("port") { $0.borrowFocus = true }
+    XCTAssertEqual(tried(r), ["ax no_change", "ax_focus_key focus_elsewhere"])
+    XCTAssertTrue(keysDown.isEmpty)
+    XCTAssertEqual(r["method_used"] as? String, "event")
+    let back = mac.log.firstIndex(of: "activate 100"), pointer = mac.log.firstIndex(of: "event")
+    XCTAssertNotNil(back)
+    XCTAssertNotNil(pointer)
+    if let back, let pointer { XCTAssertLessThan(back, pointer, "not at the end of the act") }
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(r["took_focus"] as? Bool, true)
+    XCTAssertEqual(r["focus_restored"] as? Bool, true)
+  }
+
+  func testAKeyWayLeftOutForTheFrontIsNamedAsAWayNotTried() {
+    let key = "focus plus its key, which was left out because Browser was not in front"
+    // Under method ax the press was delivered and changed nothing: the front is what the way not tried needs. No
+    // pointer click was asked for, and nothing has looked at what one would land on, so none is named.
+    let closed = error { try self.click("port") { $0.method = .ax } }
+    XCTAssertEqual(closed?.code, .needsForeground)
+    XCTAssertEqual(closed?.extra["reason"] as? String, "still_closed")
+    XCTAssertEqual(closed?.retryable, false, "a press was delivered: read the window first")
+    XCTAssertEqual(tried(closed?.extra), ["ax no_change", "ax_focus_key not_in_front"])
+    XCTAssertEqual(closed?.detail, "a press was delivered to comboBox \"Port\" and nothing in the window changed: it still reads closed. Read the window before sending more; the way not tried is " + key)
+    XCTAssertEqual(closed?.extra["took_focus"] as? Bool, false)
+
+    // Under auto the pointer event went out as well, and the key is still a way not tried, beside the real pointer.
+    setUp()
+    let both = error { try self.click("port") }
+    XCTAssertEqual(both?.code, .needsForeground)
+    XCTAssertEqual(tried(both?.extra), ["ax no_change", "ax_focus_key not_in_front", "event no_change"])
+    XCTAssertEqual(both?.detail, "a press and a pointer event were delivered to comboBox \"Port\" and nothing in the window changed: it still reads closed. Read the window before sending more; the ways not tried are a click with method foreground, and " + key)
+
+    // The press refused outright under method ax: nothing was sent, and in front the same click sends the key. No
+    // click with the real pointer is named here either: nothing has looked at what one would land on.
+    setUp()
+    mac.performResults["AXPress"] = .unsupported("AXError -25206")
+    let unsent = error { try self.click("port") { $0.method = .ax } }
+    XCTAssertEqual(unsent?.code, .needsForeground)
+    XCTAssertEqual(unsent?.extra["reason"] as? String, "not_in_front")
+    XCTAssertEqual(unsent?.retryable, true, "nothing was sent")
+    XCTAssertEqual(tried(unsent?.extra), ["ax refused", "ax_focus_key not_in_front"])
+    XCTAssertEqual(unsent?.detail, "nothing pressed comboBox \"Port\" through accessibility (ax refused, ax_focus_key not_in_front): focus plus its key was left out because Browser was not in front; method auto or event sends a pointer event")
+    XCTAssertFalse(unsent?.detail.contains("foreground") == true, unsent?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertFalse(mac.log.contains("focus port"))
+    XCTAssertEqual(unsent?.extra["took_focus"] as? Bool, false)
+
+    // Where the key went as well, accessibility has no other way left, and there is nothing more to allow.
+    setUp()
+    mac.onFocus = { [unowned self] e in mac.focused = e }
+    let sent = error { try self.click("port") { $0.method = .ax; $0.borrowFocus = true } }
+    XCTAssertEqual(sent?.code, .failed)
+    XCTAssertEqual(sent?.extra["reason"] as? String, "still_closed")
+    XCTAssertEqual(tried(sent?.extra), ["ax no_change", "ax_focus_key no_change"])
+    XCTAssertTrue(sent?.detail.hasSuffix("accessibility has no other way to click it") == true, sent?.detail ?? "")
+    XCTAssertEqual(keysDown, [125])
+    // A key that was skipped for another reason is not named: the front is not what it lacked. Here the browser is
+    // in front, and the keyboard stayed where it was when focus was written.
+    setUp()
+    inFront()
+    let elsewhere = error { try self.click("port") }
+    XCTAssertEqual(tried(elsewhere?.extra), ["ax no_change", "ax_focus_key focus_elsewhere", "event no_change"])
+    XCTAssertTrue(elsewhere?.detail.hasSuffix("; a click with method foreground is the way not tried") == true, elsewhere?.detail ?? "")
+    // And a pointer event that ran out alone names no key: its plan has none.
+    setUp()
+    let event = error { try self.click("port") { $0.method = .event } }
+    XCTAssertTrue(event?.detail.hasSuffix("; a click with method foreground is the way not tried") == true, event?.detail ?? "")
+  }
+
+  func testBorrowFocusGoesWithAClickOrPressOnARefUnderAutoOrAx() throws {
+    func parse(_ extra: JSON) throws -> ActRequest {
+      var raw: JSON = ["act": "click", "window": 7, "target": ["ref": "e1"], "borrow_focus": true]
+      for (k, v) in extra { raw[k] = v }
+      return try ActRequest.parse(Request(raw))
+    }
+    XCTAssertTrue(try parse([:]).borrowFocus)
+    XCTAssertTrue(try parse(["act": "press", "method": "ax"]).borrowFocus)
+    XCTAssertFalse(try ActRequest.parse(Request(["act": "click", "window": 7, "target": ["ref": "e1"]])).borrowFocus, "off unless asked for")
+    // Nothing else writes keyboard focus on the caller's word: a point, a pointer event, the foreground, typing.
+    let refused: [JSON] = [["target": ["point": ["x": 1, "y": 1]]], ["method": "event"], ["method": "foreground"],
+                           ["act": "type", "text": "x"], ["act": "focus"], ["borrow_focus": "yes"], ["borrow_focus": 1]]
+    for bad in refused {
+      XCTAssertThrowsError(try parse(bad), "\(bad)") { XCTAssertEqual(($0 as? ScreenError)?.code, .badRequest) }
+    }
+    // Asked for nothing, it is no reason to refuse a call that takes none.
+    XCTAssertFalse(try parse(["act": "type", "text": "x", "borrow_focus": false]).borrowFocus)
   }
 
   func testTheKeyGoesToTheControlOrNowhere() throws {
@@ -1415,13 +1564,26 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(presses.count, 1)
     XCTAssertEqual(mouseDowns, 0)
 
-    // Method ax asked for no pointer click, so it does not look where one would land.
+    // Method ax asked for no pointer click, so it does not look where one would land, and names none: the key is
+    // the way it has left.
     mac.log = []
     let ax = error { try self.click("port") { $0.method = .ax } }
-    XCTAssertEqual(ax?.code, .failed)
+    XCTAssertEqual(ax?.code, .needsForeground)
     XCTAssertEqual(ax?.extra["reason"] as? String, "still_closed")
     XCTAssertNil(ax?.extra["cover"])
-    XCTAssertTrue(ax?.detail.hasSuffix("accessibility has no other way to click it") == true, ax?.detail ?? "")
+    XCTAssertTrue(ax?.detail.hasSuffix("; the way not tried is focus plus its key, which was left out because Browser was not in front") == true, ax?.detail ?? "")
+    XCTAssertFalse(ax?.detail.contains("foreground") == true, ax?.detail ?? "")
+
+    // Allowed by the caller, the key goes although the link is over the picker, and no pointer event does.
+    setUp()
+    coverThePort()
+    mac.onFocus = { [unowned self] e in mac.focused = e }
+    openPort(onKey: 125)
+    let r = try click("port") { $0.borrowFocus = true }
+    XCTAssertEqual(r["method_used"] as? String, "ax_focus_key")
+    XCTAssertEqual(tried(r), ["ax no_change"])
+    XCTAssertEqual(keysDown, [125])
+    XCTAssertEqual(mouseDowns, 0)
   }
 
   func testARunOutAfterTwoDeliveriesLooksUnderTheRefBeforeItNamesTheForeground() {
@@ -1492,10 +1654,12 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertTrue(refused?.detail.contains("not supported here") == true, refused?.detail ?? "")
     XCTAssertTrue(mac.posted.isEmpty)
 
-    // The same on a control with a key, in the background: the key was never sent.
+    // The same on a control with a key, in the background: the key was never sent, and all it lacked is the front.
+    // That is no certain refusal: in front the same click sends the key.
     let keyless = error { try self.click("port") { $0.method = .ax } }
-    XCTAssertEqual(keyless?.extra["reason"] as? String, "unsupported_action")
-    XCTAssertEqual(keyless?.retryable, false)
+    XCTAssertEqual(keyless?.code, .needsForeground)
+    XCTAssertEqual(keyless?.extra["reason"] as? String, "not_in_front")
+    XCTAssertEqual(keyless?.retryable, true)
     XCTAssertEqual(tried(keyless?.extra), ["ax refused", "ax_focus_key not_in_front"])
     XCTAssertTrue(keyless?.detail.hasPrefix("nothing pressed comboBox \"Port\" through accessibility (ax refused, ax_focus_key not_in_front)") == true, keyless?.detail ?? "")
     XCTAssertTrue(mac.posted.isEmpty)
