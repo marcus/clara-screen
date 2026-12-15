@@ -510,9 +510,9 @@ test('keys, typed text and held modifiers reach a page as a keyboard and mouse w
   assert.deepEqual(sent.splice(0), ['key down Meta MetaLeft 91 4', 'key down s KeyS 83 4', 'key up s KeyS 83 4', 'key up Meta MetaLeft 91 0'])
   await session.act(agent, { act: 'keys', window, text: '+', mods: ['cmd'] })
   assert.equal(sent.splice(0)[1], 'key down = Equal 187 4')
-  // With a point, the keys go where a click put the focus.
+  // With a point, the keys go where a click put the focus, and the page is asked what is at the point before that click.
   await session.act(agent, { act: 'keys', window, keys: ['escape'], target: { point: { x: 40, y: 30 } } })
-  assert.deepEqual(sent.splice(0), ['mouseMoved 40,30 0', 'mousePressed 40,30 0', 'mouseReleased 40,30 0', 'key down Escape Escape 27 0', 'key up Escape Escape 27 0'])
+  assert.deepEqual(sent.splice(0), ['Runtime.evaluate', 'mouseMoved 40,30 0', 'mousePressed 40,30 0', 'mouseReleased 40,30 0', 'key down Escape Escape 27 0', 'key up Escape Escape 27 0'])
 
   await session.act(agent, { act: 'type', window, text: '4.5\né' })
   assert.deepEqual(sent.splice(0), ['key char 4 Digit4 52 0 "4"', 'key up 4 Digit4 52 0', 'key char . Period 190 0 "."', 'key up . Period 190 0', 'key char 5 Digit5 53 0 "5"', 'key up 5 Digit5 53 0',
@@ -694,7 +694,7 @@ test('an act on a page that fails part-way says so to its caller, and a click th
   const thenGone: PageSocket['answer'] = (call, _nth, socket) => { if (call.params.type === 'mouseReleased') queueMicrotask(() => queueMicrotask(() => socket.emit('close'))); return {} }
   const aimed = acting(thenGone, { reopens: false })
   await assert.rejects(aimed.session.act(agent, { act: 'type', window: aimed.window, text: 'north pier', target: { point: { x: 40, y: 30 } } }), partWay('unavailable', {}))
-  assert.deepEqual(aimed.heard(), [['mouseMoved', 'mousePressed', 'mouseReleased'], []])
+  assert.deepEqual(aimed.heard(), [['Runtime.evaluate', 'mouseMoved', 'mousePressed', 'mouseReleased'], []])
   const aimedKeys = acting(thenGone, { reopens: false })
   await assert.rejects(aimedKeys.session.act(agent, { act: 'keys', window: aimedKeys.window, keys: ['escape'], target: { point: { x: 40, y: 30 } } }), partWay('unavailable', {}))
   // With nothing sent at all, the act is safe to send again.
@@ -1456,7 +1456,7 @@ test('the session reports a dialog on the act that raised it, lists it, refuses 
   // after it. That is not the text typed, so the act is refused, and says that the click went out and the text did not.
   socket.calls()
   await assert.rejects(session.act(agent, { act: 'type', window, target: { point: { x: 60, y: 22 } }, text: 'Bo Reed', confirm: true }), endedPartWay({ pressesSent: 1, releasesSent: 1, typedChars: 0 }, dialog))
-  assert.deepEqual(socket.calls(), ['mouseMoved', 'mousePressed', 'mouseReleased'])
+  assert.deepEqual(socket.calls(), ['Runtime.evaluate', 'mouseMoved', 'mousePressed', 'mouseReleased'])
   await page.answerDialog(true)
   await assert.rejects(session.act(agent, { act: 'keys', window, target: { point: { x: 60, y: 22 } }, keys: ['return'] }), endedPartWay({ pressesSent: 1, releasesSent: 1, combosSent: 0 }, dialog))
   assert.deepEqual(socket.calls().filter(c => c !== 'Runtime.evaluate' && c !== 'Page.handleJavaScriptDialog'), ['mouseMoved', 'mousePressed', 'mouseReleased'])
@@ -2466,6 +2466,544 @@ test('a click over DevTools asks the page what is at its point before the press:
     assert.deepEqual([went.ok, went.detail?.unlooked, went.detail?.point, input()], [true, undefined, { x: 60, y: 22 }, ['mouseMoved', 'mousePressed', 'mouseReleased']], JSON.stringify(said))
     assert.deepEqual([(await session.act(agent, { act: 'click', window, target: { point: { x: 60, y: 22 } }, count: 2 })).unlooked, input().length], [undefined, 5])
   }
+})
+
+/**
+ * A page with one field, on a connection that is not there. It answers a search for the field (LOCATE) with the
+ * field's middle at 60,22 and whatever `found` adds, and says what it has at that point when it is asked to look there,
+ * by a search or at a bare point (LOOK): `under`. After a click for the keyboard it says whether the field has it
+ * (TOOK): `took`, and `asked` is what it was asked that about, the search and the point. All three are the test's to
+ * set. `input()` is what the page was sent since the last call of it.
+ */
+function fieldPage() {
+  const says: { under: Record<string, unknown>; found: Record<string, unknown>; took: unknown; asked: string[] } = { under: {}, found: {}, took: true, asked: [] }
+  const { page, heard } = scriptedPage(call => {
+    if (call.method !== 'Runtime.evaluate') return {}
+    const asked = String(call.params.expression)
+    if (asked.startsWith('((q, x, y) =>')) { says.asked.push(asked.slice(asked.lastIndexOf('})(') + 2)); return { result: { value: says.took } } }
+    if (asked.startsWith('(q =>')) return { result: { value: { x: 60, y: 22, frame: { x: 0, y: 12, width: 120, height: 20 }, tag: 'input', text: '', ...says.found, ...(asked.includes('"look":true') ? { under: says.under } : {}) } } }
+    return asked.startsWith('(secret =>') ? { result: { value: says.under } } : onePage(call)
+  })
+  const registry = new CapabilityRegistry()
+  const window = registry.attachCdp(page)
+  let seen = 0
+  const input = () => { const all = heard().flat().filter(call => !/^(Runtime|Page)\./.test(call)); const fresh = all.slice(seen); seen = all.length; return fresh }
+  return { says, page, window, session: new DesktopSession({ registry }), input }
+}
+const NAME_THE_FIELD = 'To act on the field, name it: an intent with a selector or its label, and strategy cdp'
+
+test('set_field over DevTools looks at the click that takes the keyboard to its field before it presses: one that would land on something else, or on a password field that is not the field, is not sent, and no text follows it', async () => {
+  const { says, page, window, session, input } = fieldPage()
+  const at = { x: 60, y: 22 }
+  const set = async (target: { selector: string } | { name: string } | { point: { x: number; y: number } }, how: object = {}) => {
+    const result = await session.intent(agent, { verb: 'set_field', window, target, text: 'Bo Reed', ...how })
+    return [result.ok, result.error?.code, result.error?.retryable, result.sent, result.error?.detail, result.triedBackends, input()]
+  }
+  const named = [{ selector: '#name' }, { name: 'Passenger' }]
+
+  // The field lies under the password box of a dialog the page shows: the click would go to the box, and the text
+  // and the Return of a submit after it. By its selector or its name, with a strategy or none, nothing is sent.
+  says.under = { covered: true, secure: true, cover: { role: 'input', label: 'Passphrase' }, name: 'input "Passenger"' }
+  const boxed = [false, 'bad_point', false, false, { point: at, reason: 'secure_field' }, ['cdp'], []]
+  for (const target of named) for (const how of [{}, { strategy: 'cdp' }, { submit: true }, { strategy: 'cdp', submit: true }]) {
+    assert.deepEqual(await set(target, how), boxed, JSON.stringify([target, how]))
+  }
+  assert.equal((await session.intent(agent, { verb: 'set_field', window, target: { selector: '#name' }, text: 'Bo Reed' })).error?.message,
+    `a password field is over the middle of input "Passenger", so a click there would go to it; nothing was clicked. ${NAME_THE_FIELD}, or scroll input "Passenger" clear of it`)
+  // A link or a button that lies over the field would be pressed: it is named, and not clicked.
+  says.under = { covered: true, cover: { role: 'a', label: 'Island route' }, name: 'input "Passenger"' }
+  for (const target of named) {
+    assert.deepEqual(await set(target, { submit: true }), [false, 'bad_point', false, false, { point: at, reason: 'covered', cover: { role: 'a', label: 'Island route' } }, ['cdp'], []], JSON.stringify(target))
+  }
+  // A password field inside what was named, at its middle, and one under a bare point.
+  says.under = { secure: true, name: 'form "Sign in"' }
+  assert.deepEqual(await set({ selector: '#name' }), boxed)
+  says.under = { secure: true }
+  assert.deepEqual(await set({ point: at }, { submit: true }), boxed)
+  assert.equal((await session.intent(agent, { verb: 'set_field', window, target: { point: at }, text: 'Bo Reed' })).error?.message, `a password field is under that point; nothing was clicked. ${NAME_THE_FIELD}`)
+  // The page's own method for it looks as well, and refuses the same way.
+  const direct = await page.focus({ selector: '#name' }).then(() => undefined, (thrown: unknown) => thrown as ScreenRefusal)
+  assert.deepEqual([direct?.code, direct?.retryable, direct?.detail, input()], ['bad_point', false, { reason: 'secure_field' }, []])
+
+  // A password field that is named is the element its click is meant for: it takes the click and the text.
+  says.found = { secure: true }
+  says.under = { name: 'the password field' }
+  const typed = ['mouseMoved', 'mousePressed', 'mouseReleased', 'insert Bo Reed']
+  assert.deepEqual(await set({ selector: '#name' }, { strategy: 'cdp' }), [true, undefined, undefined, true, undefined, ['cdp'], typed])
+  says.found = {}
+  // Nothing in the way, or a page that says nothing of the point: the field is clicked and given its text, and the Return of a submit.
+  for (const said of [{}, { name: 'input "Passenger"' }, 'input "Passenger" 10,10 120x24'] as unknown[]) {
+    says.under = said as Record<string, unknown>
+    assert.deepEqual(await set({ name: 'Passenger' }, { submit: true }), [true, undefined, undefined, true, undefined, ['cdp'], [...typed, 'down Enter', 'up Enter']], JSON.stringify(said))
+  }
+  // A frame of another origin shows a page nothing of its inside: the click and the text go, and the reply says what was not looked at.
+  says.under = { unread: 'frame', name: 'iframe "Payment"' }
+  const framed = await session.intent(agent, { verb: 'set_field', window, target: { selector: '#name' }, text: 'Bo Reed' })
+  assert.deepEqual([framed.ok, framed.sent, framed.detail?.unlooked, input()], [true, true, 'cross_origin_frame', typed])
+})
+
+test('text and keys that an act aims at a point of a page look at the point before the click that aims them: a password field there is not clicked, and nothing is typed or pressed', async () => {
+  const { says, window, session, input } = fieldPage()
+  const target = { point: { x: 60, y: 22 } }
+  // What an act came to: its refusal, or what it said of itself, and what the page was sent for it.
+  const told = (act: Promise<{ unlooked?: string; sent?: boolean }>) => act.then(
+    done => ['ok', done.unlooked, done.sent, input()],
+    (thrown: unknown) => { const refused = thrown as ScreenRefusal; return [refused.code, refused.retryable, refused.sent, refused.detail, refused.message, input()] })
+  const ways: [string, () => Promise<{ unlooked?: string; sent?: boolean }>, string[]][] = [
+    ['text', () => session.act(agent, { act: 'type', window, target, text: 'ok' }), ['down o', 'up o', 'down k', 'up k']],
+    ['text and a Return', () => session.act(agent, { act: 'type', window, target, text: 'ok', confirm: true }), ['down o', 'up o', 'down k', 'up k', 'down Enter', 'up Enter']],
+    ['keys', () => session.act(agent, { act: 'keys', window, target, keys: ['escape'] }), ['down Escape', 'up Escape']],
+    ['one key in text', () => session.act(agent, { act: 'keys', window, target, text: 's', mods: ['cmd'] }), ['down Meta', 'down s', 'up s', 'up Meta']],
+  ]
+  const click = ['mouseMoved', 'mousePressed', 'mouseReleased']
+
+  // A password field is under the point. An act that clicks there is refused, and so is one that would click there
+  // to type or to press keys: the refusal is the click's, and nothing at all is sent.
+  says.under = { secure: true }
+  const blind = ['bad_point', false, false, { reason: 'secure_field' }, `a password field is under that point; nothing was clicked. ${NAME_THE_FIELD}`, []]
+  for (const [what, act] of ways) assert.deepEqual(await told(act()), blind, what)
+  // Nothing in the way: the click goes, and the text or the keys after it.
+  says.under = {}
+  for (const [what, act, keys] of ways) assert.deepEqual(await told(act()), ['ok', undefined, true, [...click, ...keys]], what)
+  // A frame of another origin shows a page nothing of its inside: the act goes, and says what was not looked at.
+  says.under = { unread: 'frame' }
+  for (const [what, act, keys] of ways) assert.deepEqual(await told(act()), ['ok', 'cross_origin_frame', true, [...click, ...keys]], what)
+})
+
+test('set_field over DevTools types only where the field it clicked has the keyboard after the click: a field that did not take it gets no text, and the refusal says that the click went out', async () => {
+  const { says, page, window, session, input } = fieldPage()
+  const at = { x: 60, y: 22 }
+  const set = async (target: { selector: string } | { name: string } | { point: { x: number; y: number } }, how: object = {}) => {
+    const result = await session.intent(agent, { verb: 'set_field', window, target, text: 'Bo Reed', ...how })
+    return [result.ok, result.error?.code, result.error?.retryable, result.sent, result.error?.detail, result.triedBackends, input()]
+  }
+  const click = ['mouseMoved', 'mousePressed', 'mouseReleased']
+
+  // The page says that the field does not have the keyboard after the click: it is disabled, or the page kept the
+  // keyboard where it was. The click went out and nothing else: no text, and no Return of a submit.
+  says.took = false
+  says.under = { name: 'input "Port"' }
+  const kept = [false, 'no_effect', false, true, { point: at, reason: 'focus_elsewhere', focusClick: true, pressesSent: 1, releasesSent: 1 }, ['cdp'], click]
+  for (const target of [{ selector: '#port' }, { name: 'Port' }]) for (const how of [{}, { strategy: 'cdp' }, { submit: true }]) {
+    assert.deepEqual(await set(target, how), kept, JSON.stringify([target, how]))
+  }
+  assert.equal((await session.intent(agent, { verb: 'set_field', window, target: { selector: '#port' }, text: 'Bo Reed' })).error?.message,
+    'the click on input "Port" went out and it did not take the keyboard, so nothing was selected and nothing was typed: the text would have gone to whatever has the keyboard. A field that is disabled takes none, and a page can keep the keyboard where it is. Read the page before sending anything else')
+  input()
+  says.under = {}
+  assert.deepEqual(await set({ point: at }, { submit: true }), kept)
+  assert.match((await session.intent(agent, { verb: 'set_field', window, target: { point: at }, text: 'Bo Reed' })).error!.message, /^the click at that point went out and what is there did not take the keyboard, so nothing was selected and nothing was typed: /)
+  input()
+  // The page is asked about the element the search found, as the search found it, and about the point of the click.
+  assert.deepEqual([...new Set(says.asked)], ['({"selector":"#port","role":"textfield"}, 60, 22)', '({"name":"Port","role":"textfield"}, 60, 22)', '(null, 60, 22)'])
+  // The page's own method for it asks as well, and refuses the same way.
+  says.under = { name: 'input "Port"' }
+  const direct = await page.focus({ selector: '#port' }).then(() => undefined, (thrown: unknown) => thrown as ScreenRefusal)
+  assert.deepEqual([direct?.code, direct?.retryable, direct?.detail, input()], ['no_effect', false, { reason: 'focus_elsewhere', focusClick: true, pressesSent: 1, releasesSent: 1 }, click])
+
+  // The field has the keyboard, or the page says nothing against it: the text goes, and the Return of a submit.
+  for (const said of [true, null, {}, 'input "Port" 10,10 120x24'] as unknown[]) {
+    says.took = said
+    assert.deepEqual(await set({ name: 'Port' }, { submit: true }), [true, undefined, undefined, true, undefined, ['cdp'], [...click, 'insert Bo Reed', 'down Enter', 'up Enter']], JSON.stringify(said))
+  }
+})
+
+test('a page says whether the field that was clicked for the keyboard has it, and what the field holds is selected only then', async () => {
+  // A page of rows, one element to a row, each 24 high from 10 down in steps of 30. `has` is what has the keyboard.
+  // What was selected is written down, and how often the page was given a moment before it answered.
+  type El = Record<string, any>
+  const selected: string[] = []
+  let waits = 0, meanwhile: (() => void) | undefined
+  const make = (id: string, more: El = {}): El => Object.assign(field({ id }), { id, isContentEditable: false, select() { selected.push(id) }, closest: () => null, ...more })
+  const who = make('who'), port = make('port'), cabin = make('cabin')
+  // A paragraph in an editing host, a label whose control is the passenger field, and a frame with two fields in it.
+  const para = make('para', { tagName: 'P', select: undefined })
+  const note = make('note', { tagName: 'DIV', select: undefined, isContentEditable: true })
+  note.contains = (other: unknown) => other === note || other === para
+  const label = make('label', { tagName: 'LABEL', select: undefined, control: who })
+  label.closest = () => label
+  const mate = make('mate'), cook = make('cook')
+  const inner: El = { body: { tagName: 'BODY', isContentEditable: false, contains: () => true }, elementFromPoint: (_x: number, y: number) => y < 12 ? mate : cook }
+  for (const e of [mate, cook, inner.body]) e.ownerDocument = inner
+  const crew = make('crew', { tagName: 'IFRAME', select: undefined, clientLeft: 0, clientTop: 0, contentDocument: inner })
+  // A host with an open shadow root, and two fields in that: the rope above the middle of the host, the sail below.
+  const rope = make('rope'), sail = make('sail')
+  const shadow: El = { elementFromPoint: (_x: number, y: number) => y < row(hold) ? rope : sail, activeElement: rope }
+  for (const e of [rope, sail]) e.getRootNode = () => shadow
+  const hold = make('hold', { tagName: 'DIV', select: undefined, shadowRoot: shadow })
+  const all = [who, port, cabin, para, note, label, crew, hold]
+  const body: El = { tagName: 'BODY', isContentEditable: false, contains: () => true }
+  const doc: El = {
+    body, activeElement: body,
+    querySelectorAll: (selector: string) => selector === 'input' ? all.filter(e => e.tagName === 'INPUT') : all,
+    querySelector: (selector: string) => all.find(e => `#${e.id}` === selector) ?? null,
+    elementFromPoint: (_x: number, y: number) => all.find(e => { const r = e.getBoundingClientRect(); return y >= r.top && y < r.bottom }) ?? body,
+    execCommand: (command: string) => { selected.push(command) },
+  }
+  const world = { ...formWorld(all as never), document: doc, setTimeout: (again: () => void) => { waits += 1; meanwhile?.(); again() } }
+  for (const e of [...all, body, rope, sail]) e.ownerDocument = doc
+  const page = Object.assign(formPage([], world), { click: async () => ({}) })
+  // The middle of a row, and what the page answers for a click there: whether the field has the keyboard, what was
+  // selected, and how many moments it was given.
+  const row = (e: El) => 22 + 30 * all.indexOf(e)
+  const asked = async (query: { selector?: string }, y: number, has: El, then?: () => void) => {
+    selected.length = 0; waits = 0; meanwhile = then; doc.activeElement = has
+    return [await page.focusAt({ x: 100, y }, query), [...selected], waits]
+  }
+  assert.deepEqual({
+    itself: await asked({ selector: '#who' }, row(who), who),
+    // A field that is disabled was clicked: the keyboard stayed with the field that had it, or is nowhere.
+    stayed: await asked({ selector: '#port' }, row(port), who),
+    nowhere: await asked({ selector: '#port' }, row(port), body),
+    atPoint: await asked({}, row(port), who),
+    // The page handed the keyboard on a moment after the click.
+    later: await asked({ selector: '#who' }, row(who), body, () => { if (waits === 2) doc.activeElement = who }),
+    // With no search the field is what the page has at the point, or the editing host that is part of.
+    pointed: await asked({}, row(cabin), cabin),
+    edited: await asked({}, row(para), note),
+    // A label's control, the element that was found whatever is at the point, and what is at the point when the
+    // search finds nothing any more.
+    labelled: await asked({ selector: '#label' }, row(label), who),
+    found: await asked({ selector: '#who' }, row(cabin), who),
+    gone: await asked({ selector: '#gone' }, row(cabin), cabin),
+  }, {
+    itself: [true, ['who'], 0], stayed: [false, [], 5], nowhere: [false, [], 5], atPoint: [false, [], 5], later: [true, ['who'], 2],
+    pointed: [true, ['cabin'], 0], edited: [true, ['selectAll'], 0], labelled: [true, ['who'], 0], found: [true, ['who'], 0], gone: [true, ['cabin'], 0],
+  })
+  // In a frame of the page's own origin the same is asked inside it: the field at the point, and not the one beside
+  // it that has the keyboard. A frame with nothing active has the keyboard nowhere, and one of another origin
+  // shows nothing of its inside: the keyboard is in the frame, and no more can be told.
+  const framed = async (y: number, has: El) => { inner.activeElement = has; return (await asked({ selector: '#crew' }, row(crew) - 12 + y, crew)).slice(0, 2) }
+  assert.deepEqual([await framed(18, mate), await framed(18, cook), await framed(5, mate), await framed(18, inner.body)], [[false, []], [true, []], [true, []], [false, []]])
+  Object.defineProperty(crew, 'contentDocument', { get() { throw new Error('a frame of another origin') } })
+  assert.deepEqual(await asked({ selector: '#crew' }, row(crew), crew), [true, [], 0])
+  // An open shadow root is asked the same way, at the same point: the field in it that is there, and not the one
+  // beside it that has the keyboard. A closed one shows nothing of its inside, as a frame of another origin: the
+  // keyboard is in its host, and no more can be told.
+  const shadowed = async (y: number, has: El) => { shadow.activeElement = has; return (await asked({ selector: '#hold' }, row(hold) + y, hold)).slice(0, 2) }
+  assert.deepEqual([await shadowed(6, rope), await shadowed(-6, rope), await shadowed(6, sail)], [[false, []], [true, []], [true, []]])
+  hold.shadowRoot = null
+  assert.deepEqual(await asked({ selector: '#hold' }, row(hold), hold), [true, [], 0])
+})
+
+test('a click over DevTools whose point is outside the part of the page that shows is not sent, and an element that the page scrolled into view to find says so', async () => {
+  const { says, window, session, input } = fieldPage()
+  const at = { x: 60, y: 22 }
+  const skip = { selector: '#skip' }
+
+  // No scroll reaches the element: the page was asked to bring it into view and still has nothing at its middle.
+  says.found = { scrolled: true }
+  says.under = { away: true, name: 'a "Skip to the timetable"' }
+  const parked = { point: at, reason: 'out_of_view', offscreen: true, scrolledIntoView: false }
+  const click = await session.intent(agent, { verb: 'click', window, target: skip, strategy: 'cdp' })
+  assert.deepEqual([click.ok, click.error?.code, click.error?.retryable, click.sent, click.error?.detail, click.triedBackends, input()], [false, 'bad_point', false, false, parked, ['cdp'], []])
+  assert.equal(click.error?.message, 'the middle of a "Skip to the timetable" is outside the part of the page that shows and stayed there when the page was asked to scroll it into view, so a click there would not reach it; nothing was clicked. A page parks what a person is not meant to see that way. Read the page to tell, and where part of it shows, click that part at a point')
+  const set = await session.intent(agent, { verb: 'set_field', window, target: skip, text: 'Bo Reed', submit: true })
+  assert.deepEqual([set.ok, set.error?.code, set.error?.retryable, set.sent, set.error?.detail, input()], [false, 'bad_point', false, false, parked, []])
+
+  // A bare point outside it, for an act that clicks there and for one that would click there to type or to press keys.
+  says.found = {}
+  says.under = { away: true }
+  const outside = ['bad_point', false, false, { reason: 'out_of_view' }, 'that point is outside the part of the page that shows, so a click there would not reach anything the page shows; nothing was clicked. Aim at a point inside the page', []]
+  const target = { point: at }
+  for (const act of [() => session.act(agent, { act: 'click', window, target }), () => session.act(agent, { act: 'type', window, target, text: 'ok' }), () => session.act(agent, { act: 'keys', window, target, keys: ['escape'] })]) {
+    const refused = await act().then(() => undefined, (thrown: unknown) => thrown as ScreenRefusal)
+    assert.deepEqual([refused?.code, refused?.retryable, refused?.sent, refused?.detail, refused?.message, input()], outside)
+  }
+
+  // An element that came into view when the page was asked is clicked there, and the answer says that it was out of view.
+  says.found = { scrolled: true }
+  says.under = { name: 'button "Book"' }
+  const brought = await session.intent(agent, { verb: 'click', window, target: { selector: '#book' }, strategy: 'cdp' })
+  assert.deepEqual([brought.ok, brought.sent, brought.detail?.point, brought.detail?.offscreen, brought.detail?.scrolledIntoView, input()], [true, true, at, true, true, ['mouseMoved', 'mousePressed', 'mouseReleased']])
+  const filled = await session.intent(agent, { verb: 'set_field', window, target: { selector: '#name' }, text: 'Bo Reed', strategy: 'cdp' })
+  assert.deepEqual([filled.ok, filled.sent, filled.detail?.offscreen, filled.detail?.scrolledIntoView, input()], [true, true, true, true, ['mouseMoved', 'mousePressed', 'mouseReleased', 'insert Bo Reed']])
+  // One that was in view says nothing of it.
+  says.found = {}
+  const near = await session.intent(agent, { verb: 'click', window, target: { selector: '#book' }, strategy: 'cdp' })
+  assert.deepEqual([near.ok, near.detail?.offscreen, near.detail?.scrolledIntoView, input()], [true, undefined, undefined, ['mouseMoved', 'mousePressed', 'mouseReleased']])
+})
+
+test('a search of a page brings the middle of an element into view at once and says that it scrolled, and a look says when a point is outside the part of the page that shows', async () => {
+  // A page of 800 by 600 that shows its content from `top` down. Each element is 200 wide, and scrolls itself to the
+  // middle of the page as far as the page goes, which moves it up and down and never sideways.
+  const view = { top: 0 }
+  const asked: string[] = []
+  const box = (id: string, top: number, height: number, left = 10) => Object.assign(field({ id }), {
+    getBoundingClientRect() { const y = top - view.top; return { left, top: y, right: left + 200, bottom: y + height, width: 200, height } },
+    scrollIntoView(how?: unknown) { asked.push(JSON.stringify(how)); view.top = Math.max(0, Math.min(2400, top + height / 2 - 300)) },
+  })
+  const boxes: Record<string, ReturnType<typeof box>> = { near: box('near', 20, 40), cut: box('cut', 590, 100), far: box('far', 2000, 40), parked: box('parked', 20, 40, -9999) }
+  const root = field({})
+  const world = {
+    ...formWorld([]),
+    document: {
+      querySelectorAll: () => Object.values(boxes), querySelector: (selector: string) => boxes[selector.slice(1)] ?? null,
+      // The page's own hit test: nothing outside the viewport, and nothing on its scroll bar, the last 15 pixels across.
+      elementFromPoint: (x: number, y: number) => x < 0 || y < 0 || x >= 785 || y >= 600 ? null
+        : Object.values(boxes).find(b => { const r = b.getBoundingClientRect(); return x >= r.left && x < r.right && y >= r.top && y < r.bottom }) ?? root,
+    },
+  }
+  const page = formPage([], world)
+  // Where a search found an element, whether it says that it scrolled, how far the page then is, what the element
+  // was asked, and what a look there says.
+  const sought = async (id: string) => {
+    view.top = 0
+    asked.length = 0
+    const at = (await page.locate({ selector: `#${id}` }, { look: true }))!
+    return [at.x, at.y, at.scrolled ?? false, view.top, [...asked], at.under?.away ?? false, at.under?.name]
+  }
+  const instant = '{"block":"center","inline":"center","behavior":"instant"}'
+  assert.deepEqual({ near: await sought('near'), cut: await sought('cut'), far: await sought('far'), parked: await sought('parked') }, {
+    // In view: nothing is scrolled.
+    near: [110, 40, false, 0, [], false, 'input'],
+    // The edge of the page cuts the element and its middle is below the edge. The middle is where a press goes, so
+    // the element is scrolled as one that is wholly out of view is: at once, whatever the page's own way of scrolling.
+    cut: [110, 300, true, 340, [instant], false, 'input'],
+    far: [110, 300, true, 1720, [instant], false, 'input'],
+    // No scroll reaches it. The page was asked, and the look says that nothing is there.
+    parked: [-9899, 40, true, 0, [instant], true, 'input'],
+  })
+  // A bare point: outside the page on either side, on the page's scroll bar, and on the page.
+  const said = async (x: number, y: number) => Object.keys(await page.under({ x, y }))
+  assert.deepEqual([await said(-5, 10), await said(10, 600), await said(790, 10), await said(400, 300)], [['away'], ['away'], [], []])
+})
+
+test('a real page: an element whose middle is out of view is brought into view at once and clicked there, and one that no scroll reaches is not clicked', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const box = (left: string, top: string, height = 40) => `position: absolute; left: ${left}; top: ${top}; width: 200px; height: ${height}px`
+    const page = await chrome.open(`<!doctype html><title>Ferry timetable</title><body style="margin: 0; height: 3000px">
+      <button id="near" style="${box('20px', '20px')}">Near</button>
+      <button id="cut" style="${box('20px', 'calc(100vh - 10px)', 100)}">Cut</button>
+      <button id="far" style="${box('20px', '2000px')}">Far</button>
+      <a id="skip" href="#timetable" style="${box('-9999px', '20px')}">Skip to the timetable</a>
+      <script>
+        const got = []
+        window.__got = () => got.splice(0)
+        for (const kind of ['mousedown', 'click']) document.addEventListener(kind, event => got.push(kind + ' ' + (event.target.id || String(event.target.nodeName).toLowerCase())), true)
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    // What a click on an element by its selector came to, from the top of the page: the answer, what it says of an
+    // element that was out of view, every press and click the page heard and on what, and whether the page scrolled.
+    const clicked = async (selector: string, glides = false) => {
+      await page.evaluate(`(() => { document.documentElement.style.scrollBehavior = '${glides ? 'smooth' : 'auto'}'; scrollTo({ top: 0, left: 0, behavior: 'instant' }); window.__got(); return true })()`)
+      const result = await session.intent(agent, { verb: 'click', window, target: { selector }, strategy: 'cdp' })
+      const said = result.error?.detail ?? result.detail
+      const heard = await page.evaluate<string[]>('window.__got()')
+      return [result.ok, result.error?.detail?.reason ?? null, result.sent, said?.offscreen ?? false, said?.scrolledIntoView ?? null, heard, await page.evaluate<boolean>('scrollY > 0')]
+    }
+    const parked = await session.intent(agent, { verb: 'click', window, target: { selector: '#skip' }, strategy: 'cdp' })
+    assert.deepEqual({ near: await clicked('#near'), cut: await clicked('#cut'), far: await clicked('#far'), gliding: await clicked('#far', true), parked: await clicked('#skip') }, {
+      near: [true, null, true, false, null, ['mousedown near', 'click near'], false],
+      // The bottom edge of the page cuts the button, and its middle is below the edge: it is scrolled up first.
+      cut: [true, null, true, true, true, ['mousedown cut', 'click cut'], true],
+      far: [true, null, true, true, true, ['mousedown far', 'click far'], true],
+      // A page that glides when it scrolls is scrolled at once all the same: the press goes where the button is.
+      gliding: [true, null, true, true, true, ['mousedown far', 'click far'], true],
+      // A link parked to the left of the page: no scroll reaches it, and no press is sent to where nothing is.
+      parked: [false, 'out_of_view', false, true, false, [], false],
+    })
+    assert.deepEqual([parked.error?.code, parked.error?.retryable], ['bad_point', false])
+    assert.match(parked.error!.message, /^the middle of a "Skip to the timetable" is outside the part of the page that shows and stayed there when the page was asked to scroll it into view, so a click there would not reach it; nothing was clicked\. /)
+  } finally { await chrome.stop() }
+})
+
+test('a real page: text goes into the field that was named or nowhere: set_field, and text or keys aimed at a point, do not click a password box that lies over the field or under the point', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const box = (left: number, top: number, height = 30, width = 200) => `position: absolute; left: ${left}px; top: ${top}px; width: ${width}px; height: ${height}px; margin: 0; box-sizing: border-box`
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0">
+      <input id="who" aria-label="Passenger" style="${box(20, 20)}">
+      <div id="crew" role="dialog" aria-label="Crew sign-in" style="${box(0, 0, 100, 400)}; background: white">
+        <input id="pass" type="password" aria-label="Passphrase" style="${box(20, 20)}">
+      </div>
+      <input id="port" aria-label="Port" style="${box(20, 220)}">
+      <a id="banner" href="#island" style="${box(0, 200, 80, 400)}; background: white">Island route</a>
+      <form id="manifest"><input id="deck" aria-label="Deck" style="${box(20, 320)}"></form>
+      <script>
+        let sent = 0
+        document.getElementById('manifest').addEventListener('submit', event => { event.preventDefault(); sent += 1 })
+        document.getElementById('banner').addEventListener('click', event => event.preventDefault())
+        window.__holds = () => [...['who', 'pass', 'port', 'deck'].map(id => document.getElementById(id).value), sent, location.hash]
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    // What the four fields hold, how often the form was sent, and whether the link was followed.
+    const holds = () => page.evaluate<unknown[]>('window.__holds()')
+    const untouched = ['', '', '', '', 0, '']
+    const set = async (target: { selector: string } | { name: string } | { point: { x: number; y: number } }, how: object = {}) => {
+      const result = await session.intent(agent, { verb: 'set_field', window, target, text: 'Bo Reed', ...how })
+      return [result.ok, result.error?.detail?.reason ?? null, result.error?.detail?.cover ?? null, result.sent, await holds()]
+    }
+    // The passenger field lies under the password box of the dialog: a click at its middle would go to the box, and
+    // the text after it. By its selector or its label, with a strategy or none, with a submit or none, nothing is sent.
+    for (const target of [{ selector: '#who' }, { name: 'Passenger' }]) for (const how of [{}, { strategy: 'cdp' }, { submit: true }]) {
+      assert.deepEqual(await set(target, how), [false, 'secure_field', null, false, untouched], JSON.stringify([target, how]))
+    }
+    assert.match((await session.intent(agent, { verb: 'set_field', window, target: { selector: '#who' }, text: 'Bo Reed' })).error!.message, /^a password field is over the middle of input "Passenger", so a click there would go to it; nothing was clicked\. /)
+    // The port field lies under a link: the link is named, and neither followed nor typed over.
+    assert.deepEqual(await set({ selector: '#port' }, { submit: true }), [false, 'covered', { role: 'a', label: 'Island route' }, false, untouched])
+    // A point on the password box: no click and no text, by set_field or by an act that types or presses keys there.
+    const on = async (selector: string) => { const found = (await page.locate({ selector }))!; return { point: { x: found.x, y: found.y } } }
+    const blind = await on('#pass')
+    assert.deepEqual(await set(blind, { submit: true }), [false, 'secure_field', null, false, untouched])
+    for (const act of [() => session.act(agent, { act: 'type', window, target: blind, text: 'Bo Reed' }), () => session.act(agent, { act: 'type', window, target: blind, text: 'Bo Reed', confirm: true }), () => session.act(agent, { act: 'keys', window, target: blind, keys: ['a', 'return'] })]) {
+      const refused = await act().then(() => undefined, (thrown: unknown) => thrown as ScreenRefusal)
+      assert.deepEqual([refused?.code, refused?.retryable, refused?.sent, refused?.detail, await holds()], ['bad_point', false, false, { reason: 'secure_field' }, untouched])
+    }
+    // Named itself, the password box takes its click and its text.
+    assert.deepEqual(await set({ selector: '#pass' }), [true, null, null, true, ['', 'Bo Reed', '', '', 0, '']])
+    // A field with nothing over it takes the text, and the Return of a submit.
+    assert.deepEqual(await set({ name: 'Deck' }, { submit: true }), [true, null, null, true, ['', 'Bo Reed', '', 'Bo Reed', 1, '']])
+  } finally { await chrome.stop() }
+})
+
+test('a real page: set_field types only into a field that took the keyboard when it was clicked: not into the field that had it while a disabled one was clicked, and not where the page keeps the keyboard', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const box = (top: number, height = 30) => `position: absolute; left: 20px; top: ${top}px; width: 200px; height: ${height}px; margin: 0; box-sizing: border-box`
+    const inFrame = (top: number) => `position: absolute; left: 0; top: ${top}px; width: 180px; height: 30px; margin: 0; box-sizing: border-box`
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0">
+      <input id="who" aria-label="Passenger" value="Ada Lark" style="${box(20)}">
+      <input id="port" aria-label="Port" disabled style="${box(70)}">
+      <input id="cabin" aria-label="Cabin" style="${box(120)}">
+      <div id="deck" aria-label="Deck" style="${box(170)}"><input id="plank" style="width: 100%; height: 100%; margin: 0; box-sizing: border-box; pointer-events: none"></div>
+      <iframe id="crew" title="Crew" style="${box(220, 80)}; border: 0" srcdoc="<body style='margin: 0'><input id='mate' style='${inFrame(0)}'><input id='cook' disabled style='${inFrame(40)}'></body>"></iframe>
+      <div id="hold" style="${box(310, 80)}"></div>
+      <script>
+        // The cabin field keeps the keyboard where it is, and the deck field is given it a moment after its click.
+        document.getElementById('cabin').addEventListener('mousedown', event => event.preventDefault())
+        document.getElementById('deck').addEventListener('click', () => setTimeout(() => document.getElementById('plank').focus(), 120))
+        // Two fields in an open shadow root. The sail field keeps the keyboard where it is, as the cabin field does.
+        const shadow = document.getElementById('hold').attachShadow({ mode: 'open' })
+        shadow.innerHTML = "<input id='rope' style='${inFrame(0)}'><input id='sail' style='${inFrame(40)}'>"
+        shadow.getElementById('sail').addEventListener('mousedown', event => event.preventDefault())
+        const inside = id => document.getElementById('crew').contentDocument.getElementById(id)
+        window.__holds = () => [...['who', 'port', 'cabin', 'plank'].map(id => document.getElementById(id).value), inside('mate').value, inside('cook').value, shadow.getElementById('rope').value, shadow.getElementById('sail').value]
+        window.__keyboard = id => { (document.getElementById(id) || inside(id) || shadow.getElementById(id)).focus(); return true }
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    // What the eight fields hold: the passenger, the port, the cabin, the deck, the mate and the cook in the frame,
+    // and the rope and the sail in the shadow root.
+    const holds = () => page.evaluate<string[]>('window.__holds()')
+    const set = async (target: { selector: string } | { name: string } | { point: { x: number; y: number } }, how: object = {}) => {
+      const result = await session.intent(agent, { verb: 'set_field', window, target, text: 'Bo Reed', strategy: 'cdp', ...how })
+      return [result.ok, result.error?.detail?.reason ?? null, result.sent, await holds()]
+    }
+    const asWas = ['Ada Lark', '', '', '', '', '', '', '']
+    // The keyboard is given to one field, and the text is sent to another that does not take it when it is clicked.
+    const kept = async (has: string, target: Parameters<typeof set>[0], how: object = {}) => { await page.evaluate(`window.__keyboard("${has}")`); return set(target, how) }
+    const no = [false, 'focus_elsewhere', true, asWas]
+    assert.deepEqual({
+      // The passenger field has the keyboard, and the port field is disabled. The text is typed nowhere, by the
+      // field's selector or its label, with a Return to follow or without, and every field reads as it did.
+      disabled: await kept('who', { selector: '#port' }),
+      disabledByLabel: await kept('who', { name: 'Port' }),
+      disabledThenReturn: await kept('who', { selector: '#port' }, { submit: true }),
+      // A field whose page keeps the keyboard where it is: with the passenger field, whose text would be replaced.
+      keptWhereItWas: await kept('who', { selector: '#cabin' }),
+      // In a frame of the page: the mate's field has the keyboard, and a point on the cook's, which is disabled.
+      inFrame: await kept('mate', { point: { x: 110, y: 275 } }),
+      // In an open shadow root: the rope field has the keyboard, and a point on the sail field, which leaves it there.
+      inShadowRoot: await kept('rope', { point: { x: 110, y: 365 } }),
+    }, { disabled: no, disabledByLabel: no, disabledThenReturn: no, keptWhereItWas: no, inFrame: no, inShadowRoot: no })
+    await page.evaluate('window.__keyboard("who")')
+    const refused = (await session.intent(agent, { verb: 'set_field', window, target: { selector: '#port' }, text: 'Bo Reed', strategy: 'cdp' })).error!
+    assert.deepEqual([refused.code, refused.retryable, refused.detail], ['no_effect', false, { point: { x: 120, y: 85 }, reason: 'focus_elsewhere', focusClick: true, pressesSent: 1, releasesSent: 1 }])
+    assert.match(refused.message, /^the click on input "Port" went out and it did not take the keyboard, so nothing was selected and nothing was typed: /)
+    // The fields that take the keyboard take the text: one in the frame and one in the shadow root at a point, one
+    // that is given the keyboard a moment after its click, and the passenger field, whose text is replaced.
+    assert.deepEqual(await set({ point: { x: 110, y: 235 } }), [true, null, true, ['Ada Lark', '', '', '', 'Bo Reed', '', '', '']])
+    assert.deepEqual(await set({ point: { x: 110, y: 325 } }), [true, null, true, ['Ada Lark', '', '', '', 'Bo Reed', '', 'Bo Reed', '']])
+    assert.deepEqual(await set({ selector: '#deck' }), [true, null, true, ['Ada Lark', '', '', 'Bo Reed', 'Bo Reed', '', 'Bo Reed', '']])
+    assert.deepEqual(await set({ name: 'Passenger' }), [true, null, true, ['Bo Reed', '', '', 'Bo Reed', 'Bo Reed', '', 'Bo Reed', '']])
+  } finally { await chrome.stop() }
+})
+
+test('a label that lies over its own field is no cover of it for a look: the label itself or plain content of it, and not a link in the label, the label of another field or anything else', async () => {
+  // One field, and what the page has on top of its middle.
+  type El = Record<string, any>
+  const port = field({ id: 'port', 'aria-label': 'Port' }) as El
+  const deck = field({ id: 'deck' }) as El
+  const part = (tagName: string, innerText: string, more: El = {}): El => ({
+    tagName, innerText, parentElement: null, getAttribute: () => null, matches: () => false,
+    contains(other: unknown) { return other === this },
+    closest(selector: string) { for (let e: El | null = this as El; e; e = e.parentElement) if (e.tagName === selector.toUpperCase()) return e; return null },
+    ...more,
+  })
+  const label = part('LABEL', 'Port of call', { control: port })
+  const words = part('SPAN', 'Port of call', { parentElement: label })
+  const mark = part('EM', 'call', { parentElement: words })
+  // What takes a press itself: a link in the label, and what is in the link.
+  const link = part('A', 'Harbour rules', { parentElement: label, matches: (selector: string) => selector.split(',').includes('a[href]') })
+  const inLink = part('B', 'rules', { parentElement: link })
+  const stray = part('LABEL', 'Deck', { control: deck })
+  const notice = part('DIV', 'Notice')
+  let top: El = label
+  const world = { ...formWorld([port as never]), document: { querySelectorAll: () => [port], querySelector: () => port, elementFromPoint: () => top } }
+  const page = formPage([], world)
+  // What the look says comes out of the page's own world: the cover is copied into this one to be compared.
+  const under = async (on: El) => { top = on; const at = (await page.locate({ selector: '#port' }, { look: true }))!; const cover = at.under?.cover; return [at.under?.covered ?? false, cover ? { role: cover.role, label: cover.label } : null] }
+  assert.deepEqual({
+    itself: await under(port), label: await under(label), words: await under(words), mark: await under(mark),
+    link: await under(link), inLink: await under(inLink), stray: await under(stray), notice: await under(notice),
+  }, {
+    itself: [false, null], label: [false, null], words: [false, null], mark: [false, null],
+    link: [true, { role: 'a', label: 'Harbour rules' }], inLink: [true, { role: 'b', label: 'rules' }],
+    stray: [true, { role: 'label', label: 'Deck' }], notice: [true, { role: 'div', label: 'Notice' }],
+  })
+  // A label that says nothing of what it contains (no way to ask what takes a press in it) is a cover, as before.
+  const mute = part('SPAN', 'Port of call', { parentElement: label, matches: undefined })
+  assert.deepEqual(await under(mute), [true, { role: 'span', label: 'Port of call' }])
+})
+
+test('a real page: a label drawn over its own field is no cover of it: a click goes on to the field, and set_field gives it the keyboard and the text, while a link in the label and the label of another field are covers and nothing is sent', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const box = (top: number) => `position: absolute; left: 20px; top: ${top}px; width: 200px; height: 30px; margin: 0; box-sizing: border-box`
+    const fills = 'display: block; width: 100%; height: 100%'
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0">
+      <input id="port" style="${box(20)}"><label for="port" style="${box(20)}"><span style="${fills}">Port of call</span></label>
+      <input id="deck" style="${box(70)}"><label for="deck" style="${box(70)}"><a id="rules" href="#rules" style="${fills}">Deck rules</a></label>
+      <input id="cabin" style="${box(120)}"><label for="port" style="${box(120)}">Port again</label>
+      <input id="berth" type="checkbox" style="${box(170)}"><label for="berth" style="${box(170)}">Berth</label>
+      <script>
+        const clicks = []
+        for (const id of ['port', 'deck', 'cabin', 'berth', 'rules']) document.getElementById(id).addEventListener('click', () => clicks.push(id))
+        document.getElementById('rules').addEventListener('click', event => event.preventDefault())
+        window.__state = () => [clicks.splice(0), ...['port', 'deck', 'cabin'].map(id => document.getElementById(id).value), document.getElementById('berth').checked, location.hash]
+        window.__keyboard = () => document.activeElement.id
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    // Which elements heard a click, what the three fields hold, whether the box is ticked, and whether the link was followed.
+    const state = () => page.evaluate<unknown[]>('window.__state()')
+    const keyboard = () => page.evaluate<string>('window.__keyboard()')
+    const said = async (result: Awaited<ReturnType<typeof session.intent>>) => [result.ok, result.error?.detail?.reason ?? null, result.error?.detail?.cover ?? null, result.sent, await state()]
+    const click = async (selector: string) => said(await session.intent(agent, { verb: 'click', window, target: { selector }, strategy: 'cdp' }))
+    const set = async (selector: string, how: object = {}) => said(await session.intent(agent, { verb: 'set_field', window, target: { selector }, text: 'Bo Reed', ...how }))
+    // The port field lies under its own label, and the middle of the field is on plain words of the label. A press
+    // there goes on to the field: the click is sent, and the field hears it and has the keyboard.
+    assert.deepEqual([await click('#port'), await keyboard()], [[true, null, null, true, [['port'], '', '', '', false, '']], 'port'])
+    // A box under its own label, the label itself at its middle: ticked.
+    assert.deepEqual(await click('#berth'), [true, null, null, true, [['berth'], '', '', '', true, '']])
+    // set_field: the field has the keyboard after the click on its label, and the text is in it.
+    await page.evaluate('document.activeElement.blur()')
+    assert.deepEqual([await set('#port'), await keyboard()], [[true, null, null, true, [['port'], 'Bo Reed', '', '', true, '']], 'port'])
+    // The deck field lies under its label too, but a link fills the label: the press would follow the link. It is a
+    // cover, named, and nothing is sent, by a click or by set_field with a strategy or none.
+    const link = [false, 'covered', { role: 'a', label: 'Deck rules' }, false, [[], 'Bo Reed', '', '', true, '']]
+    assert.deepEqual([await click('#deck'), await set('#deck'), await set('#deck', { strategy: 'cdp', submit: true })], [link, link, link])
+    // The cabin field lies under the label of the port field: a press there would go to the port field.
+    assert.deepEqual(await set('#cabin'), [false, 'covered', { role: 'label', label: 'Port again' }, false, [[], 'Bo Reed', '', '', true, '']])
+  } finally { await chrome.stop() }
 })
 
 test('a real page: a click over DevTools on an element that something covers is not sent, through a shadow root and a frame of the page, and a frame of another origin is said not to have been looked into', needsChrome, async () => {

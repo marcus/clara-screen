@@ -6,7 +6,9 @@
  * (`hinted`).
  * A scroll sent through this tool marks the pictures of its window (`scrolled`): their content has moved. The mark
  * is in the shots file, and a process that holds a picture reads the file again when it changed, so a scroll sent by
- * one process holds in every other.
+ * one process holds in every other. A DevTools method that a caller sends to the window's page by its name marks
+ * them the same way, and the mark says that it is of one (`byMethod`): such a method may have done anything to what
+ * the page shows.
  */
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -46,6 +48,11 @@ export interface Shot {
   /** The id of a caller whose scroll, sent through this tool, moved the window's content after this picture was taken. */
   scrolled?: string
   /**
+   * The mark is not of a scroll: that caller sent a DevTools method to the window's page by its name after this
+   * picture was taken. What such a method did is not known: it may have moved or changed anything the page shows.
+   */
+  byMethod?: true
+  /**
    * Taken after an act, for the record (`afterShot`), and not because the caller asked to look. Its id is a target
    * like any other. It is never the picture a bare point is taken to have been read off (`newest`): the caller was
    * not shown it, and its scale is not the scale of the look the caller did read.
@@ -73,7 +80,7 @@ const isFrame = (v: unknown): v is Frame => !!v && typeof v === 'object' && (['x
 function stored(shot: Shot): Record<string, unknown> {
   return {
     id: shot.id, caller: shot.caller, kind: shot.kind, window: shot.window, display: shot.display, frame: shot.frame, windowFrame: shot.windowFrame,
-    width: shot.size.width, height: shot.size.height, scale: shot.scale, generation: shot.generation, at: shot.at, page: shot.page, hinted: shot.hinted, scrolled: shot.scrolled,
+    width: shot.size.width, height: shot.size.height, scale: shot.scale, generation: shot.generation, at: shot.at, page: shot.page, hinted: shot.hinted, scrolled: shot.scrolled, byMethod: shot.byMethod,
     after: shot.after,
   }
 }
@@ -88,14 +95,14 @@ function revived(raw: unknown): Shot | undefined {
     ...(typeof r.window === 'number' ? { window: r.window } : {}), ...(typeof r.display === 'number' ? { display: r.display } : {}),
     ...(typeof r.generation === 'number' ? { generation: r.generation } : {}), ...(isFrame(r.windowFrame) ? { windowFrame: r.windowFrame } : {}),
     ...(r.page === true ? { page: true as const } : {}),
-    ...(r.hinted === true ? { hinted: true } : {}), ...(typeof r.scrolled === 'string' ? { scrolled: r.scrolled } : {}),
+    ...(r.hinted === true ? { hinted: true } : {}), ...(typeof r.scrolled === 'string' ? { scrolled: r.scrolled, ...(r.byMethod === true ? { byMethod: true as const } : {}) } : {}),
     ...(r.after === true ? { after: true as const } : {}),
   }
 }
 
 /** What is known about a picture only grows: a mark another process made on it is taken over, and none is dropped. */
 function takeMarks(mine: Shot, theirs: Shot): void {
-  if (mine.scrolled === undefined && theirs.scrolled !== undefined) mine.scrolled = theirs.scrolled
+  if (mine.scrolled === undefined && theirs.scrolled !== undefined) { mine.scrolled = theirs.scrolled; if (theirs.byMethod) mine.byMethod = true }
   if (theirs.hinted) mine.hinted = true
 }
 
@@ -208,12 +215,16 @@ export class Shots {
    * that is running, and needs no clock. A picture of a display or a region is not marked: it does not say which
    * windows it shows. Returns the ids of the pictures this scroll marked, which are those that showed the window as it
    * was until now.
+   *
+   * `byMethod`: what `by` sent was a DevTools method to the window's page by its name, which is not known to be a
+   * scroll and may have done anything to what the page shows. The pictures are marked as after a scroll, and the mark
+   * says which of the two it is of.
    */
-  noteScroll(window: number, by: string): string[] {
+  noteScroll(window: number, by: string, byMethod = false): string[] {
     const marked = new Set<string>()
     const mark = (shots: Iterable<Shot>): boolean => {
       let any = false
-      for (const s of shots) if (s.kind === 'window' && s.window === window && s.scrolled === undefined) { s.scrolled = by; marked.add(s.id); any = true }
+      for (const s of shots) if (s.kind === 'window' && s.window === window && s.scrolled === undefined) { s.scrolled = by; if (byMethod) s.byMethod = true; marked.add(s.id); any = true }
       return any
     }
     // A picture another process's scroll marked first keeps that mark.

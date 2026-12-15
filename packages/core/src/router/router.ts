@@ -9,8 +9,8 @@
  */
 import { AX_CANDIDATES, AX_CHOICE_ROLES, awayFromView, axLine, choiceTarget, parseAxText } from '../capabilities/ax-backend.ts'
 import type { AxReveal } from '../capabilities/ax-backend.ts'
-import { CdpVlaSurface, clickRefusal, pagePoint, sentPartWay } from '../capabilities/cdp-backend.ts'
-import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, clickRefusal, keyboardElsewhere, pagePoint, replyTaken, sentPartWay } from '../capabilities/cdp-backend.ts'
+import type { CdpBackend, CdpLocated, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
 import { HelperVlaSurface, neverWritten, replyLost } from '../capabilities/helper-port.ts'
 import { withoutPage } from '../capabilities/helper-port.ts'
@@ -929,6 +929,49 @@ export class IntentRouter {
     return queries
   }
 
+  /**
+   * The element a route asks a page for (CdpBackend.locate), with the window's pictures kept true to it. The page
+   * scrolls an element whose middle is out of view into view to find it, which moves the page under every picture
+   * of the window whatever the route then does, so the pictures are marked as after a scroll. A search that failed
+   * may have scrolled first (its reply was lost, a dialog took it, or the page threw part-way) and marks them too.
+   * One that a dialog kept from being written reached no page.
+   */
+  private async pageFind(cdp: CdpBackend, ctx: RouteContext, query: CdpQuery, look = false): Promise<CdpLocated | undefined> {
+    let at: CdpLocated | undefined
+    try { at = await cdp.locate(query, look ? { look: true } : {}) } catch (error) {
+      if (!(error instanceof ScreenRefusal) || error.code !== 'dialog_open' || replyTaken(error)) ctx.scrolled?.()
+      throw error
+    }
+    if (at?.scrolled) ctx.scrolled?.()
+    return at
+  }
+
+  /**
+   * Where a click over DevTools goes, looked at before anything is pressed: the element the page finds for `query`
+   * with what the page has at its middle, or a bare point with what is under it (CdpBackend.locate with the look).
+   * Every click a route sends to a page comes through here: an intent's click, and the click that takes the keyboard
+   * to a field for set_field.
+   *
+   * An element that the page scrolled into view to find it says so in the answer, in the words of a route by the
+   * tree: `offscreen`, and `scrolledIntoView` for whether its middle is in view now (pageFind marks the pictures).
+   *
+   * `refused` is the outcome of a click that is not sent (clickRefusal): something else is at the middle, or a
+   * password field that is not the element named, or nothing, because the middle stayed outside the part of the
+   * page that shows. Nothing was sent, and no other route reaches the element past that, so it ends the intent.
+   * `known` is what a click that goes says of where it went, and `name` the element in the words of a refusal.
+   * Undefined when the page has no such element.
+   */
+  private async pageAim(cdp: CdpBackend, ctx: RouteContext, query: CdpQuery): Promise<{ point: Point; known: Record<string, unknown>; name?: string; refused?: Extract<Outcome, { ok: false }> } | undefined> {
+    const at = await this.pageFind(cdp, ctx, query, true)
+    if (!at) return undefined
+    const point = { x: at.x, y: at.y }
+    const brought = at.scrolled ? { offscreen: true, scrolledIntoView: at.under?.away !== true } : {}
+    const elsewhere = clickRefusal(at.under)
+    if (elsewhere) return { point, known: brought, refused: { ok: false, code: 'bad_point', message: elsewhere.message, terminal: true, retryable: false, unsent: true, detail: { point, ...elsewhere.detail, ...brought } } }
+    // A frame of another origin shows a page nothing of its inside: the click goes, and says what was not looked at.
+    return { point, known: { ...(at.under?.unread === 'frame' ? { unlooked: 'cross_origin_frame' } : {}), ...brought }, ...(typeof at.under?.name === 'string' ? { name: at.under.name } : {}) }
+  }
+
   private vlaSkip(): Promise<{ reason: string; code: RouteErrorCode } | undefined> {
     const vla = this.registry.vla
     const state = !vla?.configured
@@ -1085,18 +1128,14 @@ export class IntentRouter {
           const cdp = r.cdpFor(window)!
           const [query] = await this.cdpQueries(window, ctx, t)
           // The page says what it has at the point before anything is pressed there, as the helper looks under the
-          // middle of a ref: a click of any button or count that would land on something else, or on a password
-          // field, is not sent, and ends the intent as it does on the helper's routes. No other route reaches the
-          // element past what is over it.
-          const at = await cdp.locate(query!, { look: true })
-          if (!at) return noTarget(describeTarget(t) ?? 'the element')
-          const point = { x: at.x, y: at.y }
-          const elsewhere = clickRefusal(at.under)
-          if (elsewhere) return { ok: false, code: 'bad_point', message: elsewhere.message, terminal: true, retryable: false, unsent: true, detail: { point, ...elsewhere.detail } }
-          // A frame of another origin shows a page nothing of its inside: the click goes, and says what was not looked at.
-          const known = { point, ...(at.under?.unread === 'frame' ? { unlooked: 'cross_origin_frame' } : {}) }
+          // middle of a ref: a click of any button or count that would land on something else, on a password field
+          // or outside what the page shows is not sent, and ends the intent as it does on the helper's routes. No
+          // other route reaches the element past what is over it.
+          const aim = await this.pageAim(cdp, ctx, query!)
+          if (!aim) return noTarget(describeTarget(t) ?? 'the element')
+          if (aim.refused) return aim.refused
           // A click that a dialog kept from going out is refused by the page, and one that went out in part says so: neither is a click that was sent.
-          return sent('cdp', cdp.click(at.x, at.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }).then(() => undefined), known)
+          return sent('cdp', cdp.click(aim.point.x, aim.point.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }).then(() => undefined), { point: aim.point, ...aim.known })
         },
       },
       vla: {
@@ -1126,7 +1165,8 @@ export class IntentRouter {
         run: async () => {
           const cdp = r.cdpFor(window)!
           const [start, end] = await this.cdpQueries(window, ctx, from, to)
-          const p = await cdp.locate(start!), q = await cdp.locate(end!)
+          // An end that the page scrolled into view moved the page under every picture of the window (pageFind).
+          const p = await this.pageFind(cdp, ctx, start!), q = await this.pageFind(cdp, ctx, end!)
           if (!p || !q) return noTarget(!p ? a ?? 'the start' : b ?? 'the end')
           await cdp.drag(p, q)
           return ok({ from: { x: p.x, y: p.y }, to: { x: q.x, y: q.y } })
@@ -1437,7 +1477,22 @@ export class IntentRouter {
         run: async () => {
           const cdp = r.cdpFor(window)!
           const [query] = await this.cdpQueries(window, ctx, t)
-          if (!await cdp.focus({ ...query, ...(t.role ? {} : { role: 'textfield' }) }) && !await cdp.focus(query!)) return noTarget(describeTarget(t) ?? 'the field')
+          // The field is clicked to take the keyboard to it: looked for as a text field first, and as anything of
+          // that name after. That click is looked at as an intent's click is (pageAim). One that would land on
+          // something else, on a password field that is not the field named, or outside what the page shows is not
+          // sent, and no text follows it: the text, and the Return of a submit, would go to whatever took the click.
+          let found: CdpQuery = { ...query, ...(t.role ? {} : { role: 'textfield' }) }
+          let aim = await this.pageAim(cdp, ctx, found)
+          if (!aim) { found = query!; aim = await this.pageAim(cdp, ctx, found) }
+          if (!aim) return noTarget(describeTarget(t) ?? 'the field')
+          if (aim.refused) return aim.refused
+          // The click has gone out. The text follows only where the field has the keyboard after it: a field that
+          // is disabled does not take it, and a page can keep it where it is. Text sent then would go to whatever
+          // has the keyboard, so nothing is selected or typed, and no other route types it there either.
+          if (await cdp.focusAt(aim.point, found) === false) {
+            const elsewhere = keyboardElsewhere(aim.name)
+            return { ok: false, code: 'no_effect', message: elsewhere.message, terminal: true, retryable: false, detail: { point: aim.point, ...elsewhere.detail, ...aim.known } }
+          }
           // The click that took the keyboard to the field has gone out. A dialog, or a stop, that keeps the text or
           // its Return from following does not leave the field as it was: the refusal says what went out.
           let typedChars = 0
@@ -1446,7 +1501,7 @@ export class IntentRouter {
             typedChars = Array.from(text.replace(/\r\n/g, '\n')).length
             if (intent.submit) await cdp.key('Enter', { code: 'Enter', keyCode: 13, text: '\r' })
           } catch (thrown) { throw afterInput(thrown, { pressesSent: 1, releasesSent: 1, typedChars }) }
-          return ok()
+          return Object.keys(aim.known).length ? ok(aim.known) : ok()
         },
       },
       window_event: typeRoute('window_event', r.windowEvent),

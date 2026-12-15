@@ -410,8 +410,9 @@ export interface SessionActResult extends ActResult {
   /** For a `dialog` act: the dialog that was answered, and how. */
   answered?: PageDialog & { accepted: boolean }
   /**
-   * For a click over DevTools: its point lies in a frame of another origin, which a page cannot look into. The
-   * click was sent, and what it landed on in the frame was not looked at first, as it is everywhere else on a page.
+   * For a click over DevTools, and for the click that aims text or keys at a point of a page: its point lies in a
+   * frame of another origin, which a page cannot look into. The click was sent, and what it landed on in the frame
+   * was not looked at first, as it is everywhere else on a page.
    */
   unlooked?: 'cross_origin_frame'
   matchedMenu?: string
@@ -1236,6 +1237,29 @@ function unconfirmedOpen(error: unknown): unknown {
  * browser in front is its doing: the watch on the front hands it back whatever the person did just before.
  */
 const TO_FRONT = new Set(['Page.bringToFront', 'Target.activateTarget'])
+
+/**
+ * The DevTools methods that only read. A call of one moves nothing in its page and changes nothing of what the page
+ * shows, whatever its parameters, so the pictures of the page's window are as good after it as they were before.
+ *
+ * Every other method that a caller sends by its name makes those pictures stale (DesktopSession.cdp), as a scroll
+ * does. Nothing in a method's name or its parameters says that it left the page where it was: a wheel event and a
+ * scroll gesture move it, a navigation and a reload replace it, an emulated device lays it out anew, and
+ * `Runtime.evaluate` runs any script, so it marks whatever the script is. A list of the methods that scroll would
+ * miss the script that scrolls, which is why the list is of the ones that cannot.
+ *
+ * This is the one place it is written, and it is short on purpose. A method that is missing here costs its caller
+ * one look. One that is here by mistake costs a click in the wrong place. `Page.captureScreenshot` is left out for
+ * that reason: with `captureBeyondViewport` the page is laid out anew for the picture.
+ */
+const PAGE_READS: ReadonlySet<string> = new Set([
+  'Page.getLayoutMetrics', 'Page.getNavigationHistory', 'Page.getFrameTree',
+  'DOM.getDocument', 'DOM.describeNode', 'DOM.querySelector', 'DOM.querySelectorAll', 'DOM.getOuterHTML', 'DOM.getAttributes',
+  'DOM.getBoxModel', 'DOM.getContentQuads', 'DOM.getNodeForLocation',
+  'DOMSnapshot.captureSnapshot', 'Accessibility.getFullAXTree', 'Accessibility.getPartialAXTree', 'Accessibility.queryAXTree',
+  'Network.getCookies', 'Performance.getMetrics',
+  'Target.getTargetInfo', 'Target.getTargets', 'Browser.getVersion', 'Browser.getWindowForTarget', 'Browser.getWindowBounds',
+])
 
 /**
  * The refusal of a page with what the focus watch saw while the browser was asked: it came in front of the
@@ -3564,7 +3588,9 @@ export class DesktopSession {
   /**
    * A pixel of an earlier look as a point in the window as it is now, for input that will be sent there. Refused as
    * stale when the window changed since the picture, when its owner used it since as far as the helper said, and when
-   * a scroll sent through this tool moved its content since. That last one is certain: it waits for no report.
+   * a scroll sent through this tool moved its content since. That last one is certain: it waits for no report. A
+   * DevTools method that was sent to the window's page by its name since counts with it (DesktopSession.cdp): what
+   * such a method did is not known, so the picture is not taken to show the page as it is.
    * `own` holds the pictures that the intent asking has marked by its own scrolling. It took its aims from them when
    * it began, as the content was then, and goes on by them: scrolling is what it was asked to do. They are stale for
    * every call after it.
@@ -3573,6 +3599,9 @@ export class DesktopSession {
     const shot = this.shots.get(p.shot)
     const point = windowPoint(shot, p, info, this.usedAt.get(info.window), info.generation)
     if (shot.scrolled !== undefined && !own?.has(shot.id)) {
+      if (shot.byMethod) {
+        throw new ScreenRefusal('stale_shot', `a DevTools method that ${shot.scrolled === caller.id ? 'you' : 'another caller'} called on the page of window ${info.window} after shot ${shot.id} may have moved or changed what it shows; look again`, { retryable: true, detail: { window: info.window, reason: 'cdp_method' } })
+      }
       const whose = shot.scrolled === caller.id ? 'your own scroll' : 'a scroll by another caller'
       throw new ScreenRefusal('stale_shot', `${whose} moved the content of window ${info.window} after shot ${shot.id}; look again`, { retryable: true, detail: { window: info.window, reason: 'scrolled' } })
     }
@@ -4057,9 +4086,16 @@ export class DesktopSession {
     // out, a failure of what follows is not the act not having happened, so it is not one to send again whole. A
     // dialog or a stop that keeps the text or the keys from going says that the click went out and how much of the
     // rest did.
+    // That click is looked at as a click at a point is, below: a password field under it is not clicked, so a point
+    // does not put text or keys into one, and a point outside the part of the page that shows is not pressed. The
+    // refusal is the click's, with nothing sent: no text and no key follows it.
     const aimed = async (send: () => Promise<PageSent>, none: PageSent): Promise<void> => {
       if (!request.target) { sent = await send(); return }
       const p = await point(request.target, 'target')
+      const under = await page.under(p)
+      const elsewhere = clickRefusal(under)
+      if (elsewhere) throw elsewhere
+      if (under.unread === 'frame') unlooked = 'cross_origin_frame'
       const click = await page.click(p.x, p.y)
       try { sent = { ...click, ...await send() } } catch (error) {
         if (!(error instanceof ScreenRefusal) || (error.code !== 'dialog_open' && error.code !== 'stopped')) throw sentPartWay(error)
@@ -4106,6 +4142,9 @@ export class DesktopSession {
    * Any DevTools method on the page attached to a window. Counted as an act: it can do anything a page can.
    * A call whose reply a JavaScript dialog took has none until the dialog is answered, so it resolves with nothing
    * and the page's window lists the dialog (`windows`). The call was written, and may be what raised the dialog.
+   *
+   * A method that is not one of those that only read (PAGE_READS) makes every earlier picture of the window stale,
+   * whatever came of the call: a pixel of one is refused as `stale_shot` by every way it is aimed, until a new look.
    */
   async cdp(caller: Caller, request: { window: number; method: string; params?: Record<string, unknown> }, took?: (front: FrontTaken) => void): Promise<unknown> {
     this.refuseStopped(caller)
@@ -4129,6 +4168,11 @@ export class DesktopSession {
       // so what was read of the window before the method is not taken for the window as it is: the next call reads
       // it again, and a picture from before a resize is stale for it.
       this.windowCache.delete(request.window)
+      // What the method did to the page is known as little. A wheel event, a script, a navigation or an emulated
+      // device moves or changes what the window shows, and a click by a pixel of an earlier picture would go to
+      // where things were. So every picture of the window from before the method is stale from here on, by every
+      // way a pixel is aimed, as after a scroll: unless the method is one that only reads (PAGE_READS).
+      if (!PAGE_READS.has(request.method)) this.shots.noteScroll(request.window, caller.id, true)
     })
     this.leases.touch(request.window)
     this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: request.method, ...answer } })
