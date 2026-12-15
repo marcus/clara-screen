@@ -1895,4 +1895,112 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertFalse(e?.detail.contains("synthetic-passphrase") ?? true)
     for (key, value) in e?.extra ?? [:] { XCTAssertFalse("\(value)".contains("synthetic-passphrase"), key) }
   }
+
+  // MARK: 9. what comes between the steps of one write
+
+  /// What can come between two steps of one act, with the refusal that is its own: the person stops screen control,
+  /// uses the window themselves or locks the screen, or the lease runs out.
+  private let interruptions: [(what: String, code: ErrorCode)] = [
+    ("a stop", .stopped), ("the person's own key", .userActive), ("the lock", .locked), ("the end of the lease", .notLeased),
+  ]
+  private func interrupt(_ what: String) {
+    switch what {
+    case "a stop": _ = leases.stop(now: t0.addingTimeInterval(1))
+    case "the person's own key": _ = leases.noteUserInput(window: 7, now: t0.addingTimeInterval(1), kind: "key")
+    case "the lock": mac.locked = true
+    default: runner.now = { [unowned self] in self.t0.addingTimeInterval(61) }
+    }
+  }
+  private let pressedNotWritten = ". The field was pressed for the page's focus before that, so that focus may now be on it, and nothing was written to it"
+  private let writtenNotShown = ". A write of the value went before that and the field did not show it, so read the field before sending the value again"
+
+  /// The press that gives a field the page's focus can take two seconds, and the looks after it a third of one more.
+  /// What comes in that time holds the write. The refusal is the one of what came, it says what the act left
+  /// behind, which is the press, and it is not one to send again as it stands.
+  func testWhatComesAfterThePressForThePagesFocusHoldsTheValueWrite() {
+    for (what, code) in interruptions {
+      setUp()
+      page(focus: "other")
+      mac.values = ["field": "", "other": "Ada"]
+      let moves = mac.onPress
+      mac.onPress = { [unowned self] e in moves?(e); self.interrupt(what) }
+      let e = error { try self.set("field", "Window seat", .ax) }
+      XCTAssertEqual(e?.code, code, what)
+      XCTAssertEqual(e?.detail.hasSuffix(pressedNotWritten), true, "\(what): \(e?.detail ?? "no refusal")")
+      XCTAssertEqual(e?.extra["focus_press"] as? Bool, true, what)
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, true, what)
+      XCTAssertEqual(e?.retryable, false, what)
+      XCTAssertEqual(writes, ["perform field AXPress"], what)
+      XCTAssertEqual(mac.values, ["field": "", "other": "Ada"], what)
+    }
+  }
+
+  /// A value write that the field did not show is followed by the write through its selection, after looks that
+  /// take a quarter of a second. What comes in that time holds the second write, and the refusal says that a
+  /// write went before it.
+  func testWhatComesAfterAWriteThatDidNotShowHoldsTheWriteThroughTheSelection() {
+    for (what, code) in interruptions {
+      setUp()
+      page(focus: "other")
+      mac.values = ["field": "", "other": "Ada"]
+      mac.writesLandIn = { _ in nil }   // the page answers ok and puts the value nowhere
+      mac.selectionResult = .ok
+      mac.onPause = { [unowned self] in if self.mac.log.contains("set field Window seat") { self.interrupt(what) } }
+      let e = error { try self.set("field", "Window seat", .auto) }
+      XCTAssertEqual(e?.code, code, what)
+      XCTAssertEqual(e?.detail.hasSuffix(writtenNotShown), true, "\(what): \(e?.detail ?? "no refusal")")
+      XCTAssertEqual(e?.extra["focus_press"] as? Bool, true, what)
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, true, what)
+      XCTAssertEqual(e?.retryable, false, what)
+      XCTAssertEqual(writes, ["perform field AXPress", "set field Window seat"], what)
+      XCTAssertEqual(mac.values, ["field": "", "other": "Ada"], what)
+    }
+  }
+
+  /// The keyboard is the last way, after two writes that did not show and the looks that follow each. What comes
+  /// in that time holds it whole: the window is not brought forward or clicked, the keyboard is not moved to the
+  /// field, and no key goes.
+  func testWhatComesAfterTwoWritesThatDidNotShowHoldsTheKeyboardWay() {
+    for (what, code) in interruptions {
+      setUp()
+      mac.values = ["field": "", "other": "Ada"]
+      mac.ignoreSetValue = true         // the field answers ok to a value and keeps what it held,
+      mac.selectionResult = .ok         // and the same to a write through its selection
+      mac.ignoresSelectionWrite = true
+      mac.onPause = { [unowned self] in if self.mac.log.contains("replace-selection field Window seat") { self.interrupt(what) } }
+      let e = error { try self.set("field", "Window seat", .auto) }
+      XCTAssertEqual(e?.code, code, what)
+      XCTAssertEqual(e?.detail.hasSuffix(writtenNotShown), true, "\(what): \(e?.detail ?? "no refusal")")
+      XCTAssertNil(e?.extra["focus_press"], what)
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, true, what)
+      XCTAssertEqual(e?.retryable, false, what)
+      XCTAssertEqual(writes, ["set field Window seat", "replace-selection field Window seat"], what)
+      XCTAssertFalse(mac.log.contains("focus field"), "\(what): the keyboard was moved to the field")
+      XCTAssertEqual(keysPosted, "", what)
+      XCTAssertEqual(mac.values, ["field": "", "other": "Ada"], what)
+    }
+  }
+
+  /// A focus write puts the keyboard on a field, after looks at what the app names as its focus, and those wait on
+  /// an app that is slow to answer. What comes in that time holds the focus write: the keyboard stays where it
+  /// was, and no key goes.
+  func testWhatComesWhileTheAppIsAskedForItsFocusHoldsTheFocusWrite() {
+    for (what, code) in interruptions {
+      setUp()
+      mac.values = ["field": "", "other": "Ada"]
+      mac.focused = "other"
+      mac.focusUnread = true            // the app does not answer at first, and then names the other field
+      mac.onPause = { [unowned self] in
+        guard self.mac.focusUnread else { return }
+        self.mac.focusUnread = false
+        self.interrupt(what)
+      }
+      let e = error { try self.act(.type, self.ref("field")) { $0.text = "Window seat"; $0.method = .event } }
+      XCTAssertEqual(e?.code, code, what)
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, what)
+      XCTAssertFalse(mac.log.contains("focus field"), "\(what): the keyboard was moved to the field")
+      XCTAssertEqual(keysPosted, "", what)
+      XCTAssertEqual(mac.values, ["field": "", "other": "Ada"], what)
+    }
+  }
 }

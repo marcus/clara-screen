@@ -2779,6 +2779,8 @@ public final class Runner<P: Platform> {
         // write by coming to the front. From the background it is not written: nothing has been sent, and the
         // caller decides whether the window comes forward for it.
         if !foreground, focusWriteTakesFront(e, in: w) { throw Self.needsFrontForFocus(w, info) }
+        // The looks before this write can wait on an app that is slow to answer: the stop is asked after them.
+        try holdTheWrite(start, a, foreground, behind: nil)
         let took = platform.setFocused(e)
         wrote = took
         focus = took ? settledFieldFocus(e, pid: w.pid, &watch) : fieldFocus(e, pid: w.pid, &watch)
@@ -3213,6 +3215,12 @@ public final class Runner<P: Platform> {
                                           rivalRole: rival.info.role) == .elsewhere else { return }
       throw Self.wroteElsewhere(field: info, other: rival.info)
     }
+    // A stop, a lock, the person's own input or a lease that ran out holds every write below, and says what went
+    // before it: a write by an earlier way, or the press alone.
+    var wrote = false
+    func hold(pressed: Bool) throws {
+      try holdTheWrite(start, a, foreground, behind: wrote ? Self.writtenNotShown : pressed ? Self.pressedNotWritten : nil)
+    }
 
     var method = "ax"
     var last = ValueVerdict.ignored
@@ -3220,8 +3228,10 @@ public final class Runner<P: Platform> {
     ladder: for way in ways {
       switch way {
       case .value, .otherKind:
+        try hold(pressed: extra["focus_press"] != nil)
         d.left = true
         let r = d.went(platform.setValue(e, text, otherKind: way == .otherKind))
+        if case .unsupported = r {} else { wrote = true }
         if way == .otherKind {
           // A control with one kind of value has nothing more to offer.
           try refuseDenied(r)
@@ -3237,12 +3247,14 @@ public final class Runner<P: Platform> {
         // In a web page the selection is the page's own: only for a field that has its focus. An empty text is not
         // a repair this way, as before; a text view is cleared by it.
         guard onPage, !text.isEmpty || ways.first == .selection else { continue }
+        try hold(pressed: extra["focus_press"] != nil)
         d.left = true
         // The selection is written in two steps, the range and then the text. An answer that does not say whether a
         // step was taken leaves the text perhaps replaced, or selected for whatever is sent next. So nothing follows
         // it, as nothing follows an uncertain value write: the next way's refusal would say that nothing was sent,
         // and keys would add to a write that lands late. Only a certain refusal goes on to the next way.
         let replaced = d.went(platform.replaceTextViaSelection(e, text))
+        if case .unsupported = replaced {} else { wrote = true }
         if case .failed = replaced { try write(replaced, "the text through its selection") }
         guard replaced == .ok else { continue }
         last = readValue(e, info, wanted: text, since: was, looks: 10)
@@ -3255,6 +3267,8 @@ public final class Runner<P: Platform> {
         // It holds the value by now (a write that showed late), or before anything went: no key is sent.
         if let held, ValueMatch.same(held, text, role: info.role, subrole: info.subrole) { last = .holds; break ladder }
         do {
+          // Before the window is brought forward or clicked for the keys, and before the focus is written.
+          try hold(pressed: extra["focus_press"] != nil)
           if foreground { try front() }
           else {
             do { try checkKeyWindow(w) } catch let refused as ScreenError where refused.code == .needsForeground {
@@ -3969,6 +3983,27 @@ public final class Runner<P: Platform> {
     _ = try leases.check(lease: a.lease, window: a.window, foreground: foreground, now: now())
     if leases.userInputSince(start, window: a.window, foreground: foreground) {
       throw ScreenError(.userActive, "The user started using the window. Action cancelled. Check again in a few seconds")
+    }
+  }
+
+  /// What a refusal between a press for a page's focus and the first write says the act has left behind.
+  static var pressedNotWritten: String { "The field was pressed for the page's focus before that, so that focus may now be on it, and nothing was written to it" }
+  /// And one between two ways of writing a value: the way before it went, and the field did not show the value.
+  static var writtenNotShown: String { "A write of the value went before that and the field did not show it, so read the field before sending the value again" }
+
+  /// Asked before a write that follows a wait inside one act. A press that moves a page's focus and the looks at
+  /// what took it can take seconds, and so can the looks between two ways of writing a value: time in which the
+  /// person can stop screen control, lock the screen or start using the window, and in which a lease can run out.
+  /// So the stop and the lease, the person's own input and the lock are asked again there, as they are before
+  /// every key. `behind` is what the act did before that, for the refusal to say; such a refusal is not one to
+  /// send again as it stands.
+  private func holdTheWrite(_ start: Date, _ a: ActRequest, _ foreground: Bool, behind: String?) throws {
+    do {
+      try checkCancelled(start, a, foreground)
+      if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
+    } catch let held as ScreenError {
+      guard let behind else { throw held }
+      throw ScreenError(held.code, held.detail + ". " + behind, retryable: false, extra: held.extra)
     }
   }
 
