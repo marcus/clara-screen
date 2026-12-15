@@ -326,36 +326,6 @@ extension Runner {
                 retryable: false, extra: ["reason": "focus_elsewhere"])
   }
 
-  /// The refusal for the keys of a set_value into a web page when a password field keeps the keyboard: the app
-  /// goes on naming one as its focus after the field was focused, and clicked where a click could go. No key
-  /// went, since keys go to what has the keyboard. It does not name method foreground, as the refusal for any
-  /// other element that keeps the keyboard does: that way writes the value first, and the write is stopped for
-  /// the same password field before anything is sent (focusOnPassword), with the window in front too. So it is
-  /// that stop's refusal, by its reason and its click. `clicked`: a click went for the keyboard and changed
-  /// nothing, which is input, so the window is read before anything else.
-  static func keysBesidePassword(_ w: WindowInfo, _ info: NodeInfo, clicked: Bool) -> ScreenError {
-    var extra: JSON = ["reason": "secure_field"]
-    if clicked { extra["focus_click"] = true }
-    let field = called(info)
-    let next = clicked ? "\(field) was clicked once for the keyboard, so read the window before sending anything more"
-                       : "Click \(field) first, then send the value again"
-    return ScreenError(.failed, "\(w.app) kept its keyboard focus in a password field, where the keys of a value for \(field) would go; nothing was typed. \(next)",
-                       retryable: false, extra: extra)
-  }
-
-  /// The refusal for a field that turned into a password field when the keyboard, or the page's focus, was put on
-  /// it. It was named as a text field. What goes into a password field is never pasted, read back or named in a
-  /// reply, so nothing is typed or written on the strength of the earlier read, and nothing is read from it. The
-  /// focus write, the click or the press is all that went. It is called a password field and nothing else, since
-  /// its label can say whose password it is. A second look at the window shows it for what it is now.
-  static func becamePassword(written: Bool, clicked: Bool) -> ScreenError {
-    var extra: JSON = ["reason": "secure_field"]
-    if clicked { extra["focus_click"] = true }
-    let what = written ? "the field became a password field when it was pressed for the page's focus, so nothing was written to it"
-                       : "the field became a password field when it took the keyboard, so nothing was typed into it"
-    return ScreenError(.failed, "\(what). Read the window again, and send this again only if it is meant for a password field", retryable: false, extra: extra)
-  }
-
   /// The refusal for a write in a web page while the look at what else has the keyboard there failed: the app did
   /// not say which element has its focus, or what it named does not say which window it is in or what it is. A
   /// look that failed is not a look that found no other field. Where what is written goes to the field with the
@@ -391,5 +361,35 @@ extension Runner {
   static func secretTextWithoutThePagesFocus(_ w: WindowInfo) -> ScreenError {
     ScreenError(.failed, "the password field does not have the page's focus as far as \(w.app) says, and text written in this page goes to the field that has it, where it could be seen: nothing was written. Click the password field, then send this again",
                 retryable: false, extra: ["reason": "focus_elsewhere"])
+  }
+
+  /// The refusal for the keys of a set_value into a web page when a password field keeps the keyboard: the app
+  /// goes on naming one as its focus after the field was focused, and clicked where a click could go. No key
+  /// went, since keys go to what has the keyboard. It does not name method foreground, as the refusal for any
+  /// other element that keeps the keyboard does: that way writes the value first, and the write is stopped for
+  /// the same password field before anything is sent (focusOnPassword), with the window in front too. So it is
+  /// that stop's refusal, by its reason and its click. `clicked`: a click went for the keyboard and changed
+  /// nothing, which is input, so the window is read before anything else.
+  static func keysBesidePassword(_ w: WindowInfo, _ info: NodeInfo, clicked: Bool) -> ScreenError {
+    var extra: JSON = ["reason": "secure_field"]
+    if clicked { extra["focus_click"] = true }
+    let field = called(info)
+    let next = clicked ? "\(field) was clicked once for the keyboard, so read the window before sending anything more"
+                       : "Click \(field) first, then send the value again"
+    return ScreenError(.failed, "\(w.app) kept its keyboard focus in a password field, where the keys of a value for \(field) would go; nothing was typed. \(next)",
+                       retryable: false, extra: extra)
+  }
+
+  /// The refusal for a field that turned into a password field when the keyboard, or the page's focus, was put on
+  /// it. It was named as a text field. What goes into a password field is never pasted, read back or named in a
+  /// reply, so nothing is typed or written on the strength of the earlier read, and nothing is read from it. The
+  /// focus write, the click or the press is all that went. It is called a password field and nothing else, since
+  /// its label can say whose password it is. A second look at the window shows it for what it is now.
+  static func becamePassword(written: Bool, clicked: Bool) -> ScreenError {
+    var extra: JSON = ["reason": "secure_field"]
+    if clicked { extra["focus_click"] = true }
+    let what = written ? "the field became a password field when it was pressed for the page's focus, so nothing was written to it"
+                       : "the field became a password field when it took the keyboard, so nothing was typed into it"
+    return ScreenError(.failed, "\(what). Read the window again, and send this again only if it is meant for a password field", retryable: false, extra: extra)
   }
 }
