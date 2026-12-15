@@ -10,8 +10,13 @@
  * those), a link-local address, or a host the policy file protects.
  *
  * Two things it does not catch, because they happen after the check: a page that redirects, and a name that leads
- * somewhere else by the time the browser asks. A name that cannot be resolved here is let through: a browser may
- * reach it another way (a proxy, a VPN's own resolver), and one that leads nowhere opens an error page.
+ * somewhere else by the time the browser asks. A name the resolver says leads nowhere is let through: a browser
+ * may reach it another way (a proxy, a VPN's own resolver), and one that leads nowhere opens an error page.
+ *
+ * A lookup that did not answer (too slow, failed, stopped) is not that answer. It says nothing of where the name
+ * leads, so the page is not opened, and the call is refused as one to send again: `unavailable` with
+ * `detail.reason: "url_host_undecided"`. An address needs no lookup, so a resolver that is down changes nothing
+ * about one, nor about a host that is refused as it is written.
  */
 import { isIP } from 'node:net'
 import { hostname } from 'node:os'
@@ -35,7 +40,11 @@ export interface AddressProbe {
   addresses(): string[]
   /** The names this machine goes by. */
   names(): string[]
-  /** The addresses a host name leads to, found the way a connection to it finds them. Throws for a name that leads nowhere. */
+  /**
+   * The addresses a host name leads to, found the way a connection to it finds them. A name the resolver says leads
+   * nowhere is an empty list, or an error with `code: "ENOTFOUND"` as Node's own lookup throws it. Any other throw
+   * is a lookup that did not answer, and the host is then not opened.
+   */
   resolve(name: string): Promise<string[]>
 }
 
@@ -46,6 +55,22 @@ export const machineAddresses: AddressProbe = {
 }
 
 const clipped = (text: string, limit = 80): string => text.length > limit ? `${text.slice(0, limit)}...` : text
+
+/** The longest host a person is shown whole, and how much of a longer one is shown from its start and from its end. */
+const HOST_SHOWN = 96, HOST_HEAD = 32, HOST_TAIL = 48
+/** The longest a host name can be, in characters (RFC 1035). A longer one is in no resolver, so it is not asked for. */
+const NAME_MAX = 253
+
+/**
+ * A host as a person who is asked about it reads it. An address may hold a host far longer than a sentence, so a
+ * long one is shown by both its ends, with the number of characters left out between them. The end is kept
+ * because it says whose the name is: `account.bank.example` at the start of a long name that ends in
+ * `.shop.example` is a name of `shop.example`. A host is written in ASCII by the parser, so it is cut anywhere.
+ */
+export function shownHost(host: string): string {
+  if (host.length <= HOST_SHOWN) return host
+  return `${host.slice(0, HOST_HEAD)}...(${host.length - HOST_HEAD - HOST_TAIL} more characters)...${host.slice(-HOST_TAIL)}`
+}
 const schemeRefused = (message: string): ScreenRefusal => new ScreenRefusal('bad_request', message, { retryable: false, detail: { reason: 'url_scheme_refused' } })
 
 /**
@@ -99,15 +124,37 @@ const hostRefused = (host: string, why: HostRefusal, more: Record<string, unknow
 }
 
 /**
+ * The refusal of a name whose lookup did not answer. Nothing says where the name leads, so it is neither opened
+ * nor refused for good: the same call may be sent again. The lookup's own error is not repeated, since it holds
+ * the name whole.
+ */
+const hostUndecided = (host: string): ScreenRefusal => {
+  const named = clipped(host)
+  return new ScreenRefusal('unavailable', `${named} could not be looked up, so it is not known whether it is this Mac, a link-local address or a protected host. Nothing was opened: send the same call again`, { retryable: true, detail: { reason: 'url_host_undecided', host: named } })
+}
+
+/** The entry of `protectedHosts` that covers a host or its addresses, as the policy file answers. */
+type ProtectedBy = (host: string, addresses: readonly string[]) => string | undefined
+const ownAddresses = (probe: AddressProbe): ReadonlySet<string> => new Set(probe.addresses().map(plainAddress).filter((plain): plain is string => plain !== undefined))
+
+/**
  * Refuses a host no page is opened on: `policy_denied` with `detail.reason: "url_host_refused"` and `why`. The
  * host is judged as it is written first, with nothing looked up, then by the addresses its name leads to.
  * `protectedBy` answers for the policy file: the entry of `protectedHosts` that covers a host or its addresses.
+ *
+ * The two halves are `refuseWrittenHost` and `refuseNamedHost`, for a caller that has something to decide
+ * between them: a session looks nothing up for a call its policy refuses anyway.
  */
-export async function refuseHost(address: WebAddress, protectedBy: (host: string, addresses: readonly string[]) => string | undefined, probe: AddressProbe = machineAddresses): Promise<void> {
+export async function refuseHost(address: WebAddress, protectedBy: ProtectedBy, probe: AddressProbe = machineAddresses): Promise<void> {
+  refuseWrittenHost(address, protectedBy, probe)
+  await refuseNamedHost(address, protectedBy, probe)
+}
+
+/** The first half of `refuseHost`: the host as it is written. Nothing is looked up, and nothing leaves this machine. */
+export function refuseWrittenHost(address: WebAddress, protectedBy: ProtectedBy, probe: AddressProbe = machineAddresses): void {
   const { host } = address
-  const own = new Set(probe.addresses().map(plainAddress).filter((plain): plain is string => plain !== undefined))
   if (isIP(host)) {
-    const place = placeOf(host, own)
+    const place = placeOf(host, ownAddresses(probe))
     if (place) throw hostRefused(host, place)
     const rule = protectedBy(host, [host])
     if (rule !== undefined) throw hostRefused(host, 'protected_host', { rule })
@@ -123,9 +170,25 @@ export async function refuseHost(address: WebAddress, protectedBy: (host: string
   if (mine.has(host)) throw hostRefused(host, 'this_mac')
   const named = protectedBy(host, [])
   if (named !== undefined) throw hostRefused(host, 'protected_host', { rule: named })
+}
+
+/**
+ * The second half of `refuseHost`, for a host the first half let through: the addresses its name leads to. This is
+ * the one place a name is looked up. A lookup that did not answer is refused as `unavailable` with
+ * `retryable: true` and `detail.reason: "url_host_undecided"`.
+ */
+export async function refuseNamedHost(address: WebAddress, protectedBy: ProtectedBy, probe: AddressProbe = machineAddresses): Promise<void> {
+  const { host } = address
+  // An address is its own answer, and a name longer than a name can be is in no resolver: neither is looked up.
+  if (isIP(host) || host.length > NAME_MAX) return
   let addresses: string[]
-  // A name that does not resolve here is let through: see the note at the top.
-  try { addresses = await probe.resolve(host) } catch { return }
+  try { addresses = await probe.resolve(host) } catch (error) {
+    // The resolver's own answer that the name leads nowhere: let through, see the note at the top.
+    if ((error as { code?: unknown } | null | undefined)?.code === 'ENOTFOUND') return
+    // Too slow, failed or stopped: that is no answer, and silence does not open a page.
+    throw hostUndecided(host)
+  }
+  const own = ownAddresses(probe)
   for (const found of addresses) {
     const place = placeOf(found, own)
     // A name that leads here and elsewhere is refused too: which address the browser takes is not ours to say.

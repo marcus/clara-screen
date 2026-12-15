@@ -251,7 +251,10 @@ final class FakeMac: Platform {
   }
   var glides: [CGPoint?] = []
   var cursorInterruptions: [Bool] = []
-  func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String) { glides.append(global); log.append("glide \(agent.name): \(label)") }
+  /// Time passing beside the pauses, for a test that steps a clock: the cursor's travel takes `glideTakes` seconds.
+  var elapse: ((Double) -> Void)?
+  var glideTakes = 0.0
+  func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String) { glides.append(global); log.append("glide \(agent.name): \(label)"); elapse?(glideTakes) }
   func finishCursor(agent: Agent, interrupted: Bool) { cursorInterruptions.append(interrupted) }
   var onPause: (() -> Void)?
   /// Every pause in order, by its length in seconds: what was waited for, and how long. Kept under a lock: a test
@@ -301,6 +304,11 @@ final class FakeMac: Platform {
   var onWebContent: ((WindowInfo) -> Void)?
   var webContentWaits = false
   func askForWebContent(in w: WindowInfo) -> Bool { webContentAsks.append(w.id); onWebContent?(w); return webContentWaits }
+  /// Why the window's page is not in its tree, when it is not, and what each act that asked was told: the window,
+  /// and whether its own ask had waited for the page.
+  var pageMissing: WebContent.Missing?
+  var missingPageAsks: [(window: UInt32, settling: Bool)] = []
+  func missingPage(in w: WindowInfo, settling: Bool) -> WebContent.Missing? { missingPageAsks.append((w.id, settling)); return pageMissing }
   /// The attributes an element names as its own, whatever a read of their value answers.
   var listed: [String: Set<String>] = [:]
   func listsAttribute(_ e: String, _ attribute: String) -> Bool { listed[e]?.contains(attribute) == true }
@@ -342,7 +350,9 @@ final class FakeMac: Platform {
   func ownedElements(_ e: String) -> [String] { owned[e] ?? [] }
   /// The same app's windows (and Open panels) in front of the target, as the window server has them now.
   var blockerList: [Blocker] = []
-  func blockers(_ w: WindowInfo) -> [Blocker] { log.append("blockers?"); return blockerList }
+  /// How long that read takes, for a test that steps a clock (`elapse`).
+  var blockersTake = 0.0
+  func blockers(_ w: WindowInfo) -> [Blocker] { log.append("blockers?"); elapse?(blockersTake); return blockerList }
   /// The process owning keyboard focus; the front app unless a test says otherwise (an Open panel's service).
   var keyboardPid: Int32?
   func keyboardFocusPid() -> Int32? { keyboardPid ?? front }
@@ -362,6 +372,8 @@ final class RunnerTests: XCTestCase {
   var mac: FakeMac!
   var leases: LeaseTable!
   var runner: Runner<FakeMac>!
+  /// Why a front that an act took is left as it is, as the replies give it.
+  typealias Left = Runner<FakeMac>.FrontLeft
   let t0 = Date(timeIntervalSince1970: 2_000_000)
 
   override func setUp() {
@@ -521,15 +533,41 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(late.first?["user_input"] as? Bool, true)
   }
 
-  func testAClickInUsersOwnFrontAppDoesNotStopTheRestore() throws {
+  func testAClickInUsersOwnFrontAppJustBeforeLeavesWhatCameForwardInFront() throws {
     holdWatches()
     _ = try act(.click, ref("ok"))
+    // A click in the current app cannot switch apps by itself. It can open what then comes forward, a link or a
+    // file, so for as long as an act's own input is given it explains the app in front.
     leases.noteSwitchInput(now: t0.addingTimeInterval(0.3), click: true)
-    leases.placeSwitchInput(at: t0.addingTimeInterval(0.3), pid: 100)   // a click in the current app cannot explain a switch
+    leases.placeSwitchInput(at: t0.addingTimeInterval(0.3), pid: 100)
+    mac.front = 200
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertFalse(mac.log.contains("activate 100"))
+    XCTAssertEqual(late.first?["restored"] as? Bool, false)
+    XCTAssertEqual(late.first?["user_input"] as? Bool, true)
+  }
+
+  func testAnOlderClickInUsersOwnFrontAppDoesNotStopTheRestore() throws {
+    holdWatches()
+    leases.noteSwitchInput(now: t0.addingTimeInterval(-2.5), click: true)
+    leases.placeSwitchInput(at: t0.addingTimeInterval(-2.5), pid: 100)   // longer ago than an act's own input is given
+    _ = try act(.click, ref("ok"))
     mac.front = 200
     held.removeFirst()()
     XCTAssertEqual(mac.front, 100)
     XCTAssertEqual(late.first?["restored"] as? Bool, true)
+  }
+
+  func testAnActLeavesItsAppInFrontWhenThePersonsKeyJustBeforeMayHaveOpenedIt() throws {
+    mac.stealFocusOnFocus = true                                // the act's app comes forward while the act runs
+    leases.noteOpenInput(now: t0.addingTimeInterval(-0.4))      // and the person pressed Return a moment before
+    let r = try act(.type, ref("field")) { $0.text = "hi" }
+    XCTAssertEqual(r["took_focus"] as? Bool, true)
+    XCTAssertEqual(r["focus_restored"] as? Bool, false, "never said as handed back")
+    XCTAssertEqual(r["focus_note"] as? String, Left.opened.note)
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertFalse(mac.log.contains("activate 100"))
   }
 
   func testWatchesForConcurrentActionsOnOtherWindowsBothStand() throws {
@@ -583,24 +621,34 @@ final class RunnerTests: XCTestCase {
 
   func testAfterUserSwitchedToAnotherAppAGrabGoesBackToThatApp() throws {
     holdWatches()
+    var clock = t0
+    runner.now = { clock }
     _ = try act(.click, ref("ok"))
     var polls = 0
     mac.onPause = { polls += 1
       if polls == 2 { self.leases.noteSwitchInput(now: self.t0.addingTimeInterval(0.2), click: true); self.leases.placeSwitchInput(at: self.t0.addingTimeInterval(0.2), pid: 300); self.mac.front = 300 }
-      if polls == 6 { self.mac.front = 200 }
+      // Longer after that click than an act's own input is given: the click did not open what comes forward now.
+      if polls == 6 { clock = self.t0.addingTimeInterval(3); self.mac.front = 200 }
     }
     held.removeFirst()()
     XCTAssertEqual(mac.front, 300, "back to the app the user switched to, not the one at the start")
     XCTAssertEqual(late.first?["user_input"] as? Bool, nil, "a click in the current app is not a switch away from it")
   }
 
-  func testAnAppComingForwardOnItsOwnIsNotAdoptedAsUsersFrontApp() throws {
+  func testAfterAnAppCameForwardOnItsOwnAGrabIsSaidAndNoAppIsBroughtBackOverIt() throws {
     holdWatches()
     _ = try act(.click, ref("ok"))
     var polls = 0
     mac.onPause = { polls += 1; if polls == 2 { self.mac.front = 300 }; if polls == 6 { self.mac.front = 200 } }
     held.removeFirst()()
-    XCTAssertEqual(mac.front, 100)
+    // The app that came forward on its own is not adopted as where the person was. It may be where they are by
+    // now, though, by a move the helper did not see, so the app they were in before is not brought back over it.
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertFalse(mac.log.contains("activate 100"))
+    XCTAssertFalse(mac.log.contains("activate 300"))
+    XCTAssertEqual(late.first?["restored"] as? Bool, false)
+    XCTAssertEqual(late.first?["note"] as? String, Left.moved.note)
+    XCTAssertNil(late.first?["user_input"])
   }
 
   func testAClickStillUnplacedAtTheLastLookReportsWithoutRestoring() throws {
@@ -626,6 +674,14 @@ final class RunnerTests: XCTestCase {
     leases.placeSwitchInput(at: at, pid: 200)
     XCTAssertEqual(leases.switchInput(since: t0, front: 100, target: 200), .intoTarget)
     XCTAssertEqual(leases.switchInput(since: at, front: 100, target: 200), .none, "only input after the action began")
+    // What `switchInput` reads as unable to switch apps may still have opened what came forward.
+    leases.placeSwitchInput(at: at, pid: 100)
+    XCTAssertTrue(leases.openedSince(t0, front: 100), "a click in the app they are in")
+    XCTAssertFalse(leases.openedSince(at, front: 100), "only input since then")
+    XCTAssertFalse(leases.openedSince(t0, front: 300), "a click in another app is a switch, not an opening")
+    leases.noteOpenInput(now: at.addingTimeInterval(1))
+    XCTAssertTrue(leases.openedSince(at, front: 300), "Return or Enter, wherever they are")
+    XCTAssertEqual(leases.switchInput(since: at, front: 300, target: 200), .none, "and it is no shortcut: it switches no app by itself")
   }
 
   func testUserClickingTheTargetIsNoGrab() throws {
@@ -1916,7 +1972,7 @@ final class SafetyTests: XCTestCase {
        { self.mac.focusedSecure = { true }; return try self.act(.type, nil) { $0.text = "x" } }),
       ("a key with the keyboard in a password field", "secure_field", false, "nothing more was typed. Name the field you mean by its ref to type into it",
        { self.mac.focusedSecure = { true }; return try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("a") } }),
-      ("a read-only value", "not_settable", false, "nothing was written. Send key events instead: type or keys",
+      ("a read-only value", "not_settable", false, "nothing was written. Where it takes typing, send the value with method event, which selects what the field holds and types over it; a type would add to it",
        { self.mac.setResult = .notSettable("AXValue"); return try self.act(.setValue, self.ref("field")) { $0.text = "x" } }),
       ("a write the element does not take", "unsupported_action", false, "nothing was written. Use another target or value, or key events",
        { self.mac.setResult = .unsupported("AXError -25205"); return try self.act(.setValue, self.ref("field")) { $0.text = "x" } }),

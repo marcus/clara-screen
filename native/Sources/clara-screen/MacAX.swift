@@ -803,13 +803,13 @@ enum AX {
 
   private static let enabledLock = NSLock()
 
-  enum Kind { case chromium, electron, catalyst, appKit }
+  typealias Kind = AppKind
 
   private static var kinds: [pid_t: Kind] = [:]
 
-  /// Peekaboo's classifier rules (MIT, Peter Steinberger): Chromium by bundle prefix, Electron and Catalyst by
-  /// Info.plist keys. An Electron Framework or Chromium Embedded Framework inside Contents/Frameworks also marks the
-  /// app (Opera, Dia, Spotify), following vercel-labs/agent-desktop (Apache-2.0), system/renderer_kind.rs. Cached per pid.
+  /// The kind of the app that a process is, by the rules of AppKindRules: its bundle identifier, the keys of its
+  /// Info.plist, and a known web engine among its own frameworks or among those of a helper app it keeps. Cached
+  /// per pid: a bundle is read once for each process.
   static func kind(pid: pid_t) -> Kind {
     if let k = enabledLock.withLock({ kinds[pid] }) { return k }
     let k = classify(pid: pid)
@@ -819,18 +819,19 @@ enum AX {
 
   private static func classify(pid: pid_t) -> Kind {
     guard let app = NSRunningApplication(processIdentifier: pid) else { return .appKit }
-    let b = (app.bundleIdentifier ?? "").lowercased()
-    let chromium = ["com.google.chrome", "org.chromium.chromium", "com.microsoft.edgemac", "com.brave.browser", "com.vivaldi.vivaldi", "company.thebrowser.browser"]
-    if chromium.contains(where: { b.hasPrefix($0) }) { return .chromium }
-    let plist = app.bundleURL.flatMap { Bundle(url: $0)?.infoDictionary } ?? [:]
-    if ((plist["NSPrincipalClass"] as? String) ?? "").lowercased().contains("atomapplication") || plist["ElectronAsarIntegrity"] != nil { return .electron }
-    if let frameworks = app.bundleURL?.appendingPathComponent("Contents/Frameworks") {
-      let fm = FileManager.default
-      if fm.fileExists(atPath: frameworks.appendingPathComponent("Electron Framework.framework").path) { return .electron }
-      if fm.fileExists(atPath: frameworks.appendingPathComponent("Chromium Embedded Framework.framework").path) { return .chromium }
-    }
-    if plist["UIApplicationSceneManifest"] != nil || plist["UIDeviceFamily"] != nil { return .catalyst }
-    return .appKit
+    return kind(bundle: app.bundleURL, identifier: app.bundleIdentifier)
+  }
+
+  /// The kind of the app whose bundle lies at `bundle`. What AppKindRules asks for is read off the disk here, each
+  /// path taken from the bundle's root: whether something lies there, and the names in one folder, which is not
+  /// walked. A process with no bundle is told by its identifier alone.
+  static func kind(bundle: URL?, identifier: String?) -> Kind {
+    let fm = FileManager.default
+    return AppKindRules.classify(
+      identifier: identifier,
+      plist: bundle.flatMap { Bundle(url: $0)?.infoDictionary } ?? [:],
+      exists: { path in bundle.map { fm.fileExists(atPath: $0.appendingPathComponent(path).path) } ?? false },
+      list: { path in bundle.flatMap { try? fm.contentsOfDirectory(atPath: $0.appendingPathComponent(path).path) } ?? [] })
   }
 
   /// The live side of WebContent: the application element's two flags, read and written, and a bounded look for a
@@ -870,6 +871,17 @@ enum AX {
       log("web content: \(w.app) (pid \(w.pid)) was not giving its pages to accessibility and was asked for them\(page)")
     }
     return look
+  }
+
+  /// Why the page of `w` is not in its tree now, for an act that would send text to wherever the keyboard is: the
+  /// same answer a whole read of the window gives (WebContent.missing), from one bounded look through the tree.
+  /// The act asked the app before it looked its target up, and `settling` is what that ask answered. Nothing is
+  /// written here and nothing is waited for.
+  static func missingPage(_ w: WindowInfo, settling: Bool) -> WebContent.Missing? {
+    guard !w.systemChrome, webContent.host.buildsPagesOnRequest(pid: w.pid) else { return nil }
+    return WebContent.missing(look: WebContent.Look(applies: true, settling: settling), metPage: false, onscreen: w.onscreen,
+                              probe: { webContent.host.page(in: w) },
+                              covered: { !Windows.occludedBy(w.id, region: w.frame).isEmpty })
   }
 
   /// AXPress and friends can block until the target app answers (or until an opened menu closes),

@@ -7,12 +7,13 @@
  *
  * The router holds no policy. A host passes a RouteContext whose gate runs before every attempt.
  */
-import { AX_CHOICE_ROLES, awayFromView, choiceTarget, parseAxText } from '../capabilities/ax-backend.ts'
+import { AX_CANDIDATES, AX_CHOICE_ROLES, awayFromView, axLine, choiceTarget, parseAxText } from '../capabilities/ax-backend.ts'
 import type { AxReveal } from '../capabilities/ax-backend.ts'
-import { CdpVlaSurface, pagePoint, sentPartWay } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, clickRefusal, pagePoint, sentPartWay } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
 import { HelperVlaSurface, neverWritten, replyLost } from '../capabilities/helper-port.ts'
+import { withoutPage } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry } from '../capabilities/registry.ts'
 import { countingSent } from '../capabilities/sent.ts'
 import { fieldHolds } from '../capabilities/ax-backend.ts'
@@ -104,6 +105,12 @@ const named = (t: TargetSpec): boolean => Boolean(t.ref || t.exactName || t.name
 const ok = (detail?: Record<string, unknown>): Outcome => ({ ok: true, ...(detail ? { detail } : {}) })
 const fail = (code: RouteErrorCode, message: string, extra: { terminal?: boolean; detail?: Record<string, unknown> } = {}): Outcome => ({ ok: false, code, message, ...extra })
 const notFound = (what: string): Outcome => fail('not_found', `${what} was not found`)
+/**
+ * A target that a route did not find, by its own way of looking: the tree, or a page. Nothing was sent for it, and
+ * the next route looks its own way. `detail.reason` is the one a named act gives when a whole read has no such
+ * element, so a caller tells none from several (`target_ambiguous`) the same way on an intent and on an act.
+ */
+const noTarget = (what: string): Outcome => ({ ok: false, code: 'not_found', message: `${what} was not found`, detail: { reason: 'target_not_found' }, unsent: true })
 const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 /** How long a text is in characters, as the helper counts them: a letter with its accents is one, and so is an emoji. */
 const characters = (text: string): number => [...GRAPHEMES.segment(text)].length
@@ -113,12 +120,12 @@ const characters = (text: string): number => [...GRAPHEMES.segment(text)].length
  * the text. A menu path is not a name in the window.
  */
 const aimsAt = (intent: Intent, step: RouteStep): boolean => intent.verb === 'scroll_until' ? step === 'window_event' || step === 'foreground' : intent.verb !== 'menu'
-/** How a name is looked up: in the menu bar, among some roles first, as the dropdown a choice is made in. */
-type Lookup = { menubar?: boolean; prefer?: readonly string[]; dropdown?: boolean }
+/** How a name is looked up: in the menu bar, among some roles first, as the dropdown a choice is made in, in the web page alone. */
+type Lookup = { menubar?: boolean; prefer?: readonly string[]; dropdown?: boolean; in?: 'web' }
 /** An element a name stands for, by reading alone, with its line where the read has one. `offscreen`: it lies outside the visible part of the window. */
 type Looked = { ref: string; line?: string; offscreen?: true }
 /** One lookup of a name: the same window, words, role and way of looking are the same question. */
-const lookupKey = (window: number, t: TargetSpec, options: Lookup): string => JSON.stringify([window, t.exactName ?? null, t.role ?? null, words(t) ?? null, options.prefer ?? null, options.menubar === true, options.dropdown === true])
+const lookupKey = (window: number, t: TargetSpec, options: Lookup): string => JSON.stringify([window, t.exactName ?? null, t.role ?? null, words(t) ?? null, options.prefer ?? null, options.menubar === true, options.dropdown === true, options.in ?? null])
 /** What an exact name may stand beside. A second aim would be read by some routes and not by others. */
 const EXACT_NAME_ALONE = 'exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree'
 /** A pointer model is given the hint and never the name, so the two together would act on whatever the hint finds. */
@@ -130,14 +137,15 @@ export const HINTED_VERBS: ReadonlySet<Intent['verb']> = new Set(['click', 'drag
  * A name that is not one element to act on: several elements fit it, no element has an exact name, or the one it
  * means stayed out of view when asked to scroll there. Thrown where a route resolves its target, and it ends the
  * intent there. The routes after it would read the same tree and take the first of several, or ask a page or a
- * pointer model to pick one.
+ * pointer model to pick one. `detail.reason` says which way it is not one (`target_ambiguous`, `target_not_found`,
+ * `target_unknown`, in the words a named act uses, or `out_of_view`), and `retryable` whether the same intent may
+ * find it the next time: false where the same call would end the same way and the message names the way on.
  */
 class Unresolved extends Error {
   readonly outcome: Extract<Outcome, { ok: false }>
-  /** `final`: the same call would end the same way, and the message names the way on. */
-  constructor(message: string, detail: Record<string, unknown>, final = false) {
+  constructor(message: string, detail: Record<string, unknown>, retryable?: boolean) {
     super(message)
-    this.outcome = { ok: false, code: 'not_found', message, terminal: true, detail, unsent: true, ...(final ? { retryable: false } : {}) }
+    this.outcome = { ok: false, code: 'not_found', message, terminal: true, ...(retryable === undefined ? {} : { retryable }), detail, unsent: true }
   }
 }
 
@@ -367,6 +375,8 @@ export class IntentRouter {
   private static readonly UNCHECKED: Readonly<Record<string, (v: Verification) => string>> = {
     omitted: v => `the read left ${v.omitted ?? 'some'} rows unlisted, so it cannot show that the element is gone`,
     truncated: () => 'the read was cut at its size limit, so it cannot show that the element is gone, or that it is the only one',
+    page_asked: v => `the read had no page in it, so it cannot show that the element is gone, or that it is the only one${v.noPage ? `: ${withoutPage(v.noPage)}` : ''}`,
+    page_hidden: v => `the read had no page in it, so it cannot show that the element is gone, or that it is the only one${v.noPage ? `: ${withoutPage(v.noPage)}` : ''}`,
     cached: () => 'the helper answered from an earlier read',
     timed_out: () => 'the read ran out of time',
     unreadable: () => 'the read came back in a form that cannot be checked',
@@ -404,7 +414,7 @@ export class IntentRouter {
     const how = typeof receipt.how === 'string' && receipt.how !== 'unknown' ? ` by ${receipt.how}` : ''
     const did = receipt.effect === 'no_effect' ? ' and showed no effect of its own' : `${typeof receipt.effect === 'string' ? ` (effect ${receipt.effect})` : ''} and may have worked`
     return new ScreenRefusal('inconclusive', `Postcondition not checked: ${why}. The ${receipt.what} was delivered${how}${did}: ${verification.closed ? 'list the windows' : 'read the window'} again before sending more input.`,
-      { retryable: false, detail: { reason } })
+      { retryable: false, detail: { reason, ...(verification.noPage ? { noPage: verification.noPage } : {}) } })
   }
 
   // Verbs
@@ -818,7 +828,7 @@ export class IntentRouter {
     // Asked to come into view and still outside it: no scroll reaches it, so the name is not enough to act on it.
     if (shown === 'away') {
       const refused = awayFromView(found, { name: t.exactName ?? words(t), role: t.role })
-      throw new Unresolved(refused.message, refused.detail, true)
+      throw new Unresolved(refused.message, refused.detail, false)
     }
     return { ref: found.ref, found: { offscreen: true, scrolledIntoView: shown === 'shown' } }
   }
@@ -826,10 +836,18 @@ export class IntentRouter {
   /** The reading half of axRef: the one element a named target stands for, and whether it is out of view. Nothing is sent. */
   private async lookUp(window: number, t: TargetSpec, options: Lookup): Promise<Looked | undefined> {
     const ax = this.registry.ax!
-    const found = t.exactName
-      ? await ax.named(window, t.exactName, t.role, { offscreen: true })
-      : await ax.only(window, { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }, { menubar: options.menubar, prefer: options.prefer, fresh: options.dropdown, offscreen: true })
-    if (found && !('ref' in found)) throw new Unresolved(found.message, found.detail)
+    const look = (scope: { in?: 'web' }) => t.exactName
+      ? ax.named(window, t.exactName, t.role, { offscreen: true, ...scope })
+      : ax.only(window, { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }, { menubar: options.menubar, prefer: options.prefer, fresh: options.dropdown, offscreen: true, ...scope })
+    let found: Awaited<ReturnType<typeof look>>
+    try {
+      found = await look(options.in ? { in: options.in } : {})
+    } catch (thrown) {
+      // A helper from before a read of the page alone refuses one. The window is then all there is to go by, as it was.
+      if (!options.in || !(thrown instanceof ScreenRefusal) || thrown.detail?.reason !== 'in_unsupported') throw thrown
+      found = await look({})
+    }
+    if (found && !('ref' in found)) throw new Unresolved(found.message, found.detail, found.retryable)
     if (!found) return undefined
     if (options.dropdown) {
       // Validate the role before even scrolling. A ref given directly is checked by the helper.
@@ -852,6 +870,11 @@ export class IntentRouter {
    * `step`, or where a gate has no `observe` to ask first. A read that fails says nothing about the name: the
    * routes go on, and say what they find. Nothing is sent here: what is found out of view is brought into view by
    * the route that takes it.
+   *
+   * An intent pinned to the page (`strategy: "cdp"`) can only reach what is in the page, so its names are looked
+   * up there alone (`in: "web"`): twins among the browser's own controls are not what the caller can mean, and
+   * two of a name in the page still are. A helper from before a read of the page alone is asked for the window, as
+   * before (lookUp).
    */
   private async settle(intent: Intent, step: RouteStep, ctx: RouteContext): Promise<RouteError | undefined> {
     this.settled.delete(ctx)
@@ -861,7 +884,8 @@ export class IntentRouter {
       : intent.verb === 'set_field' ? [[intent.target, { prefer: FIELD_ROLES }]]
       : intent.verb === 'choose' ? [[intent.target, { prefer: [...AX_CHOICE_ROLES], dropdown: true }]]
       : intent.verb === 'scroll_until' ? [[intent.container, {}]] : []
-    const aims = all.flatMap(([aim, options]) => aim === undefined ? [] : [[spec(aim), options] as const])
+    const page: Lookup = intent.strategy === 'cdp' ? { in: 'web' } : {}
+    const aims = all.flatMap(([aim, options]) => aim === undefined ? [] : [[spec(aim), { ...options, ...page }] as const])
       .filter(([t]) => !t.ref && !t.point && !t.selector && (t.exactName || words(t) || t.role))
     if (!aims.length) return undefined
     try { await ctx.observe?.(step) } catch { return undefined }
@@ -870,8 +894,8 @@ export class IntentRouter {
       for (const [t, options] of aims) names.set(lookupKey(intent.window, t, options), { found: await this.lookUp(intent.window, t, options), at: this.now() })
     } catch (thrown) {
       if (!(thrown instanceof Unresolved)) return undefined
-      const { code, message, detail } = thrown.outcome
-      return { code, message, ...(detail ? { detail } : {}) }
+      const { code, message, retryable, detail } = thrown.outcome
+      return { code, message, ...(retryable === undefined ? {} : { retryable }), ...(detail ? { detail } : {}) }
     }
     this.settled.set(ctx, names)
     return undefined
@@ -1037,7 +1061,7 @@ export class IntentRouter {
       skip: () => this.noHelper(window, backend, step) ?? (t.point || named(t) ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' }),
       run: async () => {
         const aim = await this.helperTarget(window, t, ctx)
-        if (!aim) return notFound(describeTarget(t) ?? 'the target')
+        if (!aim) return noTarget(describeTarget(t) ?? 'the target')
         return sent(step, backend!.click(window, aim.target, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }), aim.found)
       },
     })
@@ -1049,7 +1073,7 @@ export class IntentRouter {
           ?? ((intent.count ?? 1) > 1 ? { reason: 'a multiple click has no accessibility form', code: 'bad_request' as const } : undefined),
         run: async () => {
           const hit = await this.axRef(window, t, ctx)
-          if (!hit) return notFound(describeTarget(t) ?? 'the element')
+          if (!hit) return noTarget(describeTarget(t) ?? 'the element')
           const { ref, found } = hit
           return sent('ax', intent.button === 'right' ? r.ax!.action(window, ref, 'menu', ctx.lease) : r.ax!.press(window, ref, ctx.lease), { ref, ...found })
         },
@@ -1060,10 +1084,19 @@ export class IntentRouter {
         run: async () => {
           const cdp = r.cdpFor(window)!
           const [query] = await this.cdpQueries(window, ctx, t)
-          const at = await cdp.locate(query!)
-          if (!at) return notFound(describeTarget(t) ?? 'the element')
+          // The page says what it has at the point before anything is pressed there, as the helper looks under the
+          // middle of a ref: a click of any button or count that would land on something else, or on a password
+          // field, is not sent, and ends the intent as it does on the helper's routes. No other route reaches the
+          // element past what is over it.
+          const at = await cdp.locate(query!, { look: true })
+          if (!at) return noTarget(describeTarget(t) ?? 'the element')
+          const point = { x: at.x, y: at.y }
+          const elsewhere = clickRefusal(at.under)
+          if (elsewhere) return { ok: false, code: 'bad_point', message: elsewhere.message, terminal: true, retryable: false, unsent: true, detail: { point, ...elsewhere.detail } }
+          // A frame of another origin shows a page nothing of its inside: the click goes, and says what was not looked at.
+          const known = { point, ...(at.under?.unread === 'frame' ? { unlooked: 'cross_origin_frame' } : {}) }
           // A click that a dialog kept from going out is refused by the page, and one that went out in part says so: neither is a click that was sent.
-          return sent('cdp', cdp.click(at.x, at.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }).then(() => undefined), { point: { x: at.x, y: at.y } })
+          return sent('cdp', cdp.click(at.x, at.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }).then(() => undefined), known)
         },
       },
       vla: {
@@ -1094,7 +1127,7 @@ export class IntentRouter {
           const cdp = r.cdpFor(window)!
           const [start, end] = await this.cdpQueries(window, ctx, from, to)
           const p = await cdp.locate(start!), q = await cdp.locate(end!)
-          if (!p || !q) return notFound(!p ? a ?? 'the start' : b ?? 'the end')
+          if (!p || !q) return noTarget(!p ? a ?? 'the start' : b ?? 'the end')
           await cdp.drag(p, q)
           return ok({ from: { x: p.x, y: p.y }, to: { x: q.x, y: q.y } })
         },
@@ -1114,7 +1147,7 @@ export class IntentRouter {
         skip: () => this.noHelper(window, r.foreground, 'foreground') ?? ((from.point || named(from)) && (to.point || named(to)) ? undefined : { reason: 'foreground needs a point, a ref or a name for both ends', code: 'bad_request' }),
         run: async () => {
           const p = await this.helperTarget(window, from, ctx), q = await this.helperTarget(window, to, ctx)
-          if (!p || !q) return notFound(!p ? a ?? 'the start' : b ?? 'the end')
+          if (!p || !q) return noTarget(!p ? a ?? 'the start' : b ?? 'the end')
           return this.acted(await r.foreground!.drag(window, p.target, q.target, ctx.lease ? { lease: ctx.lease } : {}), { ...p.found, ...q.found })
         },
       },
@@ -1248,7 +1281,7 @@ export class IntentRouter {
       run: async () => {
         const hit = t.point ? undefined : await this.axRef(window, t, ctx, { prefer: FIELD_ROLES })
         const target: ActTarget | undefined = t.point ? { point: t.point } : hit ? { ref: hit.ref } : undefined
-        if (!target) return notFound(describeTarget(t) ?? 'the field')
+        if (!target) return noTarget(describeTarget(t) ?? 'the field')
         // A point has no element to clear, so the field is clicked first and what is typed lands at the caret.
         if ('point' in target) {
           const click = await backend!.click(window, target, ctx.lease ? { lease: ctx.lease } : {})
@@ -1324,7 +1357,7 @@ export class IntentRouter {
         skip: () => this.noHelper(window, r.ax, 'ax') ?? (named(t) ? undefined : { reason: 'ax needs a ref, a role or a name', code: 'bad_request' }),
         run: async () => {
           const hit = await this.axRef(window, t, ctx, { prefer: FIELD_ROLES })
-          if (!hit) return notFound(describeTarget(t) ?? 'the field')
+          if (!hit) return noTarget(describeTarget(t) ?? 'the field')
           const { ref, found } = hit
           // Without submit the helper may repair a write that a field ignores. With submit it refuses such a write
           // itself, before anything is submitted. A pinned strategy ax stays a plain accessibility write.
@@ -1404,7 +1437,7 @@ export class IntentRouter {
         run: async () => {
           const cdp = r.cdpFor(window)!
           const [query] = await this.cdpQueries(window, ctx, t)
-          if (!await cdp.focus({ ...query, ...(t.role ? {} : { role: 'textfield' }) }) && !await cdp.focus(query!)) return notFound(describeTarget(t) ?? 'the field')
+          if (!await cdp.focus({ ...query, ...(t.role ? {} : { role: 'textfield' }) }) && !await cdp.focus(query!)) return noTarget(describeTarget(t) ?? 'the field')
           // The click that took the keyboard to the field has gone out. A dialog, or a stop, that keeps the text or
           // its Return from following does not leave the field as it was: the refusal says what went out.
           let typedChars = 0
@@ -1447,7 +1480,7 @@ export class IntentRouter {
         // Both routes look the same way, so one miss is the answer. A name that fits several dropdowns alike, or
         // only things that hold no options, is not resolved by taking the first: nothing is sent.
         const aim = await this.axRef(window, t, ctx, { prefer: [...AX_CHOICE_ROLES], dropdown: true })
-        if (!aim) return { ...notFound(describeTarget(t) ?? 'the dropdown'), terminal: true }
+        if (!aim) return { ...noTarget(describeTarget(t) ?? 'the dropdown'), terminal: true }
         const ref = aim.ref
         let result: ActResult
         try { result = await send(ref) } catch (thrown) { return told(step, this.chooseRefused(thrown, step, ref)) }
@@ -1626,10 +1659,25 @@ export class IntentRouter {
       skip: () => this.noHelper(window, backend, step) ?? (r.ax ? undefined : { reason: 'checking for the text needs the ax backend' }),
       run: async () => {
         const point = container ? (await this.helperTarget(window, container, ctx))?.target : await centre().then(p => p ? { point: p } : undefined)
-        if (!point) return notFound(container ? describeTarget(container) ?? 'the container' : `window ${window}`)
+        if (!point) return container ? noTarget(describeTarget(container) ?? 'the container') : notFound(`window ${window}`)
+        // A container given by a name or a role is an element the lookup chose, and by a role alone it is the biggest
+        // scroll area where several are. The answer says which one was scrolled. Where the text did not come, it
+        // lists the others of that role too: the text may be in one of them, and each line starts with its ref.
+        const pane = container && !container.ref && 'ref' in point ? point.ref : undefined
+        const scrolled = pane ? { container: pane } : {}
+        const missed = async (): Promise<{ where: string; detail: Record<string, unknown> }> => {
+          const role = pane && !words(container!) && !container!.exactName ? container!.role : undefined
+          let lines: string[] = []
+          try { if (role) lines = (await r.ax!.findAll(window, { role })).map(axLine) } catch { /* the answer stands without them */ }
+          const others = lines.length > 1
+          return {
+            where: `${pane ? ` of ${pane}` : ''}${others ? `. ${lines.length} elements have role ${role}: error.detail.candidates lists them, and another may hold the text` : ''}`,
+            detail: { ...scrolled, ...(others ? { candidates: lines.slice(0, AX_CANDIDATES) } : {}) },
+          }
+        }
         let before = (await r.ax!.tree({ window, fresh: true, maxBytes: 8 * 1024 })).text, still = 0
         for (let steps = 0; steps <= maxSteps; steps++) {
-          if (await visibleInAx()) return ok({ found: true, steps })
+          if (await visibleInAx()) return ok({ found: true, steps, ...scrolled })
           if (steps === maxSteps) break
           const result = await sent(backend!.scroll(window, point, 0, sign * (intent.step ?? 5), lease))
           if (result.blockedBy) return this.acted(result)
@@ -1639,9 +1687,13 @@ export class IntentRouter {
           still = after === before ? still + 1 : 0
           before = after
           // Two steps that changed nothing: the end of the content.
-          if (still >= 2) return fail('not_found', `"${targetText}" did not appear; the scroll reached the end after ${steps + 1} steps`, { terminal: true, detail: { steps: steps + 1, reason: 'end_reached' } })
+          if (still >= 2) {
+            const { where, detail } = await missed()
+            return fail('not_found', `"${targetText}" did not appear; the scroll reached the end after ${steps + 1} steps${where}`, { terminal: true, detail: { steps: steps + 1, reason: 'end_reached', ...detail } })
+          }
         }
-        return fail('not_found', `"${targetText}" did not appear in ${maxSteps} scroll steps`, { terminal: true, detail: { steps: maxSteps, reason: 'max_steps' } })
+        const { where, detail } = await missed()
+        return fail('not_found', `"${targetText}" did not appear in ${maxSteps} scroll steps${where}`, { terminal: true, detail: { steps: maxSteps, reason: 'max_steps', ...detail } })
       },
     })
 

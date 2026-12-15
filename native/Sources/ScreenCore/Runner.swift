@@ -204,6 +204,12 @@ public protocol Platform: AnyObject {
   /// stopped giving them to accessibility, and the page is waited for within a bound (WebContentGate.look). Any
   /// other app is left alone. True when a page was waited for, so that the act looks at its window again.
   func askForWebContent(in w: WindowInfo) -> Bool
+  /// Why the page of `w` is not in its accessibility tree now, as far as that can be known (WebContent.missing):
+  /// the window is a Chromium browser's or an Electron app's and its tree holds no page, right after the app was
+  /// asked (`settling`: what askForWebContent answered for this act) or while the window is not showing. Nil for a
+  /// window that has its page, for one that shows and may never have had one, and for any other app. Asked before
+  /// text is sent to wherever the keyboard is: with the page out of the tree, what has the keyboard cannot be read.
+  func missingPage(in w: WindowInfo, settling: Bool) -> WebContent.Missing?
   /// True when the element names `attribute` among its own. Asked for AXExpanded outright, WebKit answers "not
   /// expanded" for any element, so only one that lists it says whether it is open.
   func listsAttribute(_ e: Element, _ attribute: String) -> Bool
@@ -365,7 +371,12 @@ public extension Platform {
   func isFocusedSecure(pid: Int32) -> Bool { false }
   func isInsideWebArea(_ e: Element) -> Bool { false }
   func askForWebContent(in w: WindowInfo) -> Bool { false }
+  func missingPage(in w: WindowInfo, settling: Bool) -> WebContent.Missing? { nil }
   func listsAttribute(_ e: Element, _ attribute: String) -> Bool { false }
+  /// Whether a keyboard focus written to `e` through accessibility brings its app to the front. A browser on WebKit
+  /// activates itself when an element of its page is given the focus that way. Every element of a Chromium page
+  /// lists ChromeAXNodeId and takes the write where it is, and so does an app's own control.
+  func focusWriteComesForward(_ e: Element) -> Bool { isInsideWebArea(e) && !listsAttribute(e, "ChromeAXNodeId") }
   func setValue(_ e: Element, _ s: String, otherKind: Bool) -> AXOutcome {
     otherKind ? .unsupported("the element takes one kind of value") : setValue(e, s)
   }
@@ -429,6 +440,9 @@ public final class Runner<P: Platform> {
   public let leases: LeaseTable
   public let refs: RefTable<P.Element>
   public var now: () -> Date = Date.init
+  /// A clock that only moves forward, in seconds: where an act's time went is measured on it (ActTiming, `timing`
+  /// on the reply). Never `now`, the wall clock, which can be set while an act runs. Tests step it.
+  public var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
   private let appLocks = NSLock()
   private var busy: [Int32: NSLock] = [:]   // one action per app: keyboard focus and menus belong to the app
 
@@ -448,13 +462,14 @@ public final class Runner<P: Platform> {
     // A background launch has no lease, PID or window yet.
     case launch(bundle: String, token: String, agent: Agent)
     // An act that reaches an app past this helper, as a page act over DevTools does: armed by the client before
-    // the act and read by it before it replies.
-    case front(bundle: String, token: String, agent: Agent)
+    // the act and read by it before it replies. `pid` is the process that owns the act's window: another process
+    // with the same bundle id, as the person's own browser beside a scratch one, is not the act's.
+    case front(pid: Int32, bundle: String, token: String, agent: Agent)
 
     var agent: Agent {
       switch self {
       case .action(_, _, let lease): return lease.agent
-      case .launch(_, _, let agent), .front(_, _, let agent): return agent
+      case .launch(_, _, let agent), .front(_, _, _, let agent): return agent
       }
     }
   }
@@ -463,14 +478,23 @@ public final class Runner<P: Platform> {
     let id: Int
     let source: FocusSource
     var front: Int32
+    /// The app that was in front at the latest look, when it was not the watched one. `front` is where the person
+    /// was seen to be: it moves only on input of theirs that the helper saw. Where the two differ, the front
+    /// changed by nothing the helper saw, and a hand-back to `front` would go to an app the person may have left.
+    var last: Int32
     let start: Date
     /// How many more looks the watch has. A front watch gets `lateFocusWatch` worth of them once it has been read.
     var left: Int
     /// A front watch whose client has read it: what it finds from then on is told by the event alone.
     var read = false
+    /// Until when a front watch hands back: its act is running, by its client's last word (`frontActFor`), or has
+    /// just been read (`lateFocusWatch`). Nil for the other watches, which last no longer than that anyway.
+    var actsUntil: Date?
+    /// The connection that armed a front watch. Until it is read, the watch ends with it (`endWatches(client:)`).
+    var client: String?
 
     var token: String? {
-      if case .front(_, let token, _) = source { return token }
+      if case .front(_, _, let token, _) = source { return token }
       return nil
     }
 
@@ -482,17 +506,53 @@ public final class Runner<P: Platform> {
     func matches(_ pid: Int32, platform: P) -> Bool {
       switch source {
       case .action(_, let watchPid, _): return watchPid.map { $0 == pid } ?? (pid != front)
-      case .launch(let bundle, _, _), .front(let bundle, _, _):
+      case .launch(let bundle, _, _):
         return pid != front && platform.appIdentity(pid: pid)?.bundle.caseInsensitiveCompare(bundle) == .orderedSame
+      case .front(let watchPid, _, _, _): return pid != front && pid == watchPid
       }
     }
   }
   /// The longest a front watch waits to be read: a page act that is still running after this is no longer watched.
   public var frontWatchLimit: TimeInterval = 120
+  /// How long a front watch hands back after its client last said that the act is running: as it arms the watch,
+  /// and again every few seconds until it reads it (`renewFront`). Twice what a client leaves between two such
+  /// words and a little more, so that one of them may be lost or late. An app that comes forward after that is
+  /// reported and left where it is: nothing ties it to the act any more, and the person may have brought it up.
+  public var frontActFor: TimeInterval = 10
   /// How long a hand-back by a front watch is given to arrive before it is called not restored.
   public var handbackWait: TimeInterval = 1
-  /// What front watches found before they were read, by token: whether the front was handed back.
-  private var frontOutcomes: [String: Bool] = [:]
+  /// Why a front that an act took is left as it is. One list for every hand-back: a watch's (`checkWatch`), a
+  /// foreground hold's that took one over (`claimOwedFront`) and an act's own (`restoreFocus` in `run`).
+  enum FrontLeft: Equatable {
+    /// A shortcut, a swipe or a click outside the app in front since the act began: the person may have switched.
+    case switched
+    /// A click in the app in front, or Return or Enter, shortly before: the person may have opened it.
+    case opened
+    /// The front had changed since the act began by nothing the helper saw, so where the person is is not known.
+    case moved
+    /// The app came forward after its act's time.
+    case late
+    /// Everything is stopped, the screen is locked or a foreground hold is running: nothing is brought forward.
+    case held
+
+    /// The reason as the reply gives it beside a false `focus_restored` (`focus_note`), in the helper's words.
+    var note: String {
+      switch self {
+      case .switched: return "the user clicked elsewhere, pressed a shortcut or swiped since the act began, so the app in front was left there"
+      case .opened: return "the user clicked or pressed Return or Enter just before the app came forward, so it was left in front"
+      case .moved: return "another app had come to the front since the act began by nothing the helper saw, so no app was brought back"
+      case .late: return "the app came forward after its act's time, so it was left in front"
+      case .held: return "screen control is stopped, the screen is locked or a foreground hold is running, so no app was brought back"
+      }
+    }
+  }
+  /// What the person's own input says about `brought` being in front where `back` was.
+  enum PersonsInput: Equatable { case none, pending, theirs, switched, opened }
+  /// What a front watch found before it was read: whether the front was handed back, why not when it was left, and
+  /// for a front left to the person's input (`opened`) where it would go back to, should the act say at its read
+  /// that it brought the app forward itself.
+  private struct FrontOutcome { var restored: Bool; var left: FrontLeft?; var owed: (back: Int32, brought: Int32)? }
+  private var frontOutcomes: [String: FrontOutcome] = [:]
   /// The front an act of an agent took and could not hand back, for the foreground hold that follows it at once.
   private var unrestored: [String: (back: Int32, brought: Int32, at: Date)] = [:]
   /// How long after such an act a foreground hold of the same agent still takes the hand-back over.
@@ -500,7 +560,8 @@ public final class Runner<P: Platform> {
   /// A hand-back that an act of an agent still owed when a foreground hold of that agent began: to `back`, should
   /// an app that `matches` be in front by `until` with nothing the person did since `since` to explain it. The hold
   /// ends every watch, so it takes over what they owed (`setForegroundLease`).
-  private struct Owed { let back: Int32; let since: Date; let until: Date; let window: UInt32?; let matches: (Int32) -> Bool }
+  /// `last` is the app that was in front at the watch's latest look: a hand-back goes to `back` only when it is the same.
+  private struct Owed { let back: Int32; let last: Int32; let since: Date; let until: Date; let window: UInt32?; let matches: (Int32) -> Bool }
   private let watchLock = NSLock()
   private var watches: [Int: FocusWatch] = [:]   // one per recent action; actions on other windows run concurrently
   private var watchSeq = 0
@@ -658,6 +719,7 @@ public final class Runner<P: Platform> {
 
   private func run(_ a: ActRequest, _ d: Delivery) throws -> JSON {
     let start = now()
+    var timing = ActTiming(clock: clock)
     // Session shortcuts are refused before anything else, however the combination was built.
     if a.op == .keys { for k in a.keys { try Keys.refuseBlocked(k) } }
     if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
@@ -674,15 +736,26 @@ public final class Runner<P: Platform> {
       throw ScreenError(.staleGeneration, "window \(a.window) is at generation \(gen), not \(g); look again")
     }
 
-    let l = lock(for: w.pid); l.lock(); defer { l.unlock() }
+    // The wait for another action in this app is that action's time: it is in no stage of this one's timing.
+    let l = lock(for: w.pid); timing.waiting(l.lock); defer { l.unlock() }
     // Waiting for another action in this app may have taken a while: nothing read before the wait still stands.
     w = try afterWait(a, w, start, foreground)
     // A Chromium or Electron app can have stopped giving its pages to accessibility since the read this act follows.
     // Its page is then out of the tree, where a ref is looked up, a point is hit-tested and the field that has the
     // keyboard is checked for a password. So the app is asked again first, and the page waited for within a bound.
     // That is a wait like the one for the lock, and the window is looked at again after it.
-    if platform.askForWebContent(in: w) { w = try afterWait(a, w, start, foreground) }
+    let pageAwaited = platform.askForWebContent(in: w)
+    if pageAwaited { w = try afterWait(a, w, start, foreground) }
     let (element, elementInfo, targetWindows) = try resolveTarget(a.target, window: w, generation: a.generation)
+    // Text that names no element goes to whatever has the keyboard, and a password field stops it: that is told by
+    // reading the element the app names as its keyboard focus. With the page out of the tree the field that has the
+    // keyboard is out of it too. The look then finds the frame around the page, or nothing, and a look that cannot
+    // see is not a look that saw no password field. So nothing is sent: no text, no key, and no click that a point
+    // would have put before them. A field of the app's own that has the keyboard (a browser's address bar) is read
+    // as ever, and so is text sent to an element by its ref.
+    if element == nil, Self.sendsTextToTheKeyboard(a), let missing = platform.missingPage(in: w, settling: pageAwaited), !keyboardIsInAField(w) {
+      throw Self.keyboardUnseen(w, missing, a)
+    }
     // A disabled control takes nothing: say so plainly rather than an uncertain failure. Scrolling over one still
     // scrolls what contains it. Follows vercel-labs/agent-desktop (Apache-2.0), core/actionability/gates.rs.
     if let info = elementInfo, !info.enabled, a.op != .scroll, case let .ref(r)? = a.target {
@@ -724,7 +797,9 @@ public final class Runner<P: Platform> {
     }
 
     try checkCancelled(start, a, foreground)
+    timing.mark(.checks)
     platform.glide(agent: lease.agent, window: w, to: globalPoint, label: describe(a, w, elementInfo))
+    timing.mark(.glide)
     defer {
       let interrupted = !leases.armed || leases.userInputSince(start, window: a.window, foreground: foreground)
       platform.finishCursor(agent: lease.agent, interrupted: interrupted)
@@ -749,11 +824,19 @@ public final class Runner<P: Platform> {
     let focusBefore = foreground ? nil : platform.focusedPid()
     // Whatever happens next, put the user's front app back if the action took it (Safari came forward on an AX focus).
     var focusReport: (took: Bool, restored: Bool) = (false, false)
+    // Why a front this act took was left as it is, when the person's own input may explain it.
+    var focusLeft: FrontLeft?
     func restoreFocus() {
       guard let focusBefore, !focusReport.took || focusReport.restored,
-            let after = platform.focusedPid(), after != focusBefore, watchPid == nil || after == watchPid,
-            !leases.userClickedSince(start, window: a.window),
-            leases.switchInput(since: start, front: focusBefore, target: after) == .none else { return }
+            let after = platform.focusedPid(), after != focusBefore, watchPid == nil || after == watchPid else { return }
+      // A click that was allowed to bring its app forward (`borrow_focus`) did so itself: the front it borrowed
+      // goes back whatever the person pressed just before.
+      switch personsInput(since: start, back: focusBefore, brought: after, window: a.window, byAct: a.borrowFocus) {
+      case .none: break
+      // The person may have opened it themselves a moment ago: it stays in front, and the reply says so.
+      case .opened: focusReport = (true, false); focusLeft = .opened; return
+      case .pending, .theirs, .switched: return
+      }
       // The front is not handed back over another agent's foreground lease, after a stop or under a locked
       // screen. The reply still says that it was taken.
       guard leases.canReturnFocus(for: lease, borrowingUnder: borrowingUnder, now: now()), !platform.isLocked() else { focusReport = (true, false); return }
@@ -768,8 +851,9 @@ public final class Runner<P: Platform> {
         if !checked { restoreFocus() }
         if let focusBefore, !focusReport.took || focusReport.restored {
           watchFocus(.action(w, watchPid, lease), before: focusBefore, start: start)
-        } else if let focusBefore, let brought = platform.focusedPid(), brought != focusBefore {
+        } else if focusLeft == nil, let focusBefore, let brought = platform.focusedPid(), brought != focusBefore {
           // Taken and not handed back: a foreground hold of this agent that begins now takes the hand-back over.
+          // Not what was left in front for the person's own input: that is theirs to keep.
           watchLock.withLock { unrestored[lease.agent.id] = (focusBefore, brought, now()) }
         }
       }
@@ -876,6 +960,7 @@ public final class Runner<P: Platform> {
       }
       try checkCancelled(start, a, foreground)
     }
+    timing.mark(.baselines)
     sent = true
     // A set_value that goes by the keyboard alone gets the keyboard onto its field itself (setValue).
     let keysOnly = plan == .axSetValue && elementInfo.map { ValueLadder.ways(method: a.method, role: $0.role, secure: $0.secure, inWeb: false).first == .keys } == true
@@ -1203,6 +1288,7 @@ public final class Runner<P: Platform> {
       }
     }
 
+    timing.mark(.input)
     // A Settings window can accept the user's typing even during the settle delay.
     if menuBar, !foreground {
       restoreFocus()
@@ -1216,6 +1302,7 @@ public final class Runner<P: Platform> {
     } else {
       platform.pause(a.settle)
     }
+    timing.mark(.settle)
 
     // Some responders return attributeUnsupported after dismissing their sheet. Only report the
     // observed dismissal. A stale ref, a failed read or a different window closing alone proves nothing.
@@ -1544,8 +1631,12 @@ public final class Runner<P: Platform> {
       let frontIsBack = !focusReport.took || focusReport.restored
       let menuIsGone = menuReleased ?? true
       reply["focus_restored"] = frontIsBack && menuIsGone
+      if !frontIsBack, let focusLeft { reply["focus_note"] = focusLeft.note }
     }
     for (k, v) in extra { reply[k] = v }
+    // Where the time went, in whole milliseconds. Only a reply has it: an act that is refused or fails says none.
+    timing.mark(.evidence)
+    reply["timing"] = timing.json
     return reply
   }
 
@@ -1998,10 +2089,11 @@ public final class Runner<P: Platform> {
   /// How many looks a watch of `seconds` has.
   private func looks(_ seconds: TimeInterval) -> Int { max(1, Int((seconds / lateFocusPoll).rounded())) }
 
-  private func watchFocus(_ source: FocusSource, before: Int32, start: Date, for seconds: TimeInterval? = nil) {
+  private func watchFocus(_ source: FocusSource, before: Int32, start: Date, for seconds: TimeInterval? = nil, client: String? = nil) {
     let watch: FocusWatch = watchLock.withLock {
       watchSeq += 1
-      let fw = FocusWatch(id: watchSeq, source: source, front: before, start: start, left: looks(seconds ?? lateFocusWatch))
+      var fw = FocusWatch(id: watchSeq, source: source, front: before, last: before, start: start, left: looks(seconds ?? lateFocusWatch))
+      if fw.token != nil { fw.actsUntil = start.addingTimeInterval(frontActFor); fw.client = client }
       watches[fw.id] = fw
       return fw
     }
@@ -2021,31 +2113,91 @@ public final class Runner<P: Platform> {
     }
   }
 
-  /// Arm before an act that reaches `bundle` past this helper: a page act over DevTools goes to the browser, which
-  /// may come forward by its own doing (a dialog, a window it opens). The watch looks as the act runs, hands the
-  /// front back to where the person was, and is read before the act's reply (`readFront`). Nothing is armed under a
-  /// foreground lease: what comes forward under it is on purpose.
-  public func watchFront(bundle: String, token: String, agent: Agent) {
-    guard leases.armed, leases.foregroundLease == nil, !platform.isLocked(), !platform.isHidden(bundle: bundle),
+  /// Arm before an act that reaches the app of `window` past this helper: a page act over DevTools goes to the
+  /// browser, which may come forward by its own doing (a dialog, a window it opens). The watch is for the process
+  /// that owns the window, and for no other with the same bundle id: the person's own browser beside a scratch one
+  /// is theirs. It looks as the act runs, hands the front back to where the person was, and is read before the
+  /// act's reply (`readFront`). Nothing is armed for a window that is not there, or under a foreground lease: what
+  /// comes forward under it is on purpose. `client` is the connection that asks: until the watch is read, it ends
+  /// with that connection.
+  public func watchFront(window id: UInt32, token: String, agent: Agent, client: String? = nil) {
+    guard let w = platform.window(id), leases.armed, leases.foregroundLease == nil, !platform.isLocked(), !platform.isHidden(bundle: w.bundle),
           let before = platform.focusedPid() else { return }
-    watchFocus(.front(bundle: bundle, token: token, agent: agent), before: before, start: now(), for: frontWatchLimit)
+    watchFocus(.front(pid: w.pid, bundle: w.bundle, token: token, agent: agent), before: before, start: now(), for: frontWatchLimit, client: client)
+  }
+
+  /// A client went away: the front watches it armed and had not read end with it. A client that is gone holds
+  /// nothing from that moment, and nothing is brought forward for an act nobody is there to answer for. A watch
+  /// that has been read keeps its `lateFocusWatch`, as the watch after an act of the helper's own does: its act has
+  /// replied, and a command that closes its connection with its reply is still handed back what comes forward
+  /// right after it.
+  public func endWatches(client: String) {
+    watchLock.withLock {
+      for (id, w) in watches where w.client == client && !w.read { watches[id] = nil }
+    }
+  }
+
+  /// The client of a front watch says that its act is still running: the watch hands back for `frontActFor` from
+  /// now. A watch that has been read is past that: it has `lateFocusWatch` from its read, which is its client's
+  /// last word on the act.
+  public func renewFront(token: String) {
+    let until = now().addingTimeInterval(frontActFor)
+    watchLock.withLock {
+      for (id, w) in watches where w.token == token && !w.read { watches[id]?.actsUntil = until }
+    }
   }
 
   /// What a front watch has found, for the reply of the act it was armed for: `took_focus` with `focus_restored`
-  /// when the app came forward and the person's input does not explain it, else nothing. One look is taken now, so
-  /// an act that ends before the first poll is still judged. The watch then goes on for `lateFocusWatch`, as the
-  /// watch after an act of the helper's own does: an app can come forward a second after the input that made it.
-  /// What it finds then is the `took_focus` event with this token.
-  public func readFront(token: String) -> JSON {
+  /// when the app came forward and the person did not click it themselves, else nothing. A front that was left as
+  /// it is says why beside the false (`focus_note`, `FrontLeft`). One look is taken now, so an act that ends before
+  /// the first poll is still judged. The watch then goes on for `lateFocusWatch`, as the watch after an act of the
+  /// helper's own does: an app can come forward a second after the input that made it. What it finds then is the
+  /// `took_focus` event with this token.
+  ///
+  /// `byAct`: the act itself says that it brought its app forward (a dialog it raised, a window it opened, a
+  /// bring-to-front it sent). The person's click or key just before does not hold the hand-back then, at this look
+  /// or for what an earlier look left in front on that account.
+  public func readFront(token: String, byAct: Bool = false) -> JSON {
     let id = watchLock.withLock {
       watches.values.first {
-        if case .front(_, let key, _) = $0.source { return key == token }
+        if case .front(_, _, let key, _) = $0.source { return key == token }
         return false
       }?.id
     }
-    if let id, !checkWatch(id) { watchLock.withLock { watches[id]?.left = looks(lateFocusWatch); watches[id]?.read = true } }
-    guard let restored = watchLock.withLock({ frontOutcomes.removeValue(forKey: token) }) else { return [:] }
-    return ["took_focus": true, "focus_restored": restored]
+    // The read is its client's word as well: the act ran until now. From here the watch has `lateFocusWatch`.
+    let until = now().addingTimeInterval(lateFocusWatch)
+    if let id { watchLock.withLock { watches[id]?.actsUntil = until } }
+    if let id, !checkWatch(id, byAct: byAct) {
+      watchLock.withLock { watches[id]?.left = looks(lateFocusWatch); watches[id]?.read = true }
+    }
+    guard var found = watchLock.withLock({ frontOutcomes.removeValue(forKey: token) }) else { return [:] }
+    if byAct, let owed = found.owed, !noHandbacks, platform.focusedPid() == owed.brought {
+      found = FrontOutcome(restored: handBack(to: owed.back))
+    }
+    var reply: JSON = ["took_focus": true, "focus_restored": found.restored]
+    if !found.restored, let left = found.left { reply["focus_note"] = left.note }
+    return reply
+  }
+
+  /// Nothing is brought forward after a stop, under a locked screen or under a foreground lease.
+  private var noHandbacks: Bool { !leases.armed || leases.foregroundLease != nil || platform.isLocked() }
+
+  /// What the person's own input says about `brought` being in front where `back` was, for an act that began at
+  /// `start`. One judgment for every hand-back. A click in the app that came forward, or in the act's `window`, is
+  /// theirs for certain. A shortcut, a swipe or a click outside the app they were in may have switched apps. A
+  /// click in the app they were in, or Return or Enter, may have opened what came forward: a link, a button
+  /// that opens a page, a file, a launcher's result. That counts for as long as an act's own input is given to
+  /// bring its app forward (`lateFocusWatch`), counted back from now, and not when the act itself says that it
+  /// brought the app forward (`byAct`).
+  func personsInput(since start: Date, back: Int32, brought: Int32, window: UInt32? = nil, byAct: Bool = false) -> PersonsInput {
+    if let window, leases.userClickedSince(start, window: window) { return .theirs }
+    switch leases.switchInput(since: start, front: back, target: brought) {
+    case .pending: return .pending
+    case .intoTarget: return .theirs
+    case .could: return .switched
+    case .none: break
+    }
+    return !byAct && leases.openedSince(now().addingTimeInterval(-lateFocusWatch), front: back) ? .opened : .none
   }
 
   /// Puts `back` in front again and says whether it got there: looked at after 0.15 s, as every hand-back is, and
@@ -2070,11 +2222,13 @@ public final class Runner<P: Platform> {
     var owed = watches.values.filter { $0.source.agent.id == agent }.sorted { $0.start < $1.start }.map { fw -> Owed in
       var window: UInt32?
       if case .action(let w, _, _) = fw.source { window = w.id }
-      return Owed(back: fw.front, since: fw.start, until: t.addingTimeInterval(Double(fw.left) * lateFocusPoll), window: window,
+      // A front watch hands back for as long as its act runs by its client's word, and no longer than its looks.
+      let looksEnd = t.addingTimeInterval(Double(fw.left) * lateFocusPoll)
+      return Owed(back: fw.front, last: fw.last, since: fw.start, until: fw.actsUntil.map { min($0, looksEnd) } ?? looksEnd, window: window,
                   matches: { [platform] in fw.matches($0, platform: platform) })
     }
     if let u = unrestored[agent] {
-      owed.append(Owed(back: u.back, since: u.at, until: u.at.addingTimeInterval(unrestoredFor), window: nil, matches: { $0 == u.brought }))
+      owed.append(Owed(back: u.back, last: u.back, since: u.at, until: u.at.addingTimeInterval(unrestoredFor), window: nil, matches: { $0 == u.brought }))
     }
     return owed
   }
@@ -2088,9 +2242,10 @@ public final class Runner<P: Platform> {
     guard !open.isEmpty, let f = platform.focusedPid() else { return }
     let t = now()
     for (id, owed) in open {
-      guard let o = owed.first(where: { $0.back != f && $0.until >= t && $0.matches(f) }),
-            leases.switchInput(since: o.since, front: o.back, target: f) == .none,
-            !(o.window.map { leases.userClickedSince(o.since, window: $0) } ?? false) else { continue }
+      // The judgment a watch makes (`checkWatch`): nothing of the person's explains it, and the app they were in
+      // was still in front at the watch's latest look.
+      guard let o = owed.first(where: { $0.back != f && $0.until >= t && $0.matches(f) }), o.last == o.back,
+            personsInput(since: o.since, back: o.back, brought: f, window: o.window) == .none else { continue }
       foregroundLock.withLock {
         guard var h = foregroundHolds[id], !h.took else { return }
         h.took = true; h.back = o.back; h.brought = f; h.tookAt = o.since; h.inherited = true
@@ -2113,23 +2268,39 @@ public final class Runner<P: Platform> {
     }
   }
 
-  /// Report activation to the agent. Restore focus unless a user click, shortcut or gesture could
-  /// have caused the switch. Plain typing cannot switch apps and should stay in the previous app.
-  /// On the last check, an unresolved click counts as a possible user switch.
-  private func checkWatch(_ id: Int, last: Bool = false) -> Bool {
+  /// Report activation to the agent, and hand the front back to where the person was unless something says that
+  /// it is not the act's doing or that the person is no longer there (`FrontLeft`): their own click, shortcut,
+  /// gesture, Return or Enter, a front that had moved on by nothing the helper saw, or an app that came
+  /// forward after its act's time. Plain typing cannot switch apps and should stay in the previous app.
+  /// On the last check, an unresolved click counts as a possible user switch. `byAct`: see `readFront`.
+  private func checkWatch(_ id: Int, last: Bool = false, byAct: Bool = false) -> Bool {
     watchLock.withLock {
       guard let fw = watches[id] else { return true }
-      if foregroundActs > 0 || !leases.armed || leases.foregroundLease != nil || platform.isLocked() { watches[id] = nil; return true }
+      if foregroundActs > 0 { watches[id] = nil; return true }
+      if noHandbacks {
+        // Nothing is brought forward now. A front watch whose app is in front all the same says in its act's reply
+        // that the front was taken and not given back. Not under a hold of its own agent, which has taken the
+        // hand-back over (`claimOwedFront`).
+        if fw.token != nil, leases.foregroundLease?.agent.id != fw.source.agent.id,
+           let f = platform.focusedPid(), fw.matches(f, platform: platform) {
+          keepOutcome(FrontOutcome(restored: false, left: .held), for: watches.values.filter { $0.matches(f, platform: platform) })
+        }
+        watches[id] = nil
+        return true
+      }
       guard let f = platform.focusedPid() else { return false }
       // Another app in front (the user switching, or another watched action's app) is followed, not a reason to stop:
       // if this action's app comes forward later, focus goes back to whichever app was in front just before.
       guard fw.matches(f, platform: platform) else {
-        // Only after user input: an app that comes forward on its own (loginwindow, a helper process) is not
-        // where the user was working.
-        if f != fw.front, !watches.values.contains(where: { !$0.unknownOwner && $0.matches(f, platform: platform) }),
-           leases.switchInput(since: fw.start, front: fw.front, target: f) != .none {
-          watches[id]?.front = f
-          trace("focus watch \(id): pid \(f) is in front now, not \(fw.front)")
+        // Another watched action's app is that watch's to judge, and says nothing of where the person is.
+        if !watches.values.contains(where: { !$0.unknownOwner && $0.matches(f, platform: platform) }) {
+          watches[id]?.last = f
+          // Only after user input: an app that comes forward on its own (loginwindow, a helper process) is not
+          // where the user was working.
+          if f != fw.front, leases.switchInput(since: fw.start, front: fw.front, target: f) != .none {
+            watches[id]?.front = f
+            trace("focus watch \(id): pid \(f) is in front now, not \(fw.front)")
+          }
         }
         return false
       }
@@ -2137,27 +2308,35 @@ public final class Runner<P: Platform> {
       let same = watches.values.filter { $0.matches(f, platform: platform) }
       if fw.unknownOwner, same.contains(where: { !$0.unknownOwner }) { return false }
       let back = fw.front
-      var userInput = leases.switchInput(since: same.map(\.start).min() ?? fw.start, front: back, target: f)
-      if userInput == .pending { if !last { return false }; userInput = .could }
+      // A front watch has looked ten times a second since it was armed. A shortcut or a swipe from longer ago than
+      // an act's own input is given did not bring the app forward now, however long the act has been running.
+      var since = same.map(\.start).min() ?? fw.start
+      if same.allSatisfy({ $0.token != nil }) { since = max(since, now().addingTimeInterval(-lateFocusWatch)) }
+      var doing = personsInput(since: since, back: back, brought: f, byAct: byAct)
+      if doing == .pending { if !last { return false }; doing = .switched }
       // Watches for the same app end together; the latest action is named, since nothing tells them apart.
       let named = same.filter { $0.unknownOwner == fw.unknownOwner }.max { $0.id < $1.id } ?? fw
       for w in same { watches[w.id] = nil }
-      if back == f || userInput == .intoTarget { return true }
+      if back == f || doing == .theirs { return true }
       if case .action(let w, _, _) = named.source, leases.userClickedSince(named.start, window: w.id) { return true }
-      let possibleUserSwitch = userInput == .could
+      // Why the front is left as it is, when it is. The person's own input first. Then a front that was no longer
+      // the app they were seen in when the watched app came forward: a hand-back would go to an app they may have
+      // left. Then an app that came forward after the time of every act it is watched for.
+      let t = now()
+      var why: FrontLeft? = doing == .switched ? .switched : doing == .opened ? .opened : nil
+      if why == nil, fw.last != back { why = .moved }
+      if why == nil, !same.contains(where: { $0.actsUntil.map { $0 >= t } ?? true }) { why = .late }
+      // Every front watch for this app is answered together, whichever watch is named in the event.
+      let fronts = same.filter { $0.token != nil }
       var restored = false
       var goesOn = false
-      if !possibleUserSwitch {
-        // Every front watch for this app is answered by this hand-back, whichever watch is named in the event.
-        let fronts = same.filter { $0.token != nil }
+      if why == nil {
         if fronts.isEmpty {
           _ = platform.activate(pid: back)
           platform.pause(0.15)
           restored = platform.focusedPid() == back
         } else {
           restored = handBack(to: back)
-          if frontOutcomes.count >= 64 { frontOutcomes = [:] }   // tokens nobody came back to read
-          for w in fronts where !w.read { frontOutcomes[w.token!] = restored }
           // The act a front watch was armed for may still be running, and the app can come forward again: after a
           // hand-back that worked the watch goes on for the looks it has left.
           if restored { for w in fronts { watches[w.id] = w; if w.id == id { goesOn = true } } }
@@ -2165,6 +2344,9 @@ public final class Runner<P: Platform> {
         // Left in front: a foreground hold of the same agent that begins now takes the hand-back over.
         if !restored { for w in same { unrestored[w.source.agent.id] = (back, f, now()) } }
       }
+      // A front that was taken and not given back is said in the act's reply, with the reason. Where the person's
+      // click or key just before is the reason, where it would go back to is kept for the read (`byAct`).
+      keepOutcome(FrontOutcome(restored: restored, left: why, owed: why == .opened ? (back: back, brought: f) : nil), for: fronts)
       var e: JSON = ["event": "took_focus", "late": true, "pid": Int(f), "restored": restored,
                      "after_ms": Int(now().timeIntervalSince(named.start) * 1000)]
       let identity: (app: String, bundle: String)?
@@ -2176,7 +2358,7 @@ public final class Runner<P: Platform> {
       case .launch(_, let token, let agent):
         identity = platform.appIdentity(pid: f)
         e["launch"] = token; e["agent"] = agent.id; e["name"] = agent.name
-      case .front(_, _, let agent):
+      case .front(_, _, _, let agent):
         identity = platform.appIdentity(pid: f)
         e["agent"] = agent.id; e["name"] = agent.name
       }
@@ -2184,10 +2366,20 @@ public final class Runner<P: Platform> {
       let tokens = same.compactMap(\.token)
       if !tokens.isEmpty { e["watches"] = tokens }
       e["app"] = identity?.app ?? ""; e["bundle"] = identity?.bundle ?? ""
-      if possibleUserSwitch { e["user_input"] = true }
+      if why == .switched || why == .opened { e["user_input"] = true }
+      if let why { e["note"] = why.note }
       onLateFocus(e)
       return !goesOn
     }
+  }
+
+  /// Keeps what front watches found for the reads of their acts. Under `watchLock`. A watch that has been read
+  /// tells by the event alone.
+  private func keepOutcome(_ found: FrontOutcome, for watched: [FocusWatch]) {
+    let unread = watched.filter { $0.token != nil && !$0.read }
+    guard !unread.isEmpty else { return }
+    if frontOutcomes.count >= 64 { frontOutcomes = [:] }   // tokens nobody came back to read
+    for w in unread { frontOutcomes[w.token!] = found }
   }
 
   /// Ends every watch without a look: an agent took the foreground lease, so what comes forward next is on purpose
@@ -2286,6 +2478,9 @@ public final class Runner<P: Platform> {
   /// the point in this window. True when the click went.
   private func focusFieldByClick(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, start: Date, foreground: Bool = false, _ d: Delivery) throws -> Bool {
     guard AXTree.textRoles.contains(info.role), !info.secure, let f = info.frame else { return false }
+    // The click goes with a focus write, and a browser on WebKit comes forward for that write to a field of its
+    // page. From the background neither is sent, and the caller's refusal stands.
+    guard foreground || !focusWriteTakesFront(e, in: w) else { return false }
     let p = WindowSpace.center(f)
     guard w.frame.contains(p) else { return false }
     let allUnder = platform.pickCandidates(pid: w.pid, at: p)
@@ -2704,6 +2899,13 @@ public final class Runner<P: Platform> {
   private func focusForKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo?, start: Date,
                             foreground: Bool, _ d: Delivery, _ extra: inout JSON) throws {
     guard Self.confirmsFocus(a, info), let info else {
+      // In a page of a WebKit browser that is not in front the write would bring the browser forward. An element
+      // the app already names has the keyboard, so nothing is written for it. For any other nothing is sent.
+      if !foreground, focusWriteTakesFront(e, in: w) {
+        var watch = FieldWatch<P.Element>()
+        if fieldFocus(e, pid: w.pid, &watch) == .onField { return }
+        throw Self.needsFrontForFocus(w, info)
+      }
       if !platform.setFocused(e) { throw Self.keyboardRefused(a, info) }
       return
     }
@@ -2744,6 +2946,12 @@ public final class Runner<P: Platform> {
         }
         return
       case .axFocus:
+        // A field the app does not name gets the keyboard by a focus write, and a browser on WebKit answers that
+        // write by coming to the front. From the background it is not written: nothing has been sent, and the
+        // caller decides whether the window comes forward for it.
+        if !foreground, focusWriteTakesFront(e, in: w) { throw Self.needsFrontForFocus(w, info) }
+        // The looks before this write can wait on an app that is slow to answer: the stop is asked after them.
+        try holdTheWrite(start, a, foreground, behind: nil)
         let took = platform.setFocused(e)
         wrote = took
         focus = took ? settledFieldFocus(e, pid: w.pid, &watch) : fieldFocus(e, pid: w.pid, &watch)
@@ -2771,6 +2979,26 @@ public final class Runner<P: Platform> {
     let text = a.op == .type || a.keys.contains(where: Keys.isTextKey)
     let way = info?.secure == true && text ? "Use set_value, which needs no keyboard focus" : "Click it first: keys sent with no target then go to it"
     return ScreenError(.failed, "the element refused focus; no key was sent. \(way)", retryable: false, extra: ["reason": "focus_refused"])
+  }
+
+  /// Whether a keyboard focus written to `e` now would bring the window's app to the front (focusWriteComesForward),
+  /// which it cannot do for a window that is in front already: there is no front left to take.
+  func focusWriteTakesFront(_ e: P.Element, in w: WindowInfo) -> Bool {
+    if platform.focusedPid() == w.pid, platform.focusedWindow(pid: w.pid) == w.id { return false }
+    return platform.focusWriteComesForward(e)
+  }
+
+  /// The refusal for an element in a page of a WebKit browser that is not in front and does not have the keyboard.
+  /// The focus was not written, since that write brings the browser forward, and no click and no key was sent. So
+  /// the same call is safe with the window in front, and the reason is the one a choose gives for the same write.
+  /// A text field can be clicked first: the page then gives it the keyboard where it is, and the app names it. A
+  /// password field cannot, since no pointer event is sent to one, and it is only ever called that.
+  static func needsFrontForFocus(_ w: WindowInfo, _ info: NodeInfo?) -> ScreenError {
+    let field = info.map { AXTree.textRoles.contains($0.role) && !$0.secure } == true
+    let name = info.map(Self.called) ?? "the element"
+    return ScreenError(.needsForeground, "\(name) does not have the keyboard, and a keyboard focus written to an element of this page from the background brings \(w.app) to the front, "
+                         + "so it was not written and no key was sent; retry with method foreground" + (field ? ", or click the field first and send this again" : ""),
+                       retryable: true, extra: ["reason": "takes_front"])
   }
 
   /// A table can report its entire content frame. Aim the wheel where the window and all enclosing
@@ -2835,8 +3063,11 @@ public final class Runner<P: Platform> {
   }
 
   /// Throws for a write that did not certainly happen. One the app answered with an error after it was sent may have
-  /// landed, and says so as a reason: the same text sent another way, as keys, would be there twice.
-  private func write(_ r: AXOutcome, _ what: String) throws {
+  /// landed, and says so as a reason: the same text sent another way, as keys, would be there twice. `instead` is
+  /// what the refusal for a read-only value names in place of the write. The default is for text that was to be
+  /// added or cleared, which keys do; a set_value replaces what a control holds and names its own way
+  /// (ValueLadder.insteadOfWrite).
+  private func write(_ r: AXOutcome, _ what: String, instead: String = "Send key events instead: type or keys") throws {
     try refuseDenied(r)
     switch r {
     case .ok, .stillRunning: return
@@ -2844,7 +3075,7 @@ public final class Runner<P: Platform> {
     // came first), and the same call would be refused again, so it is not retryable. The reason says that nothing was
     // written, which leaves keys as a way in that sends nothing twice.
     case .unsupported(let why) where r.isNotSettable("AXValue"):
-      throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written. Send key events instead: type or keys",
+      throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written. \(instead)",
                         retryable: false, extra: ["reason": "not_settable"])
     // Not asked: the app did not answer whether the attribute can be written. Nothing is known about it and nothing
     // was sent, and the app may answer the next time, so this one may be sent again.
@@ -2976,6 +3207,33 @@ public final class Runner<P: Platform> {
       level = next
     }
     return false
+  }
+
+  /// Whether an act sends text to wherever the keyboard is: a `type` with a text, or keys of which one makes text
+  /// (a letter, a digit, a sign or a space, alone or with Shift). The same acts a password field stops.
+  static func sendsTextToTheKeyboard(_ a: ActRequest) -> Bool {
+    switch a.op {
+    case .type: return !(a.text ?? "").isEmpty
+    case .keys: return a.keys.contains(where: Keys.isTextKey)
+    default: return false
+    }
+  }
+
+  /// Whether the app names a field as its keyboard focus: a text control, or a password field. What has the
+  /// keyboard is then read off that element, whether or not the window's page is in the tree.
+  private func keyboardIsInAField(_ w: WindowInfo) -> Bool {
+    if platform.isFocusedSecure(pid: w.pid) { return true }
+    guard let focused = platform.focusedElement(pid: w.pid), let info = platform.info(focused) else { return false }
+    return info.secure || AXTree.textRoles.contains(info.role)
+  }
+
+  /// The refusal for text, or keys that make text, sent with no element named into a browser's window whose page is
+  /// out of the accessibility tree. Nothing was sent. `reason` and `no_page` are the ones a read of the window gives
+  /// (`page_asked`, `page_hidden`), and `retryable` says whether the same call may go through.
+  static func keyboardUnseen(_ w: WindowInfo, _ missing: WebContent.Missing, _ a: ActRequest) -> ScreenError {
+    let held = a.op == .keys ? "no key was sent" : a.target == nil ? "nothing was typed" : "nothing was clicked or typed"
+    return ScreenError(.failed, missing.unseenKeyboard(app: w.app, window: w.id, held: held), retryable: missing.retryable,
+                       extra: ["reason": missing.reason, "no_page": missing.json])
   }
 
   /// The refusal for text, or keys that make text, sent with no target while the keyboard is on the frame around a
@@ -3128,6 +3386,12 @@ public final class Runner<P: Platform> {
                                           rivalRole: rival.info.role) == .elsewhere else { return }
       throw Self.wroteElsewhere(field: info, other: rival.info)
     }
+    // A stop, a lock, the person's own input or a lease that ran out holds every write below, and says what went
+    // before it: a write by an earlier way, or the press alone.
+    var wrote = false
+    func hold(pressed: Bool) throws {
+      try holdTheWrite(start, a, foreground, behind: wrote ? Self.writtenNotShown : pressed ? Self.pressedNotWritten : nil)
+    }
 
     var method = "ax"
     var last = ValueVerdict.ignored
@@ -3135,8 +3399,10 @@ public final class Runner<P: Platform> {
     ladder: for way in ways {
       switch way {
       case .value, .otherKind:
+        try hold(pressed: extra["focus_press"] != nil)
         d.left = true
         let r = d.went(platform.setValue(e, text, otherKind: way == .otherKind))
+        if case .unsupported = r {} else { wrote = true }
         if way == .otherKind {
           // A control with one kind of value has nothing more to offer.
           try refuseDenied(r)
@@ -3144,7 +3410,7 @@ public final class Runner<P: Platform> {
         } else if case .unsupported = r, foreground, ways.contains(.keys) {
           continue   // not settable: with the window in front the keys carry it
         } else {
-          try write(r, "the value")
+          try write(r, "the value", instead: ValueLadder.insteadOfWrite(role: info.role, subrole: info.subrole, actions: info.actions, secure: info.secure))
         }
         last = readValue(e, info, wanted: text, since: was, looks: 5)
         try refuseLanding(last)
@@ -3152,12 +3418,14 @@ public final class Runner<P: Platform> {
         // In a web page the selection is the page's own: only for a field that has its focus. An empty text is not
         // a repair this way, as before; a text view is cleared by it.
         guard onPage, !text.isEmpty || ways.first == .selection else { continue }
+        try hold(pressed: extra["focus_press"] != nil)
         d.left = true
         // The selection is written in two steps, the range and then the text. An answer that does not say whether a
         // step was taken leaves the text perhaps replaced, or selected for whatever is sent next. So nothing follows
         // it, as nothing follows an uncertain value write: the next way's refusal would say that nothing was sent,
         // and keys would add to a write that lands late. Only a certain refusal goes on to the next way.
         let replaced = d.went(platform.replaceTextViaSelection(e, text))
+        if case .unsupported = replaced {} else { wrote = true }
         if case .failed = replaced { try write(replaced, "the text through its selection") }
         guard replaced == .ok else { continue }
         last = readValue(e, info, wanted: text, since: was, looks: 10)
@@ -3170,6 +3438,8 @@ public final class Runner<P: Platform> {
         // It holds the value by now (a write that showed late), or before anything went: no key is sent.
         if let held, ValueMatch.same(held, text, role: info.role, subrole: info.subrole) { last = .holds; break ladder }
         do {
+          // Before the window is brought forward or clicked for the keys, and before the focus is written.
+          try hold(pressed: extra["focus_press"] != nil)
           if foreground { try front() }
           else {
             do { try checkKeyWindow(w) } catch let refused as ScreenError where refused.code == .needsForeground {
@@ -3185,14 +3455,22 @@ public final class Runner<P: Platform> {
           }
           d.left = true
           var typed = a; typed.op = .type
-          try focusForKeys(typed, w, e, info, start: start, foreground: foreground, d, &extra)
-          platform.pause(0.05)   // let WebKit re-validate Edit > Select All and Paste after taking focus
-          // What the field holds is selected, so that the paste, the keys or Delete replace it and nothing else.
-          if held?.isEmpty != true { selected = try selectField(a, w, e, info, at: point, start: start, clicked: extra["focus_click"] != nil, d) }
-          else if !AXTree.textRoles.contains(info.role) {
-            // An empty stepper's field has nothing to select. The focus ladder above is for text fields, so what
-            // the app names as its focus is looked at here.
-            _ = try replacementFocus(e, in: w, info, clicked: extra["focus_click"] != nil, foreground: foreground)
+          do {
+            try focusForKeys(typed, w, e, info, start: start, foreground: foreground, d, &extra)
+            platform.pause(0.05)   // let WebKit re-validate Edit > Select All and Paste after taking focus
+            // What the field holds is selected, so that the paste, the keys or Delete replace it and nothing else.
+            if held?.isEmpty != true { selected = try selectField(a, w, e, info, at: point, start: start, clicked: extra["focus_click"] != nil, d) }
+            else if !AXTree.textRoles.contains(info.role) {
+              // An empty stepper's field has nothing to select. The focus ladder above is for text fields, so what
+              // the app names as its focus is looked at here.
+              _ = try replacementFocus(e, in: w, info, clicked: extra["focus_click"] != nil, foreground: foreground)
+            }
+          } catch let kept as ScreenError where !repair && inWeb && kept.extra["reason"] as? String == "focus_elsewhere"
+                    && keyboardIsInPasswordField(of: w) {
+            // The keyboard stayed in a password field of the page. The refusal for any other element names method
+            // foreground, which for a value is the write first: that is stopped for the same password field. A
+            // repair keeps the refusal it had, which says that a write went before the keys were tried.
+            throw Self.keysBesidePassword(w, info, clicked: kept.extra["focus_click"] != nil)
           }
         } catch let refused as ScreenError where repair && (refused.code == .needsForeground || refused.code == .failed) && d.typed == 0
                   && refused.extra["reason"] as? String != "secure_field" {
@@ -3242,6 +3520,13 @@ public final class Runner<P: Platform> {
     var keys = a; keys.op = .keys; keys.keys = [combo]
     try sendEvents(keys, w, element: e, globalPoint: point, start: start, foreground: true, d)
     return true
+  }
+
+  /// Whether the app names a password field of this window as its keyboard focus: what stops a value write into
+  /// a page (setValue), read the same way for the keys of one.
+  private func keyboardIsInPasswordField(of w: WindowInfo) -> Bool {
+    guard let other = platform.focusedElement(pid: w.pid), platform.elementWindowIDs(other).contains(w.id) else { return false }
+    return platform.info(other)?.secure == true
   }
 
   /// Text fields have just gone through focusForKeys. Give a stepper time to answer too.
@@ -3305,7 +3590,7 @@ public final class Runner<P: Platform> {
       if platform.selectionCovers(e) == true { return .selectAll }
       if look < 3 { platform.pause(0.03) }
     }
-    throw Self.selectionUnconfirmed(w, info, .unshown)
+    throw Self.selectionUnconfirmed(w, info, .unshown, appNamesIt: focus == .onField)
   }
 
   /// Selects what a text field holds through the field's own selection, for an app with no Select All to press.
@@ -3869,6 +4154,27 @@ public final class Runner<P: Platform> {
     _ = try leases.check(lease: a.lease, window: a.window, foreground: foreground, now: now())
     if leases.userInputSince(start, window: a.window, foreground: foreground) {
       throw ScreenError(.userActive, "The user started using the window. Action cancelled. Check again in a few seconds")
+    }
+  }
+
+  /// What a refusal between a press for a page's focus and the first write says the act has left behind.
+  static var pressedNotWritten: String { "The field was pressed for the page's focus before that, so that focus may now be on it, and nothing was written to it" }
+  /// And one between two ways of writing a value: the way before it went, and the field did not show the value.
+  static var writtenNotShown: String { "A write of the value went before that and the field did not show it, so read the field before sending the value again" }
+
+  /// Asked before a write that follows a wait inside one act. A press that moves a page's focus and the looks at
+  /// what took it can take seconds, and so can the looks between two ways of writing a value: time in which the
+  /// person can stop screen control, lock the screen or start using the window, and in which a lease can run out.
+  /// So the stop and the lease, the person's own input and the lock are asked again there, as they are before
+  /// every key. `behind` is what the act did before that, for the refusal to say; such a refusal is not one to
+  /// send again as it stands.
+  private func holdTheWrite(_ start: Date, _ a: ActRequest, _ foreground: Bool, behind: String?) throws {
+    do {
+      try checkCancelled(start, a, foreground)
+      if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
+    } catch let held as ScreenError {
+      guard let behind else { throw held }
+      throw ScreenError(held.code, held.detail + ". " + behind, retryable: false, extra: held.extra)
     }
   }
 
