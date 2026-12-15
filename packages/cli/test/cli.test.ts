@@ -10595,6 +10595,22 @@ test('borrowFocus goes with a click or press on a window to a helper that reads 
   assert.deepEqual([held.code, held.message, helper.calls.length], ['bad_request', nowhere, asked])
   const early = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: press }, { tool: 'desktop_act', args: { ...press, method: 'foreground', borrowFocus: true } }] }))
   assert.deepEqual([early.code, early.message, helper.calls.length], ['bad_request', `steps[1]: ${nowhere}`, asked])
+  // Nor does a click that is not plain have a key to send: the key stands in for a press of the left button, once,
+  // with no modifier held. The helper would send such a click with no key, after the foreground was asked for.
+  const plainly = 'borrowFocus goes with a plain click or press: the left button, once, with no modifier. It allows keyboard focus and the key that stands in for that press behind other apps, and a right click, a double click or a click with a modifier has no such key'
+  for (const call of [{ button: 'right' }, { count: 2 }, { mods: ['shift'] }, { act: 'press', button: 'right' }]) {
+    const refused = await refusal(callTool(rt, 'desktop_act', { ...press, act: 'click', ...call, borrowFocus: true }))
+    assert.deepEqual([refused.code, refused.message, refused.sent, helper.calls.length], ['bad_request', plainly, false, asked], JSON.stringify(call))
+  }
+  const twice = await refusal(rt.session.act(rt.caller, { act: 'click', window: 11, target: { ref: 'e3' }, count: 2, borrowFocus: true }))
+  assert.deepEqual([twice.code, twice.message, helper.calls.length], ['bad_request', plainly, asked])
+  const later = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: press }, { tool: 'desktop_act', args: { ...press, button: 'right', borrowFocus: true } }] }))
+  assert.deepEqual([later.code, later.message, helper.calls.length], ['bad_request', `steps[1]: ${plainly}`, asked])
+  const flagged = await run(...OFF, 'act', 'click', '--window', '11', '--target', 'e3', '--button', 'right', '--borrow-focus')
+  assert.deepEqual([flagged.code, flagged.json.error.code, flagged.json.error.message], [1, 'bad_request', plainly])
+  // Left, once and no modifier are plain, as a client says them that writes every key out.
+  await callTool(rt, 'desktop_act', { ...press, button: 'left', count: 1, mods: [], borrowFocus: true })
+  assert.deepEqual([helper.of('act').length, last().borrow_focus], [sent + 1, true])
   // The list of what a press takes does not name it: with it the sentence would pass its 200 bytes and lose the
   // name it says back.
   assert.match((await refusal(callTool(rt, 'desktop_act', { ...press, name: 'Save' }))).message, /^act press does not take name \(action, dialog take it, to aim by name give target "name:Save"\)\. It takes expect, window, target, method, button, count, mods, sensitive, generation, settleMs$/)
@@ -10605,14 +10621,21 @@ test('borrowFocus goes with a click or press on a window to a helper that reads 
   const unread = await refusal(callTool(rt2, 'desktop_act', { ...press, borrowFocus: true }))
   assert.deepEqual([unread.code, unread.retryable, unread.detail?.reason, unread.detail?.helperVersion, old.of('act').length], ['unavailable', false, 'borrow_focus_unsupported', '1.0.0', 0])
   assert.match(unread.message, /older than borrowFocus and would drop it, so nothing was sent\. Update the app, or send the click without it$/)
+  // It is said before the helper is asked for anything on the act's account: no lease of the window, no foreground.
+  assert.deepEqual([old.of('lease_set').length, unread.sent, rt2.session.leases.all()], [0, false, []])
   await callTool(rt2, 'desktop_act', { ...press, borrowFocus: false })
   assert.equal(old.of('act').length, 1, 'without the word the same helper is sent the press')
   await rt2.session.close()
-  // Where an agent reads it: the argument's description and the help.
-  assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.borrowFocus as { description: string }).description, /^For click or press on a ref, method auto or ax\..*not_in_front.*tookFocus and focusRestored/)
+  // Where an agent reads it: the argument's description and the help. Both say what the call is with the word, an
+  // act in front, and that it goes with a plain click. The description says it in the bytes it had: the tool list
+  // is read whole before a first call, and has no room for more.
+  const description = (TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.borrowFocus as { description: string }).description
+  assert.match(description, /^For a plain click or press on a ref, method auto or ax\..*not_in_front.*true allows it as an act in front \(foreground permission and lease\).*tookFocus and focusRestored/)
+  assert.ok(Buffer.byteLength(description) <= 391, `${Buffer.byteLength(description)} bytes`)
   const help = (await run('help')).out
   assert.match(help, /press, click --target P \[--button right\] \[--count 2\] \[--mods cmd,shift\] \[--borrow-focus\]/)
-  assert.match(help, /--borrow-focus on a click or press by ref \(method auto or ax\) allows the way that takes the keyboard/)
+  assert.match(help, /--borrow-focus on a plain click or press by ref \(method auto or ax, the left button, once, no --mods\)\n\s+allows the way that takes the keyboard/)
+  assert.match(help, /With it the command is an act in front: it needs\n\s+foreground permission and takes the foreground lease/)
 })
 
 test('a key that changes what a page is sent is one its kind takes for a page: the table refuses nothing the page route reads', async () => {

@@ -340,18 +340,24 @@ export const waitsOnPage = (settleMs: number | undefined): boolean => settleMs !
 export const PAGE_BORROW_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) writes no keyboard focus through accessibility, so it takes no borrowFocus'
 /** What borrowFocus allows is the way of a click on an element that takes the keyboard. Anywhere else there is no such way, so taken there it would allow nothing. */
 export const BORROW_ELEMENT_ERROR = 'borrowFocus goes with a click or press on an element, under method auto or ax: it allows keyboard focus and a key behind other apps. A click at a point or by method event is a pointer event alone, and method foreground brings the app forward itself'
+/** The key that borrowFocus allows stands in for a plain press. A click with another button, a second click or a modifier held goes as it always has, and has no such key to send. */
+export const BORROW_PLAIN_ERROR = 'borrowFocus goes with a plain click or press: the left button, once, with no modifier. It allows keyboard focus and the key that stands in for that press behind other apps, and a right click, a double click or a click with a modifier has no such key'
 /** What an act is told where its click left the control's key out because the app is behind others: the word that allows that key. */
 export const BORROW_HINT = 'borrowFocus: true on the same call allows the key that tried lists as not_in_front, and the app may come forward for it'
 /**
  * Why an act that says `borrowFocus: true` cannot take it, or undefined where it can. Said before the window, the
- * policy or a person is asked for anything: the helper refuses the same calls, and by then a lease is taken and,
- * for `method: "foreground"`, the foreground asked for.
+ * policy or a person is asked for anything: the helper refuses some of the same calls, and by then a lease is
+ * taken and the foreground asked for. A click that is not plain it does not refuse: it sends that click with no
+ * key, after the foreground was asked for on its account.
  */
-export function borrowRefused(request: { act: string; window: number; method?: string | undefined; target?: unknown }): string | undefined {
+export function borrowRefused(request: { act: string; window: number; method?: string | undefined; target?: unknown; button?: unknown; count?: unknown; mods?: unknown }): string | undefined {
   if (request.method === 'cdp' || request.window < 0 || request.act === 'dialog') return PAGE_BORROW_ERROR
   const aim = request.target
   const element = isObject(aim) && ('ref' in aim || 'exactName' in aim)
   if ((request.act !== 'click' && request.act !== 'press') || request.method === 'event' || request.method === 'foreground' || !element) return BORROW_ELEMENT_ERROR
+  // Left, once and no modifier are what a click is that names none of them, and what a client that writes every key out says.
+  const { button, count, mods } = request
+  if ((button ?? 'left') !== 'left' || (count ?? 1) !== 1 || !(mods == null || (Array.isArray(mods) && mods.length === 0))) return BORROW_PLAIN_ERROR
   return undefined
 }
 /** generation holds an act to the read of the window its target came from. Nothing holds an act on a page to one, so taken there it would be dropped, and the check with it. */
@@ -2044,13 +2050,20 @@ export class DesktopSession {
     return this.policy.evaluate({ caller, actionClass: 'clipboard' }).effect === 'allow' ? {} : { paste: false }
   }
 
-  /** Reject hard rules before any AX lookup. Prompts wait for the actual resolved target. */
-  private preflight(caller: Caller, info: WindowInfo, foreground: boolean, sensitive = false) {
+  /** The hard rule that denies this act whatever a person says and however idle they are, if there is one. Nothing is looked up for it and nobody is asked. */
+  private deniedOutright(caller: Caller, info: WindowInfo, foreground: boolean, sensitive = false): ReturnType<PolicyEngine['evaluate']> | undefined {
     const classes = new Set<ActionClass>([foreground ? 'act.foreground' : 'act.background', this.actClass(info, foreground, sensitive)])
     for (const actionClass of classes) {
       const decision = this.policy.evaluate({ caller, actionClass, bundle: info.bundle, ...unidentified(info), systemChrome: info.systemChrome, userActive: false })
-      if (decision.effect === 'deny') throw refusalFor(decision)
+      if (decision.effect === 'deny') return decision
     }
+    return undefined
+  }
+
+  /** Reject hard rules before any AX lookup. Prompts wait for the actual resolved target. */
+  private preflight(caller: Caller, info: WindowInfo, foreground: boolean, sensitive = false) {
+    const denied = this.deniedOutright(caller, info, foreground, sensitive)
+    if (denied) throw refusalFor(denied)
   }
 
   private async authorizeTarget(caller: Caller, info: WindowInfo, facts: TargetFacts, foreground: boolean, sensitive = false) {
@@ -4725,6 +4738,19 @@ export class DesktopSession {
     let current = info
     const stillGood = (): void => { for (const aim of aims) this.target(aim, current, caller) }
     let asked = false
+    // A helper from before `borrowFocus` would drop the word, so the act is not sent to it
+    // (`HelperClient.borrowUnsupported`). That is said here, before a person is asked to approve the act or to let
+    // its window be read, and before the helper is asked for the window's lease or for the foreground: each would
+    // be asked on account of an act that cannot go out. A rule that denies the act outright stands whatever the
+    // helper reads, and answers below as it always did. A hello that cannot be had says nothing here: the act's
+    // own way says what is wrong with the helper.
+    if (request.borrowFocus === true && !this.deniedOutright(caller, info, foreground, sensitive)) {
+      const dropped = await this.registry.helper?.borrowUnsupported().catch(() => undefined)
+      if (dropped) {
+        this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, dropped), detail: actAudit(request, guarded, undefined, dropped) })
+        throw dropped
+      }
+    }
     if (guarded) {
       this.preflight(caller, info, foreground, sensitive)
       if (method === 'cdp' || info.window < 0 || request.act === 'dialog') this.unsupportedTarget()

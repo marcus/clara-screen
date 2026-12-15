@@ -1325,17 +1325,26 @@ export class HelperClient {
     })
   }
 
+  /**
+   * Why an act that says `borrowFocus: true` cannot be sent to the running helper, or undefined where it can. A
+   * helper reads only the fields it knows. One from before `borrow_focus` would drop the word, and its click would
+   * pass for the one that was asked for. A session asks this before it asks a person or the helper for anything the
+   * act would need (`DesktopSession.act`), and `act` asks it again for a caller that came another way.
+   */
+  async borrowUnsupported(): Promise<ScreenRefusal | undefined> {
+    const hello = await this.hello()
+    if (hello.capabilities?.borrow_focus === true) return undefined
+    const version = typeof hello.helper_version === 'string' ? ` (${hello.helper_version})` : ''
+    return new ScreenRefusal('unavailable', `the running Clara Screen helper${version} is older than borrowFocus and would drop it, so nothing was sent. Update the app, or send the click without it`, {
+      retryable: false, detail: { reason: 'borrow_focus_unsupported', ...(typeof hello.helper_version === 'string' ? { helperVersion: hello.helper_version } : {}) },
+    })
+  }
+
   async act(request: ActRequest, timeoutMs?: number): Promise<ActResult> {
-    // A helper reads only the fields it knows. One from before borrow_focus would drop the word, and its click
-    // would pass for the one that was asked for. Said before anything else of the act is prepared or asked.
+    // Said before anything else of the act is prepared or asked.
     if (request.borrowFocus === true) {
-      const hello = await this.hello()
-      if (hello.capabilities?.borrow_focus !== true) {
-        const version = typeof hello.helper_version === 'string' ? ` (${hello.helper_version})` : ''
-        throw new ScreenRefusal('unavailable', `the running Clara Screen helper${version} is older than borrowFocus and would drop it, so nothing was sent. Update the app, or send the click without it`, {
-          retryable: false, detail: { reason: 'borrow_focus_unsupported', ...(typeof hello.helper_version === 'string' ? { helperVersion: hello.helper_version } : {}) },
-        })
-      }
+      const unsupported = await this.borrowUnsupported()
+      if (unsupported) throw unsupported
     }
     const { settleMs, borrowFocus, ...rest } = await this.prepareAct(request)
     const standsIn = rest.method !== request.method

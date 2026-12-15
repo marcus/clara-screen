@@ -212,11 +212,12 @@ Commands
          moves (reason system_shortcut), and so is cmd+tab: --method event posts keys to the window itself. No key
          and no click, scroll or drag goes into the Apple menu (reason apple_menu): in front Escape closes it
          native scroll with no --target scrolls at the middle of the window
-         --borrow-focus on a click or press by ref (method auto or ax) allows the way that takes the keyboard while
-         the app is behind others: focus on a control that a press left closed, then its key. Without it that way
-         is left out there (tried says ax_focus_key not_in_front), since the focus write can bring the app forward.
-         With it the app may come forward for the key, the front is handed back, and tookFocus and focusRestored
-         say what was taken
+         --borrow-focus on a plain click or press by ref (method auto or ax, the left button, once, no --mods)
+         allows the way that takes the keyboard while the app is behind others: focus on a control that a press
+         left closed, then its key. Without it that way is left out there (tried says ax_focus_key not_in_front),
+         since the focus write can bring the app forward. With it the command is an act in front: it needs
+         foreground permission and takes the foreground lease, the app may come forward for the key, the front is
+         handed back, and tookFocus and focusRestored say what was taken
          --settle-ms n waits that long before the effect is read (0 to 2000, default 200), for a window that is slow
          to show a change, such as a browser window. Over DevTools (--method cdp, or a headless page) no effect is
          read, so a wait is refused there: wait with --expect and its waitMs, or with ax --wait-ms afterwards
