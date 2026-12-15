@@ -803,9 +803,15 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
   /// - the list says that it keeps several choices (`list_keeps_several`): there a selected row is a choice, and a
   ///   press on it would take that choice out;
   /// - nothing was typed and the control shows the option's text (`control_shows`);
-  /// - nothing was typed and more than one row of the list reads selected (`several_selected`): one list has one
-  ///   highlight, so these are choices, in a list that keeps several and does not say so. After typed text a second
-  ///   selected row may be the highlight that the text moved, so the count says nothing then.
+  /// - nothing was typed, the control shows none of its options, and more than one row of the list reads selected
+  ///   (`several_selected`): one list has one highlight, so these are choices, in a list that keeps several and does
+  ///   not say so. A control that shows another of its options has one choice, and a second selected row is then
+  ///   where the list starts: the count says nothing, and the row is pressed. After typed text a second selected row
+  ///   may be the highlight that the text moved, so the count says nothing then either.
+  ///
+  /// What the control shows is compared whole with each option that was read, apart from case and spacing. A text
+  /// that holds two options' texts, or only part of one, is none of them: a name, a prompt or a count may hold an
+  /// option's words by chance, and a press on that account would take a choice out of a list that keeps several.
   ///
   /// The list is the one that holds the row. Where the control names or holds more than one, what another of them
   /// says, and a row that reads selected in another, say nothing of this row.
@@ -820,7 +826,9 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
     let lists = listsHolding(option)
     if saysSeveral(lists) { restsOn = "list_keeps_several"; return true }
     if stirred { return false }
-    if OptionMatch.isCurrent(shownNow(), label) { restsOn = "control_shows"; return true }
+    let shown = shownNow()
+    if OptionMatch.isCurrent(shown, label) { restsOn = "control_shows"; return true }
+    if found.contains(where: { OptionMatch.isCurrent(shown, $0.label) }) { return false }
     if found.filter({ platform.state($0.element)?.selected == true && holds(lists, $0.element) }).count > 1 { restsOn = "several_selected"; return true }
     return false
   }
