@@ -2455,7 +2455,7 @@ export class DesktopSession {
       // moment. The sentence says what it is and what to do next, since the code alone says neither.
       const marked = !lost && action === 'copy' && detail.clipboardCode === 'marked'
       const why = theirs ? ": a copy or cut key of the person's came just before or during this copy, so nothing was sent and the clipboard was left as it is. The selection was not copied"
-        : marked ? ': the clipboard holds an item that its app marked as not to be kept, as a password manager marks a secret and a tool marks a text it stages for a moment. Such an item is not saved, so nothing was sent and the selection was not copied. A staged text is gone in a moment, and a secret stays until the person copies something else. Until then read the text another way, and leave the clipboard as it is'
+        : marked ? ': the clipboard holds an item that its app marked as not to be kept, as a password manager marks a secret and a tool marks a text it stages for a moment. Such an item is not saved, so nothing was sent and the selection was not copied. A staged text is gone in a moment unless the tool that staged it did not put the clipboard back: then it stays, as a secret does, until the person copies something else. Until then read the text another way, and leave the clipboard as it is'
         : ''
       this.record('screen.clipboard', caller, { ...audit, effect: 'refused' })
       throw new ScreenRefusal(refusal?.code ?? 'unavailable', 'Clipboard operation failed' + why + advice, { retryable: false, detail })

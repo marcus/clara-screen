@@ -335,19 +335,22 @@ final class MarkedBoardTests: XCTestCase {
   }
 
   /// A mark whose data is there and is no time was written by no staging, in flight or not. Such a text is taken as
-  /// left behind, so that it is not stood off from for as long as it stays.
+  /// left behind, so that it is not stood off from for as long as it stays. Words are no time, and neither is what
+  /// reads as a number and is not finite: "nan" would be neither ahead of the clock nor older than any age.
   func testAMarkWhoseDataIsNoTimeIsTakenAsLeftBehind() throws {
-    try withBoard { board in
-      board.declareTypes([.string, Clipboard.transientMark, Clipboard.stagedMark], owner: nil)
-      board.setData(Data(), forType: Clipboard.transientMark)
-      board.setData(Data("no time".utf8), forType: Clipboard.stagedMark)
-      board.setString("staged by something else", forType: .string)
-      var pressed = 0
-      let pasted = try clipboard(board).paste("abc@example.test") { pressed += 1; return "Edit > Paste" }.get()
-      XCTAssertEqual(pressed, 1)
-      XCTAssertEqual(pasted.path, "Edit > Paste")
-      XCTAssertEqual(pasted.restoration, .restored)
-      XCTAssertEqual(board.string(forType: .string), "staged by something else")
+    for data in ["no time", "nan", "inf", "-inf"] {
+      try withBoard { board in
+        board.declareTypes([.string, Clipboard.transientMark, Clipboard.stagedMark], owner: nil)
+        board.setData(Data(), forType: Clipboard.transientMark)
+        board.setData(Data(data.utf8), forType: Clipboard.stagedMark)
+        board.setString("staged by something else", forType: .string)
+        var pressed = 0
+        let pasted = try clipboard(board).paste("abc@example.test") { pressed += 1; return "Edit > Paste" }.get()
+        XCTAssertEqual(pressed, 1, data)
+        XCTAssertEqual(pasted.path, "Edit > Paste", data)
+        XCTAssertEqual(pasted.restoration, .restored, data)
+        XCTAssertEqual(board.string(forType: .string), "staged by something else", data)
+      }
     }
   }
 

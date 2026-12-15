@@ -8613,7 +8613,7 @@ test('a copy on a marked clipboard says what that is and what to do next, and a 
   const plain = 'Clipboard operation failed'
   // The helper stood off from a clipboard that holds a marked item: the code is its own, and the words say the rest.
   helperSays({ clipboard_code: 'marked', restoration: 'unchanged' })
-  assert.deepEqual(await refused(), ['unavailable', plain + ': the clipboard holds an item that its app marked as not to be kept, as a password manager marks a secret and a tool marks a text it stages for a moment. Such an item is not saved, so nothing was sent and the selection was not copied. A staged text is gone in a moment, and a secret stays until the person copies something else. Until then read the text another way, and leave the clipboard as it is',
+  assert.deepEqual(await refused(), ['unavailable', plain + ': the clipboard holds an item that its app marked as not to be kept, as a password manager marks a secret and a tool marks a text it stages for a moment. Such an item is not saved, so nothing was sent and the selection was not copied. A staged text is gone in a moment unless the tool that staged it did not put the clipboard back: then it stays, as a secret does, until the person copies something else. Until then read the text another way, and leave the clipboard as it is',
     false, { restoration: 'unchanged', clipboardCode: 'marked' }])
   // Another clipboard call at work is `busy`, as it was, and is not told as a marked clipboard.
   helperSays({ clipboard_code: 'busy', restoration: 'unchanged' })

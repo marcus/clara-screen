@@ -62,10 +62,11 @@ struct Clipboard {
   /// A staging declares its types first and sets their data after (`paste`), so for a moment its mark is on the
   /// board with no data in it: that may be a paste in flight, and is not left behind. Data that is there and is no
   /// time was written by no staging, in flight or not: such a text is left behind, or it would be stood off from
-  /// for as long as it stayed.
+  /// for as long as it stayed. A number that is not finite is no time either: one that is no number at all
+  /// ("nan") would be neither ahead of the clock nor older than any age.
   private func leftBehind() -> Bool {
     guard marked(Self.stagedMark), let data = board.data(forType: Self.stagedMark), !data.isEmpty else { return false }
-    guard let staged = String(data: data, encoding: .utf8).flatMap({ TimeInterval($0) }) else { return true }
+    guard let staged = String(data: data, encoding: .utf8).flatMap({ TimeInterval($0) }), staged.isFinite else { return true }
     let age = uptime() - staged
     return age < 0 || age > Self.stageLife
   }
