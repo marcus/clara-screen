@@ -196,12 +196,17 @@ extension Runner {
 
   /// The refusal for keys, or a paste, that went to a text view or a stepper's field which reads as it did before.
   /// Such a control need not show what goes into it, so the text may be there; nothing may send it again. It names
-  /// what was sent: the paste where one was pressed (never keys after it), and a Select All that went first.
-  static func keysUnseen(_ info: NodeInfo, pasted: Bool = false, selectedFirst: FieldSelection? = nil) -> ScreenError {
+  /// what was sent: the paste where one was pressed (never keys after it), and a Select All that went first. For
+  /// keys, `movedTo` and `strayedTo` are what a look found (keyboardSeen): the refusal then also names the other
+  /// place the text may be. The control may hold it all the same, so both are said.
+  static func keysUnseen(_ info: NodeInfo, pasted: Bool = false, selectedFirst: FieldSelection? = nil, app: String = "", movedTo: String? = nil,
+                         strayedTo: String? = nil) -> ScreenError {
     var extra: JSON = ["reason": "delivery_unknown"]
     if pasted { extra["fallback"] = "paste" }
+    let seen = pasted ? nil : keyboardSeen(app: app, movedTo: movedTo, strayedTo: strayedTo)
     let what = pasted ? "Edit > Paste was pressed and \(called(info)) reads as it did before; not every control shows what is pasted into it"
                       : "the keys were sent and \(called(info)) reads as it did before; not every control shows what is typed into it"
+                        + (seen.map { ", but \($0) and the text may have gone there" } ?? "")
     return ScreenError(.failed, "\(what), so read the window before sending anything more\(Self.selectedFirst(selectedFirst))", retryable: false, extra: extra)
   }
 
@@ -330,6 +335,43 @@ extension Runner {
   /// fields are named by role and label, never by what they hold.
   static func focusOnAnotherField(_ w: WindowInfo, field: NodeInfo, other: NodeInfo) -> ScreenError {
     ScreenError(.failed, "\(w.app) has its keyboard focus on \(called(other)), where a value written to \(called(field)) in a web page would go; nothing was written. Click \(called(field)) first, then send the value again",
+                retryable: false, extra: ["reason": "focus_elsewhere"])
+  }
+
+  /// The refusal for a write in a web page while the look at what else has the keyboard there failed: the app did
+  /// not say which element has its focus, or what it named does not say which window it is in or what it is. A
+  /// look that failed is not a look that found no other field. Where what is written goes to the field with the
+  /// page's focus it could land in a password field, or over what another field holds, so nothing is written. The
+  /// same call looks again, so it may be sent again. `text`: text was to be written through accessibility, by a
+  /// `type` with method ax, and not a value. `named`: the app did name an element, and that one did not say where
+  /// or what it is, as an element that is in no window does not (a menu, a list that floats over the page).
+  static func focusLookFailed(_ w: WindowInfo, _ field: NodeInfo, text: Bool, named: Bool) -> ScreenError {
+    let look = named ? "\(w.app) names an element as its keyboard focus that does not say which window it is in or what it is"
+                     : "\(w.app) did not say which element has its keyboard focus in window \(w.id)"
+    let next = named ? "read the window, then send the call again" : "it may be busy, so send the call again"
+    return ScreenError(.failed, "\(look), so where \(text ? "text" : "a value") written in this page would go is not known, and nothing was written to \(called(field)); \(next)",
+                       retryable: true, extra: ["reason": "focus_unknown"])
+  }
+
+  /// The refusals for text written through accessibility to a field of a web page (`type` with method ax) that
+  /// would go elsewhere, in the words of the ones a value gets (focusOnPassword, focusOnAnotherField). Nothing was
+  /// written, and the same call would be stopped again, so each names the click that moves the page's focus.
+  static func textOnPassword(_ w: WindowInfo, _ info: NodeInfo) -> ScreenError {
+    ScreenError(.failed, "\(w.app) has its keyboard focus in a password field, where text written to \(called(info)) in a web page would go; nothing was written. Click \(called(info)) first, then send the text again",
+                retryable: false, extra: ["reason": "secure_field"])
+  }
+
+  static func textOnAnotherField(_ w: WindowInfo, field: NodeInfo, other: NodeInfo) -> ScreenError {
+    ScreenError(.failed, "\(w.app) has its keyboard focus on \(called(other)), where text written to \(called(field)) in a web page would go; nothing was written. Click \(called(field)) first, then send the text again",
+                retryable: false, extra: ["reason": "focus_elsewhere"])
+  }
+
+  /// The refusal for text written through accessibility to a password field of a web page whose focus is not
+  /// known to be on it. The text is a secret, and it would go into the field that has that focus, which can be one
+  /// that shows what it holds. Nothing was written. The field is called a password field and nothing else, and the
+  /// text is in no part of the refusal.
+  static func secretTextWithoutThePagesFocus(_ w: WindowInfo) -> ScreenError {
+    ScreenError(.failed, "the password field does not have the page's focus as far as \(w.app) says, and text written in this page goes to the field that has it, where it could be seen: nothing was written. Click the password field, then send this again",
                 retryable: false, extra: ["reason": "focus_elsewhere"])
   }
 
