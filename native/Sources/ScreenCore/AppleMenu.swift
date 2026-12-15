@@ -169,10 +169,11 @@ extension Runner {
   ///
   /// Behind, input is posted to the window's app and to no other, so that app answers for itself and the owner of
   /// the bar on screen is not asked for. In front it goes wherever the keyboard or the point is: the app of the
-  /// window, which the act has brought forward, and the app whose menu bar is on screen where that is another one
-  /// (an app with no menu bar of its own is in front, or the bar has not changed hands yet). For system chrome no
-  /// app is brought forward and the window's own process has no menu bar: the bar's own window and a status item
-  /// lie in the bar on screen, so there it is that bar's owner alone, in front and behind.
+  /// window, which the act has brought forward (a step of the live pointer looks before it does, with no lock held
+  /// that a stop takes), and the app whose menu bar is on screen where that is another one (an app with no menu
+  /// bar of its own is in front, the bar has not changed hands yet, or the window is still to come forward). For
+  /// system chrome no app is brought forward and the window's own process has no menu bar: the bar's own window
+  /// and a status item lie in the bar on screen, so there it is that bar's owner alone, in front and behind.
   ///
   /// An owner that could not be read is nil wherever it is asked for. The bar on screen is not taken for the
   /// window's app's own on no answer.

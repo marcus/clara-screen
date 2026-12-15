@@ -91,6 +91,11 @@ final class SystemShortcutsTests: XCTestCase {
     XCTAssertEqual(SystemShortcuts.reading([Entry(keyCode: 70_000, modifiers: 0, enabled: true), Entry(keyCode: -1, modifiers: 0, enabled: true),
                                             shortcutEntry("cmd+space")]),
                    .listed([Shortcut(keyCode: combo("space").keyCode, mods: [.cmd])]))
+    // The range of a key code ends at 65,535. That number is still a key, one that nothing sent here can be, and
+    // the number after it is none.
+    XCTAssertEqual(SystemShortcuts.reading([Entry(keyCode: 65_535, modifiers: Int(cmdKey), enabled: true),
+                                            Entry(keyCode: 65_536, modifiers: Int(cmdKey), enabled: true)]),
+                   .listed([Shortcut(keyCode: 65_535, mods: [.cmd])]))
   }
 
   /// A shortcut is matched by its key and exactly its modifiers, as the Mac matches it: one modifier more or less is

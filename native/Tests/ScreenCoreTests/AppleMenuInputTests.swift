@@ -734,4 +734,84 @@ final class AppleMenuInputTests: XCTestCase {
                      + "and nothing was pressed there; the app may be busy, so send the call again")
     XCTAssertTrue(mac.posted.isEmpty)
   }
+
+  /// The look is made with the pointer's lock free. A stop takes that lock on the main thread to let go of what
+  /// the pointer holds, and the look asks the main thread which app's menu bar is on screen and then asks an app
+  /// what it has under the point: under the lock the stop would wait for that app, or the two for each other. So
+  /// a stop comes here at both of those moments, from another thread as the real one does, and has to get through
+  /// while the step is still looking. After it the step sends nothing more.
+  func testAStopIsNotKeptWaitingWhileALivePointerLooksForTheAppleMenu() throws {
+    mac.front = 200
+    _ = try step(60, left: true)
+    XCTAssertTrue(runner.heldButtons(forLease: "F").left)
+    let stops = DispatchGroup()
+    var gotThrough: [Bool] = []
+    mac.onBarLook = { [unowned self] in
+      let done = DispatchSemaphore(value: 0)
+      stops.enter()
+      Thread.detachNewThread {
+        _ = self.leases.stop()
+        self.runner.foregroundStopped()
+        done.signal()
+        stops.leave()
+      }
+      gotThrough.append(done.wait(timeout: .now() + 3) == .success)
+    }
+    let e = refusal { try self.step(70, left: true) }
+    // A stop that was kept waiting goes on once the step is over: the fake Mac is read when none is still on its way.
+    XCTAssertEqual(stops.wait(timeout: .now() + 10), .success)
+    XCTAssertEqual(gotThrough, [true, true], "a stop waited for the pointer's lock while the step looked for the Apple menu")
+    XCTAssertEqual(e?.code, .stopped, "the step asks again after the look, and hears of the stop")
+    XCTAssertFalse(runner.heldButtons(forLease: "F").left)
+    XCTAssertEqual(mice.map { $0.kind }, [.move, .down, .up], "the stop let the button go, and the step sent nothing after it")
+    XCTAssertEqual(mice.last?.at, CGPoint(x: 60, y: 15), "where the pointer was")
+  }
+
+  /// An app can take its time over the look, so the step asks again after it what it asked when it began. A stop,
+  /// a lock, the person's own input and the end of the lease that came meanwhile end the step there: before its
+  /// window comes forward, and before anything is pressed. The look comes before the window does, so the app of
+  /// the window and the app whose menu bar is on screen are both asked.
+  func testWhatCameWhileALivePointerLookedEndsTheStepBeforeItsWindowComesForward() {
+    let came: [(name: String, code: ErrorCode, does: () -> Void)] = [
+      ("a stop", .stopped, { _ = self.leases.stop() }),
+      ("a lock", .locked, { self.mac.locked = true }),
+      ("the person's input", .userActive, { _ = self.leases.noteUserInput(window: nil, now: self.t0, kind: "click") }),
+      ("the end of the lease", .notLeased, { _ = self.leases.clear("F") }),
+    ]
+    for cause in came {
+      setUp()
+      var looks = 0
+      mac.onBarLook = { looks += 1; if looks == 1 { cause.does() } }
+      let e = refusal { try self.runner.pointerStep(lease: "F", window: 7, x: 50, y: 50, left: true, right: false) }
+      XCTAssertEqual(e?.code, cause.code, cause.name)
+      XCTAssertEqual(mac.hitTests.map { $0.pid }, [200, 100], "\(cause.name): the look was made to its end")
+      XCTAssertEqual(mac.front, 100, "\(cause.name): the app the person was in is still in front")
+      XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") || $0.hasPrefix("raise") }, "\(cause.name): \(mac.log)")
+      XCTAssertTrue(mac.posted.isEmpty, cause.name)
+      XCTAssertFalse(runner.heldButtons(forLease: "F").left, cause.name)
+    }
+    // With nothing in between, the same step brings its window forward and presses.
+    setUp()
+    _ = try? runner.pointerStep(lease: "F", window: 7, x: 50, y: 50, left: true, right: false)
+    XCTAssertEqual(mac.hitTests.map { $0.pid }, [200, 100])
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertEqual(mice.map { $0.kind }, [.move, .down])
+  }
+
+  /// The look is made for what the pointer holds when the step begins. A release that comes while the step looks
+  /// (its caller's, where a call was cancelled) lets the button go where it was. The step does not press it again
+  /// where it was going: what it would send is no longer what was looked up, so nothing is sent.
+  func testAButtonLetGoWhileItsStepLookedIsNotPressedAgain() throws {
+    mac.front = 200
+    _ = try step(60, left: true)
+    var looks = 0
+    mac.onBarLook = { [unowned self] in looks += 1; if looks == 1 { self.runner.releasePointer(forLease: "F") } }
+    let e = refusal { try self.step(70, left: true) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertEqual(e?.detail, "what the pointer holds changed while this step was under way, so no pointer event was sent; send the step again")
+    XCTAssertEqual(mice.map { $0.kind }, [.move, .down, .up], "the release let the button go, and the step did not press it again")
+    XCTAssertEqual(mice.last?.at, CGPoint(x: 60, y: 15), "where the pointer was")
+    XCTAssertFalse(runner.heldButtons(forLease: "F").left)
+  }
 }

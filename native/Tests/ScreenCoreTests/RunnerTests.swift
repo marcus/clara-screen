@@ -375,7 +375,10 @@ final class FakeMac: Platform {
   /// is a look that is not answered.
   var barOwner: Int32?
   var barOwnerUnread = false
-  func menuBarOwner() -> Int32? { barOwnerUnread ? nil : barOwner ?? front }
+  /// Called where the real platform asks the main thread which app's menu bar is on screen, and where it asks an
+  /// app what it has under a point: a test does there what can come at that moment (a stop, a lock, a release).
+  var onBarLook: (() -> Void)?
+  func menuBarOwner() -> Int32? { onBarLook?(); return barOwnerUnread ? nil : barOwner ?? front }
   /// The first item of an app's menu bar, by the app's pid. An app has none until a test gives it one, as an app
   /// that names no menu bar has none. `barSilent` are the apps that do not answer for their bar, and `barAsked`
   /// lists the apps that were asked, in order.
@@ -392,6 +395,7 @@ final class FakeMac: Platform {
   var hitSilent: Set<Int32> = []
   var hitTests: [(pid: Int32, at: CGPoint)] = []
   func element(at global: CGPoint, pid: Int32) -> (element: String?, answered: Bool) {
+    onBarLook?()
     hitTests.append((pid, global))
     return hitSilent.contains(pid) ? (nil, false) : (underPoint[pid]?(global), true)
   }

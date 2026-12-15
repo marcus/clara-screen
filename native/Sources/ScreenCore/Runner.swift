@@ -2007,6 +2007,21 @@ public final class Runner<P: Platform> {
     if platform.isHidden(bundle: w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
     let global = WindowSpace.toGlobal(CGPoint(x: x, y: y), frame: w.frame)
     guard inWindow(global, w) else { throw ScreenError(.badRequest, "(\(x), \(y)) is outside window \(id)", retryable: false) }
+    // A button that goes down or comes up, a scroll, and a move with a button held go to whatever is under the
+    // point on screen: never to the Apple menu (holdPointerForAppleMenu). A move with no button presses nothing,
+    // and is not looked up. The look asks the main thread which app's menu bar is on screen and then asks apps
+    // what they have under the point, and a stop takes pointerLock on the main thread to let the buttons go. So
+    // the look is made here, with that lock free: under it a stop would wait for an app, and where the look waits
+    // for the main thread in its turn, the two would wait for each other for good. A refused step posts nothing
+    // and brings nothing forward, so what the pointer holds stays held where it was.
+    let held = existing.map { $0.leftDown || $0.rightDown } ?? false
+    let looked: AppleMenu.PointerLeft? = held ? .held : (pressing || scrollDY != 0 ? .nothing : nil)
+    if let looked {
+      try holdPointerForAppleMenu(at: global, w, foreground: true, looked, sent: false)
+      // An app can take its time over that answer: long enough for a stop, a lock or a takeover.
+      _ = try leases.check(lease: lease.id, window: id, foreground: true, now: now())
+      if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
+    }
 
     return try pointerLock.withLock {
       var s = pointerSessions[lease.id]
@@ -2035,13 +2050,16 @@ public final class Runner<P: Platform> {
         _ = try leases.check(lease: lease.id, window: id, foreground: true, now: now())
         if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
       }
-      // A button that goes down or comes up, a scroll, and a move with a button held go to whatever is under the
-      // point on screen: never to the Apple menu (holdPointerForAppleMenu). A refused step posts nothing, so what
-      // the pointer holds stays held where it was. A move with no button presses nothing, and is not looked up.
+      // What goes out now was looked up above, with the lock free, for what the pointer held then. A release or
+      // another step that came during the look has changed that: a button the look knew as held was let go, and
+      // this step would press it again where it is now. Then nothing is sent, and no look is made under the lock.
       let holding = session.leftDown || session.rightDown
       if holding || pressingNow || scrollDY != 0 {
         pointerSessions[lease.id] = session
-        try holdPointerForAppleMenu(at: global, w, foreground: true, holding ? .held : .nothing, sent: false)
+        let sends: AppleMenu.PointerLeft = holding ? .held : .nothing
+        guard looked == sends else {
+          throw ScreenError(.failed, "what the pointer holds changed while this step was under way, so no pointer event was sent; send the step again", retryable: true)
+        }
       }
       let local = { (g: CGPoint) in WindowSpace.toLocal(g, frame: w.frame) }
       func mouse(_ k: MouseKind, _ b: Button, _ state: Int) {
