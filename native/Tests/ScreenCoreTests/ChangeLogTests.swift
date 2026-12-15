@@ -483,18 +483,26 @@ final class ChangeLogTests: XCTestCase {
     // No more than maxHeld calls hold at once: the next is refused, and one that does not hold still answers.
     let log = makeLog()
     log.begin(window: 7, pid: 1)
+    // Any caller can be the last to arrive. A polling call would compete for the last slot itself.
+    let refused = expectation(description: "one excess wait is refused")
+    refused.assertForOverFulfill = true
     let done = DispatchGroup()
-    for _ in 0..<ChangeLog.maxHeld {
+    for _ in 0...ChangeLog.maxHeld {
       done.enter()
-      Thread.detachNewThread { _ = try? log.wait(window: 7, after: nil, timeout: 8); done.leave() }
+      Thread.detachNewThread {
+        defer { done.leave() }
+        do {
+          let reply = try log.wait(window: 7, after: nil, timeout: ChangeLog.maxHold)
+          XCTAssertEqual(reply.entries.map(\.kind), [.value])
+        } catch let busy as ScreenError {
+          XCTAssertEqual(busy.code, .failed)
+          XCTAssertEqual(busy.retryable, true)
+          XCTAssertEqual(busy.extra["reason"] as? String, "changes_busy")
+          refused.fulfill()
+        } catch { XCTFail("unexpected wait error: \(error)") }
+      }
     }
-    var busy: ScreenError?
-    for _ in 0..<200 where busy == nil {
-      do { _ = try log.wait(window: 7, after: nil, timeout: 0.01) } catch { busy = error as? ScreenError }
-    }
-    XCTAssertEqual(busy?.code, .failed)
-    XCTAssertEqual(busy?.retryable, true)
-    XCTAssertEqual(busy?.extra["reason"] as? String, "changes_busy")
+    wait(for: [refused], timeout: 5)
     XCTAssertNoThrow(try log.read(window: 7, after: nil))
     log.append(note(.value, element: 1), window: 7)
     XCTAssertEqual(done.wait(timeout: .now() + 5), .success, "an entry lets every held call go")
