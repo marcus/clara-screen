@@ -2505,6 +2505,99 @@ test('a real page: a click by a name that is a number is heard by the button tha
   } finally { await chrome.stop() }
 })
 
+test('a form value is no name: what an element holds finds it only where a page read names it by that, a button, a checkbox and a radio button are named by nothing a form sends for them, and a range is found by its number after what shows it', async () => {
+  const button = (text: string) => holding('', 'button', {}, text)
+  // Each kind of control with what a browser answers for its `value`: the line a read gives it, whether the words
+  // of that value find it alone on a page, and what they find where a button beside it shows them.
+  const kinds: [kind: string, control: () => ReturnType<typeof holding>, words: string, line: string, alone: boolean, beside: 'the control' | 'the button'][] = [
+    ['a button with a text, whose form value is 1', () => holding('1', 'button', { value: '1' }, 'Add a bike'), '1', 'button "Add a bike"', false, 'the button'],
+    ['a button with no text, whose form value is del', () => holding('del', 'button', { value: 'del' }), 'del', 'button ""', false, 'the button'],
+    ['an input that is a submit button and says Book', () => holding('Book', 'input', { type: 'submit' }), 'book', 'input "Book"', true, 'the control'],
+    ['an input that is a button and says Clear', () => holding('Clear', 'input', { type: 'button' }), 'clear', 'input "Clear"', true, 'the control'],
+    ['an input that is a reset button and says Start again', () => holding('Start again', 'input', { type: 'reset' }), 'start again', 'input "Start again"', true, 'the control'],
+    ['a checkbox the page gave no value, for which a form sends on', () => holding('on', 'input', { type: 'checkbox' }), 'on', 'input ""', false, 'the button'],
+    ['a checkbox with a label, whose form value is 1', () => holding('1', 'input', { type: 'checkbox', 'aria-label': 'Return trip' }), '1', 'input "Return trip"', false, 'the button'],
+    ['a radio button whose form value is upper', () => holding('upper', 'input', { type: 'radio' }), 'upper', 'input ""', false, 'the button'],
+    ['a range at 3', () => holding('3', 'input', { type: 'range' }), '3', 'input "3"', true, 'the button'],
+    ['a range with a label, at 3', () => holding('3', 'input', { type: 'range', 'aria-label': 'Bikes' }), '3', 'input "Bikes"', false, 'the button'],
+    ['a select whose chosen option sends 0', () => holding('0', 'select', {}, 'All routes\nExpress'), '0', 'select "All routes Express"', false, 'the button'],
+    ['a select to which the browser gives no text', () => holding('0', 'select'), '0', 'select ""', false, 'the button'],
+    ['an option in a list, which sends 2', () => holding('2', 'option', { value: '2' }, 'Express'), '2', '', false, 'the button'],
+    ['a control the page built, with a role, that holds express', () => holding('express', 'ferry-toggle', { role: 'switch' }), 'express', 'switch "express"', true, 'the control'],
+    ['a control the page built with no role, which a read does not list', () => holding('express', 'ferry-toggle'), 'express', '', false, 'the button'],
+    ['a field that holds Ada Lark', () => holding('Ada Lark', 'input', { placeholder: 'Passenger' }), 'ada lark', 'input "Ada Lark"', true, 'the control'],
+    ['a field with a label, that holds Ada Lark', () => holding('Ada Lark', 'input', { 'aria-label': 'Passenger' }), 'ada lark', 'input "Passenger"', false, 'the button'],
+    ['a number field that holds 1', () => holding('1', 'input', { type: 'number' }), '1', 'input "1"', true, 'the control'],
+    ['a text area that holds Window seat', () => holding('Window seat', 'textarea'), 'window seat', 'textarea "Window seat"', true, 'the control'],
+  ]
+  for (const [kind, control, words, line, alone, beside] of kinds) {
+    const one = answering([control()])
+    assert.deepEqual([listed((await one.outline()).text), await rowOf(one, { name: words }) !== undefined], [line ? [`${line} 10,10 200x24`] : [], alone], kind)
+    assert.equal(await rowOf(answering([control(), button(words)]), { name: words }), beside === 'the control' ? `${control().tagName.toLowerCase()} 0` : 'button 1', kind)
+  }
+  // The range is the one found where its role says so, and by the whole of its number only.
+  const range = (value: string) => holding(value, 'input', { type: 'range' })
+  assert.deepEqual([await rowOf(answering([range('3'), button('3')]), { name: '3', role: 'slider' }), await rowOf(answering([range('30')]), { name: '3' }), await rowOf(answering([range('30')]), { name: '30' })], ['input 0', undefined, 'input 0'])
+  // A field that a read names by what it holds is found by a part of it, as by a part of any label. One with a
+  // label is found by the label, and an option by the text it shows.
+  const who = () => holding('Ada Lark', 'input', { placeholder: 'Passenger' }), labelled = () => holding('Ada Lark', 'input', { 'aria-label': 'Passenger' })
+  assert.deepEqual([await rowOf(answering([who()]), { name: 'lark' }), await rowOf(answering([labelled()]), { name: 'lark' }), await rowOf(answering([labelled()]), { name: 'passenger' }), await rowOf(answering([holding('2', 'option', { value: '2' }, 'Express')]), { name: 'express' })],
+    ['input 0', undefined, 'input 0', 'option 0'])
+})
+
+test('a real page: words find the button that shows them and not a checkbox, a radio button, a button or a select by what a form sends for it, a range after the button that shows its number, and a field by what it holds only where a read names it so', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0; font: 16px/24px sans-serif">
+      <div><input id="mail" type="checkbox"> <button id="on" type="button">On</button></div>
+      <div><button id="add" type="button" value="1">Add a bike</button> <button id="one" type="button">1</button></div>
+      <div><input id="book" type="submit" value="Book"> <input id="upper" type="radio" value="upper"> <button id="up" type="button">Upper</button></div>
+      <div><input id="bikes" type="range" min="0" max="10" value="3"> <button id="three" type="button">3</button></div>
+      <div><select id="route"><option value="0">All routes</option><option value="9">Express</option></select> <button id="zero" type="button">0</button></div>
+      <div><input id="who" placeholder="Passenger" value="Ada Lark"> <input id="seat" aria-label="Seat" value="12A"></div>
+      <div><textarea id="notes">Window seat</textarea></div>
+      <script>
+        const clicks = []
+        window.__clicks = () => clicks.splice(0)
+        document.addEventListener('click', event => clicks.push(event.target.id || event.target.tagName.toLowerCase()))
+      </script>`)
+    // What the page itself answers for the `value` of each control: text, the form value where it shows none.
+    assert.deepEqual(await page.evaluate('["mail", "add", "book", "upper", "bikes", "route", "who", "seat", "notes"].map(id => typeof document.getElementById(id).value + " " + document.getElementById(id).value)'),
+      ['string on', 'string 1', 'string Book', 'string upper', 'string 3', 'string 0', 'string Ada Lark', 'string 12A', 'string Window seat'])
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    const clicks = () => page.evaluate<string[]>('window.__clicks()')
+    const click = async (target: { name?: string; role?: string }) => {
+      const result = await session.intent(agent, { verb: 'click', window, target, strategy: 'cdp' })
+      return [result.ok, result.sent, result.error?.detail?.reason, await clicks()]
+    }
+    // The words are on a button, and that button hears the click: not the checkbox for which a form sends "on",
+    // not the button whose form value is 1, not the radio button, not the select whose chosen option sends 0.
+    assert.deepEqual(await click({ name: 'On' }), [true, true, undefined, ['on']])
+    assert.deepEqual(await click({ name: '1' }), [true, true, undefined, ['one']])
+    assert.deepEqual(await click({ name: 'Upper' }), [true, true, undefined, ['up']])
+    assert.deepEqual(await click({ name: '0' }), [true, true, undefined, ['zero']])
+    // An input that is a button shows its value, and is found by it as before.
+    assert.deepEqual(await click({ name: 'Book' }), [true, true, undefined, ['book']])
+    // A field is found by what it holds where a read names it so. One with a label is found by the label, and by
+    // what it holds nothing is found and nothing is sent.
+    assert.deepEqual(await click({ name: 'Ada Lark' }), [true, true, undefined, ['who']])
+    assert.deepEqual(await click({ name: '12A' }), [false, false, 'target_not_found', []])
+    assert.deepEqual(await click({ name: 'Seat' }), [true, true, undefined, ['seat']])
+    assert.deepEqual(await click({ name: 'Window seat' }), [true, true, undefined, ['notes']])
+    // The number of the range is on a button too: the button first, and the range where its role is asked for.
+    assert.deepEqual(await click({ name: '3' }), [true, true, undefined, ['three']])
+    assert.deepEqual(await click({ name: '3', role: 'slider' }), [true, true, undefined, ['bikes']])
+    // The lines of a read. The checkbox and the radio button have no name, where on is what a form sends for the
+    // one and upper for the other, and the button with a text is named by the text. The select is named by the
+    // text the browser gives it, never by the 0 its chosen option sends. The text area is named by its text where
+    // the browser gives it one, and by what it holds where not. The range says where the last click left it.
+    const [options, typed, bikes] = await page.evaluate<string[]>('[document.getElementById("route").innerText, document.getElementById("notes").innerText, document.getElementById("bikes").value].map(text => text.replace(/\\s+/g, " ").trim())')
+    assert.deepEqual(await namesOf(page, {}), ['', 'On', 'Add a bike', '1', 'Book', '', 'Upper', bikes, '3', options, '0', 'Ada Lark', 'Seat', typed || 'Window seat'])
+  } finally { await chrome.stop() }
+})
+
 // A click over DevTools looks at its point first
 
 test('a click over DevTools asks the page what is at its point before the press: one that would land on something else, or on a password field, is not sent', async () => {
