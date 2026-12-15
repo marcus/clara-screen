@@ -1970,7 +1970,7 @@ export class DesktopSession {
       const status = refusal?.detail?.restoration
       const code = refusal?.detail?.clipboardCode
       if (typeof status === 'string' && ['unchanged', 'restored', 'skippedChanged', 'failed', 'notRequested'].includes(status)) detail.restoration = status
-      if (typeof code === 'string' && ['busy', 'accessDenied', 'unreadable', 'tooLarge', 'changed', 'sendFailed', 'timeout', 'writeFailed', 'restoreFailed'].includes(code)) detail.clipboardCode = code
+      if (typeof code === 'string' && ['busy', 'accessDenied', 'unreadable', 'tooLarge', 'changed', 'sendFailed', 'timeout', 'writeFailed', 'restoreFailed', 'marked'].includes(code)) detail.clipboardCode = code
       if (refusal?.detail?.clipboardChanged === true) detail.clipboardChanged = true
       // The port's advice for a reply that was lost holds no helper text, so the caller still gets it, in our words.
       const lost = refusal?.detail?.reason === 'delivery_unknown'
@@ -1979,7 +1979,13 @@ export class DesktopSession {
       // A copy that sent nothing because a copy or cut key of the person's came: `changed` beside `unchanged` is that
       // case and no other, and the sentence says it in our words, so that the two do not read as a contradiction.
       const theirs = !lost && action === 'copy' && detail.clipboardCode === 'changed' && detail.restoration === 'unchanged'
-      const why = theirs ? ": a copy or cut key of the person's came just before or during this copy, so nothing was sent and the clipboard was left as it is. The selection was not copied" : ''
+      // A copy on a clipboard that holds an item marked transient or concealed: the helper saves no such clipboard,
+      // so it sent nothing. That is `marked` and not `busy`, which is another clipboard call at work and over in a
+      // moment. The sentence says what it is and what to do next, since the code alone says neither.
+      const marked = !lost && action === 'copy' && detail.clipboardCode === 'marked'
+      const why = theirs ? ": a copy or cut key of the person's came just before or during this copy, so nothing was sent and the clipboard was left as it is. The selection was not copied"
+        : marked ? ': the clipboard holds an item that its app marked as not to be kept, as a password manager marks a secret and a tool marks a text it stages for a moment. Such an item is not saved, so nothing was sent and the selection was not copied. A staged text is gone in a moment, and a secret stays until the person copies something else. Until then read the text another way, and leave the clipboard as it is'
+        : ''
       this.record('screen.clipboard', caller, { ...audit, effect: 'refused' })
       throw new ScreenRefusal(refusal?.code ?? 'unavailable', 'Clipboard operation failed' + why + advice, { retryable: false, detail })
     } finally {

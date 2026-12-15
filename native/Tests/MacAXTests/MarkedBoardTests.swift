@@ -8,7 +8,8 @@ import XCTest
 /// for content that is on the board only for a moment, as the text a tool stages for a paste, and concealed for a
 /// secret, as a password manager's copy. Saved and put back, a tool's staged text would go to the person as their
 /// own, and a secret would be read and written again. So a paste and a copy stand off from such a board, and a read
-/// returns nothing of a concealed item.
+/// returns nothing of a concealed item. The answer is `marked`, a word of its own beside `busy` for a board that
+/// another clipboard call is using.
 ///
 /// Every board is a private one of the test process, never the general pasteboard. All strings are synthetic.
 final class MarkedBoardTests: XCTestCase {
@@ -46,7 +47,7 @@ final class MarkedBoardTests: XCTestCase {
         XCTAssertNil(path, mark.name)
         XCTAssertEqual(pressed, 0, mark.name)
         XCTAssertEqual(status, "unchanged", mark.name)
-        XCTAssertEqual(failure(Clipboard(on: board).paste("abc@example.test") { pressed += 1; return "Edit > Paste" })?.code, .busy, mark.name)
+        XCTAssertEqual(failure(Clipboard(on: board).paste("abc@example.test") { pressed += 1; return "Edit > Paste" })?.code, .marked, mark.name)
         XCTAssertEqual(pressed, 0, mark.name)
         XCTAssertEqual(board.changeCount, count, "nothing was written to it: \(mark.name)")
         XCTAssertEqual(board.string(forType: .string), "held by another", mark.name)
@@ -55,7 +56,7 @@ final class MarkedBoardTests: XCTestCase {
     }
   }
 
-  /// A copy sends nothing there: `busy`, with the board unchanged. On the wire the answer holds the two words and
+  /// A copy sends nothing there: `marked`, with the board unchanged. On the wire the answer holds the two words and
   /// nothing of the board.
   func testACopyOnAMarkedBoardSendsNothing() {
     for mark in marks {
@@ -63,14 +64,14 @@ final class MarkedBoardTests: XCTestCase {
         let count = put("held by another", marked: mark.type, on: board)
         var sent = 0
         let refused = failure(Clipboard(on: board).copy { sent += 1 })
-        XCTAssertEqual(refused?.code, .busy, mark.name)
+        XCTAssertEqual(refused?.code, .marked, mark.name)
         XCTAssertEqual(refused?.restoration, .unchanged, mark.name)
         do {
           _ = try Clipboard(on: board).handle(copyRequest) { _ in sent += 1 }
           XCTFail("answered ok: \(mark.name)")
         } catch let refused as ScreenError {
           XCTAssertEqual(refused.code, .failed, mark.name)
-          XCTAssertEqual(refused.extra["clipboard_code"] as? String, "busy", mark.name)
+          XCTAssertEqual(refused.extra["clipboard_code"] as? String, "marked", mark.name)
           XCTAssertEqual(refused.extra["restoration"] as? String, "unchanged", mark.name)
           XCTAssertNil(refused.extra["clipboard_changed"], mark.name)
           XCTAssertFalse(refused.detail.contains("held by another"), mark.name)
@@ -135,7 +136,7 @@ final class MarkedBoardTests: XCTestCase {
       XCTAssertNil(read.text)
       XCTAssertNil(read.types)
       var sent = 0
-      XCTAssertEqual(failure(Clipboard(on: board).copy { sent += 1 })?.code, .busy)
+      XCTAssertEqual(failure(Clipboard(on: board).copy { sent += 1 })?.code, .marked)
       XCTAssertEqual(sent, 0)
     }
   }
@@ -184,12 +185,48 @@ final class MarkedBoardTests: XCTestCase {
       let count = other.declareTypes(staged.map { $0.type }, owner: nil)
       for flavor in staged { XCTAssertTrue(other.setData(flavor.data, forType: flavor.type)) }
       var pressed = 0, sent = 0
-      XCTAssertEqual(failure(Clipboard(on: other).paste("def@example.test") { pressed += 1; return "Edit > Paste" })?.code, .busy)
-      XCTAssertEqual(failure(Clipboard(on: other).copy { sent += 1 })?.code, .busy)
+      XCTAssertEqual(failure(Clipboard(on: other).paste("def@example.test") { pressed += 1; return "Edit > Paste" })?.code, .marked)
+      XCTAssertEqual(failure(Clipboard(on: other).copy { sent += 1 })?.code, .marked)
       XCTAssertEqual(pressed, 0)
       XCTAssertEqual(sent, 0)
       XCTAssertEqual(other.changeCount, count)
       XCTAssertEqual(other.string(forType: .string), "abc@example.test", "the first helper's text is still there for the app it pastes into")
+    }
+  }
+
+  // MARK: the word for a marked board
+
+  /// A marked board has a word of its own. A board that another clipboard call is using says `busy`, which is over
+  /// in a moment. A marked one says `marked`, which lasts for as long as the item is on the board. Both say that
+  /// the board is as it was (`unchanged`): an act reads its typed text back whole on that word, whichever it was.
+  func testAMarkedBoardAndABoardInUseAnswerApartAndBothAsUnchanged() {
+    enum Held: Error { case nothingSent }
+    withBoard { board in
+      board.setString("what the person had", forType: .string)
+      let count = board.changeCount
+      var status = "-", pressed = 0, inner: Clipboard.Failure?
+      // Another clipboard call is at work: a copy, which calls its sender while it holds the board.
+      let outer = Clipboard(on: board).copy {
+        XCTAssertNil(AX.pasteText("abc@example.test", on: board, restoration: { status = $0 }) { pressed += 1; return "Edit > Paste" })
+        inner = self.failure(Clipboard(on: board).paste("abc@example.test") { pressed += 1; return "Edit > Paste" })
+        throw Held.nothingSent
+      }
+      XCTAssertEqual(failure(outer)?.code, .sendFailed)
+      XCTAssertEqual(status, "unchanged")
+      XCTAssertEqual(inner?.code, .busy)
+      XCTAssertEqual(inner?.restoration, .unchanged)
+      XCTAssertEqual(pressed, 0)
+      XCTAssertEqual(board.changeCount, count)
+      XCTAssertEqual(board.string(forType: .string), "what the person had")
+
+      put("held by another", marked: Clipboard.transientMark, on: board)
+      status = "-"
+      XCTAssertNil(AX.pasteText("abc@example.test", on: board, restoration: { status = $0 }) { pressed += 1; return "Edit > Paste" })
+      let marked = failure(Clipboard(on: board).paste("abc@example.test") { pressed += 1; return "Edit > Paste" })
+      XCTAssertEqual(status, "unchanged")
+      XCTAssertEqual(marked?.code, .marked)
+      XCTAssertEqual(marked?.restoration, .unchanged)
+      XCTAssertEqual(pressed, 0)
     }
   }
 }

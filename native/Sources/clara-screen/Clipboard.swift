@@ -11,6 +11,10 @@ struct Clipboard {
 
   enum Code: String, Error {
     case busy, accessDenied, unreadable, tooLarge, changed, sendFailed, timeout, writeFailed, restoreFailed
+    /// The board holds an item marked transient or concealed, so it was not saved and nothing was sent or staged.
+    /// Apart from `busy`, which is another clipboard call at work: that one is over in a moment, and this lasts
+    /// for as long as the item is on the board.
+    case marked
   }
 
   struct Failure: Error {
@@ -368,9 +372,9 @@ struct Clipboard {
   /// empty. A board that this process left empty itself is saved at first sight: its last restore still owns it,
   /// so nobody has cleared it since, and the wait is paid once after another's clear and not on every paste.
   ///
-  /// A board that is marked transient or concealed is not saved at all, and the answer is `busy` with nothing read
-  /// from it. What is on it is not the person's to put back: a tool's staged text would go back to them as their
-  /// own, over what that tool was about to put back, and a secret would be read and written again under a new
+  /// A board that is marked transient or concealed is not saved at all, and the answer is `marked` with nothing
+  /// read from it. What is on it is not the person's to put back: a tool's staged text would go back to them as
+  /// their own, over what that tool was about to put back, and a secret would be read and written again under a new
   /// count and owner. So a paste stages and presses nothing there, and a copy sends nothing. The text this type
   /// stages carries the transient mark itself, so a second helper stands off from it the same way.
   private func save() -> Result<(count: Int, items: [NSPasteboardItem]), Failure> {
@@ -378,7 +382,7 @@ struct Clipboard {
     while true {
       let (look, cleared): (Result<(count: Int, items: [NSPasteboardItem]), Failure>, Bool) = Self.onBoard {
         let count = board.changeCount
-        if marked(Self.transientMark) || marked(Self.concealedMark) { return (.failure(Failure(.busy)), false) }
+        if marked(Self.transientMark) || marked(Self.concealedMark) { return (.failure(Failure(.marked)), false) }
         switch snapshot() {
         case .failure(let code): return (.failure(Failure(code)), false)
         case .success(let items):
