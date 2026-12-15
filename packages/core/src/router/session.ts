@@ -1732,6 +1732,11 @@ export class DesktopSession {
     // Before dispatch a failed list must stop the action. After dispatch the launcher can still
     // tell us whether the process runs. Keep this local to the call, even for concurrent opens.
     const windows = await this.listWindows({ ownerBundle: bundle }).catch(error => {
+      // Before dispatch a lock is said as this session's own check says it (`launchStop`), whichever of the two
+      // found it: nothing was sent, and the same call works once a person has unlocked the screen. The helper
+      // refuses a list under a lock in its own words alone, with no `retryable` and no reason, and a start asks
+      // it for the list before that check comes: a lock that came while a person was asked is found here first.
+      if (!sent && error instanceof ScreenRefusal && error.code === 'locked') throw screenLocked()
       if (!sent || !launcher.isRunning || !(error instanceof ScreenRefusal)) throw error
       return []
     })

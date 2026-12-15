@@ -6585,16 +6585,62 @@ test('a locked screen stops starting and quitting an app, which do not pass thro
   await open()
   assert.deepEqual(sent().slice(2), ['quit com.example.Ledger', 'launch Ledger'])
 
-  // A lock that comes while the person is asked: a yes afterwards starts nothing and quits nothing. An open is
-  // refused by the helper, whose list it reads first. A quit lists nothing, and is refused here.
+  // A lock that comes while the person is asked: a yes afterwards starts nothing and quits nothing. An open asks
+  // the helper for the app's windows before it asks itself once more, and the helper refuses a list under a lock
+  // in fewer words: `locked`, with no `retryable` and no reason. A quit lists nothing, and is refused here.
+  // Whichever of the two found the lock, the caller hears what the session says of one. Before, an open passed
+  // the helper's words on, and the same lock read as two different refusals.
   onAsk = () => lock(true)
   for (const attempt of [open, () => open(true), quit]) {
     lock(false)
     const [questions, effects] = [asked.length, sent().length]
-    await assert.rejects(attempt(), (error: unknown) => refusal('locked')(error) && (error as ScreenRefusal).message === 'the screen is locked or asleep')
+    await assert.rejects(attempt(), lockedOut)
     assert.deepEqual([asked.length, sent().length], [questions + 1, effects])
   }
+
+  // The helper refuses the list while this client has not heard of the lock: the word of it is still on its way,
+  // and the session's own check would pass. The caller hears the same.
+  onAsk = () => {}
+  lock(false)
+  const ask = desktop.request.bind(desktop)
+  desktop.request = async (op, fields = {}) => {
+    if (op === 'windows') throw new ScreenRefusal('locked', 'the screen is locked or asleep')
+    return ask(op, fields)
+  }
+  for (const attempt of [open, () => open(true)]) {
+    const effects = sent().length
+    await assert.rejects(attempt(), lockedOut)
+    assert.equal(sent().length, effects, 'nothing was started')
+  }
+
+  // A lock that comes once the list was read: the session asks itself once more right before the start, and that
+  // is the check that answers. No test held it for a lock before: with the check gone, the app was started.
+  desktop.request = async (op, fields = {}) => {
+    const reply = await ask(op, fields)
+    if (op === 'windows') lock(true)
+    return reply
+  }
+  for (const attempt of [open, () => open(true)]) {
+    lock(false)
+    const effects = sent().length
+    await assert.rejects(attempt(), lockedOut)
+    assert.equal(sent().length, effects, 'nothing was started')
+  }
+  desktop.request = ask
   await session.close()
+
+  // A launcher that cannot say whether the app runs: a quit goes by the windows, and reads the list before it asks
+  // the app. A lock that came while the person was asked is found by that list, and is said the same way.
+  const quits: string[] = []
+  const blind = sessionFor({
+    launcher: { bundleOf: async () => 'com.example.Ledger', launch: async () => {}, quit: async (bundle: string) => { quits.push(bundle) } },
+    config: { defaultProfile: 'supervised', bundles: { 'com.example.Ledger': 'prompt' } },
+    approvals: { requestApproval: async () => { blind.desktop.hello = { ...blind.desktop.hello, locked: true }; blind.desktop.emit({ event: 'locked' }); return { approved: true } } },
+  })
+  blind.desktop.windows.push({ window: 70, pid: 9, bundle: 'com.example.Ledger', app: 'Ledger', title: 'Ledger', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true })
+  await assert.rejects(blind.session.quit(alice, { app: 'Ledger', timeoutMs: 0 }), lockedOut)
+  assert.deepEqual(quits, [], 'the app was not asked')
+  await blind.session.close()
 })
 
 // A stop is checked first: nobody is asked to approve for a caller that is stopped
