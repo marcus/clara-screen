@@ -1976,8 +1976,12 @@ export class DesktopSession {
       const lost = refusal?.detail?.reason === 'delivery_unknown'
       if (lost) detail.reason = 'delivery_unknown'
       const advice = !lost ? '' : `. It ${refusal.code === 'timeout' ? 'may still be running or ' : ''}may have taken effect: read the clipboard before sending it again`
+      // A copy that sent nothing because a copy or cut key of the person's came: `changed` beside `unchanged` is that
+      // case and no other, and the sentence says it in our words, so that the two do not read as a contradiction.
+      const theirs = !lost && action === 'copy' && detail.clipboardCode === 'changed' && detail.restoration === 'unchanged'
+      const why = theirs ? ": a copy or cut key of the person's came just before or during this copy, so nothing was sent and the clipboard was left as it is. The selection was not copied" : ''
       this.record('screen.clipboard', caller, { ...audit, effect: 'refused' })
-      throw new ScreenRefusal(refusal?.code ?? 'unavailable', 'Clipboard operation failed' + advice, { retryable: false, detail })
+      throw new ScreenRefusal(refusal?.code ?? 'unavailable', 'Clipboard operation failed' + why + advice, { retryable: false, detail })
     } finally {
       if (window) this.windowCache.delete(window)
     }
