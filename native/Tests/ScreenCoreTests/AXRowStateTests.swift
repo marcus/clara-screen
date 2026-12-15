@@ -435,8 +435,9 @@ final class AXRowStateTests: XCTestCase {
   }
 
   /// The same where the share of the bytes that ends is not the table's own: a table that is the last thing in a
-  /// list, cut by the list's share at the line of all rows selected. The list notes that it was cut, as it does at
-  /// a row that does not fit, and no cell is listed with nothing said of its row, though one would have fitted.
+  /// list, cut by the list's share at the line of all rows selected. The table says under its own line that its
+  /// twelve rows were left out, as it does at a row that does not fit, and no cell is listed with nothing said of
+  /// its row, though one would have fitted.
   func testWithNoRoomForTheLineUnderAnOuterShareNoCellIsListed() {
     let src = crew(12)
     src.nodes["w"] = (NodeInfo(role: "AXWindow", label: "Harbour office", frame: win), ["list"])
@@ -452,9 +453,8 @@ final class AXRowStateTests: XCTestCase {
     let limit = (share...4 * share).first { Int(Double($0) * 0.7) >= share }!
     let cut = read(src, max: limit)
     XCTAssertFalse(cut.text.contains("AXCell"), "\(limit) bytes\n\(cut.text)")
-    XCTAssertTrue(cut.text.contains("  crew AXTable \"Crew\"\n  … "), cut.text)
-    XCTAssertTrue(cut.text.hasSuffix(" more rows omitted; use query or maxBytes\n"), cut.text)
-    XCTAssertEqual(cut.omitted, 0)
+    XCTAssertTrue(cut.text.hasSuffix("  crew AXTable \"Crew\"\n    … 12 more rows omitted; use query or maxBytes\n"), cut.text)
+    XCTAssertEqual(cut.omitted, 12)
     XCTAssertTrue(cut.truncated)
   }
 
@@ -710,7 +710,8 @@ final class AXRowStateTests: XCTestCase {
   }
 
   /// Where a table's share of the bytes ends in what follows its rows, every row is listed, and the note does not
-  /// count the header as a row left out: it said `1 more rows omitted` there.
+  /// count the header as a row left out: it said `1 more rows omitted` there. With no row left out it gives no
+  /// number, and `omitted` counts the button that is known to be missing.
   func testANoteDoesNotCountWhatFollowsTheRowsAsARow() {
     for paged in [false, true] {
       let src = headed()
@@ -722,7 +723,8 @@ final class AXRowStateTests: XCTestCase {
       let rows = lines.dropFirst().prefix { !$0.contains("AXButton") }.reduce(0) { $0 + $1.utf8.count + 1 }
       let limit = Int((Double(rows + 10) / 0.7).rounded(.up)) + 1
       let cut = read(src, max: limit)
-      XCTAssertTrue(cut.text.hasSuffix("  c10 AXCell \"Sailing 10\"\n  … 0 more rows omitted; use query or maxBytes\n"), "paged \(paged), \(limit) bytes\n\(cut.text)")
+      XCTAssertTrue(cut.text.hasSuffix("  c10 AXCell \"Sailing 10\"\n  … more omitted; use query or maxBytes\n"), "paged \(paged), \(limit) bytes\n\(cut.text)")
+      XCTAssertEqual(cut.omitted, 1, "paged \(paged)")
       XCTAssertTrue(cut.truncated)
     }
   }
