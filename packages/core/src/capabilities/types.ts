@@ -199,6 +199,19 @@ export interface Choice {
   closed?: false
   /** The option's text was typed into the control's field to narrow its list. */
   filtered?: true
+  /**
+   * By which tie the list the option was read from is the control's, where it was read from a list: `named` or `held`
+   * (the control names the list or holds it), `says_open` (the one list that came up in the page while the control
+   * came to say that it is open) or `position` (the one list that came up, standing at the control).
+   */
+  list?: string
+  /**
+   * What a choice that was not pressed (`delivery: none`) rests on, where that is the option's row reading selected:
+   * `control_shows` (the control shows the option's text too), `list_keeps_several` (the list says that it keeps
+   * several choices, so a press would have taken this one out) or `several_selected` (more than one row reads
+   * selected). Absent where the control itself read the option as chosen.
+   */
+  restsOn?: string
 }
 
 /** What an act's reply says of the app's keyboard, set against the element acted on (`ActResult.keyboard`). */

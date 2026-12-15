@@ -1494,7 +1494,8 @@ final class AXBorrowRunnerTests: XCTestCase {
   /// A page "page" with a combo box "combo" that names no list of its own. Keys typed while the field has the
   /// keyboard go into it, and `listAfter` pauses after the page last heard text go into the field it draws the list
   /// "menu" with the cabins that hold the text (never, when nil). A press on a row writes its words into the field
-  /// and takes the list away. The page also writes a line that holds the field's text, and draws that line again
+  /// and takes the list away. The field says that it is expanded while its list is up, as a combo box does that
+  /// keeps aria-expanded. The page also writes a line that holds the field's text, and draws that line again
   /// as a new element at every pause. The page is a WebKit one unless `chromium`: its field lists
   /// AXBlockQuoteLevel, as every element of such a page does, a focus written to its field
   /// brings the app to the front, a selection written to the field is answered and changes nothing, a press on
@@ -1547,6 +1548,7 @@ final class AXBorrowRunnerTests: XCTestCase {
       guard let listAfter, let at = heardAt, ticks - at >= listAfter, mac.parents["menu"] == nil, let typed = mac.values["combo"] else { return }
       mac.nodes["menu"] = NodeInfo(role: "AXList", frame: below(1))
       mac.parents["menu"] = "page"
+      mac.states["combo", default: AXState()].expanded = true
       for (i, name) in cabins.enumerated() where name.lowercased().contains(typed.lowercased()) {
         mac.nodes["menu.\(i)"] = NodeInfo(role: "AXStaticText", label: name, actions: ["AXPress"], frame: below(i + 1))
         mac.parents["menu.\(i)"] = "menu"
@@ -1557,6 +1559,7 @@ final class AXBorrowRunnerTests: XCTestCase {
       guard e.hasPrefix("menu."), let i = Int(e.dropFirst(5)) else { return }
       mac.values["combo"] = cabins[i]
       for gone in ["menu"] + cabins.indices.map({ "menu.\($0)" }) { mac.nodes[gone] = nil; mac.parents[gone] = nil }
+      mac.states["combo", default: AXState()].expanded = false
       heardAt = nil
     }
   }
@@ -2958,6 +2961,10 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.states["combo"] = AXState(expanded: false)
     mac.values["combo"] = ""
     chromium("combo")
+    // Its page is above it, as it is above every control that is taken for a page's: that page is what is looked
+    // over for a list, before the press and after the text, and "nothing was listed" is said only after both looks.
+    mac.nodes["page"] = NodeInfo(role: "AXWebArea", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.parents["combo"] = "page"
     mac.keyWindow = 9
     mac.selectionResult = .ok
     mac.onPause = { [unowned self] in
@@ -3093,8 +3100,10 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(k["delivery"] as? String, "ax_press")
     XCTAssertEqual(mac.values["combo"], "Suite")
 
-    // A row that read selected when the list was opened by a press, with nothing typed, is the choice: it is not
-    // pressed. The reply does not say "already", which means that nothing was sent: the list had to be opened to see.
+    // A row that read selected when the list was opened by a press, with nothing typed, under a field that shows
+    // nothing of it: that may be only where the list starts. It is pressed like any option, once. This page does
+    // nothing with the press: the field still shows nothing, and the row reads selected as it did before the
+    // press, which says nothing. So the choice is not read back, and the answer does not say that anything changed.
     closed(shows: "")
     mac.nodes["combo"]!.actions = ["AXPress"]
     mac.focused = nil
@@ -3106,10 +3115,10 @@ final class AXBorrowRunnerTests: XCTestCase {
     }
     let a = try choose("combo", "Suite")
     XCTAssertNil(a["already"])
-    XCTAssertEqual(picked, 0)
-    XCTAssertEqual(a["delivery"] as? String, "none")
-    XCTAssertEqual(a["verified"] as? Bool, true)
-    XCTAssertEqual(a["effect"] as? String, "no_effect")
+    XCTAssertEqual(picked, 1)
+    XCTAssertEqual(a["delivery"] as? String, "ax_press")
+    XCTAssertEqual(a["verified"] as? Bool, false, "the row read selected before the press as well")
+    XCTAssertNotEqual(a["effect"] as? String, "changed")
     XCTAssertEqual(a["opened"] as? String, "ax_press")
 
     // Unless the control shows another of its options as its choice: then the row is only where the list starts.
