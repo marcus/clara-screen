@@ -310,6 +310,26 @@ final class ChangeLogTests: XCTestCase {
 
   // MARK: the lease
 
+  func testQueuedNotificationsCannotFollowAWindowIntoItsNextLease() throws {
+    let clock = Clock()
+    let log = makeLog(clock: clock)
+    log.begin(window: 7, pid: 1)
+    let queued = clock.t
+    log.end(window: 7)
+    clock.t += 0.02
+    log.begin(window: 7, pid: 1)
+    let cursor = try log.read(window: 7, after: nil).seq
+    clock.t += 0.01
+    log.append(ChangeNote(kind: .value, first: queued, last: queued), window: 7)
+    log.append(ChangeNote(kind: .selection, count: 2, first: queued, last: clock.t), window: 7)
+    let read = try log.read(window: 7, after: cursor)
+    XCTAssertEqual(read.heard, 0)
+    XCTAssertEqual(read.seq, cursor)
+    XCTAssertTrue(read.entries.isEmpty)
+    log.append(ChangeNote(kind: .value, first: clock.t, last: clock.t), window: 7)
+    XCTAssertEqual(try log.read(window: 7, after: cursor).heard, 1)
+  }
+
   func testNothingIsLoggedForAWindowWithoutALease() throws {
     let log = makeLog()
     log.append(note(.value, element: 1), window: 7)

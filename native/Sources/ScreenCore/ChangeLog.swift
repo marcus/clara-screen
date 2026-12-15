@@ -222,6 +222,7 @@ public final class ChangeLog: @unchecked Sendable {
 
   private final class Log {
     let window: UInt32, pid: Int32
+    let began: TimeInterval
     var ring: [ChangeEntry] = []
     /// The number this log began at, then the newest entry the ring let go. A cursor that is this number has missed
     /// nothing: everything after it is in the ring.
@@ -233,7 +234,10 @@ public final class ChangeLog: @unchecked Sendable {
     /// The connections to tell, and whether each is armed: it was answered and has not been told since.
     var listeners: [String: Bool] = [:]
     var ended: ScreenError?
-    init(window: UInt32, pid: Int32, floor: Int, notify: Notify) { self.window = window; self.pid = pid; lost = floor; sealed = floor; self.notify = notify }
+    init(window: UInt32, pid: Int32, floor: Int, notify: Notify, began: TimeInterval) {
+      self.began = began
+      self.window = window; self.pid = pid; lost = floor; sealed = floor; self.notify = notify
+    }
     var newest: Int { ring.last?.seq ?? lost }
     /// Whether `cursor` is a number this log gave out and has everything after: its newest lost number, or an entry
     /// it still has. Any other number has missed something or is not this log's at all: one from before the lease,
@@ -273,7 +277,7 @@ public final class ChangeLog: @unchecked Sendable {
       // The log begins at a number of its own, handed to nobody before: a cursor from an earlier lease on the
       // window, when nothing was logged for it in between, is not that number.
       issued += stride
-      logs[window] = Log(window: window, pid: pid, floor: issued, notify: known)
+      logs[window] = Log(window: window, pid: pid, floor: issued, notify: known, began: monotonic())
       return true
     }
   }
@@ -335,6 +339,8 @@ public final class ChangeLog: @unchecked Sendable {
     guard let log = logs[window] else { state.unlock(); return }
     let now = monotonic()
     let first = note.first ?? now, last = max(first, note.last ?? now)
+    // A delayed observer drain may span two leases. Its combined count and label cannot be split safely.
+    guard first >= log.began else { state.unlock(); return }
     if note.source == .notify { log.heard += note.count }
     // The tick sees a move or a resize that the app has said already.
     if note.source == .poll, log.ring.contains(where: { $0.source == .notify && $0.kind == note.kind && now - $0.mono <= Self.pollCovers }) {
