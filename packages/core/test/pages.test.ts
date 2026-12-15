@@ -4501,6 +4501,179 @@ test('a real page: a label drawn over its own field is no cover of it: a click g
   } finally { await chrome.stop() }
 })
 
+test('the control an element is part of, the field it labels and what is around an element that takes no pointer events are no cover of it for a look: what takes a press itself in between is one, and so is anything else', async () => {
+  type El = Record<string, any>
+  // An element as the look asks about it: what it is inside, which of the look's selectors it answers to, and
+  // whether it takes pointer events.
+  const part = (tagName: string, innerText: string, parentElement: El | null = null, more: El = {}): El => ({
+    tagName, innerText, parentElement, is: [] as string[], pointerEvents: 'auto',
+    getAttribute: () => null,
+    matches(selector: string) { return selector.split(',').some(one => (this as El).is.includes(one)) },
+    contains(other: El | null) { for (let e = other; e; e = e.parentElement) if (e === this) return true; return false },
+    getBoundingClientRect: () => ({ left: 10, top: 10, right: 210, bottom: 34, width: 200, height: 24 }),
+    ...more,
+  })
+  const inert = { pointerEvents: 'none' }
+  // A button: its text, the same text taking no pointer events, a text two levels down, a layer of its own with
+  // something in it, and three things inside it that take a press themselves or say nothing of what they are.
+  const save = part('BUTTON', 'Save', null, { is: ['button'] })
+  const text = part('SPAN', 'Save', save), still = part('SPAN', 'Save', save, inert)
+  const deepText = part('B', 'Save', part('SPAN', 'Save', save))
+  const layer = part('SPAN', '', save), inLayer = part('I', '', layer)
+  const rules = part('A', 'Rules', save, { is: ['a[href]'] }), inRules = part('I', 'Rules', rules)
+  const stop = part('SPAN', 'Stop', save, { is: ['[tabindex]'] })
+  const mute = part('SPAN', 'Mute', save, { matches: undefined })
+  // A row that only a handler makes pressable, with a text, the same text taking no pointer events, and a mark.
+  const row = part('DIV', 'Night ferry', null, { is: ['[onclick]'] })
+  const cell = part('SPAN', 'Night ferry', row), stillCell = part('SPAN', 'Night ferry', row, inert), mark = part('SPAN', '', row)
+  // A list with nothing pressable about it, and an item of it that takes no pointer events.
+  const list = part('UL', 'Day ferry'), item = part('LI', 'Day ferry', list), stillItem = part('LI', 'Day ferry', list, inert)
+  // A link that takes no pointer events, with its text, inside a row that a handler makes pressable.
+  const fares = part('DIV', 'Fares', null, { is: ['[onclick]'] })
+  const off = part('A', 'Fares', fares, { is: ['a[href]'], ...inert }), offText = part('SPAN', 'Fares', off, inert)
+  // A label with its field, a label with a password field, and a label that has no field.
+  const port = field({ id: 'port' }) as El, pass = field({ id: 'pass', type: 'password' }) as El
+  const label = part('LABEL', 'Port of call', null, { control: port }), words = part('SPAN', 'Port of call', label)
+  const passLabel = part('LABEL', 'Passphrase', null, { control: pass })
+  const bare = part('LABEL', 'Deck', null, { control: null }), bareWords = part('SPAN', 'Deck', bare)
+  // A button of the page's own making with a shadow root, and in the root a link at the point.
+  const root: El = {}
+  const shadowLink = part('A', 'Harbour rules', null, { is: ['a[href]'], getRootNode: () => root })
+  root.elementFromPoint = () => shadowLink
+  const host = part('DIV', 'Board', null, { is: ['[role=button]'], shadowRoot: root }), slotted = part('SPAN', 'Board', host, inert)
+  const notice = part('DIV', 'Notice')
+
+  let aim: El = text, top: El = save
+  const world = {
+    ...formWorld([]),
+    document: { querySelectorAll: () => [], querySelector: () => aim, elementFromPoint: () => top },
+    getComputedStyle: (e: El) => ({ visibility: 'visible', display: 'block', pointerEvents: e.pointerEvents }),
+  }
+  const page = formPage([], world)
+  // What the look says comes out of the page's own world: the cover is copied into this one to be compared.
+  const under = async (el: El, on: El) => {
+    aim = el; top = on
+    const at = (await page.locate({ selector: '#aim' }, { look: true }))!
+    const cover = at.under?.cover
+    return at.under?.covered ? (at.under.secure ? 'secure' : cover ? `${cover.role} "${cover.label}"` : 'covered') : at.under?.secure ? 'secure, not covered' : 'clear'
+  }
+  assert.deepEqual({
+    // The button at the middle of its text, which is then simply not on its own middle: the control it is part of.
+    button: await under(text, save), buttonFromDeep: await under(deepText, save),
+    // Plain content of the button: a layer of its own, and what is in the layer.
+    layer: await under(text, layer), inLayer: await under(text, inLayer), layerFromDeep: await under(deepText, layer), layerOverStill: await under(still, layer),
+    // What takes a press itself inside the button, what is in that, and what does not say what it is.
+    link: await under(text, rules), inLink: await under(text, inRules), focusable: await under(text, stop), mute: await under(text, mute), fromMute: await under(mute, save),
+    // Anything else.
+    notice: await under(text, notice), noticeOverStill: await under(still, notice),
+  }, {
+    button: 'clear', buttonFromDeep: 'clear',
+    layer: 'clear', inLayer: 'clear', layerFromDeep: 'clear', layerOverStill: 'clear',
+    link: 'a "Rules"', inLink: 'i "Rules"', focusable: 'span "Stop"', mute: 'span "Mute"', fromMute: 'button "Save"',
+    notice: 'div "Notice"', noticeOverStill: 'div "Notice"',
+  })
+  assert.deepEqual({
+    // What is around a text that takes no pointer events: the row that hears the press, and a plain list. A text
+    // that takes them and is not at its own middle has the same over it as before.
+    row: await under(stillCell, row), rowOverText: await under(cell, row), list: await under(stillItem, list), listOverItem: await under(item, list),
+    // A row is not a control whose every part is the row: its mark is a cover of its text.
+    mark: await under(cell, mark), markOverStill: await under(stillCell, mark),
+    // The press would pass over the link the text is in, or the element takes a press itself: a cover.
+    pastLink: await under(offText, fares), linkItself: await under(off, fares),
+  }, {
+    row: 'clear', rowOverText: 'div "Night ferry"', list: 'clear', listOverItem: 'ul "Day ferry"',
+    mark: 'span ""', markOverStill: 'span ""',
+    pastLink: 'div "Fares"', linkItself: 'div "Fares"',
+  })
+  assert.deepEqual({
+    // The field of a label at the middle of the label, or of text in it; the label at the middle of its text.
+    fieldOverLabel: await under(label, port), fieldOverWords: await under(words, port), labelOverWords: await under(words, label),
+    // A password field is never clicked for its label, and another field or a label with no field is a cover.
+    password: await under(passLabel, pass), otherField: await under(words, pass), notItsField: await under(label, notice), noField: await under(bareWords, port), bareLabel: await under(bareWords, bare),
+    // What is inside a shadow root at the point is looked at for itself, whatever its host is to the element.
+    shadow: await under(slotted, host),
+  }, {
+    fieldOverLabel: 'clear', fieldOverWords: 'clear', labelOverWords: 'clear',
+    password: 'secure, not covered', otherField: 'secure', notItsField: 'div "Notice"', noField: 'input ""', bareLabel: 'label "Deck"',
+    shadow: 'a "Harbour rules"',
+  })
+  // Which elements are a control whose every plain part is the control: a layer of each over its text is no cover.
+  // What takes a press and is no such control keeps its layer as a cover of its text.
+  const layered = async (selector: string) => { const around = part('DIV', 'Deck', null, { is: [selector] }); return under(part('SPAN', 'Deck', around), part('SPAN', '', around)) }
+  const one = ['a[href]', 'button', 'summary', '[role=button]', '[role=link]', '[role=checkbox]', '[role=radio]', '[role=switch]', '[role=tab]', '[role=menuitem]', '[role=menuitemcheckbox]', '[role=menuitemradio]']
+  const many = ['details', '[tabindex]', '[contenteditable]', '[onclick]', '[role=option]', '[role=textbox]', '[role=combobox]', '[role=slider]', '[role=spinbutton]', 'select', 'iframe']
+  const each = async (selectors: string[]) => { const said: string[] = []; for (const selector of selectors) said.push(await layered(selector)); return said }
+  assert.deepEqual(await each(one), one.map(() => 'clear'))
+  assert.deepEqual(await each(many), many.map(() => 'span ""'))
+})
+
+test('a real page: a click by its text on a button whose text takes no pointer events, on a button with a layer over its text and on a text whose row hears the press is sent and heard, and what else lies over a text is still a cover', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const row = (n: number, more = '') => `position: absolute; left: 20px; top: ${10 + n * 34}px; width: 200px; height: 30px; margin: 0; padding: 0; box-sizing: border-box; font: 12px/30px sans-serif; ${more}`
+    const none = 'pointer-events: none', over = 'position: absolute; left: 0; top: 0; width: 100%; height: 100%'
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0">
+      <button id="save" style="${row(0)}"><span style="${none}">Save booking</span></button>
+      <button id="routes" style="${row(1)}"><span>Routes</span><span style="${over}"></span></button>
+      <a id="fares" href="#fares" style="${row(2)}"><span style="${none}">Fares</span></a>
+      <div id="berths" style="${row(3)}"><span style="${none}">Berths</span></div>
+      <button id="shut" style="${row(4)}"><svg aria-label="Close" width="16" height="16" style="${none}"><path d="M2 2 14 14"/></svg></button>
+      <button id="board" style="${row(5, 'height: 60px')}"><span>Board the<br>evening ferry</span></button>
+      <a id="times" href="#times" style="${row(7)}"><span>Timetable</span><button id="close" style="${over}">x</button></a>
+      <div style="${row(8)}"><button id="cabins" style="${over}"><span>Cabins</span></button><div id="veil" style="${over}"></div></div>
+      <div id="shelf" style="${row(9)}"></div><span id="stamp" style="${row(9, none)}">Sold out</span>
+      <p id="notice" style="${row(10, 'height: 60px')}"><span>Read the<br>harbour rules</span></p>
+      <input id="mate" style="${row(12)}"><label id="mate-label" for="mate" style="${row(12, none)}">Mate</label>
+      <label id="code-label" for="code" style="${row(13)}">Code</label><input id="code" type="password" style="${row(13)}">
+      <script>
+        const clicks = []
+        for (const id of ['save', 'routes', 'fares', 'berths', 'shut', 'board', 'times', 'close', 'cabins', 'veil', 'shelf', 'notice', 'mate', 'code']) document.getElementById(id).addEventListener('click', () => clicks.push(id))
+        for (const id of ['fares', 'times']) document.getElementById(id).addEventListener('click', event => event.preventDefault())
+        window.__clicks = () => clicks.splice(0)
+        window.__keyboard = () => document.activeElement.id
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    const click = async (target: object) => {
+      const result = await session.intent(agent, { verb: 'click', window, target, strategy: 'cdp' })
+      return [result.ok, result.error?.detail?.reason ?? null, result.error?.detail?.cover ?? null, result.sent, await page.evaluate<string[]>('window.__clicks()')]
+    }
+    // What a click that went says, with the element that heard it, and what one that was not sent says, with
+    // nothing heard.
+    const heard = (id: string) => [true, null, null, true, [id]]
+    const refused = (reason: string, cover: object | null) => [false, reason, cover, false, []]
+    // The text of the button takes no pointer events, so the page gives a press on it to the button. Named by its
+    // text, the click is sent, and the button hears it.
+    assert.deepEqual(await click({ name: 'Save booking' }), heard('save'))
+    // A layer of the button lies over its text, a child of the button like the text: the press is on the button.
+    assert.deepEqual(await click({ name: 'Routes' }), heard('routes'))
+    // A link whose text takes no pointer events: the link hears the press.
+    assert.deepEqual(await click({ name: 'Fares' }), heard('fares'))
+    // A row that only a listener makes pressable, which a page script cannot see, with a text that takes no
+    // pointer events: the press goes to what is around the text, and the row hears it.
+    assert.deepEqual(await click({ name: 'Berths' }), heard('berths'))
+    // An icon that carries the name of its button and takes no pointer events.
+    assert.deepEqual(await click({ name: 'Close' }), heard('shut'))
+    // A text on two lines has its middle between them, on the button it is part of: the button is pressed.
+    assert.deepEqual(await click({ name: 'Board the evening ferry' }), heard('board'))
+    // A button inside a link, over the link's text: the press would be on that button. Not sent, and it is named.
+    assert.deepEqual(await click({ name: 'Timetable' }), refused('covered', { role: 'button', label: 'x' }))
+    // Something beside the button lies over it: not a part of the button.
+    assert.deepEqual(await click({ name: 'Cabins' }), refused('covered', { role: 'div', label: '' }))
+    // A text that takes no pointer events with something else under it than what it is in: that is what the press
+    // would land on, so it is a cover.
+    assert.deepEqual(await click({ name: 'Sold out' }), refused('covered', { role: 'div', label: '' }))
+    // A text on two lines in a paragraph: its middle is not on it, and a paragraph is no control. As before.
+    assert.deepEqual(await click({ name: 'Read the harbour rules' }), refused('covered', { role: 'p', label: 'Read the harbour rules' }))
+    // A label that takes no pointer events, drawn over its own field: named itself, the press is on its field,
+    // which has the keyboard after it.
+    assert.deepEqual([await click({ selector: '#mate-label' }), await page.evaluate<string>('window.__keyboard()')], [heard('mate'), 'mate'])
+    // A password field over its label is not clicked for the label.
+    assert.deepEqual(await click({ selector: '#code-label' }), refused('secure_field', null))
+  } finally { await chrome.stop() }
+})
+
 test('a real page: a click over DevTools on an element that something covers is not sent, through a shadow root and a frame of the page, and a frame of another origin is said not to have been looked into', needsChrome, async () => {
   const chrome = await headlessChrome()
   try {
