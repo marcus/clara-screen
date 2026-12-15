@@ -102,6 +102,34 @@ function shortLabel(value: unknown): string | undefined {
   return text && !readsLikeAddressOrPath(text) ? clip(text) : undefined
 }
 
+/**
+ * A word the caller wrote where a name goes (a DevTools method), as a line keeps it: on one line and cut to
+ * AUDIT_LABEL_LIMIT characters, as a ref is. It is the caller's own word, so it is not judged as a label is.
+ */
+export const keptName = (value: unknown): string => clip(lead(String(value), 2 * AUDIT_LABEL_LIMIT + 2))
+
+/**
+ * The items of a menu path, joined, as a decision's line keeps them. They are what a menu shows, so they go by the
+ * rules for a label: read as far as a label is, cut, and left out when they read like an address or a path.
+ */
+export function keptPath(path: unknown): string | undefined {
+  return Array.isArray(path) && path.length ? shortLabel(path.join(' > ')) : undefined
+}
+
+/**
+ * The words an embedding host gave an act for the person who approves it, as a decision's line may keep them: on
+ * one line, and not at all when they read like an address or a path, as a label is not. They are read twice as far
+ * as a line keeps a sentence (AUDIT_REASON_LIMIT), which is where the policy engine cuts them. Words that go on
+ * past what is read are judged by their start, so they are left out when the part read has a slash in it
+ * (shortLabel).
+ */
+export function keptSentence(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const most = 2 * AUDIT_REASON_LIMIT + 2, read = lead(value, most)
+  if (read.length >= most && read.includes('/')) return undefined
+  return read && !readsLikeAddressOrPath(read) ? read : undefined
+}
+
 // Keys, read the way the helper reads them (native/Sources/ScreenCore/Keys.swift). A name this list lacks is
 // written `?`, so falling behind the helper hides a key and never shows one.
 const MODIFIERS: Readonly<Record<string, string>> = {
