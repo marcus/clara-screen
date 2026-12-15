@@ -1,5 +1,5 @@
 import XCTest
-import ScreenCore
+@testable import ScreenCore
 
 final class ChangeLogTests: XCTestCase {
   /// A clock the test moves.
@@ -8,7 +8,7 @@ final class ChangeLogTests: XCTestCase {
   /// A log whose numbers go up by one, so a test can name them: its first window's log begins at 1000, and that
   /// window's entries are 1001, 1002 and so on.
   func makeLog(first: Int = 999, ring: Int = ChangeLog.ringSize, clock: Clock = Clock()) -> ChangeLog {
-    ChangeLog(firstSeq: first, stride: 1, ringSize: ring, monotonic: { clock.t },
+    ChangeLog(firstSeq: first, stride: 1, ringSize: ring, settle: 0, monotonic: { clock.t },
               wall: { Date(timeIntervalSince1970: 1_700_000_000 + clock.t) })
   }
   func note(_ kind: ChangeKind, element: Int? = nil, source: ChangeSource = .notify) -> ChangeNote {
@@ -111,7 +111,7 @@ final class ChangeLogTests: XCTestCase {
   func testACursorFromAnotherRunIsAGapEvenWhenThatRunStartedLower() throws {
     let bits = (1 << ChangeLog.runBits) - 1
     // The first run, with its own random bits.
-    let first = ChangeLog(firstSeq: ChangeLog.firstSeq(startedAt: Date(timeIntervalSince1970: 1_800_000_000), run: 0xABCDE))
+    let first = ChangeLog(firstSeq: ChangeLog.firstSeq(startedAt: Date(timeIntervalSince1970: 1_800_000_000), run: 0xABCDE), settle: 0)
     first.begin(window: 7, pid: 1)
     for i in 0..<5 { first.append(note(.value, element: i), window: 7) }
     let numbers = try first.read(window: 7, after: nil).seq
@@ -121,7 +121,7 @@ final class ChangeLogTests: XCTestCase {
 
     // The helper starts again, and the clock went back ten seconds meanwhile: the second run's base is lower.
     func second(run: Int) throws -> ChangeLog {
-      let log = ChangeLog(firstSeq: ChangeLog.firstSeq(startedAt: Date(timeIntervalSince1970: 1_799_999_990), run: run))
+      let log = ChangeLog(firstSeq: ChangeLog.firstSeq(startedAt: Date(timeIntervalSince1970: 1_799_999_990), run: run), settle: 0)
       log.begin(window: 7, pid: 1)
       for i in 0..<30 { log.append(note(.value, element: i), window: 7) }
       return log
@@ -531,6 +531,58 @@ final class ChangeLogTests: XCTestCase {
     for key in ["changed", "unchanged", "idle"] { XCTAssertNil(reply.json[key]) }
   }
 
+  func testACursorFromBeforeMoreOfTheAppWasHeardIsAGap() throws {
+    let log = makeLog()
+    log.begin(window: 7, pid: 1, notify: .off("pending"))
+    var told: [Int] = []
+    log.onDirty = { _, _, seq in told.append(seq) }
+    // Answered while the app was not heard yet (its subscription took longer than a call waits for it).
+    let early = try log.read(window: 7, after: nil, client: "a")
+    XCTAssertEqual(early.json["notify_why"] as? String, "pending")
+    // The app begins to be heard. What it did since that cursor was handed out was not heard: the cursor is a
+    // gap, and the connection that waits to be told is told, or it would wait on a change that was missed.
+    log.setNotify(pid: 1, .webOff)
+    XCTAssertEqual(told.count, 1)
+    let heard = try log.read(window: 7, after: early.seq, client: "a")
+    XCTAssertTrue(heard.gap)
+    XCTAssertEqual(heard.notify, .webOff)
+    XCTAssertEqual(told.first, heard.seq)
+    XCTAssertFalse(try log.read(window: 7, after: heard.seq).gap)
+    // Its page begins to post: again more is heard than when the cursor was handed out.
+    log.setNotify(pid: 1, .on)
+    XCTAssertTrue(try log.read(window: 7, after: heard.seq).gap)
+    XCTAssertEqual(told.count, 2)
+    // The same again, or less, begins nothing again.
+    let cursor = try log.read(window: 7, after: nil).seq
+    log.setNotify(pid: 1, .on)
+    log.setNotify(pid: 1, .webOff)
+    XCTAssertFalse(try log.read(window: 7, after: cursor).gap)
+    // A log that has handed out no cursor has none to make a gap of.
+    log.begin(window: 8, pid: 2, notify: .off("pending"))
+    log.setNotify(pid: 2, .on)
+    let first = try log.read(window: 8, after: nil)
+    XCTAssertFalse(try log.read(window: 8, after: first.seq).gap)
+    XCTAssertEqual(told.count, 2)
+  }
+
+  func testACallWaitsBrieflyForAnAppThatIsBeingSubscribedTo() throws {
+    let settle = 0.8
+    let log = ChangeLog(firstSeq: 999, stride: 1, settle: settle)
+    log.begin(window: 7, pid: 1)   // not heard yet: the subscription is on its way
+    Thread.detachNewThread { Thread.sleep(forTimeInterval: 0.05); log.setNotify(pid: 1, .on) }
+    let first = try log.read(window: 7, after: nil)
+    XCTAssertEqual(first.notify, .on, "the answer waited for the app to be heard")
+    XCTAssertLessThan(first.waited, settle)
+    // So the cursor it was given is from when the app is heard, and stays good.
+    XCTAssertFalse(try log.read(window: 7, after: first.seq).gap)
+    // An app that takes longer is not waited for: the answer says that it is not heard yet.
+    log.begin(window: 8, pid: 2)
+    let slow = try log.read(window: 8, after: nil)
+    XCTAssertEqual(slow.json["notify_why"] as? String, "pending")
+    XCTAssertGreaterThanOrEqual(slow.waited, settle - 0.01)
+    XCTAssertEqual(ChangeLog.settle, 0.25)
+  }
+
   // MARK: a storm
 
   func testAStormCostsATableOfFixedSize() {
@@ -657,7 +709,7 @@ final class ChangeLogTests: XCTestCase {
     // A second window of an app that is observed costs no observer.
     watch.watch(window: 4, pid: 1)
     XCTAssertEqual(try watch.log.read(window: 4, after: nil).notify, .on)
-    // One goes, and the window that waited has its place the next time the tick asks. Its log is the one it had.
+    // One goes, and the window that waited has its place the next time it is asked about. Its log is the one it had.
     watch.log.append(note(.moved, source: .poll), window: 3)
     let cursor = try watch.log.read(window: 3, after: nil).seq
     watch.unwatch(window: 2)
@@ -666,11 +718,74 @@ final class ChangeLogTests: XCTestCase {
     XCTAssertEqual(Array(source.calls.suffix(2)), ["attach 3", "observe 3 of 3"])
     let observed = try watch.log.read(window: 3, after: cursor)
     XCTAssertEqual(observed.notify, .on)
-    XCTAssertFalse(observed.gap)
+    XCTAssertTrue(observed.gap, "the cursor is from before the app was heard")
     watch.watch(window: 5, pid: 4)
     XCTAssertEqual(Set(watch.observed), [1, 3])
     XCTAssertEqual(try watch.log.read(window: 5, after: nil).json["notify_why"] as? String, "observer_cap")
     XCTAssertEqual(ChangeWatch.maxObservers, 16)
+  }
+
+  func testNothingIsObservedUntilACallForTheWindowIsAnswered() throws {
+    let source = FakeSource()
+    let watch = ChangeWatch(log: makeLog(), source: source, own: 99)
+    // A lease alone begins nothing, and what the tick sees of a window nobody asked about goes nowhere.
+    watch.log.append(note(.moved, source: .poll), window: 10)
+    XCTAssertEqual(source.calls, [])
+    XCTAssertEqual(watch.log.windows, [])
+    // A call for a window whose lease does not hold is refused, and begins nothing either.
+    let error = refusal { _ = try watch.answer(window: 10, pid: 5, after: nil, timeout: 0, client: "a") { false } }
+    XCTAssertEqual(error?.code, .notLeased)
+    XCTAssertEqual(error?.extra["reason"] as? String, "not_watched")
+    XCTAssertEqual(source.calls, [])
+    XCTAssertEqual(watch.observed, [])
+    XCTAssertEqual(watch.log.windows, [])
+    // The first answered call begins the log and the observer, from now: it lists nothing.
+    let first = try watch.answer(window: 10, pid: 5, after: nil, timeout: 0, client: "a") { true }
+    XCTAssertTrue(first.entries.isEmpty)
+    XCTAssertFalse(first.gap)
+    XCTAssertEqual(source.calls, ["attach 5", "observe 10 of 5"])
+    XCTAssertEqual(watch.observed, [5])
+    // The next calls begin nothing more, and read what came since.
+    watch.log.append(note(.value, element: 2), window: 10)
+    let second = try watch.answer(window: 10, pid: 5, after: first.seq, timeout: 0, client: "a") { true }
+    XCTAssertEqual(second.entries.map(\.kind), [.value])
+    XCTAssertEqual(source.calls.count, 2)
+    // A first call that brings a cursor (one from an earlier log) is told of the gap, and its log has begun.
+    let stale = try watch.answer(window: 11, pid: 5, after: first.seq, timeout: 0, client: "a") { true }
+    XCTAssertTrue(stale.gap)
+    XCTAssertTrue(stale.entries.isEmpty)
+    XCTAssertEqual(watch.log.windows.sorted(), [10, 11])
+    XCTAssertFalse(try watch.answer(window: 11, pid: 5, after: stale.seq, timeout: 0, client: "a") { true }.gap)
+  }
+
+  func testALogEndsWhenTheLastConnectionThatAskedIsGone() throws {
+    let source = FakeSource()
+    let watch = ChangeWatch(log: makeLog(), source: source, own: 99)
+    let cursor = try watch.answer(window: 10, pid: 5, after: nil, timeout: 0, client: "a") { true }.seq
+    _ = try watch.answer(window: 10, pid: 5, after: nil, timeout: 0, client: "b") { true }
+    _ = try watch.answer(window: 11, pid: 5, after: nil, timeout: 0, client: "b") { true }
+    source.calls = []
+    // "a" goes: "b" still asks about both windows.
+    watch.gone(client: "a")
+    XCTAssertEqual(source.calls, [])
+    XCTAssertEqual(watch.log.windows.sorted(), [10, 11])
+    // "b" goes: nobody asks any more, so nothing is logged and no app is observed.
+    watch.gone(client: "b")
+    XCTAssertEqual(watch.log.windows, [])
+    XCTAssertEqual(watch.observed, [])
+    XCTAssertEqual(source.calls.last, "detach 5")
+    watch.gone(client: "b")   // told twice, nothing more is done
+    // Whoever asks next begins anew, and a cursor from before is a gap.
+    XCTAssertTrue(try watch.answer(window: 10, pid: 5, after: cursor, timeout: 0, client: "c") { true }.gap)
+    // A connection counts as asking from its call on, whatever the answer armed: one that was left entries to
+    // fetch has not been armed, and the log is kept for it when the other connection goes.
+    for i in 0..<(ChangeLog.replyLimit + 2) { watch.log.append(note(.value, element: i), window: 10) }
+    let start = try watch.answer(window: 10, pid: 5, after: nil, timeout: 0, client: "c") { true }.seq - (ChangeLog.replyLimit + 2)
+    XCTAssertTrue(try watch.answer(window: 10, pid: 5, after: start, timeout: 0, client: "d") { true }.more)
+    watch.gone(client: "c")
+    XCTAssertEqual(watch.log.windows, [10])
+    watch.gone(client: "d")
+    XCTAssertEqual(watch.log.windows, [])
   }
 
   func testALeaseThatEndedWhileItsLogBeganLeavesNothingBehind() throws {
