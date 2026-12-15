@@ -6,10 +6,10 @@
  * Porcelain: desktop_intent, desktop_open, desktop_quit, desktop_batch. Plumbing: desktop_windows, desktop_window, desktop_look, desktop_read_text,
  * desktop_ax, desktop_clipboard, desktop_act, desktop_vla, desktop_cdp, desktop_lease, desktop_health, desktop_policy.
  */
-import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+import { appendFileSync, lstatSync, readFileSync, statSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { isDeepStrictEqual } from 'node:util'
 import {
@@ -90,6 +90,72 @@ export interface Runtime {
 const env = (name: string): string | undefined => process.env[name] || undefined
 const list = (value: string | undefined): string[] => (value ?? '').split(',').map(s => s.trim()).filter(Boolean)
 
+/** What the system called an error of its own, as a code (`ENOENT`), where it is one. */
+const errno = (error: unknown): string | undefined => typeof (error as { code?: unknown } | null)?.code === 'string' ? (error as { code: string }).code : undefined
+/** Whether a name is a link, asked without following it. */
+const isLink = (path: string): boolean => { try { return lstatSync(path).isSymbolicLink() } catch { return false } }
+
+/**
+ * The refusal for a policy file that cannot be read: `file` is the policy file as it was looked up or named, `at`
+ * is the name on its way that the error is about (the file itself, or a folder above it), and `error` is what the
+ * system said, or its code. One sentence names the file and says why in words. It names paths as they were looked
+ * up and nothing a link leads to: no link is read here. `wayOut` is for the default place, which nobody named: the
+ * sentence then ends with how to run by another file.
+ */
+function unreadablePolicy(file: string, at: string, error: unknown, wayOut = false): ScreenRefusal {
+  const code = typeof error === 'string' ? error : errno(error)
+  const what = at === file ? 'it' : at
+  const why = code === 'ENOENT' ? (isLink(at) ? `${what} is a link to something that is not there` : at === file ? 'there is no such file' : `${at} is not there`)
+    : code === 'ELOOP' ? `${what} is a link that leads in a circle`
+    : code === 'EACCES' || code === 'EPERM' ? (at === file ? 'permission denied' : `${at} cannot be searched (permission denied)`)
+    : code === 'EISDIR' ? 'it is a folder'
+    : code === 'ENOTDIR' ? (at === file ? 'a name on its way is not a folder' : `${at} is not a folder`)
+    : `the system refused it${code ? ` (${code})` : ''}`
+  return new ScreenRefusal('bad_config', `the policy file ${file} cannot be read: ${why}${wayOut ? '. To run by another file, name it with --policy' : ''}`, {
+    detail: { reason: 'policy_unreadable', file, ...(code ? { cause: code } : {}) },
+  })
+}
+
+/**
+ * The policy file at the default place, `.config/clara-screen/policy.json` in the home folder, or nothing where
+ * there is none. There is none only where a name on the way is not there: the home folder, `.config` in it,
+ * `clara-screen` in that, or the file itself, each asked without following it. Whatever is there has to lead on. A
+ * link to nothing or in a circle, a folder that cannot be searched or is no folder: something stands where the
+ * policy is kept and cannot be read, which is not the same as no policy. Read as none, the session ran under the
+ * default profile with nothing hidden and said nothing. So that stops the session (unreadablePolicy), as a file
+ * that is there and cannot be read does. What the file's own name leads to is found out when it is read.
+ */
+function defaultPolicyFile(home: string): string | undefined {
+  const file = join(home, '.config/clara-screen/policy.json')
+  // The names are those of the file's own path, so what is asked about is what is then read, and a file that was
+  // found by that path is found: the home folder as the path has it, `.config`, `clara-screen`, the file.
+  const folder = dirname(file), config = dirname(folder)
+  for (const at of [dirname(config), config, folder, file]) {
+    try { lstatSync(at) } catch (error) {
+      if (errno(error) === 'ENOENT') return undefined
+      // The name could not be asked about: the folder it is in cannot be searched.
+      throw unreadablePolicy(file, dirname(at), error, true)
+    }
+    if (at === file) break
+    let leadsOn: boolean
+    try { leadsOn = statSync(at).isDirectory() } catch (error) { throw unreadablePolicy(file, at, error, true) }
+    if (!leadsOn) throw unreadablePolicy(file, at, 'ENOTDIR', true)
+  }
+  return file
+}
+
+/**
+ * The policy file a session runs by, and its text: the file that was named, by an option or the environment, and
+ * with none named the one at the default place. Nothing where none was named and none is there. A file that is
+ * named is the policy whatever stands at the default place, which is then not looked at. One that cannot be read
+ * stops the session: its rules are not left out. `home` is for a test, which asks about a home of its own making.
+ */
+export function policyFile(named?: string, home: string = homedir()): { path: string; text: string } | undefined {
+  const path = named ?? defaultPolicyFile(home)
+  if (!path) return undefined
+  try { return { path, text: readFileSync(path, 'utf8') } } catch (error) { throw unreadablePolicy(path, path, error, named === undefined) }
+}
+
 export async function createRuntime(options: RuntimeOptions = {}): Promise<Runtime> {
   const warnings: string[] = []
   const socket = options.socket ?? env('CLARA_SCREEN_SOCKET')
@@ -106,11 +172,13 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
     } catch (error) { warnings.push(`cdp: ${error instanceof Error ? error.message : String(error)}`) }
   }
 
-  const defaultPath = join(homedir(), '.config/clara-screen/policy.json')
-  const policyPath = options.policyPath ?? env('CLARA_SCREEN_POLICY') ?? (existsSync(defaultPath) ? defaultPath : undefined)
+  // A file that was named is the policy. With none named, the default place is looked at, and there is no policy
+  // only where nothing stands there (policyFile).
+  const policy = policyFile(options.policyPath ?? env('CLARA_SCREEN_POLICY'))
+  const policyPath = policy?.path
   let config: PolicyConfig = {}
-  if (policyPath) {
-    const parsed = parsePolicyConfig(readFileSync(policyPath, 'utf8'))
+  if (policy) {
+    const parsed = parsePolicyConfig(policy.text)
     config = parsed.config
     warnings.push(...parsed.warnings.map(w => `policy: ${w}`))
   }
