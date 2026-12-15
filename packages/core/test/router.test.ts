@@ -8985,6 +8985,27 @@ test('a window point reaches the same place over DevTools as by window events: c
   await session.close()
 })
 
+test('a look from before a method that resized the window is stale for the act that comes right after the method', async () => {
+  const page = fakePage()
+  const { desktop, session } = sessionFor({ page: page.cdp })
+  desktop.tree = `${TREE}\n${WEB_AREA}`
+  const look = await session.look(alice, { window: MAIL })
+  // The method resizes the window, as Browser.setWindowBounds does, and the helper has not told of it yet.
+  Object.assign(page.cdp, { send: async (method: string) => {
+    page.log.push(`send ${method}`)
+    desktop.windows[0] = { ...desktop.windows[0], frame: { x: 0, y: 0, width: 900, height: 600 } }
+    return {}
+  } })
+  // A read just before it: the session has the window as it was, and keeps what it read for a second and a half.
+  await session.ax(alice, { window: MAIL })
+  await session.cdp(alice, { window: MAIL, method: 'Browser.setWindowBounds', params: { windowId: 1, bounds: { width: 900, height: 600 } } })
+  const sent = page.log.length
+  await assert.rejects(session.act(alice, { act: 'click', window: MAIL, target: { shot: look.shot, x: 600, y: 400 }, method: 'cdp' }),
+    (e: unknown) => refusal('stale_shot')(e) && (e as ScreenRefusal).retryable === true && /^window 11 changed after shot shot_[\w-]+; look again$/.test((e as Error).message))
+  assert.deepEqual([page.log.at(-1), page.log.length], ['send Browser.setWindowBounds', sent], 'nothing was clicked by the picture of the window as it was')
+  await session.close()
+})
+
 test('a page is placed by what is measured: its zoom, a taller toolbar, and nothing at all when it cannot be found', async () => {
   const click = async (layout: Partial<PageLayout>, tree: string, point = { x: 300, y: 200 }) => {
     const page = fakePage({ layout })

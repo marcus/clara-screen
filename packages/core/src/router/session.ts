@@ -14,7 +14,7 @@ import { homedir, tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, pagePoint, replyTaken, sentPartWay, untilStopped } from '../capabilities/cdp-backend.ts'
-import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
+import { modifierFlags, parseKeys, typedTextLimit } from '../capabilities/cdp-keys.ts'
 import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
 import type { AxTreeOptions, AxTreeReply, FrontTaken, HelperReadTextReply, OpenUrlReply, TextRow } from '../capabilities/helper-port.ts'
@@ -3977,7 +3977,8 @@ export class DesktopSession {
       case 'click': case 'press': { const p = await point(request.target, 'target'); sent = await page.click(p.x, p.y, { ...(request.button ? { button: request.button } : {}), ...(request.count ? { count: request.count } : {}), ...modifiers }); break }
       case 'drag': { const from = await point(request.target, 'target'), to = await point(request.path?.at(-1) ?? request.to, 'to'); sent = await page.drag(from, to, modifiers); break }
       case 'scroll': { const p = await point(request.target, 'target'), k = request.unit === 'pixel' ? 1 : 40; await page.wheel(p.x, p.y, (request.dx ?? 0) * k, (request.dy ?? 0) * k, held); break }
-      case 'type': await aimed(() => page.type(request.text ?? '', request.confirm ? { confirm: true } : {}), { typedChars: 0 }); break
+      // Text that is too long for one type is refused before the click that aims it, so that a refused act sent nothing.
+      case 'type': typedTextLimit(request.text ?? ''); await aimed(() => page.type(request.text ?? '', request.confirm ? { confirm: true } : {}), { typedChars: 0 }); break
       case 'keys': {
         // The helper's two forms: a sequence in `keys`, or one key name in `text` with `mods`. Parsed before the click, so a bad name does nothing.
         const sequence = request.keys ?? (request.text ? [[...(request.mods ?? []), request.text === '+' ? 'plus' : request.text].join('+')] : [])
@@ -4014,7 +4015,13 @@ export class DesktopSession {
       if (!replyTaken(error) || !page.dialog) throw error
       this.raisedByAct.add(page.dialog)
       return undefined
-    }), (_, taken) => { took?.(taken) })
+    }), (_, taken) => { took?.(taken) }).finally(() => {
+      // A method can resize or move the window (Browser.setWindowBounds), and one that was refused or lost its reply
+      // may have done so all the same. The helper's word of a changed window can come after the next call has begun,
+      // so what was read of the window before the method is not taken for the window as it is: the next call reads
+      // it again, and a picture from before a resize is stale for it.
+      this.windowCache.delete(request.window)
+    })
     this.leases.touch(request.window)
     this.record('screen.cdp', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: request.window, method: request.method, ...answer } })
     return result

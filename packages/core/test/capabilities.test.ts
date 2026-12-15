@@ -3339,8 +3339,10 @@ test('the registry finds a page inside its window from the tree\'s web area that
   assert.deepEqual(await windowWithPage(['e1 AXWebArea "" menu @0,121 1240×469 in Group " - Browser"'], { title: '' }).registry.pageFrame(42), { x: 0, y: 121, width: 1240, height: 469, zoom: 1 })
 
   // Nothing is placed on a guess: a page that is not showing, a scaled page, no web area of that size, a title that only looks like bounds.
-  await assert.rejects(windowWithPage([toolbar], { visibility: 'hidden' }).registry.pageFrame(42), (error: unknown) => lostAs('page_hidden')(error) && /background tab/.test((error as Error).message) && /covered/.test((error as Error).message))
-  await assert.rejects(windowWithPage([toolbar], { scale: 2 }).registry.pageFrame(42), (error: unknown) => lostAs('page_scaled')(error) && /pinch/.test((error as Error).message) && /emulated/.test((error as Error).message))
+  await assert.rejects(windowWithPage([toolbar], { visibility: 'hidden' }).registry.pageFrame(42), (error: unknown) => lostAs('page_hidden')(error) && /background tab/.test((error as Error).message) && /covered/.test((error as Error).message)
+    // Its advice is a way that works there: window events go to what the window shows, and an element found in the page needs no point.
+    && !/use method event/.test((error as Error).message) && /\. A point by method event goes to what the window shows, which may not be this page: name an element of this page by its text or a selector instead \(an intent with strategy cdp needs no point\), or show the page first$/.test((error as Error).message))
+  await assert.rejects(windowWithPage([toolbar], { scale: 2 }).registry.pageFrame(42), (error: unknown) => lostAs('page_scaled')(error) && /pinch/.test((error as Error).message) && /emulated/.test((error as Error).message) && /; use method event for a point, or name the element$/.test((error as Error).message))
   await assert.rejects(windowWithPage([toolbar], { inner: [390, 844] }).registry.pageFrame(42), lostAs('page_not_found'))
   await assert.rejects(windowWithPage(['e1 AXWebArea "@0,0 1240×469" menu in Group "@0,0 1240×469"']).registry.pageFrame(42), lostAs('page_not_found'))
   await assert.rejects(windowWithPage([]).registry.pageFrame(42), (error: unknown) => lostAs('page_not_found')(error) && /1240x469/.test((error as Error).message) && /method event/.test((error as Error).message))

@@ -8,7 +8,7 @@ import { ScreenRefusal } from '../types.ts'
 import type { Frame, PageDialog, Point } from '../types.ts'
 import type { AxSurface } from './ax-backend.ts'
 import { identifyBrowser, localProbe, machineProbe } from './cdp-browser.ts'
-import { keyEvents, parseKeys, typingSteps } from './cdp-keys.ts'
+import { keyEvents, parseKeys, typedTextLimit, typingSteps } from './cdp-keys.ts'
 import type { BrowserIdentity } from './cdp-browser.ts'
 import { noteSent } from './sent.ts'
 import { blockerFromPageText, clamp } from './types.ts'
@@ -1100,9 +1100,10 @@ export class CdpBackend implements CapabilityBackend {
    * and anything else inserted whole. `confirm` presses Return after the text. Text that fails part-way, or that a
    * dialog ends before its last character or its Return, says how many characters went out (`typedChars`, a line
    * break of either kind as one) and is not retryable. Resolves with that count, and with `confirmed` once the
-   * Return has gone out.
+   * Return has gone out. Text past the native route's limit is refused before any of it is sent (typedTextLimit).
    */
   async type(text: string, options: { confirm?: boolean } = {}): Promise<PageSent> {
+    typedTextLimit(text)
     const d: Delivery = { left: false, sent: 0, counts: 'typedChars' }
     const steps = typingSteps(text)
     const all = steps.reduce((n, step) => n + ('events' in step ? 1 : Array.from(step.insert).length), 0)
