@@ -14,7 +14,7 @@ import {
 } from '../src/capabilities/index.ts'
 import type { CaptureRect, VlaObs, HelperEvent, HelperPort, HelperReply, HelperState, VlaConnector, VlaMessage, VlaRow, WebSocketLike } from '../src/capabilities/index.ts'
 import { decodeVla, encodeVla } from '../src/capabilities/index.ts'
-import { identifyBrowser, localProbe, machineProbe } from '../src/capabilities/cdp-browser.ts'
+import { identifyBrowser, localProbe, machineProbe, nameLookups } from '../src/capabilities/cdp-browser.ts'
 import { CONNECTION_LOST, FRONT_RENEW_MS, neverWritten } from '../src/capabilities/helper-port.ts'
 import type { BrowserIdentity, BrowserProbe } from '../src/capabilities/cdp-browser.ts'
 import { DesktopSession, IntentRouter } from '../src/router/index.ts'
@@ -3856,6 +3856,69 @@ test('a tool that is missing, slow or broken has not answered, where one that fi
     await assert.rejects(machineProbe(real, 3_000, AbortSignal.abort()).listeners(9222), { message: '/usr/sbin/lsof was stopped' })
     await assert.rejects(machineProbe(real, 3_000, AbortSignal.abort()).resolve('localhost'), { message: 'resolving localhost was stopped' })
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('names are looked up two at a time and one lookup a name, and none begins for a caller that has stopped waiting', async () => {
+  // The system's lookup, stood in for: each one is held until the test lets it go, as the system's can be for half
+  // a minute. `begun` is every lookup that was started, in order.
+  const begun: string[] = []
+  const held = new Map<string, { answer(addresses: string[]): void; fail(error: Error): void }>()
+  const lookups = nameLookups(name => new Promise<string[]>((answer, fail) => { begun.push(name); held.set(name, { answer, fail }) }))
+  const ask = (name: string, waitMs: number, stop?: AbortSignal): Promise<string[] | string> =>
+    machineProbe(undefined, undefined, stop, { lookups, waitMs }).resolve(name).then(found => found, error => (error as Error).message)
+  const settled = (): Promise<void> => new Promise(done => setImmediate(done))
+
+  // Two names that do not answer. Their callers stop waiting, and the two lookups run on.
+  assert.deepEqual(await Promise.all([ask('a.example', 60), ask('b.example', 60)]), ['a.example did not resolve in time', 'b.example did not resolve in time'])
+  assert.deepEqual(begun, ['a.example', 'b.example'])
+  // A third name finds both places taken. It waits for one as long as its caller waits, and is not looked up.
+  assert.equal(await ask('c.example', 60), 'c.example did not resolve in time')
+  assert.deepEqual(begun, ['a.example', 'b.example'], 'no third lookup beside the two that run on')
+
+  // A name whose lookup is running is not looked up a second time: a call for it joins the one that runs.
+  const joined = ask('a.example', 5_000)
+  // Callers in line: two for one name and one for another, then one that stops waiting and one that is stopped.
+  const first = ask('d.example', 5_000), second = ask('d.example', 5_000), third = ask('e.example', 5_000)
+  const stop = new AbortController()
+  const stopped = ask('g.example', 5_000, stop.signal)
+  assert.equal(await ask('f.example', 60), 'f.example did not resolve in time')
+  stop.abort()
+  assert.equal(await stopped, 'resolving g.example was stopped')
+  assert.deepEqual(begun, ['a.example', 'b.example'])
+
+  // The first lookup ends at last. The caller that joined it has its answer, and the first name in line begins,
+  // once, for both of its callers. The names whose callers left the line are passed over.
+  held.get('a.example')!.answer(['192.0.2.1'])
+  assert.deepEqual(await joined, ['192.0.2.1'])
+  await settled()
+  assert.deepEqual(begun, ['a.example', 'b.example', 'd.example'])
+  held.get('d.example')!.answer(['192.0.2.4', '2001:db8::4'])
+  const [one, other] = await Promise.all([first, second])
+  assert.deepEqual([one, other, one !== other], [['192.0.2.4', '2001:db8::4'], ['192.0.2.4', '2001:db8::4'], true], 'each caller has a list of its own')
+  await settled()
+  assert.deepEqual(begun, ['a.example', 'b.example', 'd.example', 'e.example'])
+  // An error is its caller's as the lookup threw it, its code with it: "no such name" is told from "no answer" by that code.
+  const nowhere = Object.assign(new Error('getaddrinfo ENOTFOUND e.example'), { code: 'ENOTFOUND' })
+  const waiting = machineProbe(undefined, undefined, undefined, { lookups, waitMs: 5_000 }).resolve('e.example')
+  held.get('e.example')!.fail(nowhere)
+  assert.equal(await third, 'getaddrinfo ENOTFOUND e.example')
+  await assert.rejects(waiting, error => error === nowhere)
+
+  // A place is free again, and nothing was kept of the lookup that ended: the name is looked up afresh.
+  const afresh = ask('a.example', 5_000)
+  await settled()
+  assert.deepEqual(begun, ['a.example', 'b.example', 'd.example', 'e.example', 'a.example'])
+  held.get('a.example')!.answer([])
+  assert.deepEqual(await afresh, [])
+  // A probe that is stopped already looks nothing up, though a place is free.
+  assert.equal(await ask('h.example', 5_000, AbortSignal.abort()), 'resolving h.example was stopped')
+  // A lookup that throws where it should reject has ended too, and gives its place up.
+  held.get('b.example')!.fail(new Error('the lookup ended'))
+  const thrown = nameLookups(name => { throw new Error(`no lookup for ${name}`) }, 1)
+  await assert.rejects(thrown('i.example').found, { message: 'no lookup for i.example' })
+  await assert.rejects(thrown('j.example').found, { message: 'no lookup for j.example' })
+  await settled()
+  assert.deepEqual(begun, ['a.example', 'b.example', 'd.example', 'e.example', 'a.example'], 'and nothing more was looked up')
 })
 
 test('a lookup that could not tell is made again a few seconds on, and one that could is kept', async t => {
