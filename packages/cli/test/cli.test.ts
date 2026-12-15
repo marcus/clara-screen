@@ -4830,6 +4830,58 @@ test('over MCP an orient call with look attaches its picture, and the server and
   await rt.session.close()
 })
 
+test('over MCP, in a batch and from the tool table, an act names what it acted on only to a caller that may read the tree', async () => {
+  // A helper that names what it acted on, as the real one does: the element's role and label, and the line of what was pressed.
+  const SAILING = 'Sailing 3 to Island'
+  const OF_ELEMENT = /Sailing|button/
+  const naming = (made: Awaited<ReturnType<typeof ferry>>) => {
+    const request = made.helper.request.bind(made.helper)
+    made.helper.request = async (op, fields) => {
+      const reply = await request(op, fields)
+      return op === 'act' ? { ...reply, effect: 'changed', acted: { role: 'button', label: SAILING }, picked: `button "${SAILING}"` } : reply
+    }
+    return made
+  }
+  const press = { act: 'press', window: 4800, target: { ref: 'e3' } }
+  const call = async (rt: Runtime, name: string, args: object) =>
+    (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!.result as { isError: boolean; structuredContent: any }
+
+  // A caller that may read the tree is told the element over MCP, as before.
+  const reader = naming(await ferry())
+  const told = await call(reader.rt, 'desktop_act', press)
+  assert.deepEqual([told.isError, told.structuredContent.acted, 'axWithheld' in told.structuredContent], [false, { role: 'button', label: SAILING }, false])
+  await reader.rt.session.close()
+
+  // A caller that may act and may not read the tree: by a rule that denies the read, and by one that would ask a person.
+  for (const [ax, word] of [['deny', 'policy_denied'], ['prompt', 'needs_approval']] as const) {
+    const made = naming(await ferry({ profile: 'acts', effects: { 'observe.ax': ax } }))
+    // tools/call: the answer has the word, and neither the role nor the label is in anything the server sends.
+    const done = await call(made.rt, 'desktop_act', press)
+    assert.deepEqual([done.isError, done.structuredContent.axWithheld, 'acted' in done.structuredContent, done.structuredContent.effect, done.structuredContent.sent], [false, word, false, 'changed', true], ax)
+    // The steps of a batch, whole and compact, by a ref and by a point.
+    for (const compact of [false, true]) {
+      const batch = await call(made.rt, 'desktop_batch', { compact, steps: [{ tool: 'desktop_act', args: press }, { tool: 'desktop_act', args: { act: 'click', window: 4800, target: { point: { x: 60, y: 80 } } } }] })
+      const results = batch.structuredContent.results as { ok: boolean; result?: { axWithheld?: string } }[]
+      assert.deepEqual([batch.isError, results.map(step => [step.ok, step.result?.axWithheld])], [false, [[true, word], [true, word]]], `${ax}, compact ${compact}`)
+      assert.doesNotMatch(JSON.stringify(batch), OF_ELEMENT)
+    }
+    // A refusal: its code and whether it can be sent again reach the client, and the helper's sentence does not.
+    made.helper.refuse.act = refusalFromHelper({ error: 'stale_ref', detail: `e3 changed since it was read: its name was "Sailing 2 to Island" and is now "${SAILING}"; read it again`, retryable: true })
+    const refused = await call(made.rt, 'desktop_act', press)
+    const error = refused.structuredContent.error as { code: string; retryable?: boolean; sent?: boolean; detail: Record<string, unknown> }
+    assert.deepEqual([refused.isError, error.code, error.retryable, error.sent, error.detail.axWithheld], [true, 'stale_ref', true, false, word], ax)
+    assert.doesNotMatch(JSON.stringify([done, refused]), OF_ELEMENT)
+    // The tool table, which the CLI's act command calls, answers the same.
+    delete made.helper.refuse.act
+    assert.equal(toolCall(['act', 'press'], { window: '4800', target: 'e3' }).name, 'desktop_act')
+    const direct = await callTool(made.rt, 'desktop_act', press) as Record<string, unknown>
+    assert.deepEqual([direct.axWithheld, 'acted' in direct, OF_ELEMENT.test(JSON.stringify(direct))], [word, false, false], ax)
+    // Nothing was read for any of it.
+    assert.equal(made.helper.of('ax_tree').length, 0, ax)
+    await made.rt.session.close()
+  }
+})
+
 test('batch reports its final handback and leaves an explicit replacement foreground lease alone', async () => {
   const { helper, rt } = await runtime()
   const request = helper.request.bind(helper)
@@ -8575,6 +8627,89 @@ test('the options a command lists are the ones it reads, and each reaches its to
     const read = new Set<string>()
     call(new Proxy(Object.fromEntries(takes.map(option => [option, VALUE[option] ?? true])), { get: (flags, name) => { read.add(String(name)); return Reflect.get(flags, name) } }))
     assert.deepEqual([...read].filter(name => !takes.includes(name) && name !== 'window' && name !== 'expect'), [], command)
+  }
+})
+
+test('desktop_cdp, the reply on the wire and a runtime that ends tell of a page\'s dialog by its kind to a caller that may not read the page', async () => {
+  // What the dialog says and what its prompt came filled with: each with a quote mark, a line break and a word of a refusal's own sentence.
+  const says = 'Kelp ledger "Q7-481516" answered\nfor the page at pier nine', filled = 'tide-4 "kelp"\ndismiss 23-skidoo'
+  const asks = { type: 'prompt', message: says, defaultPrompt: filled }
+  /** No run of twelve characters of either is in what was given, as it is or as JSON writes it, and JSON written twice as on the wire. */
+  const saysNothing = (given: unknown, where: string): void => {
+    const written = JSON.stringify(given)
+    for (const text of [says, filled]) {
+      for (let at = 0; at + 12 <= text.length; at++) {
+        const piece = text.slice(at, at + 12), once = JSON.stringify(piece).slice(1, -1), twice = JSON.stringify(once).slice(1, -1)
+        assert.equal([piece, once, twice].some(form => written.includes(form)), false, `${where}: ${JSON.stringify(piece)}`)
+      }
+    }
+  }
+  /** A page with no window that raises the dialog when it is told to ask, and is held by it until it is answered. */
+  const askingPage = () => {
+    const listeners: Record<string, ((event: any) => void)[]> = {}
+    const emit = (type: string, event: unknown) => { for (const l of listeners[type] ?? []) l(event) }
+    let open = false
+    const raise = () => { open = true; emit('message', { data: JSON.stringify({ method: 'Page.javascriptDialogOpening', params: asks }) }) }
+    const socket = {
+      addEventListener(type: string, listener: (event: any) => void) { (listeners[type] ??= []).push(listener); if (type === 'open') queueMicrotask(() => emit('open', {})) },
+      send(data: string) {
+        const m = JSON.parse(data) as { id: number; method: string; params: Record<string, any> }
+        const answer = (result: unknown) => queueMicrotask(() => emit('message', { data: JSON.stringify({ id: m.id, result }) }))
+        if (m.method === 'Page.handleJavaScriptDialog') { open = false; answer({}); queueMicrotask(() => emit('message', { data: JSON.stringify({ method: 'Page.javascriptDialogClosed', params: { result: m.params.accept } }) })); return }
+        if (open) return
+        const asked = String(m.params?.expression ?? '')
+        if (m.method === 'Runtime.evaluate' && asked === 'ask()') { queueMicrotask(raise); return }
+        answer(m.method !== 'Runtime.evaluate' ? {} : { result: { value: asked.startsWith('[innerWidth,') ? [800, 600, 1] : asked.includes('location.href') ? ['Ferry booking', 'https://ferry.example/book'] : 'button "Book" 10,10 120x24' } })
+      },
+      close() { queueMicrotask(() => emit('close', {})) },
+    }
+    return { raise, page: new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.harbor', title: 'Ferry booking', webSocket: () => socket }) }
+  }
+  const { exitDialogs } = await import('../src/mcp.ts')
+  const call = (rt: Runtime, method: string, expression: string) => callTool(rt, 'desktop_cdp', { window: -1, method, params: { expression } })
+
+  for (const [ax, word] of [['allow', undefined], ['deny', 'policy_denied'], ['prompt', 'needs_approval']] as const) {
+    const dialog = word ? { type: 'prompt', axWithheld: word } : asks
+    // Two profiles that read a window's text as `ax` says: one that may send input, and one that may not. No app is started.
+    const auditPath = join(scratch, `dialog-words-${ax}.jsonl`), policyPath = join(scratch, `dialog-words-${ax}.json`)
+    const effects = { 'observe.metadata': 'allow', 'observe.ax': ax, 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt', clipboard: 'prompt' }
+    writeFileSync(policyPath, JSON.stringify({ version: 1, bundles: {}, profiles: { crew: { name: 'crew', effects }, idle: { name: 'idle', effects: { ...effects, 'act.background': 'deny', 'act.foreground': 'deny' } } } }))
+    const { rt } = await runtime({ ...noApps, policyPath, profile: 'crew', auditPath })
+    const made = askingPage()
+    rt.registry.attachCdp(made.page)
+    // A method that raises a dialog has no reply to give: the tool says the dialog beside it, as this caller is told of it.
+    const raised = await call(rt, 'Runtime.evaluate', 'ask()')
+    assert.deepEqual(raised, { dialog }, ax)
+    // With it open the page takes no method, and the refusal goes over the wire as the caller is told it.
+    const kept = await refusal(call(rt, 'Runtime.evaluate', '1'))
+    assert.deepEqual(kept.toJSON(), word
+      ? { code: 'dialog_open', retryable: false, detail: { reason: 'not_sent', dialog, axWithheld: word },
+          message: `dialog_open: not_sent. The page is showing a JavaScript prompt, and nothing else reaches the page until it is answered: act dialog with name accept or dismiss, and text to fill it in. What the dialog says is withheld: this caller is not given the text of the window's accessibility tree (${word}).` }
+      : { code: 'dialog_open', retryable: false, detail: { reason: 'not_sent', dialog: asks },
+          message: `the page is showing a JavaScript prompt: "${says}". Nothing else reaches the page until it is answered: act dialog with name accept or dismiss, and text to fill it in` }, ax)
+    const server = new McpServer(rt)
+    const wire = [
+      await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_cdp', arguments: { window: -1, method: 'Runtime.evaluate', params: { expression: '1' } } } }),
+      await server.handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'desktop_windows', arguments: {} } }),
+      await server.handle({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'desktop_batch', arguments: { steps: [{ tool: 'desktop_act', args: { act: 'keys', window: -1, keys: 'return' } }] } } }),
+    ]
+    assert.deepEqual(wire.map(reply => JSON.stringify(reply).includes('Q7-481516')), word ? [false, false, false] : [true, true, true], ax)
+    // What a command prints as it ends: the dialog its call raised went with it.
+    const left = await exitDialogs(rt)
+    assert.deepEqual(left, { dismissedOnExit: [{ window: -1, ...dialog }] }, ax)
+
+    // A caller that may not act leaves the dialog a page raised by itself, and says so by its kind.
+    const idle = await runtime({ ...noApps, policyPath, profile: 'idle' })
+    const other = askingPage()
+    idle.rt.registry.attachCdp(other.page)
+    await other.page.viewport()
+    other.raise()
+    const stays = await exitDialogs(idle.rt)
+    assert.deepEqual(stays, { leftOpenOnExit: [{ window: -1, ...dialog, reason: 'policy_denied' }] }, ax)
+
+    await rt.session.close()
+    await idle.rt.session.close()
+    if (word) saysNothing([raised, kept, kept.message, wire, left, stays, readFileSync(auditPath, 'utf8')], ax)
   }
 })
 

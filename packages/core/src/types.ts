@@ -133,6 +133,22 @@ export interface PageDialog {
   defaultPrompt?: string
 }
 
+/**
+ * A page's dialog as a caller is told of it: by the window list, by an act or an intent, by a call to the page by
+ * its method, and as the caller leaves. Whole for a caller that is given the text of the page. For any other the
+ * dialog's kind with `axWithheld`: the dialog is open, and what it says (`message`) and what a prompt came filled
+ * with (`defaultPrompt`) are left out. They are the page's text, which goes only to a caller that may read the
+ * page's accessibility tree without anyone being asked (`observe.ax`), and in the answer of a call that was itself
+ * let read it. The word is the one `axWithheld` on a look is: the code a read would be refused with, or
+ * `needs_approval`.
+ */
+export interface DialogTold {
+  type: PageDialog['type']
+  message?: string
+  defaultPrompt?: string
+  axWithheld?: string
+}
+
 export interface WindowInfo {
   window: number
   frame: Frame
@@ -176,7 +192,7 @@ export interface WindowInfo {
    */
   detail?: { heldAs: string; unidentified: string; undecided?: true; unasked?: true }
   /** For a page attached over DevTools: the JavaScript dialog it is waiting on. Nothing else reaches the page until it is answered. */
-  dialog?: PageDialog
+  dialog?: DialogTold
 }
 
 export interface DisplayInfo { display: number; frame: Frame; scale: number; main?: boolean }

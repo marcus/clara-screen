@@ -5507,6 +5507,155 @@ test('an annotated look gives its legend to a caller that may read the tree, and
   }
 })
 
+test('an act says what it acted on only to a caller that may read the tree: any other gets its answer, its refusal and its trail line without that text, and a word for why', async () => {
+  // The helper names the element an act went to, the line of what was pressed at a point and the menu item a key
+  // went through. Its refusals say in a sentence what a ref was and is now, and name what covers a target and the
+  // field a text went into.
+  const SAVE = 'Save the draft to Harbour Office'
+  const named = { method_used: 'ax', effect: 'changed', acted: { role: 'button', label: SAVE }, picked: `button "${SAVE}"`, matched_menu: 'File > Save', window_title: 'Inbox', basis: ['state'] }
+  const renamed = () => refusalFromHelper({ error: 'stale_ref', detail: `e3 changed since it was read: its name was "Save" and is now "${SAVE}"; read it again`, retryable: true })
+  const covered = () => refusalFromHelper({ error: 'needs_foreground', detail: `sheet "${SAVE}" covers e3`, retryable: true, reason: 'covered', input_sent: false, tried: [{ method: 'ax', result: 'refused' }], cover: { ref: 'e9', role: 'sheet', label: SAVE }, landed_in: { role: 'textField', label: 'Subject' } })
+  const press = { act: 'press', window: MAIL, target: { ref: 'e3' } } as const
+  const lines = (made: ReturnType<typeof sessionFor>) => made.audit.filter(e => e.event === 'screen.act').map(e => [e.effect, e.reason, e.detail])
+  const ON_SCREEN = /Harbour|File > Save|Subject|button|sheet|textField/
+
+  // A caller that may read the tree is told all of it, as before, and its trail line names the element.
+  const reader = sessionFor()
+  reader.desktop.onAct = () => named
+  const told = await reader.session.act(alice, press)
+  assert.deepEqual([told.acted, told.picked, told.matchedMenu, told.raw.acted, 'axWithheld' in told], [{ role: 'button', label: SAVE }, `button "${SAVE}"`, 'File > Save', { role: 'button', label: SAVE }, false])
+  reader.desktop.onAct = () => { throw renamed() }
+  const whole = await reader.session.act(alice, press).then(() => assert.fail('the act was not refused'), (e: unknown) => e as ScreenRefusal)
+  assert.deepEqual([whole.code, whole.message.includes(SAVE), whole.detail], ['stale_ref', true, { helper: true, helperCode: 'stale_ref' }])
+  assert.deepEqual(lines(reader), [
+    ['ok', undefined, { window: MAIL, act: 'press', methodUsed: 'ax', target: { ref: 'e3' }, acted: { role: 'button', label: SAVE } }],
+    ['refused', 'stale_ref', { window: MAIL, act: 'press', target: { ref: 'e3' } }],
+  ])
+  await reader.session.close()
+
+  // A caller that may act and may not read the tree, by a rule that denies the read or by one that asks a person
+  // for it. Its acts go out all the same. What they say of the window's elements is the text of the tree, so it is
+  // not handed over, and one word says why.
+  const effects = new PolicyEngine().profileFor(alice).profile.effects
+  for (const [ax, word] of [['deny', 'policy_denied'], ['prompt', 'needs_approval']] as const) {
+    const asked: string[] = []
+    const made = sessionFor({
+      config: { profiles: { acts: { name: 'acts', description: 'Acts, and reads no tree unasked', effects: { ...effects, 'observe.ax': ax } } }, defaultProfile: 'acts' },
+      approvals: { requestApproval: async request => { asked.push(request.actionClass); return { approved: true } } },
+    })
+    // This helper reads borrowFocus, so the session names that word where a click left a key out for it.
+    made.desktop.hello = { ...made.desktop.hello, capabilities: { ...(made.desktop.hello.capabilities as object), borrow_focus: true } }
+    made.desktop.onAct = () => named
+    // By a ref: the whole answer. The window's title is what the window list says, and stays.
+    const done = await made.session.act(alice, press)
+    assert.deepEqual(done, { methodUsed: 'ax', effect: 'changed', windowTitle: 'Inbox', basis: ['state'], raw: { method_used: 'ax', effect: 'changed', window_title: 'Inbox', basis: ['state'] }, axWithheld: word, sent: true }, ax)
+    // By a point, and with no target at all, where the keys go to whatever has the keyboard: none of them is a read.
+    for (const act of [{ act: 'click' as const, window: MAIL, target: { point: { x: 40, y: 110 } } }, { act: 'type' as const, window: MAIL, text: 'Tern' }, { act: 'keys' as const, window: MAIL, keys: ['cmd+s'] }]) {
+      const other = await made.session.act(alice, act)
+      assert.deepEqual([other.axWithheld, 'acted' in other, other.sent, ON_SCREEN.test(JSON.stringify(other))], [word, false, true, false], `${ax} ${act.act}`)
+    }
+    // A password field is said to be one, as it is to any caller, and nothing else of it.
+    made.desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', acted: { role: 'textField', label: '', secure: true } })
+    const secret = await made.session.act(alice, { act: 'type', window: MAIL, target: { ref: 'e5' }, text: 'sesame' })
+    assert.deepEqual([secret.acted, secret.axWithheld], [{ secure: true }, word], ax)
+    // An answer that is ok: false in the session's own words keeps them: only what the helper said is held back.
+    made.desktop.onAct = () => ({ method_used: 'ax', effect: 'no_effect', column_header: true, acted: { role: 'button', label: SAVE } })
+    assert.deepEqual(await made.session.act(alice, press), {
+      methodUsed: 'ax', effect: 'no_effect', columnHeader: true, raw: { method_used: 'ax', effect: 'no_effect', column_header: true }, axWithheld: word, ok: false, sent: true,
+      error: { code: 'no_effect', message: 'The column header press showed no sort change. Inspect the table before trying a foreground click.', retryable: false, detail: { methodUsed: 'ax', effect: 'no_effect', columnHeader: true } },
+    }, ax)
+
+    // A refusal keeps its code, whether it can be sent again and whether input went out. Its sentence is the
+    // helper's, so it goes, and of what covers the target the ref is left.
+    made.desktop.onAct = () => { throw renamed() }
+    const stale = await made.session.act(alice, press).then(() => assert.fail('the act was not refused'), (e: unknown) => e as ScreenRefusal)
+    const sentence = (said: string) => `${said}. What else this refusal says is withheld, since it can name what is in the window: this caller is not given the text of the window's accessibility tree (${word}).`
+    assert.deepEqual(stale.toJSON(), { code: 'stale_ref', message: sentence('stale_ref'), retryable: true, sent: false, detail: { helper: true, helperCode: 'stale_ref', axWithheld: word } }, ax)
+    made.desktop.onAct = () => { throw covered() }
+    const under = await made.session.act(alice, press).then(() => assert.fail('the act was not refused'), (e: unknown) => e as ScreenRefusal)
+    assert.deepEqual(under.toJSON(), {
+      code: 'needs_foreground', message: sentence('needs_foreground: covered'), retryable: true, sent: false,
+      detail: { reason: 'covered', helper: true, helperCode: 'needs_foreground', tried: [{ method: 'ax', result: 'refused' }], cover: { ref: 'e9' }, axWithheld: word },
+    }, ax)
+    // What the session adds to a refusal is its own and is said to every caller: the word that allows the key a
+    // click left out, after the helper's sentence, which is withheld. And a stop that ends an act in flight is said
+    // as that stop, in the session's words.
+    made.desktop.onAct = () => { throw refusalFromHelper({ error: 'needs_foreground', detail: `a press was delivered to button "${SAVE}" and nothing in the window changed`, retryable: false, reason: 'still_closed', took_focus: false, tried: [{ method: 'ax', result: 'no_change', delivered: true }, { method: 'ax_focus_key', result: 'not_in_front', delivered: false }] }) }
+    const closed = await made.session.act(alice, press).then(() => assert.fail('the act was not refused'), (e: unknown) => e as ScreenRefusal)
+    assert.deepEqual([closed.code, closed.message, closed.sent, closed.detail?.axWithheld],
+      ['needs_foreground', `${sentence('needs_foreground: still_closed')} borrowFocus: true on the same call allows the key that tried lists as not_in_front, and the app may come forward for it`, true, word], ax)
+    made.desktop.onAct = () => {
+      made.desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] })
+      throw refusalFromHelper({ error: 'not_leased', detail: `window ${MAIL} was given up while button "${SAVE}" was pressed` })
+    }
+    const ended = await made.session.act(alice, press).then(() => assert.fail('the act was not refused'), (e: unknown) => e as ScreenRefusal)
+    assert.deepEqual([ended.code, ended.message, ended.detail], ['stopped', 'The user stopped Agent A. It sends no input until the user re-arms screen control or this client is restarted', { helper: true, helperCode: 'not_leased', axWithheld: word, reason: 'agent_stopped' }], ax)
+    assert.equal(ON_SCREEN.test(JSON.stringify([stale, under, closed, ended])), false, 'no role or label is in a refusal')
+
+    // Nobody is asked for a read by an act, no read is made, and no decision is written for one.
+    assert.deepEqual([asked, made.desktop.of('ax_tree').length, made.audit.some(e => e.event === 'policy.decision' && e.actionClass === 'observe.ax')], [[], 0, false], ax)
+    // The trail has every act with the same word, and no role or label: a line is written from what its caller got.
+    const trail = lines(made)
+    assert.deepEqual(trail[0], ['ok', undefined, { window: MAIL, act: 'press', methodUsed: 'ax', target: { ref: 'e3' }, axWithheld: word }], ax)
+    assert.deepEqual(trail.slice(-4), [
+      ['refused', 'stale_ref', { window: MAIL, act: 'press', target: { ref: 'e3' }, axWithheld: word }],
+      ['refused', 'needs_foreground: covered', { window: MAIL, act: 'press', target: { ref: 'e3' }, axWithheld: word }],
+      ['refused', 'needs_foreground: still_closed', { window: MAIL, act: 'press', target: { ref: 'e3' }, axWithheld: word }],
+      ['refused', 'stopped: agent_stopped', { window: MAIL, act: 'press', target: { ref: 'e3' }, axWithheld: word }],
+    ], ax)
+    assert.deepEqual(trail.map(([, , detail]) => { const { act, axWithheld, acted } = detail as Record<string, unknown>; return [act, axWithheld, acted] }),
+      [['press', word, undefined], ['click', word, undefined], ['type', word, undefined], ['keys', word, undefined], ['type', word, { secure: true }], ...Array.from({ length: 5 }, () => ['press', word, undefined])], ax)
+    assert.equal(ON_SCREEN.test(JSON.stringify(trail)), false, 'no role or label is on the trail')
+    await made.session.close()
+  }
+})
+
+test('an act that was let read the tree for its target or for its check keeps what it says, and so does an act under a target policy', async () => {
+  const SAVE = 'Save the draft to Harbour Office'
+  const named = { method_used: 'ax', effect: 'changed', acted: { role: 'button', label: SAVE }, picked: `button "${SAVE}"` }
+  const effects = new PolicyEngine().profileFor(alice).profile.effects
+  const acts = (ax: 'deny' | 'prompt'): PolicyConfig => ({ profiles: { acts: { name: 'acts', description: 'Acts, and reads no tree unasked', effects: { ...effects, 'observe.ax': ax } } }, defaultProfile: 'acts' })
+  const asking = (asked: string[]) => ({ requestApproval: async (request: ApprovalRequest) => { asked.push(request.actionClass); return { approved: true } } })
+
+  // A read that goes to a person. An act that looks its target up by its whole name, or by words, asks for the read
+  // as it always did, and so does one that checks an element afterwards. A yes is leave to read this window's tree
+  // for the act, so the act says what it acted on, and its trail line names it.
+  const ways = [
+    { target: { exactName: 'Save' } },
+    { target: { name: 'save' } },
+    { target: { ref: 'e3' }, expect: { ax: { exactName: 'Save' }, waitMs: 0 } },
+  ] as const
+  for (const way of ways) {
+    const asked: string[] = []
+    const made = sessionFor({ config: acts('prompt'), approvals: asking(asked) })
+    made.desktop.onAct = () => named
+    const done = await made.session.act(alice, { act: 'press', window: MAIL, ...way })
+    assert.deepEqual([asked, done.acted, done.picked, 'axWithheld' in done], [['observe.ax'], { role: 'button', label: SAVE }, `button "${SAVE}"`, false], JSON.stringify(way))
+    assert.deepEqual(made.audit.filter(e => e.event === 'screen.act').map(e => [e.detail?.acted, e.detail?.axWithheld]), [[{ role: 'button', label: SAVE }, undefined]], JSON.stringify(way))
+    await made.session.close()
+  }
+
+  // Where the read is denied, an act by a name is refused as the read is, before anything is sent. The refusal is
+  // the policy's own, so nothing is withheld from it.
+  const denied = sessionFor({ config: acts('deny') })
+  const no = await denied.session.act(alice, { act: 'press', window: MAIL, target: { exactName: 'Save' } }).then(() => assert.fail('the act was not refused'), (e: unknown) => e as ScreenRefusal)
+  assert.deepEqual([no.code, 'axWithheld' in (no.detail ?? {}), /withheld/.test(no.message), denied.desktop.of('act').length], ['policy_denied', false, false, 0])
+  await denied.session.close()
+
+  // Under a target policy every act asks for the read before anything else. One that was let read keeps the
+  // helper's sentence when the helper refuses it.
+  const asked: string[] = []
+  const guarded = sessionFor({ policy: new PolicyEngine(acts('prompt'), { classify: () => 'allow', approvals: asking(asked) }) })
+  const reply = guarded.desktop.request.bind(guarded.desktop)
+  guarded.desktop.request = async (op, fields) => op === 'describe'
+    ? { window: MAIL, pid: 1, bundle: 'com.apple.Mail', generation: 1, title: 'Inbox', role: 'AXButton', label: 'Save', secure: false, ref: 'e3' }
+    : reply(op, fields)
+  guarded.desktop.onAct = () => { throw refusalFromHelper({ error: 'stale_ref', detail: `e3 changed since it was read: its name was "Save" and is now "${SAVE}"; read it again`, retryable: true }) }
+  const told = await guarded.session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }).then(() => assert.fail('the act was not refused'), (e: unknown) => e as ScreenRefusal)
+  assert.deepEqual([asked.includes('observe.ax'), told.code, told.message.includes(SAVE), 'axWithheld' in (told.detail ?? {})], [true, 'stale_ref', true, false])
+  await guarded.session.close()
+})
+
 test('a crop given in the pixels of an earlier look reaches the helper in window points, also from inside a crop', async () => {
   const { session, desktop } = sessionFor()
   // This helper crops: the image is the rectangle asked for, at 4 pixels a point.

@@ -11,6 +11,7 @@ import type { SessionOptions } from '../src/router/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
 import type { AuditEntry } from '../src/types.ts'
 import { headlessChrome, needsChrome } from './headless-chrome.ts'
+import { pointerModel } from './pointer-model.ts'
 
 const agent = { id: 'agent-a', name: 'Agent A' }
 const refusal = (code: string) => (error: unknown) => error instanceof ScreenRefusal && error.code === code
@@ -2310,6 +2311,295 @@ test('a method sent to a page by its name is not written after a stop, whatever 
   await untilStopped(stop, () => page.send('Runtime.evaluate', { expression: '1' }))
   await assert.rejects(untilStopped(stop, () => page.send(KEY, { type: 'keyDown', key: 'a' })), refusal('stopped'))
   assert.deepEqual(heard(), [['up a', 'mouseReleased', 'Runtime.evaluate']])
+})
+
+// What a dialog says goes only to a caller that may read the page
+
+/**
+ * What a dialog says and what its prompt came filled with, in these tests. Each has a quote mark, a line break and
+ * a word of the sentences a refusal is written in, so that nothing here passes because a sentence was cut well.
+ */
+const SAYS = 'Kelp ledger "Q7-481516" answered\nfor the page at pier nine'
+const FILLED = 'tide-4 "kelp"\ndismiss 23-skidoo'
+const ASKS = { type: 'prompt', message: SAYS, defaultPrompt: FILLED }
+/** Every run of twelve characters of the two, as it is and as JSON writes it. */
+const PIECES = [SAYS, FILLED].flatMap(text => Array.from({ length: text.length - 11 }, (_, at) => text.slice(at, at + 12))).flatMap(piece => [piece, JSON.stringify(piece).slice(1, -1)])
+/**
+ * Nothing of what the dialog said is in what a caller was given, or in a trail: in no text and no key of it at any
+ * depth, and nowhere in what it is written out as. A refusal is looked at as it was thrown and as it is serialized.
+ */
+function saysNothing(given: unknown, where: string): void {
+  const texts: string[] = [JSON.stringify(given) ?? '']
+  const walk = (value: unknown): void => {
+    if (typeof value === 'string') texts.push(value)
+    else if (value instanceof Error) { texts.push(value.message, value.stack ?? ''); walk({ ...value }) }
+    else if (Array.isArray(value)) value.forEach(walk)
+    else if (value !== null && typeof value === 'object') for (const [key, inner] of Object.entries(value)) { texts.push(key); walk(inner) }
+  }
+  walk(given)
+  for (const piece of PIECES) assert.equal(texts.some(text => text.includes(piece)), false, `${where}: ${JSON.stringify(piece)}`)
+}
+
+type Effect = 'allow' | 'prompt' | 'deny'
+/**
+ * The callers these tests are about, by what policy says of a read of a window's text, each with the word a dialog
+ * is told with where its words are not given: one that may read, one that may not, and one whose read a person
+ * would be asked for.
+ */
+const READS = [['allow', undefined], ['deny', 'policy_denied'], ['prompt', 'needs_approval']] as const
+/** The dialog as a caller is told of it: whole, or its kind with the word. */
+const toldAs = (word: string | undefined, dialog: { type: string } = ASKS) => word ? { type: dialog.type, axWithheld: word } : dialog
+/** A policy whose one profile lists windows, looks and acts, and reads a window's text as `ax` says. */
+const crew = (ax: Effect, effects: Partial<Record<'observe.pixels' | 'act.background' | 'act.foreground', Effect>> = {}): SessionOptions['policy'] => ({
+  defaultProfile: 'crew',
+  profiles: { crew: { name: 'crew', effects: { 'observe.metadata': 'allow', 'observe.ax': ax, 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt', ...effects } } },
+})
+/** A person who says yes to whatever is asked, and what was asked. */
+function person() {
+  const asked: string[] = []
+  return { asked, approvals: { requestApproval: async (request: { actionClass: string }) => { asked.push(request.actionClass); return { approved: true } } } }
+}
+/** A session on a page with no window whose dialogs say SAYS, for a caller whose read of a window's text is `ax`. */
+function crewOn(ax: Effect, made = dialogPage(ASKS), options: Partial<SessionOptions> = {}) {
+  const { asked, approvals } = person()
+  return { ...watched(made, { policy: crew(ax), approvals, ...options }), asked }
+}
+/** The refusal a call ended in. */
+const refusedWith = (run: Promise<unknown>): Promise<ScreenRefusal> => run.then(() => assert.fail('the call was not refused'), (error: unknown) => { assert.ok(error instanceof ScreenRefusal, String(error)); return error })
+/** The page raises the dialog by itself, on a connection that is watching. */
+async function raise(made: { socket: DialogSocket; page: CdpBackend }, dialog: Record<string, unknown> = ASKS): Promise<void> {
+  await made.page.viewport()
+  made.socket.event('Page.javascriptDialogOpening', dialog)
+}
+
+/** The refusal of a call that a prompt kept from the page, as the page words it for a caller that may read: with what the dialog says. */
+const KEPT_OUT = `the page is showing a JavaScript prompt: "${SAYS}". Nothing else reaches the page until it is answered: act dialog with name accept or dismiss, and text to fill it in`
+/** A refusal of a dialog as a caller that is not given its words gets it: what its code, its reason and the kind stand for, and why the words are not there. */
+const unread = (codeAndReason: string, said: string, word: string) => `${codeAndReason}. ${said} What the dialog says is withheld: this caller is not given the text of the window's accessibility tree (${word}).`
+const SHOWS_PROMPT = 'The page is showing a JavaScript prompt, and nothing else reaches the page until it is answered: act dialog with name accept or dismiss, and text to fill it in.'
+const OPENED_PART_WAY = ' It opened part-way through this call, which is not one to send again whole: detail says what went out before it, and the rest was not sent. Answer the dialog, then check the page before anything is sent again.'
+/** A call that a prompt kept from the page, as each caller gets it refused: what is thrown, serialized. */
+const keptOut = (word: string | undefined, more: Record<string, unknown> = {}) => word
+  ? { code: 'dialog_open', message: unread('dialog_open: not_sent', SHOWS_PROMPT, word), retryable: false, ...more, detail: { reason: 'not_sent', dialog: toldAs(word), axWithheld: word } }
+  : { code: 'dialog_open', message: KEPT_OUT, retryable: false, ...more, detail: { reason: 'not_sent', dialog: ASKS } }
+
+test('the window list tells of a page\'s dialog by its kind to a caller that may not read the page: for a page of its own, on a window\'s line, and in a wait for windows', async () => {
+  for (const [ax, word] of READS) {
+    const dialog = toldAs(word)
+    // A page with no window of its own.
+    const alone = crewOn(ax)
+    await raise(alone)
+    const listed = await alone.session.windows(agent)
+    assert.deepEqual(listed, [{ window: alone.window, frame: { x: 0, y: 0, width: 800, height: 600 }, bundle: 'com.example.harbor', app: 'CDP page', title: 'Ferry booking', dialog, onScreen: true }], ax)
+    // A wait for a window gives that list, and so does the refusal of a wait for the window to go.
+    const waited = await alone.session.waitWindows(agent, { titleContains: 'Ferry', waitMs: 0 })
+    const stayed = await refusedWith(alone.session.waitWindows(agent, { titleContains: 'Ferry', waitMs: 0, gone: true }))
+    assert.deepEqual([waited.windows, stayed.code, stayed.detail?.windows], [listed, 'timeout', listed], ax)
+
+    // A page that shows in a real window says it on that window's line.
+    const bound = dialogPage(ASKS)
+    const registry = new CapabilityRegistry({ helper: new OneWindow() })
+    registry.attachCdp(bound.page, { window: 7 })
+    const { asked, approvals } = person()
+    const native = new DesktopSession({ registry, userActive: () => false, policy: crew(ax), approvals })
+    await raise(bound)
+    const lines = await native.windows(agent)
+    assert.deepEqual(lines.map(w => [w.window, w.dialog]), [[7, dialog]], ax)
+
+    if (word) saysNothing([listed, waited, stayed, lines, alone.trail], `the window list, ${ax}`)
+    assert.deepEqual([alone.asked, asked], [[], []], 'nobody is asked')
+  }
+})
+
+test('a caller that leaves is told the dialog it dismissed, and the one it left open, by its kind where it may not read the page', async () => {
+  for (const [ax, word] of READS) {
+    const dialog = toldAs(word)
+    // Its own click raised the dialog, and it may answer: the dialog is dismissed.
+    const own = crewOn(ax)
+    await own.session.act(agent, { act: 'click', window: own.window, target: { point: { x: 60, y: 22 } } })
+    const dismissed = await own.session.leaveDialogs(agent)
+    assert.deepEqual([dismissed, own.page.dialog], [{ dismissed: [{ window: own.window, ...dialog }], left: [] }, undefined], ax)
+    // A caller that may not act leaves it open, and says why.
+    const idle = crewOn(ax, dialogPage(ASKS), { policy: crew(ax, { 'act.background': 'deny', 'act.foreground': 'deny' }) })
+    await raise(idle)
+    const left = await idle.session.leaveDialogs(agent)
+    assert.deepEqual([left, idle.page.dialog], [{ dismissed: [], left: [{ window: idle.window, ...dialog, reason: 'policy_denied' }] }, ASKS], ax)
+
+    if (word) saysNothing([dismissed, left, own.trail, idle.trail], `a caller that leaves, ${ax}`)
+    assert.deepEqual([own.asked, idle.asked], [[], []], 'nobody is asked')
+  }
+})
+
+test('an act tells of the dialog it raised, and of the one it answered, by its kind to a caller that may not read the page, and says why on its answer and on the trail', async () => {
+  for (const [ax, word] of READS) {
+    const dialog = toldAs(word), why = word ? { axWithheld: word } : {}
+    const { session, window, trail, asked } = crewOn(ax)
+    const click = await session.act(agent, { act: 'click', window, target: { point: { x: 60, y: 22 } } })
+    assert.deepEqual(click, { methodUsed: 'cdp', raw: {}, dialog, pressesSent: 1, releasesSent: 1, sent: true, ...why }, ax)
+    // The answer says which kind it answered and how, and the page took the text.
+    const answer = await session.act(agent, { act: 'dialog', window, name: 'accept', text: 'reef-7-wren' })
+    assert.deepEqual(answer, { methodUsed: 'cdp', raw: {}, answered: { ...dialog, accepted: true }, sent: true, ...why }, ax)
+    assert.deepEqual(acts(trail), [
+      ['ok', undefined, { window, act: 'click', target: { point: { x: 60, y: 22 } }, methodUsed: 'cdp', ...why }],
+      ['ok', undefined, { window, act: 'dialog', methodUsed: 'cdp', answer: 'accept', dialog: 'prompt', textLength: 11, ...why }],
+    ], ax)
+    // The picture after an act that raised a dialog cannot be taken, and says why as the act's answer says the dialog.
+    const again = await session.act(agent, { act: 'click', window, target: { point: { x: 60, y: 22 } }, afterShot: true })
+    assert.deepEqual([again.dialog, again.afterShot], [dialog, { error: { code: 'dialog_open', message: word ? unread('dialog_open: not_sent', SHOWS_PROMPT, word) : KEPT_OUT } }], ax)
+
+    // An act that went to a window by its events: the page that shows there heard the dialog open.
+    const bound = dialogPage()
+    const desk = new OneWindow()
+    const request = desk.request.bind(desk)
+    desk.request = async op => { if (op === 'act') bound.socket.event('Page.javascriptDialogOpening', ASKS); return request(op) }
+    const registry = new CapabilityRegistry({ helper: desk })
+    registry.attachCdp(bound.page, { window: 7 })
+    const made = person(), lines: AuditEntry[] = []
+    const native = new DesktopSession({ registry, userActive: () => false, policy: crew(ax), approvals: made.approvals, audit: { record: entry => { lines.push(entry) } } })
+    await bound.page.viewport()
+    const pressed = await native.act(agent, { act: 'click', window: 7, target: { point: { x: 60, y: 22 } }, method: 'event' })
+    assert.deepEqual([pressed.dialog, pressed.axWithheld, (acts(lines)[0]![2] as { axWithheld?: string }).axWithheld], [dialog, word, word], ax)
+
+    if (word) saysNothing([click, answer, again, pressed, trail, lines], `an act, ${ax}`)
+    assert.deepEqual([asked, made.asked], [[], []], 'nobody is asked')
+  }
+})
+
+test('an act that a dialog refuses, ends part-way or has no answer for is refused in a sentence of the kind to a caller that may not read the page, and its picture afterwards says no more', async () => {
+  const at = { point: { x: 60, y: 22 } }
+  for (const [ax, word] of READS) {
+    const dialog = toldAs(word), why = word ? { axWithheld: word } : {}
+    const { session, window, trail, asked, socket } = crewOn(ax)
+    // The click that aims the text raises the dialog: the act ended part-way, with what went out before it.
+    const partWay = await refusedWith(session.act(agent, { act: 'type', window, target: at, text: 'Bo Reed', confirm: true }))
+    assert.deepEqual([partWay.code, partWay.retryable, partWay.sent, partWay.detail], ['dialog_open', false, true, { reason: 'delivery_unknown', dialog, pressesSent: 1, releasesSent: 1, typedChars: 0, ...why }], ax)
+    assert.equal(partWay.message, word ? unread('dialog_open: delivery_unknown', SHOWS_PROMPT + OPENED_PART_WAY, word)
+      : `${KEPT_OUT}. It opened part-way through this act, which is not one to send again whole: detail says what went out before it, and the rest was not sent. Answer the dialog, then read the page`, ax)
+    // With the dialog open nothing reaches the page.
+    socket.calls()
+    const kept = await refusedWith(session.act(agent, { act: 'keys', window, keys: ['return'] }))
+    assert.deepEqual([kept.toJSON(), socket.calls()], [keptOut(word, { sent: false }), []], ax)
+    // The picture after an act that was let through is refused by the dialog too, and says it as the act does.
+    const pictured = await refusedWith(session.act(agent, { act: 'keys', window, keys: ['return'], afterShot: true }))
+    assert.deepEqual(pictured.detail?.afterShot, { error: { code: 'dialog_open', message: word ? unread('dialog_open: not_sent', SHOWS_PROMPT, word) : KEPT_OUT } }, ax)
+
+    // An answer that names another kind than the page shows answers nothing: under a rule that asks nobody, and
+    // under one that asks a person, who is not asked about it.
+    const other = await refusedWith(session.act(agent, { act: 'dialog', window, name: 'accept', dialog: 'confirm' }))
+    const asking = crewOn(ax, dialogPage(ASKS), { policy: { ...crew(ax), bundles: { 'com.example.harbor': 'prompt' } } })
+    await raise(asking)
+    const unasked = await refusedWith(asking.session.act(agent, { act: 'dialog', window: asking.window, name: 'accept', dialog: 'confirm' }))
+    for (const changed of [other, unasked]) {
+      assert.deepEqual([changed.code, changed.retryable, changed.detail], ['bad_request', false, { reason: 'dialog_changed', dialog, ...why }], ax)
+      assert.equal(changed.message, word
+        ? unread('bad_request: dialog_changed', 'Nothing was answered: the page shows a JavaScript prompt now, which is not the dialog, or not the kind, that this answer was for. An answer to the one it shows is an act dialog of its own, with name accept or dismiss, and text to fill it in.', word)
+        : 'the page shows a JavaScript prompt, and this answer is for a confirm. Nothing was answered. Read what the page shows (windows lists a dialog), then answer that', ax)
+    }
+
+    // The dialog went before the answer came, in the window or by an earlier answer whose reply was lost.
+    const gone = new DialogSocket()
+    gone.respond = m => m.method === 'Page.handleJavaScriptDialog' ? { error: { code: -32602, message: 'No dialog is showing' } } : onePage(m)
+    const late = crewOn(ax, { socket: gone, page: new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.harbor', title: 'Ferry booking', webSocket: () => gone }) })
+    await raise(late)
+    const none = await refusedWith(late.session.act(agent, { act: 'dialog', window: late.window, name: 'accept' }))
+    assert.deepEqual([none.code, none.retryable, none.detail], ['bad_request', false, { reason: 'no_dialog', dialog, ...why }], ax)
+    assert.equal(none.message, word
+      ? unread('bad_request: no_dialog', 'Nothing was answered now: the dialog this answer was for, a JavaScript prompt, was no longer open. It was answered before this answer arrived, by an earlier answer whose reply was lost or by a person in the browser window, and the page is not held by it.', word)
+      : 'the dialog is no longer open: it was answered before this answer arrived, by an earlier answer whose reply was lost or by a person in the browser window. Nothing was answered now, and the page is not held by it. Read the page', ax)
+
+    if (word) saysNothing([partWay, kept, pictured, other, unasked, none, trail, asking.trail, late.trail], `a refused act, ${ax}`)
+    assert.deepEqual([asked, asking.asked, late.asked], [[], [], []], 'nobody is asked')
+  }
+})
+
+test('an intent tells of a dialog by its kind to a caller that may not read the page: the one it raised, and the one that refused it or ended it, in its error and in its attempts', async () => {
+  for (const [ax, word] of READS) {
+    const dialog = toldAs(word), why = word ? { axWithheld: word } : {}
+    const { session, window, trail, asked } = crewOn(ax)
+    // Its click raised the dialog.
+    const raised = await session.intent(agent, { verb: 'click', window, target: { selector: '#cancel' } })
+    assert.deepEqual([raised.ok, raised.backendUsed, raised.dialog, raised.error], [true, 'cdp', dialog, undefined], ax)
+    // With the dialog open the next one is refused: its error and the attempt that met the dialog say the kind.
+    const refused = await session.intent(agent, { verb: 'click', window, target: { selector: '#cancel' } })
+    assert.deepEqual([refused.ok, refused.triedBackends, refused.dialog, refused.error], [false, ['cdp'], dialog, keptOut(word)], ax)
+    assert.deepEqual(refused.attempts.map(({ ms: _, ...attempt }) => attempt), [{ backend: 'cdp', ok: false, code: 'dialog_open', message: word ? unread('dialog_open', SHOWS_PROMPT, word) : KEPT_OUT }], ax)
+
+    // A field is clicked and then given its text: the dialog that the click raises ends the intent part-way.
+    const form = crewOn(ax)
+    const set = await form.session.intent(agent, { verb: 'set_field', window: form.window, target: { selector: '#name' }, text: 'Bo Reed', strategy: 'cdp' })
+    assert.deepEqual([set.ok, set.dialog, set.error?.code, set.error?.retryable, set.error?.detail], [false, dialog, 'dialog_open', false, { reason: 'delivery_unknown', dialog, pressesSent: 1, releasesSent: 1, typedChars: 0, ...why }], ax)
+    assert.equal(set.error?.message, word ? unread('dialog_open: delivery_unknown', SHOWS_PROMPT + OPENED_PART_WAY, word)
+      : `${KEPT_OUT}. It opened part-way through this act, which is not one to send again whole: detail says what went out before it, and the rest was not sent. Answer the dialog, then read the page`, ax)
+    // An attempt keeps the code and the sentence of what ended it, and no detail: its sentence has no reason to say.
+    assert.deepEqual(set.attempts.map(attempt => [attempt.code, attempt.message]), [['dialog_open', word ? unread('dialog_open', SHOWS_PROMPT, word) : set.error?.message]], ax)
+
+    if (word) saysNothing([raised, refused, set, trail, form.trail], `an intent, ${ax}`)
+    assert.deepEqual([asked, form.asked], [[], []], 'nobody is asked')
+  }
+})
+
+test('a method sent to a page by its name, a look at the page and a pointer model on it are refused in a sentence of the kind to a caller that may not read the page, and a method that raised a dialog is told its kind', async () => {
+  for (const [ax, word] of READS) {
+    const dialog = toldAs(word)
+    const { session, window, trail, asked, socket, registry } = crewOn(ax)
+    registry.vla = pointerModel().vla
+    // A method that raises a dialog has no reply: what there is to say beside it is the dialog.
+    const usual = socket.respond
+    socket.respond = m => { if (m.method === 'Page.navigate') { queueMicrotask(() => socket.event('Page.javascriptDialogOpening', ASKS)); return undefined } return usual(m) }
+    assert.deepEqual([await session.dialogOn(agent, window), await session.cdp(agent, { window, method: 'Page.navigate', params: { url: 'https://ferry.example/' } }), await session.dialogOn(agent, window)], [undefined, undefined, dialog], ax)
+    // With it open, each of the three is refused as a call that the dialog kept from the page.
+    const method = await refusedWith(session.cdp(agent, { window, method: 'Runtime.evaluate', params: { expression: '1' } }))
+    const look = await refusedWith(session.look(agent, { window }))
+    const model = await refusedWith(session.vla(agent, { window, instruction: 'press the Cancel booking button' }))
+    for (const refused of [method, look, model]) assert.deepEqual(refused.toJSON(), keptOut(word), ax)
+    // A window with no page has no dialog to tell of.
+    assert.deepEqual(await session.dialogOn(agent, window - 40), undefined, ax)
+    // A page whose window cannot be read just then: who may read it is not known, so its dialog's words go to
+    // nobody, and the word is that refusal's code.
+    const dark = new OneWindow()
+    const answers = dark.request.bind(dark)
+    dark.request = async op => { if (op === 'windows') throw new ScreenRefusal('unavailable', 'the helper did not answer'); return answers(op) }
+    const bound = dialogPage(ASKS)
+    const desk = new CapabilityRegistry({ helper: dark })
+    desk.attachCdp(bound.page, { window: 7 })
+    await raise(bound)
+    assert.deepEqual(await new DesktopSession({ registry: desk, userActive: () => false, policy: crew(ax) }).dialogOn(agent, 7), { type: 'prompt', axWithheld: 'unavailable' }, ax)
+
+    if (word) saysNothing([method, look, model, await session.dialogOn(agent, window), trail], `a method, a look and a pointer model, ${ax}`)
+    assert.deepEqual(asked, [], 'nobody is asked')
+  }
+})
+
+test('a call that a person lets read the page says what its dialog says in that one answer, and no answer after it does: a read, an act with a check of an element, an intent with one', async () => {
+  // A caller whose read of a window's text a person is asked for, and a person who says yes.
+  const { session, window, asked } = crewOn('prompt')
+  await session.act(agent, { act: 'click', window, target: { point: { x: 60, y: 22 } } })
+  // The read was asked for and let through. The page gives no text while its dialog is open, and the refusal of
+  // that read is the page's own, with what the dialog says: this one call was let read the page.
+  const read = await refusedWith(session.ax(agent, { window }))
+  assert.deepEqual([read.toJSON(), asked], [{ code: 'dialog_open', message: KEPT_OUT, retryable: false, detail: { reason: 'not_sent', dialog: ASKS } }, ['observe.ax']])
+  // The yes was for that read. What comes after it is told the kind, with nobody asked again.
+  const listed = await session.windows(agent)
+  const kept = await refusedWith(session.act(agent, { act: 'keys', window, keys: ['return'] }))
+  const answer = await session.act(agent, { act: 'dialog', window, name: 'dismiss' })
+  assert.deepEqual([listed[0]?.dialog, kept.toJSON(), answer.answered, asked], [toldAs('needs_approval'), keptOut('needs_approval', { sent: false }), { ...toldAs('needs_approval'), accepted: false }, ['observe.ax']])
+  saysNothing([listed, kept, answer], 'after a read that was let through')
+
+  // An act that checks an element reads the page for it, and a person is asked for that read. With their yes
+  // this act was let read the page, so its answer says the dialog it raised whole. The next answer does not.
+  const check = { ax: { exactName: 'Cancel booking', exists: true }, waitMs: 0 }
+  const checked = await session.act(agent, { act: 'click', window, target: { point: { x: 60, y: 22 } }, expect: check })
+  assert.deepEqual([checked.dialog, checked.axWithheld, asked, (await session.windows(agent))[0]?.dialog], [ASKS, undefined, ['observe.ax', 'observe.ax'], toldAs('needs_approval')])
+  // So does an intent that a person let read the page for its check.
+  const other = crewOn('prompt')
+  const routed = await other.session.intent(agent, { verb: 'click', window: other.window, target: { selector: '#cancel' }, expect: check })
+  assert.deepEqual([routed.dialog, other.asked, (await other.session.windows(agent))[0]?.dialog], [ASKS, ['observe.ax'], toldAs('needs_approval')])
+  // A caller whose read policy denies is refused the check before anything is sent, and is told nothing of the page.
+  const denied = crewOn('deny')
+  await raise(denied)
+  const refused = await refusedWith(denied.session.act(agent, { act: 'click', window: denied.window, target: { point: { x: 60, y: 22 } }, expect: check }))
+  assert.deepEqual([refused.code, denied.socket.calls().some(call => call.startsWith('mouse'))], ['policy_denied', false])
+  saysNothing([refused, denied.trail], 'a check that policy denies')
 })
 
 test('an act that went to a window says the dialog it raised on the page that shows there, where the page\'s connection heard it open', async () => {
