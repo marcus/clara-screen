@@ -82,7 +82,18 @@ final class InputTap {
     return true
   }
 
-  private func handle(_ type: CGEventType, _ e: CGEvent) {
+  /// The character a key event carries, as the system put it there under the keyboard layout in use.
+  static func character(of e: CGEvent) -> String? {
+    let room = 4
+    var length = 0
+    var units = [UniChar](repeating: 0, count: room)
+    e.keyboardGetUnicodeString(maxStringLength: room, actualStringLength: &length, unicodeString: &units)
+    return length > 0 ? String(utf16CodeUnits: units, count: min(length, room)) : nil
+  }
+
+  /// What the tap does with one event. Only the tap's own callback calls it, and a test that hands it an event it
+  /// made itself.
+  func handle(_ type: CGEventType, _ e: CGEvent) {
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
       if let port { CGEvent.tapEnable(tap: port, enable: true) }
       return
@@ -93,6 +104,9 @@ final class InputTap {
     if type == .keyDown, Keys.isStopKey(keyCode: e.getIntegerValueField(.keyboardEventKeycode), flags: e.flags) {
       onStopKey(); return
     }
+    // Their own Copy or Cut, by its key. When the last one came is the one thing about a key of theirs that is kept,
+    // and in memory only: a clipboard copy asks it, to tell their copy from the one it sent (Clipboard.copy).
+    if TapClassifier.copiesOrCuts(type, flags: e.flags, character: { Self.character(of: e) }) { Clipboard.sawTheirCopyKey() }
     let seen = Date()
     if kind == "click" || kind == "key" || seen.timeIntervalSince(lastActivity) > 0.5 {
       lastActivity = seen

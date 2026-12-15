@@ -4350,8 +4350,8 @@ public final class Runner<P: Platform> {
             try checkCancelled(start, a, foreground)
             try checkKeyWindow(w)
             // The press searches the bar for the item itself, which can take as long again, and asks once more
-            // with the item found.
-            let hold = { try self.beforeMenuPress(a, w, start, foreground) }
+            // with the item found. What the caller asks last comes after that (ActRequest.beforeSend).
+            let hold = { try self.beforeMenuPress(a, w, start, foreground); try a.beforeSend?() }
             let pressed = try a.expectedFacts == nil
               ? platform.triggerMenuShortcut(pid: w.pid, combo: combo, before: hold)
               : platform.triggerMenuShortcut(pid: w.pid, combo: combo, matching: hit.path, before: hold)
@@ -4368,6 +4368,7 @@ public final class Runner<P: Platform> {
           try checkCancelled(start, a, foreground)
           try checkKeyWindow(w)
         }
+        try a.beforeSend?()
         d.went()
         menuItems.append(nil)
         for k in Keys.events(combo) { platform.post(.key(k), pid: w.pid, window: w, foreground: foreground); platform.pause(0.001) }

@@ -53,25 +53,41 @@ struct Clipboard {
   /// Only a successful empty restore can explain an empty board. AppKit may see a new clear
   /// before Pasteboard Manager notices the loss of ownership, so check the generation too.
   private static var emptyRestore: (board: NSPasteboard.Name, count: Int, handle: Pasteboard)?
+  /// When the person last pressed a copy or cut key of their own (Command+C or Command+X, as the input tap saw it),
+  /// in system uptime. It is the one thing about a key of theirs that is kept: not which of the two it was, not
+  /// where it went, in memory only, and it goes into no answer and no log. `copy` asks it, to tell a copy the
+  /// person made from the one it sent.
+  private static let keyLock = NSLock()
+  private static var theirCopyKey: TimeInterval?
+  static func sawTheirCopyKey(at time: TimeInterval = ProcessInfo.processInfo.systemUptime) { keyLock.withLock { theirCopyKey = time } }
+  static var lastCopyKey: TimeInterval? { keyLock.withLock { theirCopyKey } }
+  /// How long before a save a copy or cut key of the person's still counts as one since the save. An app is given
+  /// this long to put a copy on the board (`copy`'s `timeoutMs`), so the copy of a key that near the save may not
+  /// have been on the board yet when it was saved.
+  static let copyKeyLead: TimeInterval = 0.5
   private let board: NSPasteboard
   private let maxBytes: Int
   private let pause: () -> Void
   private let afterPut: () -> Void
   private let whileEmpty: () -> Void
+  private let theirCopy: () -> TimeInterval?
 
   /// `afterPut` runs after each representation a restore puts back, and once more when all of them are back and
   /// the wait for AppKit begins. Tests use the board there, as another request's thread or another process can.
   /// `whileEmpty` is the wait between two looks at a board with nothing on it (`save`). A test puts there what
   /// another process was still copying.
+  /// `theirCopy` is when the person last pressed a copy or cut key of their own (`lastCopyKey`). A test says it.
   init(on board: NSPasteboard = .general, maxBytes: Int = 8 * 1024 * 1024,
        pause: @escaping () -> Void = { Thread.sleep(forTimeInterval: 0.01) },
        afterPut: @escaping () -> Void = {},
-       whileEmpty: @escaping () -> Void = { Thread.sleep(forTimeInterval: 0.001) }) {
+       whileEmpty: @escaping () -> Void = { Thread.sleep(forTimeInterval: 0.001) },
+       theirCopy: @escaping () -> TimeInterval? = { Clipboard.lastCopyKey }) {
     self.board = board
     self.maxBytes = min(max(maxBytes, 0), 8 * 1024 * 1024)
     self.pause = pause
     self.afterPut = afterPut
     self.whileEmpty = whileEmpty
+    self.theirCopy = theirCopy
   }
 
   static func onBoard<T>(_ body: () throws -> T) rethrows -> T {
@@ -163,24 +179,61 @@ struct Clipboard {
     }
   }
 
-  /// Send once after preflight. A throw means delivery cannot be attributed, so
-  /// never read or roll back a coincident change in that case.
+  /// A Copy whose sender has no place to take a last look from, as in most tests: see `copy(send:)`.
   func copy(includeTypes: Bool = false, timeoutMs: Int = 500,
             sendCopy: () throws -> Void) -> Result<Content, Failure> {
+    copy(includeTypes: includeTypes, timeoutMs: timeoutMs, send: { _ in try sendCopy() })
+  }
+
+  /// Whether the person pressed a copy or cut key of their own since `began`, or in the `copyKeyLead` before it.
+  private func theyCopied(since began: TimeInterval) -> Bool {
+    theirCopy().map { $0 >= began - Self.copyKeyLead } ?? false
+  }
+
+  /// Send once after preflight. A throw means delivery cannot be attributed, so
+  /// never read or roll back a coincident change in that case.
+  ///
+  /// The first change of the board after the save is taken for the Copy that was sent, and macOS does not say who
+  /// made a change. So a change this cannot tie to its own Copy is neither returned as the selection nor restored
+  /// over, as far as it can tell:
+  /// - `send` is given a look, `ours`, to take last, right before Copy goes out. It is false once the board is no
+  ///   longer the one that was saved, or the person pressed a copy or cut key of their own since the save. The
+  ///   sender then sends nothing and throws. The same look is taken here before the sender is called.
+  /// - A copy or cut key of theirs between the save and the restore makes the change theirs: what is on the board
+  ///   is not read, not returned and not replaced, whichever copy it is.
+  /// The answer is `changed` each time. A copy the person makes without such a key (a menu, a button, another
+  /// tool) is not seen, and is still taken for the selection (docs/clipboard.md).
+  func copy(includeTypes: Bool = false, timeoutMs: Int = 500,
+            send: (_ ours: @escaping () -> Bool) throws -> Void) -> Result<Content, Failure> {
     guard Self.gate.try() else { return .failure(Failure(.busy)) }
     defer { Self.gate.unlock() }
     guard canRead else { return .failure(Failure(.accessDenied)) }
+    let began = ProcessInfo.processInfo.systemUptime
     let original: Int
     let saved: [NSPasteboardItem]
     switch save() {
     case .failure(let failure): return .failure(failure)
     case .success(let was): (original, saved) = was
     }
-    do { try sendCopy() } catch {
+    // What a look saw, kept for the answer: the board had moved, or only their key had come. Neither is ever
+    // taken back, so a look that said no says no from then on.
+    final class Seen { var moved = false, key = false }
+    let seen = Seen()
+    let ours: () -> Bool = { [self] in
+      if boardCount != original { seen.moved = true } else if theyCopied(since: began) { seen.key = true }
+      return !seen.moved && !seen.key
+    }
+    // Nothing was sent, so nothing of this call's is on the board: `unchanged` unless the board itself moved.
+    let theirs = { Failure(.changed, seen.moved ? .skippedChanged : .unchanged) }
+    guard ours() else { return .failure(theirs()) }
+    do { try send(ours) } catch {
+      if seen.moved || seen.key { return .failure(theirs()) }
       guard boardCount != original else { return .failure(Failure(.sendFailed, .unchanged)) }
       Self.ownWrites += 1
       return .failure(Failure(.sendFailed, .skippedChanged))
     }
+    // A sender that was told no and came back all the same may have sent. Whatever is on the board is left there.
+    guard !seen.moved, !seen.key else { return .failure(Failure(.changed, .skippedChanged)) }
 
     // AppKit can advance the count multiple times during a single Copy. Pin
     // the first different value observed and never follow a later generation.
@@ -192,9 +245,13 @@ struct Clipboard {
     }
     guard observed != original else { return .failure(Failure(.timeout)) }
     Self.ownWrites += 1   // The Copy this thread sent changed the board, whether or not it is put back below.
+    // A copy or cut key of theirs since the save: this change is theirs, or theirs is on its way. Not read.
+    guard !theyCopied(since: began) else { return .failure(Failure(.changed, .skippedChanged)) }
     pause() // Give the owner a chance to finish supplying the declared data.
     let copied = Self.onBoard { board.changeCount == observed ? contents(includeTypes: includeTypes) : nil }
     guard let result = copied else { return .failure(Failure(.changed, .skippedChanged)) }
+    // And once more before anything is put back over it: their key may have come while the copy was read.
+    guard !theyCopied(since: began) else { return .failure(Failure(.changed, .skippedChanged)) }
     let status = restore(saved, replacing: observed)
     guard status != .skippedChanged else { return .failure(Failure(.changed, status)) }
     switch result {
@@ -476,7 +533,10 @@ extension Clipboard {
           }
           act.systemChrome = false
           act.keys = [try Keys.parseCombo("cmd+c")]
-          content = try copy(includeTypes: types) {
+          content = try copy(includeTypes: types) { ours in
+            // The act asks this last, right before Copy goes out (ActRequest.beforeSend). What it throws is the
+            // act's refusal, and the answer says `changed`.
+            act.beforeSend = { if !ours() { throw ScreenError(.failed, "the clipboard is not the one that was saved for this copy") } }
             do { try send(act) } catch let error as ScreenError {
               deliveryError = error.code
               throw error
