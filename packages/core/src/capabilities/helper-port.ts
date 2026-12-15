@@ -13,8 +13,8 @@ import { join } from 'node:path'
 import { ScreenRefusal } from '../types.ts'
 import type { Caller, DisplayInfo, Frame, ScreenErrorCode, Size, WindowInfo } from '../types.ts'
 import { noteSent } from './sent.ts'
-import { ACT_EFFECTS, clamp, RoiPressGuard } from './types.ts'
-import type { ActEffect, ActRequest, ActResult, ActTiming, BlockedBy, CaptureRect, Choice, MouseButton, MouseState, VlaSurface, VlaSurfaceView } from './types.ts'
+import { ACT_EFFECTS, clamp, KEYBOARD_AFTER, RoiPressGuard } from './types.ts'
+import type { ActEffect, ActRequest, ActResult, ActTiming, BlockedBy, CaptureRect, Choice, KeyboardAfter, MouseButton, MouseState, VlaSurface, VlaSurfaceView } from './types.ts'
 
 export const HELPER_SOCKET = join(homedir(), 'Library/Application Support/Clara Screen/screen.sock')
 export const HELPER_PROTOCOL_VERSION = 1
@@ -1240,6 +1240,9 @@ export class HelperClient {
       ...(typeof reply.caret_at_end === 'boolean' ? { caretAtEnd: reply.caret_at_end } : {}),
       ...(chromeOpened ? { chromeOpened } : {}),
       ...(chromeClosed ? { chromeClosed } : {}),
+      ...(typeof reply.context_menu === 'boolean' ? { contextMenu: reply.context_menu } : {}),
+      // Only a word of the closed set is lifted: one this host does not know says nothing here.
+      ...(KEYBOARD_AFTER.includes(reply.keyboard) ? { keyboard: reply.keyboard as KeyboardAfter } : {}),
       ...(blockedBy ? { blockedBy } : {}),
       ...(reply.acted && typeof reply.acted === 'object' ? { acted: { role: reply.acted.role, label: reply.acted.label, ...(reply.acted.secure === true ? { secure: true } : {}) } } : {}),
       ...(tried ? { tried } : {}),

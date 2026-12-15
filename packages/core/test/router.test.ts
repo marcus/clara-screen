@@ -293,6 +293,28 @@ test('a changed title or a window above the app only unsettles a click whose ver
   }
 })
 
+test('an intent carries in its detail where the app says its keyboard is after the click, and whether a context click opened a menu', async () => {
+  const { desktop, router } = setup()
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', basis: ['focus'], keyboard: 'target' })
+  const pressed = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual([pressed.ok, pressed.backendUsed, pressed.detail?.keyboard, 'contextMenu' in (pressed.detail ?? {})], [true, 'ax', 'target', false])
+  for (const keyboard of ['elsewhere', 'none']) {
+    desktop.onAct = () => ({ method_used: 'event', effect: 'changed', basis: ['pixels'], keyboard })
+    const sent = await router.click(MAIL, { name: 'Save', role: 'button' }, { strategy: 'event' })
+    assert.deepEqual([sent.ok, sent.backendUsed, sent.detail?.keyboard], [true, 'window_event', keyboard])
+  }
+  // A context click: what the app said of its menu, a false as much as a true.
+  for (const context_menu of [true, false]) {
+    desktop.onAct = () => ({ method_used: 'event', effect: 'changed', basis: context_menu ? ['chrome', 'menu'] : ['chrome'], chrome_opened: [92], context_menu })
+    const right = await router.click(MAIL, { name: 'Save', role: 'button' }, { strategy: 'event', button: 'right' })
+    assert.deepEqual([right.ok, right.detail?.contextMenu, right.detail?.effect, 'keyboard' in (right.detail ?? {})], [true, context_menu, 'changed', false])
+  }
+  // A reply that says neither adds neither.
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', basis: ['state'] })
+  const silent = await router.click(MAIL, { name: 'Save', role: 'button' })
+  assert.deepEqual(['keyboard' in (silent.detail ?? {}), 'contextMenu' in (silent.detail ?? {})], [false, false])
+})
+
 test('borrowFocus requires foreground permission even when the key goes through AX', async () => {
   const press = { act: 'press', window: MAIL, target: { ref: 'e3' }, method: 'ax', borrowFocus: true } as const
   const busy = sessionFor({ config: { defaultProfile: 'concurrent' }, userActive: () => true })

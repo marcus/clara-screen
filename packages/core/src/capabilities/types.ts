@@ -201,6 +201,10 @@ export interface Choice {
   filtered?: true
 }
 
+/** What an act's reply says of the app's keyboard, set against the element acted on (`ActResult.keyboard`). */
+export type KeyboardAfter = 'target' | 'elsewhere' | 'none'
+export const KEYBOARD_AFTER: readonly KeyboardAfter[] = ['target', 'elsewhere', 'none']
+
 export interface ActResult {
   /**
    * Whether the act put input into the app, where the backend says: a key, a pointer event, a scroll, an
@@ -267,6 +271,24 @@ export interface ActResult {
   chromeOpened?: number[]
   /** System-chrome windows closed by this act. */
   chromeClosed?: number[]
+  /**
+   * After a click or a press with the right button, or with Control held: whether the app named a menu of this
+   * window as open once the click had gone, where it named none before. `menu` is in `basis` beside a true. A
+   * window above the app that came up beside a false (`chromeOpened`) is no menu of this window: a tooltip, a
+   * banner. Absent where the helper did not ask: a menu was open before the click, the click changed something
+   * where it landed and no window came up, the click was pressed through accessibility on an element, or the
+   * helper is from before this field.
+   */
+  contextMenu?: boolean
+  /**
+   * Where the app said its keyboard was once a click, a press or a focus act had settled, set against the element
+   * acted on: `target` (that element is a place to type, and the app names it, or something inside it, as its
+   * focused element: keys sent to the app go into it), `elsewhere` (the app names another element) or `none` (the
+   * app says it has no focused element). Absent where nothing can be said: the app did not answer, it names
+   * something the element is inside, the element has the keyboard and is no place to type, the act was in system
+   * chrome or at a point where accessibility names no element, or the helper is from before this field.
+   */
+  keyboard?: KeyboardAfter
   /** A window in front that took the input instead. */
   blockedBy?: BlockedBy
   /**

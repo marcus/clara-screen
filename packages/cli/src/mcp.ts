@@ -451,6 +451,8 @@ const inputWent = (entry: BatchStepResult): boolean =>
   [entry.error, isObject(entry.result) ? entry.result.error : undefined].some(e => isObject(e) && (e.code === 'inconclusive'
     || (isObject(e.detail) && (READ_FIRST.has(e.detail.reason) || Number(e.detail.typedChars) > 0 || Number(e.detail.combosSent) > 0))))
 const isOpened = (window: unknown) => window === '$new' || window === '$opened'
+/** The window a step names, as the plan of a batch keeps it: its number, or one word for a window a step before it is to open. */
+const windowKey = (window: unknown): number | '$new' => isOpened(window) ? '$new' : Number(window)
 
 function intentArgs(input: Args, prefix = ''): Args {
   if (input.intent === undefined) return input
@@ -531,7 +533,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     await rehearse(runtime, call.tool, args, `steps[${i}]: `)
   }
   // A read or a step in another window does not remove the dependency, and neither does a step in this window
-  // that leaves the keyboard where it is. The next step in this window that places the keyboard decides.
+  // that leaves the keyboard where it is. The next step in this window that writes keyboard focus itself decides,
+  // or a click or a press before the keys that is seen to take the keyboard (takesKeysOver).
   // For each window, how the keys that come next in it and name no element are written (unaimedKeys).
   const keyboardNext = new Map<number | '$new', Unaimed>()
   // The steps that keys naming no element follow in their window and that have to be seen to do what they are
@@ -547,25 +550,42 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   // written. One that fails leaves the window and the keyboard as they were, so the keys are held back for it in
   // a batch told to go on as well.
   const keysAfter = new Map<object, Unaimed>()
+  // A click or a press takes such keys over from the steps before it only by what it answers (takesKeysOver), so
+  // the plan counts on none to place the keyboard: every step back to one that writes keyboard focus itself is
+  // held to the rule. These are the held steps that a click or a press follows before their keys. Such a step has
+  // not the last word on those keys, since the click after it may take them over. So what the rule has against
+  // it, or that it failed in a batch told to go on, does not end the batch at the step: it is kept (`kept`) until
+  // a later click or press is seen to take the keys over, and holds them back where none is.
+  const clickFollows = new Set<object>()
+  const clickNext = new Set<number | '$new'>()
+  // What the caller wrote on a held step itself, before the rule's own requirement is put on it.
+  const asked = new Map<object, true | 'changed'>()
   for (const call of calls.toReversed()) {
     if (call.tool !== 'desktop_act' && call.tool !== 'desktop_intent') continue
-    const window = isOpened(call.args.window) ? '$new' : Number(call.args.window)
+    const window = windowKey(call.args.window)
     const action = call.tool === 'desktop_act' ? call.args.act : call.args.verb
     const next = keyboardNext.get(window)
     const click = action === 'click' || action === 'press'
     if (next && (click || opensOrSelects(call.tool, action, call.args))) {
       beforeKeys.set(call, !click ? 'opens' : aimsByPoint(call.tool, call.args) ? 'point' : 'element')
+      if (call.requireEffect === true || call.requireEffect === 'changed') asked.set(call, call.requireEffect)
       if (!call.args.expect && call.requireEffect === undefined) call.requireEffect = true
     }
     if (next && answersForKeys(call.tool, action, call.args)) keysAfter.set(call, next)
+    if (clickNext.has(window) && (beforeKeys.has(call) || keysAfter.has(call))) clickFollows.add(call)
     const unaimed = unaimedKeys(call.tool, call.args)
-    if (unaimed) keyboardNext.set(window, unaimed)
+    if (unaimed) { keyboardNext.set(window, unaimed); clickNext.delete(window) }
     // Keys that name no element go where the last step that placed the keyboard put it. A scroll, a value written
     // or a control opened between the click and the keys is not known to place it, so the keys are still the
-    // click's to answer for.
-    else if (placesKeyboard(call.tool, action, call.args)) keyboardNext.delete(window)
+    // click's to answer for. A step that writes keyboard focus itself ends the walk: the keys are that step's.
+    else if (placesKeyboard(call.tool, action, call.args)) { keyboardNext.delete(window); clickNext.delete(window) }
+    else if (next && click) clickNext.add(window)
   }
   const unverified: number[] = []
+  // What a held step that a click or a press follows did not show, by window: the first such step since a click
+  // or a press was last seen to take the keyboard there. `missed` is what the rule for keys that name no element
+  // has against a step that was delivered. It is absent for a step that failed in a batch told to go on.
+  const kept = new Map<number | '$new', { step: number; missed?: ScreenRefusal }>()
   const results: BatchStepResult[] = []
   let failedAt: number | undefined
   let tookFocus: boolean | null = null
@@ -593,8 +613,29 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       // Whether the step's tool was called. An act or an intent says what it sent itself. One that is refused here
       // before that (the window it was to act in never opened, the hold on the foreground was lost) sent nothing.
       let called = false
+      // This step's keys, where the rule for keys that name no element refused them for a step before them.
+      let refused: Unaimed | undefined
       try {
         await beforeStep()
+        // Keys that name no element, in a window where a step before them is kept: no click or press since was seen
+        // to take the keyboard, so they are not sent and the batch ends, told to go on or not. Every step before
+        // them has run and says in its own entry what it did. This is asked after whatever else holds a step back
+        // before anything of it is sent, so a batch that lost its hold on the foreground says that first.
+        const blind = unaimedKeys(call.tool, call.args)
+        const waiting = blind ? kept.get(windowKey(call.args.window)) : undefined
+        if (blind && waiting?.missed) {
+          // The step was delivered and not seen to do what it was for: the refusal is the keys' own.
+          refused = blind
+          throw keysKept(i, blind, waiting.step, waiting.missed)
+        }
+        if (blind && waiting) {
+          // The step failed, and its own error is where a caller reads that the keys were held, as where the batch
+          // ends at the step itself.
+          const failed = results[waiting.step]!
+          const said = failed.error ?? (isObject(failed.result) && isObject(failed.result.error) ? failed.result.error as NonNullable<BatchStepResult['error']> : undefined)
+          if (said) failed.error = { ...said, message: `${said.message.replace(/\.\s*$/, '')}. ${keysHeld(waiting.step, blind, i)}`, detail: { ...said.detail, keysHeld: true } }
+          break
+        }
         const input = { ...call.args }
         let resolved: number | undefined
         if (anchors.has(i)) {
@@ -634,9 +675,29 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           const verified = isObject(result) && isObject(result.verification) && result.verification.outcome === 'verified'
           const intercepted = call.tool === 'desktop_act' && isObject(result) && result.blockedBy
           const state = stateRead(call.tool, call.args, result)
-          const missed = intercepted
+          const rule = beforeKeys.get(call), wrote = asked.get(call)
+          let missed = intercepted
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
-            : call.requireEffect ? effectMissed(i, result, call.requireEffect, state, beforeKeys.get(call), keysAfter.get(call), call.args.button === 'right') : undefined
+            : call.requireEffect ? effectMissed(i, result, call.requireEffect, state, rule, keysAfter.get(call), call.args.button === 'right') : undefined
+          // The keyboard in the element acted on answers for the keys after the step. What the caller wrote on the
+          // step itself is still held against it, as on a step with no keys after it.
+          if (!missed && wrote && keyboardOf(result) === 'target') missed = effectMissed(i, result, wrote, state)
+          // A held step that a click or a press follows before its keys: what the rule has against it is kept
+          // for those keys and the batch goes on, since that click may take them over. What the caller wrote on
+          // the step itself ends the batch here, in the words of a step with no keys after it.
+          let waits = false
+          if (missed && !intercepted && rule && clickFollows.has(call)) {
+            const plain = wrote ? effectMissed(i, result, wrote, state) : undefined
+            if (plain) missed = plain
+            else {
+              if (!kept.has(windowKey(call.args.window))) kept.set(windowKey(call.args.window), { step: i, missed })
+              missed = undefined
+              waits = true
+            }
+          }
+          // A click or a press that was seen to take the keyboard answers for the keys after it from here on:
+          // nothing kept from the steps before it holds them back.
+          if (!missed && !waits && rule && rule !== 'opens' && takesKeysOver(result)) kept.delete(windowKey(call.args.window))
           if (missed) entry = { ...entry, ok: false, error: missed.toJSON() }
           // A click that left its control closed is listed whatever else was seen to change: that does not show
           // that the click did what it was sent for.
@@ -670,7 +731,14 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       // back in this mode as in the other, and here the step's error says so, with the ways to write the batch so
       // that they go.
       const went = !entry.ok && inputWent(entry)
-      const held = entry.ok ? undefined : keysAfter.get(call)
+      const planned = entry.ok ? undefined : keysAfter.get(call)
+      // A failed step that a click or a press follows before those keys does not end a batch told to go on: that
+      // click may take the keys over. The failure is kept for them, and they are held back where no click does.
+      const follows = !!planned && !went && args.continueOnError === true && clickFollows.has(call)
+      if (follows && !kept.has(windowKey(call.args.window))) kept.set(windowKey(call.args.window), { step: i })
+      // The keys that are held back where the batch ends at this step: those planned on it, unless the batch goes
+      // on to such a click, and the step's own where the rule refused them.
+      const held = follows ? undefined : planned ?? refused
       const told = entry.error ?? failure
       if (held && told && !went && args.continueOnError === true && told.detail?.reason !== 'click_unseen') {
         entry.error = { ...told, message: `${told.message.replace(/\.\s*$/, '')}. ${keysHeld(i, held)}`, detail: { ...told.detail, keysHeld: true } }
@@ -797,6 +865,52 @@ function cameUp(result: unknown): boolean {
 }
 /** The ways of a click that the app answers itself: a press through accessibility, and the key of a control in a page. */
 const PRESSED: ReadonlySet<string> = new Set(['ax', 'ax_focus_key'])
+/**
+ * Where the app said its keyboard was once a click, a press or a focus act had settled, set against the element
+ * acted on: `keyboard` on an act result, `detail.keyboard` on an intent's. `target` is that element, a place to
+ * type, with the keyboard in it. `elsewhere` and `none` are another element and no element. Nothing where the
+ * helper had no word on it.
+ */
+function keyboardOf(result: unknown): string | undefined {
+  const r = result as { keyboard?: unknown; detail?: { keyboard?: unknown } } | null
+  const word = r?.keyboard ?? r?.detail?.keyboard
+  return typeof word === 'string' ? word : undefined
+}
+/**
+ * Whether the app named a menu of the window as open after a click with the right button or with Control held:
+ * `contextMenu` on an act result, `detail.contextMenu` on an intent's. Nothing where the helper did not ask.
+ */
+function contextMenuOf(result: unknown): boolean | undefined {
+  const r = result as { contextMenu?: unknown; detail?: { contextMenu?: unknown } } | null
+  const menu = r?.contextMenu ?? r?.detail?.contextMenu
+  return typeof menu === 'boolean' ? menu : undefined
+}
+/**
+ * The ways of a click or a press that put the keyboard where it lands, as far as the way alone says: a pointer
+ * click (as window events, with the real pointer, in a page over DevTools, by a pointer model, and an intent's
+ * routes for those) and keyboard focus written to the control before its key. A press through accessibility
+ * (`ax`) is none: the app answers it, and neither a pointer click nor a focus write goes with it. A way that no
+ * helper says (`auto`, `unknown`) is none either.
+ */
+const PLACES: ReadonlySet<string> = new Set(['event', 'foreground', 'cdp', 'ax_focus_key', 'window_event', 'vla', 'vla+cdp', 'vla+foreground'])
+/**
+ * Whether a click or a press that was sent takes keys naming no element over from the steps before it, so that
+ * nothing those steps failed to show holds the keys back. That is read from what the step answered, never from
+ * its kind. Where the reply says where the app's keyboard is (keyboardOf), that decides, however the click went:
+ * in the element acted on it does, and on another element or on none it does not, since a button pressed by a
+ * pointer event leaves the keyboard where it was in most apps. Where the reply has no word on it (an older
+ * helper, an app that did not answer, an element that is no place to type), a step that found its field with the
+ * keyboard (`already` and `focused`) does, and any other goes by its way (PLACES): the helper's own word for an
+ * intent too (`detail.methodUsed`), and its route (`backendUsed`) where the helper said none.
+ */
+function takesKeysOver(result: unknown): boolean {
+  const word = keyboardOf(result)
+  if (word !== undefined) return word === 'target'
+  if (saidAlready(result) && hasKeyboard(result)) return true
+  const r = result as { methodUsed?: unknown; backendUsed?: unknown; detail?: { methodUsed?: unknown } } | null
+  const way = r?.methodUsed ?? r?.detail?.methodUsed ?? r?.backendUsed
+  return typeof way === 'string' && PLACES.has(way)
+}
 /** How keys or text that name no element are written: with no target at all, or with a point in a window. */
 type Unaimed = 'bare' | 'point'
 /**
@@ -822,18 +936,19 @@ const unaimedSaid = (keys: Unaimed): string => keys === 'point' ? 'name a point 
  * Whether a step of a batch puts the keyboard somewhere itself, so that keys naming no element after it go where
  * it put them and a click before it no longer answers for them. That is read from what the helper does for the
  * step, not from whether the step names a target: a step places the keyboard only if the helper writes keyboard
- * focus or sends a click for it. So it is a click or a press; a focus on an element; text or keys for an element
- * under method auto, event or foreground, where the element is focused before the first key; text for an element
- * under `method: "ax"` only with `confirm`, for which the field is focused (without it the text is inserted
- * through accessibility and no focus is written); and on a page text or keys with a point, which is clicked first.
- * Every other act and intent is not known to place it: a scroll, a drag, an action, a value written to a field
+ * focus for it. So it is a focus on an element; text or keys for an element under method auto, event or
+ * foreground, where the element is focused before the first key; text for an element under `method: "ax"` only
+ * with `confirm`, for which the field is focused (without it the text is inserted through accessibility and no
+ * focus is written); and on a page text or keys with a point, which is clicked first. A click or a press is none
+ * by its kind: a press through accessibility writes no focus and sends no pointer click, and a pointer click on a
+ * button leaves the keyboard where it was. It takes the keys over only by what it answers once it was sent
+ * (takesKeysOver). Every other act and intent is not known to place it: a scroll, a drag, an action, a value written to a field
  * (`set_value`, and `set_field`, whose first route is that write), a menu command, a choice in a dropdown, the
  * answer to a page's dialog, a focus that names no element, which brings the window forward and moves nothing in
  * it, and text or keys with a point in a window, which are such keys themselves. `action` is the act's kind or the
  * intent's verb.
  */
 function placesKeyboard(tool: string, action: unknown, args: Args): boolean {
-  if (action === 'click' || action === 'press') return true
   if (tool !== 'desktop_act' || !given(args, 'target')) return false
   const point = aimsByPoint(tool, args), page = toPage(args)
   // A page has no focus act, and the helper refuses one at a point.
@@ -859,23 +974,33 @@ const opensOrSelects = (tool: string, action: unknown, args: Args): boolean =>
   tool === 'desktop_intent' ? action === 'choose' || action === 'menu' : action === 'action' && verbOf(args.name) !== 'scroll_to'
 /**
  * Whether keys naming no element after a step were planned on it, so that they are held back where it fails: a
- * step that places the keyboard (placesKeyboard); any other focus, text or keys with a target of their own that
+ * click or a press; a step that places the keyboard (placesKeyboard); any other focus, text or keys with a target of their own that
  * are not such keys themselves (a focus at a point, which the helper refuses, and text for an element under
  * `method: "ax"`, which goes into the field with no focus written); a value written to a field (`set_value`,
  * `set_field`), which leaves the keyboard in its field where it goes by keys, and in a page, where the field is
- * pressed first; and a step that was to open or select something (opensOrSelects). Only the first take the keys
- * over from a click before them. Where any of them fails the keys are held back for it all the same: a Return
+ * pressed first; and a step that was to open or select something (opensOrSelects). Only a step that places the
+ * keyboard takes the keys over from a click before it by its kind, and a click or a press by what it answers.
+ * Where any of them fails the keys are held back for it all the same: a Return
  * after a field that took nothing is not pressed, and neither are arrow keys after a list that did not open.
  */
 const answersForKeys = (tool: string, action: unknown, args: Args): boolean =>
-  placesKeyboard(tool, action, args) || action === 'set_value' || action === 'set_field' || opensOrSelects(tool, action, args)
+  action === 'click' || action === 'press' || placesKeyboard(tool, action, args) || action === 'set_value' || action === 'set_field' || opensOrSelects(tool, action, args)
   || (tool === 'desktop_act' && (action === 'focus' || action === 'type' || action === 'keys') && given(args, 'target') && !unaimedKeys(tool, args))
 /**
  * What a failed step says in a batch told to go on, when keys that name no element were planned on it: that they
  * were not sent, and the two ways to write the batch so that they are.
  */
-const keysHeld = (step: number, keys: Unaimed): string =>
-  `The keys after steps[${step}] ${unaimedSaid(keys)}, so they go wherever the keyboard is. They were planned for what this step was to do, and it failed: they were not sent, and the batch ended here, with continueOnError too. Give those keys the element they belong to as their target. Where they belong to none (a shortcut for the whole window, a view with nothing to name), send this step in a call of its own.`
+const keysHeld = (step: number, keys: Unaimed, at?: number): string =>
+  `The keys after steps[${step}] ${unaimedSaid(keys)}, so they go wherever the keyboard is. They were planned for what this step was to do, and it failed: they were not sent, and the batch ended ${at === undefined ? 'here' : `before them, at steps[${at}], since no click or press after this step was seen to take the keyboard`}, with continueOnError too. Give those keys the element they belong to as their target. Where they belong to none (a shortcut for the whole window, a view with nothing to name), send this step in a call of its own.`
+/**
+ * What keys that name no element answer where a step before them was delivered and not seen to do what it was
+ * for, and no click or press after that step was seen to take the keyboard (`kept` in runBatch). The keys are not
+ * sent, and the refusal is theirs: every step before them has run, and each says in its own entry what it did.
+ * `plannedOn` is the detail of the stop that step would have answered with those keys straight after it.
+ */
+const keysKept = (step: number, keys: Unaimed, on: number, missed: ScreenRefusal): ScreenRefusal =>
+  new ScreenRefusal('no_effect', `steps[${step}] was not sent: its keys ${unaimedSaid(keys)} and would go wherever the keyboard is. They were planned on steps[${on}], which was not seen to do what it was sent for, and no click or press after it was seen to take the keyboard. Every step before these keys has run, and each says in its own entry what it did. Look at the window, then send the keys in a call of their own, with the element they belong to as their target.`,
+    { retryable: false, detail: { step, reason: 'click_unseen', keysHeld: true, plannedOn: { ...missed.detail } } })
 /** Whether a click or press step is aimed by a point (a window point, or a pixel of a picture) and not by an element. */
 function aimsByPoint(tool: string, args: Args): boolean {
   try {
@@ -898,6 +1023,11 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
   const effect = effectOf(result) ?? 'unknown'
   const unseen = keysNext ? { reason: 'click_unseen' } : {}
   const click = keysNext === 'point' || keysNext === 'element'
+  // The app names the element this click or press acted on, a place to type, as the one with its keyboard: the
+  // keys after it go into that element, whatever else was or was not seen to change. That is what the rule asks
+  // of the step, so nothing below is held against it, but for a control that still reads closed, which is no
+  // place to type and says so of itself.
+  if (click && keyboardOf(result) === 'target' && !leftClosed(result)) return undefined
   const incidental = isObject(result) && (result.incidentalChange || (isObject(result.detail) && result.detail.incidentalChange))
   if (incidental) return new ScreenRefusal('no_effect', `steps[${step}] changed the title or chrome. Verify the target before continuing.`,
     { retryable: false, detail: { step, effect, ...unseen, incidentalChange: true } })
@@ -933,12 +1063,20 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
     // window's picture is one of those two, and the window is the click's own: the keys after it were written for
     // it. A right click is known by its button too. Its menu counts beside keyboard focus that moved as well, and
     // for it only a window that came up counts: one that went is no menu.
+    //
+    // A helper that asks the app for its open menu after a click with the right button or with Control held says
+    // what it found (contextMenuOf), and that is taken before the button: the window is the click's own where the
+    // app names a menu, and where it names none the window is something that came up beside the click (a tooltip,
+    // a banner) and is elsewhere, like any other. A reply with no word on it is read by the button, as before.
     const basis = basisOf(result)
-    const own = basis !== undefined && basis.includes('chrome') && (right ? cameUp(result) : basis.every(kind => ELSEWHERE.has(kind)))
+    const menu = contextMenuOf(result)
+    const own = basis !== undefined && basis.includes('chrome') && (menu ?? (right ? cameUp(result) : basis.every(kind => ELSEWHERE.has(kind))))
     const at = basis?.filter(kind => kind === 'chrome' ? own : !ELSEWHERE.has(kind))
     if (click && !closed && effect === 'changed' && (keysNext === 'point' || !PRESSED.has(how ?? '')) && at !== undefined && at.every(kind => kind === 'focus')) {
-      const seen = at.length ? 'keyboard focus moved' : basis?.includes('chrome') ? 'no window came up for it and what changed is elsewhere' : 'what changed is elsewhere in the window'
-      return new ScreenRefusal('no_effect', `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing where it clicked: ${seen}, which does not show that the click arrived. The keys after it ${keys === 'point' ? unaimedSaid(keys) : 'have no target'} and go wherever the keyboard is: look at the window first, or set requireEffect false on the click to let them follow.`,
+      const seen = at.length ? 'keyboard focus moved'
+        : menu === false && cameUp(result) ? 'the window that came up above the app is no menu of this window'
+        : basis?.includes('chrome') ? 'no window came up for it and what changed is elsewhere' : 'what changed is elsewhere in the window'
+      return new ScreenRefusal('no_effect', `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing where it clicked: ${seen}, which does not show that the click arrived. The keys after it ${keys === 'point' ? unaimedSaid(keys) : 'have no target'} and were not sent: they would go wherever the keyboard is. Look at the window, then send them in a call of their own, with the element they belong to as their target.`,
         { retryable: false, detail: { step, effect, ...unseen, basis: basisOf(result), ...(how ? { methodUsed: how } : {}) } })
     }
     if (!closed && (effect === 'changed' || (effect !== 'no_effect' && required !== 'changed'))) return undefined

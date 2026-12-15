@@ -903,6 +903,7 @@ public final class Runner<P: Platform> {
     var axEffect: Effect?
     var targeted = false   // the action was aimed at the state read, so no change means no effect
     var acted = elementInfo   // what the action was aimed at, named in the reply
+    var actedOn = element     // the same as the element itself: where the keyboard ends up is set against it
     let semantic = plan == .axAction ? a.action.flatMap(Semantic.parse) : nil
     var verbAnswer: (() -> (effect: Effect, extra: JSON))?   // what a state verb did, to be asked once the settle time has passed
     var menuReleased: Bool?   // choose put up a menu, which held the desktop's keyboard: whether it is closed again
@@ -926,6 +927,7 @@ public final class Runner<P: Platform> {
       let under = platform.pickCandidates(pid: w.pid, at: p)
       if plan == .events { try refuseSecure(under.filter { $0.window == nil || $0.window == w.id }.map(\.info)) }
       acted = Self.underPoint(under, w)
+      actedOn = Self.elementUnderPoint(under, w)
     }
 
     // A click on system chrome shows in other windows, not its own: the menu bar looks the same with Control Center open.
@@ -939,9 +941,10 @@ public final class Runner<P: Platform> {
     let menuBefore: Bool? = context ? platform.openMenu(window: w) != nil : nil
     // An accessibility press says it was delivered, not what it did, so the app's focused element is read around it
     // too: focus that went to something else is a sign of what it did. A focus act is judged by where the keyboard
-    // ended up.
+    // ended up. The read keeps its error (FocusReading): an app that did not answer has not said that nothing has
+    // its keyboard.
     let pressedByRef = element != nil && semantic == nil && [.axPress, .axShowMenu, .axAction, .webClick].contains(plan)
-    var focusedBefore: P.Element? = pointerClick || pressedByRef || plan == .axFocus ? platform.focusedElement(pid: w.pid) : nil
+    var focusedBefore: FocusReading<P.Element>? = pointerClick || pressedByRef || plan == .axFocus ? platform.focusReading(pid: w.pid) : nil
     // Another window of the app that opens or closes (a sheet, a dialog, a document a double click opened) shows a
     // click or a press did something where the picture near the point and the pressed element's state do not.
     let othersBefore: Set<UInt32>? = pointerClick || pressedByRef ? platform.appWindows(pid: w.pid).subtracting([w.id]) : nil
@@ -951,7 +954,7 @@ public final class Runner<P: Platform> {
       guard !pointerClick else { return }
       pointerClick = true
       chromeBefore = platform.chromeWindows()
-      focusedBefore = platform.focusedElement(pid: w.pid)
+      focusedBefore = platform.focusReading(pid: w.pid)
       probeBefore()
     }
     // What a point click's accessibility pick acted on, with its state before, and whether focus was what it set.
@@ -1117,6 +1120,7 @@ public final class Runner<P: Platform> {
       let c = ladder!
       if c.above {
         acted = c.info
+        actedOn = c.control
         extra["picked"] = Self.named(c.info)
       }
       if c.rungs.first == .press { try checkHeader(c.control, c.info) }
@@ -1178,6 +1182,7 @@ public final class Runner<P: Platform> {
         }
         if handled {
           acted = cands[i].info
+          actedOn = cands[i].element
           extra["picked"] = AXTree.shortRole(cands[i].info.role) + (cands[i].info.label.isEmpty ? "" : " \"\(AXTree.clean(cands[i].info.label, 40))\"")
         }
       }
@@ -1191,6 +1196,7 @@ public final class Runner<P: Platform> {
         methodUsed = "event"
         // Nothing was pressed, so the click goes to the point, and the reply names what is under it.
         acted = Self.underPoint(allCands, w)
+        actedOn = Self.elementUnderPoint(allCands, w)
         probeBefore()
         try sendPointer(a, w, p, start: start, foreground: false, d)
       }
@@ -1481,6 +1487,17 @@ public final class Runner<P: Platform> {
     }
     if let after = platform.window(w.id), after.title != w.title { reply["window_title"] = after.title }
 
+    // The app's focused element once the act has gone: read once, with its error kept, and only when a look below
+    // asks for it. Those looks share the one read.
+    var focusedAfter: FocusReading<P.Element>?
+    func focusAfter() -> FocusReading<P.Element> {
+      if let read = focusedAfter { return read }
+      let read = platform.focusReading(pid: w.pid)
+      focusedAfter = read
+      return read
+    }
+    var cameUp = false   // a window above the app layer came up during the act
+
     // What the act changed, and what says so (Evidence). First the act's own reading: the state of the element it
     // was aimed at, or what a typed field holds.
     if let axEffect {
@@ -1488,10 +1505,14 @@ public final class Runner<P: Platform> {
     } else if let element, let stateBefore {
       let read = Effect.ax(before: stateBefore, after: platform.state(element), targeted: targeted, focus: plan == .axFocus)
       if plan == .axFocus {
-        // Where the keyboard is now: on another element than before or, where the app could not say before, on the
-        // element asked for or inside it.
-        let now = platform.focusedElement(pid: w.pid)
-        let moved = now.map { n in focusedBefore.map { $0 != n } ?? isInside(n, element) } ?? false
+        // Where the keyboard is now: on another element than before or, where the app named none before, on the
+        // element asked for or inside it. An element off the branch of the one asked for is not where this act was
+        // to put the keyboard: focus that went there shows nothing of what the act is for (FieldFocus).
+        let now = focusAfter()
+        var moved = false
+        if case .named(let named) = now, judged(now, against: element) != .elsewhere {
+          if case .named(let was)? = focusedBefore { moved = was != named } else { moved = isInside(named, element) }
+        }
         let verdict = Effect.focusAct(flag: read, hadFocus: stateBefore.focused == true, appFocusMoved: moved)
         if let kind = verdict.basis { evidence.add(verdict.effect, kind) }
       } else {
@@ -1559,18 +1580,31 @@ public final class Runner<P: Platform> {
       }
       if let c = StatusBar.changes(before: chromeBefore, after: after) {
         evidence.changed(.chrome)
-        if !c.opened.isEmpty { reply["chrome_opened"] = c.opened.map(Int.init) }
+        if !c.opened.isEmpty { reply["chrome_opened"] = c.opened.map(Int.init); cameUp = true }
         if !c.closed.isEmpty { reply["chrome_closed"] = c.closed.map(Int.init) }
       }
     }
-    // What pixels near the point miss: a menu that opened, or keyboard focus that moved to another element. Focus
-    // that appeared or went (one read nil) counts only against a definite no_effect, since a failed read looks the
-    // same. Focus is still read when all that changed so far is elsewhere, so the verdict says everything it rests on.
-    if evidence.effect != .changed, menuBefore == false, platform.openMenu(window: w) != nil { evidence.changed(.menu) }
-    if !evidence.changedAtTarget, pointerClick {
-      let focusedAfter = platform.focusedElement(pid: w.pid)
-      if let focusedBefore, let focusedAfter { if focusedBefore != focusedAfter { evidence.changed(.focus) } }
-      else if evidence.effect == .noEffect, (focusedBefore == nil) != (focusedAfter == nil) { evidence.changed(.focus) }
+    // What pixels near the point miss: a menu that opened, or keyboard focus that moved to another element.
+    //
+    // A context click is asked for its menu where nothing was seen to change, and also where a window above the app
+    // came up. That window is the click's menu, or it is something that came up beside the click (a tooltip, a
+    // banner), and only the app says which. The reply says what the read found (context_menu): a window that came
+    // up beside a false there is no menu of this window's. System chrome is read as it was and says nothing of it:
+    // what a click there opens is a panel of its own, which is no menu to accessibility.
+    if menuBefore == false, evidence.effect != .changed || (cameUp && !w.systemChrome) {
+      let menu = platform.openMenu(window: w) != nil
+      if menu { evidence.changed(.menu) }
+      if !w.systemChrome { reply["context_menu"] = menu }
+    }
+    // Focus that appeared or went counts only against a definite no_effect, and only on the app's own word both
+    // times: a read that failed is no answer, before the click or after it. Focus is still read when all that
+    // changed so far is elsewhere, so the verdict says everything it rests on.
+    if !evidence.changedAtTarget, pointerClick, let focusedBefore {
+      switch (focusedBefore, focusAfter()) {
+      case (.named(let was), .named(let named)): if was != named { evidence.changed(.focus) }
+      case (.named, .nothing), (.nothing, .named): if evidence.effect == .noEffect { evidence.changed(.focus) }
+      default: break
+      }
     }
     // Another window of the app came or went while the target stayed on screen. That counts against a state or a
     // picture that stayed the same, too.
@@ -1610,7 +1644,7 @@ public final class Runner<P: Platform> {
         evidence.changed(.windowClosed)
       }
       // Focus on what was pressed, inside it or around it is the press itself, not what it led to.
-      if !pointerClick, let focusedBefore, let now = platform.focusedElement(pid: w.pid), now != focusedBefore,
+      if !pointerClick, case .named(let was)? = focusedBefore, case .named(let now) = focusAfter(), now != was,
          !isInside(now, aimed.element), !isInside(aimed.element, now) {
         evidence.changed(.focus)
       }
@@ -1619,6 +1653,15 @@ public final class Runner<P: Platform> {
     // is the click arriving, and a window above the app layer that came and has gone again.
     if ladderSeen == .focused { evidence.unsettled(.focus) }
     if case .changed(let kinds)? = ladderSeen, kinds.contains(.chrome) { evidence.unsettled(.chrome) }
+    // Where the app says its keyboard is now, set against what the act was aimed at (KeyboardAfter). Keys sent to
+    // the app with no target go there, whatever this act was aimed at, so a caller that sends some next reads here
+    // whether the act put the keyboard where they were planned. It is the one read of the app's focused element the
+    // looks above share, and nothing is said where the app did not answer. System chrome is left out: what a click
+    // there opens belongs to no accessibility window, and often to another process.
+    if a.op == .click || a.op == .press || a.op == .focus, !w.systemChrome, let actedOn, let acted,
+       let word = keyboardAfter(focusAfter(), on: actedOn, acted) {
+      reply["keyboard"] = word.rawValue
+    }
     var effect = evidence.effect, basis = evidence.basis
     if let header, methodUsed == "ax" {
       reply["column_header"] = true
@@ -2547,7 +2590,7 @@ public final class Runner<P: Platform> {
   }
 
   /// Whether the element is a place to type (ClickLadder.takesCaret).
-  private func takesCaret(_ e: P.Element, _ i: NodeInfo) -> Bool {
+  func takesCaret(_ e: P.Element, _ i: NodeInfo) -> Bool {
     ClickLadder.takesCaret(role: i.role, subrole: i.subrole, listsSelection: platform.listsAttribute(e, "AXSelectedTextRange"),
                            holdsField: holdsField(e))
   }
@@ -2563,6 +2606,12 @@ public final class Runner<P: Platform> {
   static func underPoint(_ candidates: [(element: P.Element, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)],
                          _ w: WindowInfo) -> NodeInfo? {
     candidates.first { $0.window == w.id || (w.systemChrome && $0.window == nil) }?.info
+  }
+
+  /// The same, as the element itself.
+  static func elementUnderPoint(_ candidates: [(element: P.Element, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)],
+                                _ w: WindowInfo) -> P.Element? {
+    candidates.first { $0.window == w.id || (w.systemChrome && $0.window == nil) }?.element
   }
 
   /// The ladder for this act, or nil when it is not a plain left click on a ref inside web content, which goes the
