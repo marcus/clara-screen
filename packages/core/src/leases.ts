@@ -53,6 +53,19 @@ export const shownName = (caller: Pick<Caller, 'id' | 'name'>): string => shown(
 /** A caller as the helper's list of windows names the holder of a window: its id as `shown`, else its name. */
 export const listedAs = (caller: Pick<Caller, 'id' | 'name'>): string => shown(caller.id) || shown(caller.name) || 'another agent'
 
+/**
+ * What a call that waited in line for a lease is told when its caller's wait is withdrawn. Nothing was sent in any
+ * of the three. After a stop the session says which stop it was. A caller that gave back everything it holds, with
+ * a release that names no window, took its own waits back with it, and one whose session ended had them taken back.
+ * Either is said with its reason, and as every wait that ends without the lease is: the call can be made again, and
+ * waits again.
+ */
+function withdrawn(key: LeaseKey, reason: EndReason): ScreenRefusal {
+  if (reason === 'stopped') return new ScreenRefusal('stopped', 'screen control was stopped for this caller')
+  if (reason === 'released') return new ScreenRefusal('not_held', `this caller gave back everything it holds while this call waited for ${leaseLabel(key)}, which ended the wait. Nothing was sent`, { retryable: true, detail: { reason: 'released' } })
+  return new ScreenRefusal('busy', `the caller ended while waiting for ${leaseLabel(key)}. Nothing was sent`, { retryable: true, detail: { reason: 'caller_ended' } })
+}
+
 export class Leases {
   private held = new Map<LeaseKey, Lease>()
   private queues = new Map<LeaseKey, Waiter[]>()
@@ -153,11 +166,11 @@ export class Leases {
     return lease
   }
 
-  /** Ends what a caller holds and withdraws what it waits for: its session ended, or it was stopped. */
+  /** Ends what a caller holds and withdraws what it waits for: its session ended, it was stopped, or it gave everything back. */
   endCaller(callerId: string, reason: EndReason = 'caller_ended'): Lease[] {
     for (const [key, queue] of this.queues) for (const w of [...queue]) if (w.caller.id === callerId) {
       this.drop(key, w)
-      w.reject(reason === 'stopped' ? new ScreenRefusal('stopped', 'screen control was stopped for this caller') : new ScreenRefusal('busy', 'the caller ended while waiting'))
+      w.reject(withdrawn(key, reason))
     }
     return this.heldBy(callerId).map(l => this.end(l.key, reason)).filter(l => l !== undefined)
   }
