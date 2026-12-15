@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer } from 'node:net'
 import type { AddressInfo, Server, Socket } from 'node:net'
@@ -24,6 +24,7 @@ import { ScreenRefusal } from '../src/types.ts'
 import type { WindowInfo } from '../src/types.ts'
 import { matchMenuItems } from '../src/capabilities/ax-backend.ts'
 import { readMenuBar } from './menu-bar.ts'
+import { browserAnswers, headlessChrome, installedChrome } from './headless-chrome.ts'
 
 const refusal = (code: string) => (error: unknown) => error instanceof ScreenRefusal && error.code === code
 
@@ -3120,21 +3121,6 @@ test('a page cut to a capture rect crops unclipped screenshots offscreen, and th
   assert.equal('contextId' in fallbackEval.params, false)
 })
 
-const CHROME_PATHS = [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
-  '/usr/bin/google-chrome-stable',
-  '/usr/bin/google-chrome',
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-]
-const installedChrome = (): string | null => {
-  const wanted = process.env.CHROME_BIN
-  if (wanted) return existsSync(wanted) ? wanted : null
-  return CHROME_PATHS.find(p => existsSync(p)) ?? null
-}
-
 function jpegDimensions(jpeg: Uint8Array): [number, number] {
   for (let i = 2; i + 9 < jpeg.length;) {
     if (jpeg[i] !== 0xff) throw new Error('not a JPEG')
@@ -3147,25 +3133,95 @@ function jpegDimensions(jpeg: Uint8Array): [number, number] {
   throw new Error('no SOF header in JPEG')
 }
 
+// The tests below start a real browser, each through headlessChrome, which hands it over once it has started. A
+// browser that is still starting is not what they time.
+test('a browser that was started is waited for until it answers as a started one does, and one that does not is said not to have started', async () => {
+  // A stand-in for a browser that has printed its DevTools port. It answers an ask for its pages after `listAfter`
+  // ms, or never, lists its page from the `listsFrom`th ask on, and its page answers a command after `answers` ms,
+  // or never.
+  let asks = 0, listsFrom = 1
+  let listAfter: number | undefined = 0
+  let answers: (method: string) => number | undefined = () => 0
+  const held = new Set<ReturnType<typeof setTimeout>>()
+  const sockets: FakeSocket[] = [], closed = new Set<FakeSocket>()
+  const server = createHttpServer((req, res) => {
+    if (req.url !== '/json/list') { res.statusCode = 404; res.end(); return }
+    asks += 1
+    const listed = asks >= listsFrom ? [{ type: 'page', url: 'about:blank', title: '', webSocketDebuggerUrl: 'ws://stand-in/devtools/page/1' }] : []
+    if (listAfter !== undefined) held.add(setTimeout(() => res.end(JSON.stringify(listed)), listAfter))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+  const webSocket = (): WebSocketLike => {
+    const socket = new FakeSocket()
+    socket.respond = message => {
+      const after = answers(message.method)
+      if (after !== undefined) held.add(setTimeout(() => socket.emit('message', { data: JSON.stringify({ id: message.id, result: {} }) }), after))
+      return undefined
+    }
+    socket.addEventListener('close', () => closed.add(socket))
+    sockets.push(socket)
+    return socket
+  }
+  const first = ['Page.enable', 'Runtime.evaluate', 'Emulation.setDeviceMetricsOverride']
+  const settled = () => new Promise<void>(resolve => setTimeout(resolve, 0))
+  try {
+    // Slow to list its page and slow over each first command, and within the time a start is given: it has started.
+    // Its page takes 1.6 s over its first answer, which is longer than the 1.5 s the library waits for a page's
+    // first one. It was asked for its pages until it listed one, and its page was sent the first commands in turn.
+    let enabled = 0
+    listsFrom = 3; listAfter = 30; answers = method => method === 'Page.enable' && enabled++ === 0 ? 1_600 : 30
+    await browserAnswers(port, { limit: 5_000, webSocket })
+    assert.equal(asks, 3)
+    assert.deepEqual([...new Set(sockets[0]!.sent.map(m => m.method))], first)
+    assert.deepEqual(sockets[0]!.sent.at(-1)!.params, { width: 0, height: 0, deviceScaleFactor: 0, mobile: false }, 'an override that overrides nothing')
+    await settled()
+    assert.deepEqual([sockets.length, closed.has(sockets[0]!)], [1, true], 'one connection of its own, closed again')
+
+    // The same browser given less time than it takes: that is the start, and the error says which answer did not come.
+    const not = (what: string) => ({ message: `the browser did not start: ${what}` })
+    asks = 0; listsFrom = 1; listAfter = undefined
+    await assert.rejects(browserAnswers(port, { limit: 150, webSocket }), (error: Error) => {
+      assert.match(error.message, new RegExp(`^the browser did not start: it listed no page at its DevTools port in 0\\.15 s \\(no DevTools endpoint at http://127\\.0\\.0\\.1:${port}: .+\\)$`))
+      return true
+    })
+    // It answers and lists no page. The last ask may itself have run out of the time that was left.
+    asks = 0; listsFrom = Infinity; listAfter = 0
+    await assert.rejects(browserAnswers(port, { limit: 250, webSocket }), (error: Error) => {
+      assert.match(error.message, /^the browser did not start: it listed no page at its DevTools port in 0\.25 s \((its list had no page|no DevTools endpoint at .+)\)$/)
+      return true
+    })
+    assert.ok(asks > 1, 'asked again, not once')
+    // Its process ended before it listed a page: the wait ends with it.
+    asks = 0
+    await assert.rejects(browserAnswers(port, { limit: 2_000, webSocket, gone: () => asks > 0 }), not('it exited before it listed a page at its DevTools port (its list had no page)'))
+    assert.equal(asks, 1)
+    assert.equal(sockets.length, 1, 'no page, so no socket was opened')
+
+    // Its page answers none of its first commands, then all but the second, then all but the third. Each is given
+    // the time of the start and no other: not the 10 s the library gives a call.
+    listsFrom = 1
+    for (const silent of first) {
+      answers = method => method === silent ? undefined : 0
+      const before: number = sockets.length, began = Date.now()
+      await assert.rejects(browserAnswers(port, { limit: 300, webSocket }), not(`it gave no answer to ${silent}, one of its first commands, in 0.3 s`))
+      assert.ok(Date.now() - began < 5_000, `${silent}: waited for ${Date.now() - began} ms where it was given 300`)
+      await settled()
+      assert.deepEqual([sockets.length, closed.has(sockets.at(-1)!)], [before + 1, true], `${silent}: one connection, closed again`)
+      assert.equal(sockets.at(-1)!.sent.some(m => first.indexOf(m.method) > first.indexOf(silent)), false, `${silent}: nothing is sent after the command that got no answer`)
+    }
+  } finally {
+    for (const timer of held) clearTimeout(timer)
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
 test('CdpVlaSurface crops real Chrome Retina frames with non-zero y without sending clip or triggering viewport resize', { skip: installedChrome() ? false : 'no Chrome on this machine' }, async () => {
-  const profile = mkdtempSync(join(tmpdir(), 'clara-cdp-crop-'))
-  const proc = spawn(installedChrome()!, [
-    '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-    '--hide-scrollbars', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
-  ], { stdio: ['ignore', 'ignore', 'pipe'] })
+  const chrome = await headlessChrome(['--hide-scrollbars'])
   let cdp: CdpBackend | undefined
   try {
-    const port = await new Promise<number>((resolve, reject) => {
-      let stderr = ''
-      const timer = setTimeout(() => reject(new Error(`Chrome did not start: ${stderr}`)), 10_000)
-      proc.stderr.on('data', chunk => {
-        stderr += String(chunk)
-        const match = stderr.match(/DevTools listening on ws:\/\/[^:]+:(\d+)\//)
-        if (match) { clearTimeout(timer); resolve(Number(match[1])) }
-      })
-      proc.once('exit', code => { clearTimeout(timer); reject(new Error(`Chrome exited (${code}): ${stderr}`)) })
-    })
-    cdp = await CdpBackend.discover(`http://127.0.0.1:${port}`)
+    cdp = await CdpBackend.discover(`http://127.0.0.1:${chrome.port}`)
     const screenshotParams: Record<string, unknown>[] = []
     const origSend = cdp.send.bind(cdp)
     cdp.send = (async (method: string, params: Record<string, unknown> = {}) => {
@@ -3228,32 +3284,17 @@ test('CdpVlaSurface crops real Chrome Retina frames with non-zero y without send
     await surface.close()
   } finally {
     cdp?.close()
-    const gone = new Promise<void>(r => proc.once('exit', () => r()))
-    proc.kill('SIGTERM')
-    await Promise.race([gone, new Promise<void>(r => setTimeout(() => { proc.kill('SIGKILL'); r() }, 3000))])
-    rmSync(profile, { recursive: true, force: true, maxRetries: 3 })
+    await chrome.stop()
   }
 })
 
 test('a window point placed in a real Chrome page lands on the element under it, and a point on the toolbar never reaches the page', { skip: installedChrome() ? false : 'no Chrome on this machine' }, async () => {
-  const profile = mkdtempSync(join(tmpdir(), 'clara-cdp-point-'))
-  const proc = spawn(installedChrome()!, [
-    '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-    '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
-  ], { stdio: ['ignore', 'ignore', 'pipe'] })
+  const chrome = await headlessChrome()
+  // Where the pictures of its looks go.
+  const shots = mkdtempSync(join(tmpdir(), 'clara-cdp-point-'))
   let cdp: CdpBackend | undefined
   try {
-    const port = await new Promise<number>((resolve, reject) => {
-      let stderr = ''
-      const timer = setTimeout(() => reject(new Error(`Chrome did not start: ${stderr}`)), 10_000)
-      proc.stderr.on('data', chunk => {
-        stderr += String(chunk)
-        const match = stderr.match(/DevTools listening on ws:\/\/[^:]+:(\d+)\//)
-        if (match) { clearTimeout(timer); resolve(Number(match[1])) }
-      })
-      proc.once('exit', code => { clearTimeout(timer); reject(new Error(`Chrome exited (${code}): ${stderr}`)) })
-    })
-    const page = cdp = await CdpBackend.discover(`http://127.0.0.1:${port}`)
+    const page = cdp = await CdpBackend.discover(`http://127.0.0.1:${chrome.port}`)
     // The synthetic AX window stays fixed, so keep Chrome's viewport stable through startup and navigation too.
     await page.send('Emulation.setDeviceMetricsOverride', { width: 800, height: 600, deviceScaleFactor: 1, mobile: false })
     // One button, 40 pixels in and 60 down, 120 by 40, and a note of every pointer event the page gets.
@@ -3305,7 +3346,7 @@ test('a window point placed in a real Chrome page lands on the element under it,
     // The same page with no window of its own: its points are the page's, and so are the pixels of a look at it.
     const alone = new CapabilityRegistry()
     const virtual = alone.attachCdp(page)
-    const direct = new DesktopSession({ registry: alone, shotDir: profile })
+    const direct = new DesktopSession({ registry: alone, shotDir: shots })
     await direct.act(caller, { act: 'click', window: virtual, target: { point: { x: 100, y: 80 } } })
     const look = await direct.look(caller, { window: virtual })
     assert.equal(direct.shots.get(look.shot).page, true)
@@ -3314,10 +3355,8 @@ test('a window point placed in a real Chrome page lands on the element under it,
     await direct.close()
   } finally {
     cdp?.close()
-    const gone = new Promise<void>(r => proc.once('exit', () => r()))
-    proc.kill('SIGTERM')
-    await Promise.race([gone, new Promise<void>(r => setTimeout(() => { proc.kill('SIGKILL'); r() }, 3000))])
-    rmSync(profile, { recursive: true, force: true, maxRetries: 3 })
+    await chrome.stop()
+    rmSync(shots, { recursive: true, force: true, maxRetries: 3 })
   }
 })
 
@@ -4269,31 +4308,6 @@ test('a page is listed under the bundle id of the browser that serves it, with n
   forNow.attachCdp(page(new FakeSocket(), { title: 'Behind a forward', identify: async () => ({ listeners: ['com.example.tunnel'], reason: notAsked, unasked: true as const }) }))
   assert.deepEqual((await forNow.virtualWindows(() => ({ bundle: 'com.example.tunnel', unread: true }))).map(w => w.detail), [{ heldAs: 'com.example.tunnel', unidentified: notAsked, unasked: true }])
 })
-
-/** A headless Chrome of our own on a free port, with a profile that is removed with it. */
-async function headlessChrome(): Promise<{ port: number; stop(): Promise<void> }> {
-  const profile = mkdtempSync(join(tmpdir(), 'clara-cdp-browser-'))
-  const proc = spawn(installedChrome()!, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] })
-  const stop = async (): Promise<void> => {
-    const gone = new Promise<void>(r => proc.once('exit', () => r()))
-    proc.kill('SIGTERM')
-    await Promise.race([gone, new Promise<void>(r => setTimeout(() => { proc.kill('SIGKILL'); r() }, 3000))])
-    rmSync(profile, { recursive: true, force: true, maxRetries: 3 })
-  }
-  try {
-    const port = await new Promise<number>((resolve, reject) => {
-      let stderr = ''
-      const timer = setTimeout(() => reject(new Error(`Chrome did not start: ${stderr}`)), 20_000)
-      proc.stderr.on('data', chunk => {
-        stderr += String(chunk)
-        const match = stderr.match(/DevTools listening on ws:\/\/[^:]+:(\d+)\//)
-        if (match) { clearTimeout(timer); resolve(Number(match[1])) }
-      })
-      proc.once('exit', code => { clearTimeout(timer); reject(new Error(`Chrome exited (${code}): ${stderr}`)) })
-    })
-    return { port, stop }
-  } catch (error) { await stop(); throw error }
-}
 
 test('a real headless Chrome is known by the app it runs from, and a look rule on that app keeps every act and raw DevTools call from its page', { skip: installedChrome() ? false : 'no Chrome on this machine' }, async () => {
   const chrome = await headlessChrome()
