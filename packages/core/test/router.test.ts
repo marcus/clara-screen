@@ -8516,6 +8516,150 @@ test('an intent whose input the helper refused while everything is stopped is to
   await limited.session.close()
 })
 
+// The two stops a person has, as the helper tells its clients of them, and the word that ends the first.
+const stopKeyNow = (desktop: Desktop): void => { desktop.hello = { ...desktop.hello, armed: false }; desktop.emit({ event: 'stop_key', reason: 'key' }) }
+const stopAgentNow = (desktop: Desktop): void => { desktop.emit({ event: 'agent_stop', agent: alice.id, leases: [] }) }
+const armNow = (desktop: Desktop): void => { desktop.hello = { ...desktop.hello, armed: true }; desktop.emit({ event: 'armed', armed: true }) }
+const ALL_STOPPED = 'Screen control is stopped. The user can re-arm it'
+const AGENT_STOPPED = 'The user stopped Agent A. It sends no input until the user re-arms screen control or this client is restarted'
+
+test('a stop that comes while an act or an intent waits for its expect is said as that stop: with its reason, with what had been delivered, and not as a check that could not be made', async () => {
+  // A check that cannot pass: "Save" is there and stays. The wait goes on to its end, or to the stop.
+  const expect = { ax: { exactName: 'Save', exists: false }, waitMs: 2_000 }
+  const press = (s: DesktopSession): Promise<any> => s.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' }, expect })
+  const click = (s: DesktopSession): Promise<any> => s.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect })
+  // The call, with something that happens 60 ms after its input went: the check is waiting by then.
+  const after = async (then: (desktop: Desktop, session: DesktopSession) => void, call: (s: DesktopSession) => Promise<any>, cancelled?: AbortSignal) => {
+    const made = sessionFor({ config: { defaultProfile: 'unattended' } })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    made.desktop.onAct = f => { timer ??= setTimeout(() => then(made.desktop, made.session), 60); return { method_used: f.method ?? 'auto' } }
+    const began = performance.now()
+    const out = await made.session.during(() => call(made.session), cancelled)
+    const took = performance.now() - began
+    clearTimeout(timer)
+    const acts = made.desktop.of('act').length
+    await made.session.close()
+    return { out, took, acts }
+  }
+  const delivered = (what: string, how: string) => `. The ${what} had been delivered by ${how} before the stop and its expect was not checked: read the window before sending more input`
+  for (const [what, how, call] of [['press', 'auto', press], ['click', 'ax', click]] as const) {
+    for (const [stop, reason, words] of [[stopKeyNow, 'all_stopped', ALL_STOPPED], [stopAgentNow, 'agent_stopped', AGENT_STOPPED]] as const) {
+      const { out, took, acts } = await after(stop, call)
+      // The stop, by its code and its reason. The input went, so it is not a call to make again, and `expect` says
+      // as data what the sentence says in words.
+      assert.deepEqual([out.ok, out.sent, out.error], [false, true, { code: 'stopped', message: words + delivered(what, how), retryable: false, detail: { reason, expect: 'not_checked' } }], `${what}, ${reason}`)
+      // The check is on the result as it was: not made, and why. Nothing was sent a second time, and the wait ended at the stop.
+      assert.deepEqual([out.verification.outcome, out.verification.reason, acts], ['inconclusive', 'not_held', 1], `${what}, ${reason}`)
+      assert.ok(took < 1_500, `${what}, ${reason}: the wait ended at the stop, not at its limit`)
+    }
+    // A stop that is over by the time the check looks is said as the stop it was.
+    const over = await after(desktop => { stopKeyNow(desktop); armNow(desktop) }, call)
+    assert.deepEqual([over.out.ok, over.out.sent, over.out.error], [false, true, { code: 'stopped', retryable: false, detail: { reason: 'all_stopped', expect: 'not_checked' },
+      message: 'The user stopped screen control, which ended the lease this ran under. Screen control has been re-armed since: look at what was sent, then take the lease again' + delivered(what, how) }], what)
+    // A hold that ended any other way is a check that could not be made, in the words there were.
+    const unmade = { code: 'inconclusive', retryable: false, detail: { reason: 'not_held' },
+      message: `Postcondition not checked: the hold on the window ended before the check. The ${what} was delivered by ${how} and may have worked: read the window again before sending more input.` }
+    const released = await after((_desktop, session) => { void session.release(alice, MAIL) }, call)
+    assert.deepEqual([released.out.ok, released.out.sent, released.out.error], [false, true, unmade], what)
+    // So is one that went under a call its client cancelled: a cancel is not the person's stop, and ends no hold.
+    const made = sessionFor({ config: { defaultProfile: 'unattended' } })
+    const cancel = new AbortController()
+    made.desktop.onAct = f => { made.session.leases.release(MAIL, alice.id); cancel.abort(); return { method_used: f.method ?? 'auto' } }
+    const both = await made.session.during(() => call(made.session), cancel.signal)
+    assert.deepEqual([both.ok, both.sent, both.error], [false, true, unmade], what)
+    await made.session.close()
+  }
+})
+
+test('a check that was made is told as it was found though a stop came while it was read, and input whose reply was lost keeps its own error when a stop ends the wait for its check', async () => {
+  type Check = NonNullable<Parameters<DesktopSession['act']>[1]['expect']>
+  const press = (s: DesktopSession, expect: Check): Promise<any> => s.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' }, expect })
+  const click = (s: DesktopSession, expect: Check): Promise<any> => s.intent(alice, { verb: 'click', window: MAIL, target: 'Save', expect })
+  const next = (s: DesktopSession): Promise<unknown[]> => s.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }).then(() => ['answered'], (e: any) => [e?.code, e?.detail?.reason])
+  // The stop key is pressed inside the read of the check, which is the one read a check with no wait makes, and the
+  // read is answered with `tree`. The hold was there when the check began, so the check is made.
+  const during = async (call: (s: DesktopSession, expect: Check) => Promise<any>, expect: Check, tree: string) => {
+    const made = sessionFor({ config: { defaultProfile: 'unattended' } })
+    let sent = false
+    made.desktop.onAct = f => { sent = true; return { method_used: f.method ?? 'auto' } }
+    made.desktop.tree = () => { if (!sent) return TREE; if (made.desktop.hello.armed) stopKeyNow(made.desktop); return tree }
+    const out = await call(made.session, expect)
+    const after = await next(made.session)
+    await made.session.close()
+    return { out, after }
+  }
+  const twice = TREE.replace('  e5 AXTextField', '  e4 AXButton "Save" press 100,20 80x24\n  e5 AXTextField')
+  for (const [what, call] of [['press', press], ['click', click]] as const) {
+    // A check that failed: "Save" was to be gone and is there.
+    const failed = await during(call, { ax: { exactName: 'Save', exists: false }, waitMs: 0 }, TREE)
+    assert.deepEqual([failed.out.ok, failed.out.sent, failed.out.error, failed.out.verification.outcome, failed.after],
+      [false, true, { code: 'no_effect', message: 'Postcondition failed (exists). Inspect the result before sending more input.', retryable: false }, 'failed', ['stopped', 'all_stopped']], what)
+    // A check that could not tell, for a reason of its own: two elements have the name, and a state is read off one.
+    const two = await during(call, { ax: { exactName: 'Save', focused: true }, waitMs: 0 }, twice)
+    assert.deepEqual([two.out.ok, two.out.sent, two.out.error.code, two.out.error.detail, two.out.verification.reason, two.after],
+      [false, true, 'inconclusive', { reason: 'ambiguous' }, 'ambiguous', ['stopped', 'all_stopped']], what)
+  }
+  // Input whose reply was lost is not known to have been delivered, so it is not said to have been: the error that
+  // says the reply was lost stays, and the check is on the result as it was.
+  const lost = async (call: (s: DesktopSession, expect: Check) => Promise<any>) => {
+    const made = sessionFor({ config: { defaultProfile: 'unattended' } })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    made.desktop.onAct = () => {
+      timer ??= setTimeout(() => stopKeyNow(made.desktop), 60)
+      throw new ScreenRefusal('unavailable', 'Clara Screen went away: closed', { retryable: false, detail: { reason: 'delivery_unknown', op: 'act' } })
+    }
+    const out = await call(made.session, { ax: { exactName: 'Save', exists: false }, waitMs: 2_000 })
+    clearTimeout(timer)
+    await made.session.close()
+    return { said: [out.ok, out.error.code, out.error.retryable, out.error.detail.reason, out.verification.outcome, out.verification.reason], message: String(out.error.message) }
+  }
+  const unknown = [false, 'unavailable', false, 'delivery_unknown', 'inconclusive', 'not_held']
+  const act = await lost(press)
+  assert.deepEqual([act.said, act.message], [unknown, 'Clara Screen went away: closed'])
+  // An intent says of the check what it found, which is all that is said of it.
+  const intent = await lost(click)
+  assert.deepEqual([intent.said, intent.message.endsWith('(Clara Screen went away: closed). The check that was asked for was inconclusive.'), /had been delivered/.test(intent.message)], [unknown, true, false], intent.message)
+})
+
+test('a call that the stop key and its client\'s cancel both ended is told the stop, as with a stop on its agent: what the same call would be told if it were made again', async () => {
+  const type = (s: DesktopSession): Promise<unknown> => s.act(alice, { act: 'type', window: MAIL, text: 'north pier' })
+  const told = (run: Promise<unknown>): Promise<unknown[]> => run.then(() => ['answered'], (e: any) => [e?.code, e?.detail?.reason, e?.retryable, e?.sent, e?.detail?.typedChars])
+  // The helper ends the input in flight and says how far it got. Both have come by then, in either order.
+  const ended = async (first: 'stop' | 'cancel', stop: (desktop: Desktop) => void, sent: Record<string, unknown>) => {
+    const made = sessionFor({ config: { defaultProfile: 'unattended' } })
+    const cancel = new AbortController()
+    made.desktop.onAct = () => {
+      if (first === 'stop') { stop(made.desktop); cancel.abort() } else { cancel.abort(); stop(made.desktop) }
+      throw new ScreenRefusal('not_leased', 'window 11 is not leased to this caller', { retryable: false, detail: { helper: true, helperCode: 'not_leased', ...sent } })
+    }
+    const said = await told(made.session.during(() => type(made.session), cancel.signal))
+    // The same call made again, by a client that cancels nothing.
+    made.desktop.onAct = f => ({ method_used: f.method ?? 'auto' })
+    const again = await told(type(made.session))
+    await made.session.close()
+    return [said, again.slice(0, 2)]
+  }
+  for (const first of ['stop', 'cancel'] as const) {
+    // Not a call to make again, where the cancel alone says that one can be: everything is stopped.
+    assert.deepEqual(await ended(first, stopKeyNow, { typedChars: 3 }), [['stopped', 'all_stopped', false, true, 3], ['stopped', 'all_stopped']], first)
+    assert.deepEqual(await ended(first, stopKeyNow, {}), [['stopped', 'all_stopped', false, true, undefined], ['stopped', 'all_stopped']], first)
+    // A stop on its agent was said before the cancel already.
+    assert.deepEqual(await ended(first, stopAgentNow, { typedChars: 3 }), [['stopped', 'agent_stopped', false, true, 3], ['stopped', 'agent_stopped']], first)
+    // A cancel alone is the cancel, and the same call can be made after it.
+    const [alone, again] = await ended(first, () => {}, { typedChars: 3 })
+    assert.deepEqual([alone!.slice(0, 2), again], [['stopped', 'cancelled'], ['answered']], first)
+  }
+  // A call that begins when both have come is told the stop too, and asks the helper for nothing.
+  const late = sessionFor({ config: { defaultProfile: 'unattended' } })
+  stopKeyNow(late.desktop)
+  assert.deepEqual([await told(late.session.during(() => type(late.session), AbortSignal.abort())), late.desktop.of('act').length], [['stopped', 'all_stopped', false, false, undefined], 0])
+  // The stop is the one a helper that is there says. What a helper that cannot be reached said last is not what the
+  // same call would be told, so the cancel is said.
+  late.desktop.state = () => ({ connected: false, socket: 'memory', hello: late.desktop.hello })
+  assert.deepEqual([(await told(late.session.during(() => type(late.session), AbortSignal.abort()))).slice(0, 2), late.desktop.of('act').length], [['stopped', 'cancelled'], 0])
+  await late.session.close()
+})
+
 test('a stop that comes while a person is asked about the read that looks a name up ahead of an intent\'s routes: no route asks anybody or sends anything', async () => {
   // Reading the tree is asked about. Acting behind the other windows is allowed, and taking the front is asked about.
   const reads = { name: 'reads', effects: { 'observe.metadata': 'allow', 'observe.ax': 'prompt', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'prompt', 'act.sensitive': 'deny', clipboard: 'deny' } } as const

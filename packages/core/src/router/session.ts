@@ -2925,12 +2925,19 @@ export class DesktopSession {
     if (this.stopOf(caller) || !this.leases.returnUnused(lease)) return
     await this.handbacks.get(lease)
   }
-  /** The refusal for a caller that may send nothing now: the person stopped it, or its client cancelled this call. */
+  /**
+   * The refusal for a caller that may send nothing now: the person stopped it, or its client cancelled this call.
+   * The person's stop is said before the client's cancel, the stop key as a stop on the agent: a call that both
+   * ended is told what the same call would be told if it were made again, and not that it can be. The stop key
+   * is what a helper that is there says, as for a call that was not cancelled (refuseStopped).
+   */
   private stopOf(caller: Caller): ScreenRefusal | undefined {
     if (this.stoppedCallers.has(caller.id)) {
       return new ScreenRefusal('stopped', `The user stopped ${caller.name}. It sends no input until the user re-arms screen control or this client is restarted`, { retryable: false, detail: { reason: 'agent_stopped' } })
     }
-    return calls.getStore()?.cancelled?.aborted ? cancelledCall() : undefined
+    if (!calls.getStore()?.cancelled?.aborted) return undefined
+    const helper = this.registry.helper?.port.state()
+    return helper?.connected && helper.hello?.armed === false ? allStopped() : cancelledCall()
   }
   /**
    * Refuses a caller that may change nothing now: the person stopped it, its client cancelled this call, or the
@@ -3059,6 +3066,21 @@ export class DesktopSession {
     const ended = this.whyEnded(caller, leases)
     // A refusal that is a stop already is explained by a stop only: the foreground limit is not what the helper said.
     return !bare ? ended : ended?.code === 'stopped' ? ended : this.registry.helper?.port.state().hello?.armed === false ? allStopped() : undefined
+  }
+  /**
+   * A check that could not be made because the hold on its window had ended (`not_held`) is said as the stop that
+   * ended the hold, where one did: an act and an intent answer `inconclusive` for a check that was not made, and
+   * that names the stop nowhere. The input had gone out before the check began, so this is never a call to make
+   * again, and the sentence says what was delivered and that its `expect` was not checked, which `detail.expect`
+   * says as data. A hold that ended any other way stays a check that was not made. So does a cancel, which ends
+   * the wait for a check itself and leaves the hold as it was. A check that was made is told as it was found.
+   */
+  private stoppedBeforeCheck(caller: Caller, verification: Verification | undefined, what: string, how: string, lease: Lease): ScreenRefusal | undefined {
+    if (verification?.reason !== 'not_held') return undefined
+    const stop = this.whyEnded(caller, [lease])
+    if (!stop || stop.detail?.reason === 'cancelled') return undefined
+    return new ScreenRefusal('stopped', `${stop.message}. The ${what} had been delivered by ${how} before the stop and its expect was not checked: read the window before sending more input`,
+      { retryable: false, detail: { ...stop.detail, expect: 'not_checked' } })
   }
   /** Gives back everything a caller holds: its session ended. */
   async end(caller: Caller, reason: Extract<EndReason, 'caller_ended' | 'released'> = 'caller_ended'): Promise<{ released: number; focusRestored?: boolean }> {
@@ -4644,7 +4666,8 @@ export class DesktopSession {
         result.verification = await verify()
         result.ok = result.verification.outcome === 'verified' && !result.blockedBy && !result.error
         if (!result.ok) result.error ??= (result.blockedBy ? new ScreenRefusal('no_effect', 'Another window took the input.', { retryable: false })
-          : IntentRouter.notVerified(result.verification, { what: request.act, how: result.methodUsed, effect: result.effect })).toJSON()
+          : this.stoppedBeforeCheck(caller, result.verification, request.act, result.methodUsed, lease)
+            ?? IntentRouter.notVerified(result.verification, { what: request.act, how: result.methodUsed, effect: result.effect })).toJSON()
       }
       // An act that answers `ok: false` names what a person must clear, where a refused one does.
       if (result.ok === false && result.error && !result.error.detail?.blocker) {
@@ -5157,6 +5180,10 @@ export class DesktopSession {
     // while everything is stopped: a route's refusal is passed on by the router as it came.
     const why = result.error && this.endedBy(caller, result.error, [lease, foregroundUsed])
     if (result.error && why) result.error = { ...why.toJSON(), detail: { ...result.error.detail, ...why.detail } }
+    // A route's input went and the stop came before its check: said as that stop, as for an act. A route whose
+    // reply was lost names no route that went (`backendUsed`), and keeps its own error.
+    const unchecked = result.backendUsed && this.stoppedBeforeCheck(caller, result.verification, intent.verb, result.backendUsed, lease)
+    if (unchecked) result.error = unchecked.toJSON()
     // No route was started, so nothing was sent: the lease this intent took for itself is given back.
     if (!routeRan) await this.giveBack(caller, lease)
     // As for an act (`explain`): an intent that its client cancelled is not one to make again once a route's input went
