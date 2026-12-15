@@ -581,6 +581,25 @@ final class MacPlatform: Platform {
     guard AXUIElementCopyAttributeNames(e.e, &names) == .success else { return false }
     return (names as? [String])?.contains(attribute) == true
   }
+  /// The walk toward a web area with the error of every read kept, to the top of the tree (PageWalk.inPage): nil
+  /// when the app did not answer on the way, so that the element is not known to be in a page or out of one.
+  func webAreaAbove(_ e: El) -> Bool? {
+    PageWalk.inPage(from: e.e, role: { (el: AXUIElement) -> (code: Int32, role: String?) in
+      var value: AnyObject?
+      let code = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &value).rawValue
+      return (code: code, role: value as? String)
+    }, parent: { (el: AXUIElement) -> (code: Int32, element: AXUIElement?) in
+      var value: AnyObject?
+      let code = AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &value).rawValue
+      return (code: code, element: AX.element(value))
+    })
+  }
+  /// The same list with the error of the read kept (AttributeNames.hold): nil when it did not come.
+  func attributeListed(_ e: El, _ attribute: String) -> Bool? {
+    var names: CFArray?
+    let code = AXUIElementCopyAttributeNames(e.e, &names).rawValue
+    return AttributeNames.hold(attribute, code: code, names: names as? [String])
+  }
 
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String, before press: () throws -> Void) throws -> String? {
     try AX.triggerMenuShortcut(pid: pid, combo: combo, matching: path, before: press)

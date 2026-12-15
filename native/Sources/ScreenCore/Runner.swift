@@ -219,6 +219,12 @@ public protocol Platform: AnyObject {
   /// True when the element names `attribute` among its own. Asked for AXExpanded outright, WebKit answers "not
   /// expanded" for any element, so only one that lists it says whether it is open.
   func listsAttribute(_ e: Element, _ attribute: String) -> Bool
+  /// isInsideWebArea with a walk that failed kept apart, and followed to the top of the tree (PageWalk.inPage): nil
+  /// when the app did not answer for what the element is inside, so that it is not known to be in a page or out
+  /// of one.
+  func webAreaAbove(_ e: Element) -> Bool?
+  /// listsAttribute with a list that did not come kept apart (AttributeNames.hold): nil then.
+  func attributeListed(_ e: Element, _ attribute: String) -> Bool?
 
   /// Presses the app's enabled menu item whose key equivalent `combo` is, through accessibility, and returns its path
   /// ("Edit > Select All"); nil when no menu item has it (a Chromium shortcut, a key no menu lists), and when the
@@ -416,10 +422,15 @@ public extension Platform {
   func askForWebContent(in w: WindowInfo) -> Bool { false }
   func missingPage(in w: WindowInfo, settling: Bool) -> WebContent.Missing? { nil }
   func listsAttribute(_ e: Element, _ attribute: String) -> Bool { false }
-  /// Whether a keyboard focus written to `e` through accessibility brings its app to the front. A browser on WebKit
-  /// activates itself when an element of its page is given the focus that way. Every element of a Chromium page
-  /// lists ChromeAXNodeId and takes the write where it is, and so does an app's own control.
-  func focusWriteComesForward(_ e: Element) -> Bool { isInsideWebArea(e) && !listsAttribute(e, "ChromeAXNodeId") }
+  func webAreaAbove(_ e: Element) -> Bool? { isInsideWebArea(e) }
+  func attributeListed(_ e: Element, _ attribute: String) -> Bool? { listsAttribute(e, attribute) }
+  /// Whether a keyboard focus written to `e` through accessibility brings its app to the front (FocusFront). A
+  /// browser on WebKit activates itself when an element of its page is given the focus that way. Every element of
+  /// a Chromium page lists ChromeAXNodeId and takes the write where it is, and so does an app's own control. A
+  /// read that failed on the way is neither answer.
+  func focusFront(_ e: Element) -> FocusFront {
+    FocusFront.judge(inPage: webAreaAbove(e)) { attributeListed(e, "ChromeAXNodeId") }
+  }
   func setValue(_ e: Element, _ s: String, otherKind: Bool) -> AXOutcome {
     otherKind ? .unsupported("the element takes one kind of value") : setValue(e, s)
   }
@@ -508,6 +519,32 @@ final class Delivery {
   /// selection (selectedFirst), since what was selected is still selected where nothing reached the field, and the
   /// next key there would replace it.
   var selectedForKeys: FieldSelection?
+}
+
+/// What an act does about a keyboard focus it is about to write (Runner.focusWrite).
+enum FocusWrite {
+  case write             // it is written
+  case there             // the element has the keyboard already, as far as the app says: nothing is written, and the act goes on
+  case held(FocusHeld)   // nothing is written, and the act stops
+}
+
+/// Why a keyboard focus was not written from the background (Runner.focusWrite).
+enum FocusHeld: Equatable {
+  /// The write would bring the app to the front, and the element does not have the keyboard. `inside`: the app
+  /// names an element inside it, which is not the element having the keyboard.
+  case takesFront(inside: Bool)
+  /// Whether the write would bring the app to the front could not be read.
+  case frontUnread
+  /// The write would bring the app to the front, and the app did not answer which element has its keyboard.
+  case focusUnread
+}
+
+/// What a keyboard focus was to be written for, where it was held back (Runner.focusHeld).
+enum FocusFor {
+  case keys                      // the keys or the text of an act
+  case submission(value: Bool)   // a value, or a text, that is written to be submitted
+  case focus                     // the focus itself: a `focus` by ref
+  case click                     // a click by point that accessibility answers by focusing a field
 }
 
 public final class Runner<P: Platform> {
@@ -1165,24 +1202,60 @@ public final class Runner<P: Platform> {
     sent = true
     // A set_value that goes by the keyboard alone gets the keyboard onto its field itself (setValue).
     let keysOnly = plan == .axSetValue && elementInfo.map { ValueLadder.ways(method: a.method, role: $0.role, secure: $0.secure, inWeb: false).first == .keys } == true
+    // A field with no confirm action is submitted by a Return, and under a sheet of its window that Return would go
+    // to the sheet (windowOver). Seen before anything of the act went, nothing goes: no value and no text either,
+    // since neither could be submitted.
+    if a.confirm, let element, let info = elementInfo, !info.actions.contains("AXConfirm"), let over = windowOver(element, in: w) {
+      throw Self.returnNotSent(.window(over), w, info, value: a.op == .setValue, sent: false, byKeys: false, foreground: foreground, first: true)
+    }
     // Safari accepts AXValue and AXConfirm outside an editing session without navigating. Focus the field before
     // the write so its editor handles the confirmation. Typing by events already focuses the ref before typing.
     if a.confirm, !keysOnly, plan == .axSetValue || plan == .axInsertText, let element {
       if !foreground, elementInfo?.actions.contains("AXConfirm") != true { try checkKeyWindow(w) }
-      d.left = true
-      guard platform.setFocused(element) else { throw ScreenError(.failed, "the field refused focus for submission") }
+      // In a page of a WebKit browser that is not in front this write would bring the browser forward
+      // (focusWrite). A field the app already names is in its editing session, so nothing is written for it. For
+      // any other the act stops here, before the value: nothing has been sent, and the caller decides whether the
+      // window comes forward for it.
+      var focusWritten = false
+      switch focusWrite(to: element, elementInfo, in: w, foreground: foreground) {
+      case .there: break
+      case .held(let why): throw Self.focusHeld(why, w, elementInfo, for: .submission(value: a.op == .setValue))
+      case .write:
+        d.left = true
+        guard platform.setFocused(element) else { throw ScreenError(.failed, "the field refused focus for submission") }
+        focusWritten = true
+      }
+      // A page can turn a field into a password field as it takes the keyboard, and this write is where it takes
+      // it: the field says it has the focus afterwards, so nothing below presses it or looks again. A field that
+      // was read as no password field gets nothing on the strength of that read, and one that does not answer now
+      // is not known to be none. A field that had the keyboard already, so that nothing was written for it, is
+      // looked at the same way: a field that cannot be read gets no text, however it came by the keyboard, and
+      // nothing below looks again. Of that one the refusal says what is known, that it turned after it was read.
+      if elementInfo?.secure == false {
+        guard let focusedField = platform.state(element) else { throw Self.fieldUnread(.focusedForSubmit(typed: plan == .axInsertText)) }
+        if focusedField.secure { throw Self.becamePasswordBeforeSubmit(typed: plan == .axInsertText, focusWritten: focusWritten) }
+      }
     } else if plan == .axSetValue, !keysOnly, let element, let info = elementInfo,
               stateBefore?.focused != true, stateBefore?.value != a.text,
               isToolbarSearch(element, info, window: w) {
       // SwiftUI .searchable accepts AXValue outside an editing session but only updates its binding
       // through the field editor. Focus the field once before the write, without submitting the search.
-      if !foreground { try checkKeyWindow(w) }
-      try checkCancelled(start, a, foreground)
-      d.left = true
-      // Only the focus write went. A field that has the keyboard already skips this step, so a click in it is the way on.
-      guard platform.setFocused(element), platform.state(element)?.focused == true else {
-        throw ScreenError(.failed, "the search field did not enter editing mode; nothing was written. Click in it first, then send the value again",
-                          retryable: false, extra: ["reason": "focus_refused"])
+      // A page can have a toolbar of its own, and its search field then reads like this one. In a page of a WebKit
+      // browser that is not in front the focus is not written (focusWrite): a field of a page has no such editor,
+      // and its value goes the way of any field of a page, below. Where what the write would do could not be
+      // read, nothing is written at all, and the same call reads again.
+      switch focusWrite(to: element, info, in: w, foreground: foreground) {
+      case .held(.frontUnread): throw Self.focusHeld(.frontUnread, w, info, for: .focus)
+      case .there, .held: break
+      case .write:
+        if !foreground { try checkKeyWindow(w) }
+        try checkCancelled(start, a, foreground)
+        d.left = true
+        // Only the focus write went. A field that has the keyboard already skips this step, so a click in it is the way on.
+        guard platform.setFocused(element), platform.state(element)?.focused == true else {
+          throw ScreenError(.failed, "the search field did not enter editing mode; nothing was written. Click in it first, then send the value again",
+                            retryable: false, extra: ["reason": "focus_refused"])
+        }
       }
     }
     switch plan {
@@ -1286,12 +1359,22 @@ public final class Runner<P: Platform> {
       }
       targeted = true
     case .axFocus:
-      d.left = true
-      // The focus write is the one way a focus by ref has, so the same call would be refused again.
-      guard platform.setFocused(element!) else {
-        throw ScreenError(.failed, "the element refused focus; nothing was pressed or typed. Click it instead", retryable: false, extra: ["reason": "focus_refused"])
+      // In a page of a WebKit browser that is not in front the write would bring the browser forward (focusWrite).
+      // An element the app already names has the keyboard: nothing is written, and the reply says that there was
+      // nothing to do. For any other nothing is sent, and the refusal names the ways that work.
+      switch focusWrite(to: element!, elementInfo, in: w, foreground: foreground) {
+      case .there:
+        axEffect = .noEffect
+        extra["already"] = true
+      case .held(let why): throw Self.focusHeld(why, w, elementInfo, for: .focus)
+      case .write:
+        d.left = true
+        // The focus write is the one way a focus by ref has, so the same call would be refused again.
+        guard platform.setFocused(element!) else {
+          throw ScreenError(.failed, "the element refused focus; nothing was pressed or typed. Click it instead", retryable: false, extra: ["reason": "focus_refused"])
+        }
+        d.went()   // the focus is the act
       }
-      d.went()   // the focus is the act
       targeted = true
     case .axCancelMenu:
       watchPid = owner(openMenu)
@@ -1375,11 +1458,24 @@ public final class Runner<P: Platform> {
         // The write answers yes or no, and a no does not say that nothing happened: it counts as sent either way.
         case .select: d.went(); guard platform.setSelected(e) else { throw ScreenError(.failed, "row refused selection") }
         case .focus:
-          d.left = true
-          guard platform.setFocused(e) else {
-            throw ScreenError(.failed, "field refused focus; nothing was clicked. Click it with method event instead", retryable: false, extra: ["reason": "focus_refused"])
+          // In a page of a WebKit browser that is not in front the write would bring the browser forward
+          // (focusWrite), so there accessibility has no way to answer this click. A field the app already names
+          // has the keyboard: nothing is written and nothing is clicked. For any other the click goes to the point
+          // as an event, which gives the field the page's focus where it is and needs nothing read about the
+          // write. Method ax sends no event: it is refused, with nothing sent, and the refusal names the methods
+          // that click the point.
+          switch focusWrite(to: e, cands[i].info, in: w, foreground: false) {
+          case .there: break
+          case .held(let why):
+            if a.method == .ax { throw Self.focusHeld(why, w, cands[i].info, for: .click) }
+            handled = false
+          case .write:
+            d.left = true
+            guard platform.setFocused(e) else {
+              throw ScreenError(.failed, "field refused focus; nothing was clicked. Click it with method event instead", retryable: false, extra: ["reason": "focus_refused"])
+            }
+            d.went()   // the focus is what this click did
           }
-          d.went()   // the focus is what this click did
         }
         if handled {
           acted = cands[i].info
@@ -1655,14 +1751,20 @@ public final class Runner<P: Platform> {
                               retryable: a.op == .setValue && !Self.heldByModalWindow(e) ? true : e.retryable, extra: e.extra)
           }
         }
-        guard platform.setFocused(element), platform.state(element)?.focused == true else {
-          throw ScreenError(.failed, "the field refused focus for Return; nothing was submitted")
-        }
+        // Return goes to whatever has the app's keyboard, so it goes only while the app names the field as its
+        // keyboard focus. A field it already names gets the Return with nothing written. Any other is given the
+        // focus first, where that is written from here: in a page of a WebKit browser that is not in front the
+        // write would bring the browser forward (focusWrite). Where the app does not come to name the field the
+        // Return is not sent, and by now the value is written or the text has gone, which the refusal says
+        // (keyboardForReturn).
+        let keyboard = try keyboardForReturn(a, w, element, info, start: start, foreground: foreground, d, marks: extra)
         var submit = a; submit.op = .keys; submit.keys = [try Keys.parseCombo("return")]
         // Return goes out later than the confirm action would have: the window may have been brought forward since.
         titleAtConfirm = platform.window(w.id)?.title
         try sendEvents(submit, w, element: element, globalPoint: globalPoint, start: start, foreground: foreground, d)
         extra["confirmed"] = "return"
+        // What the app named as its keyboard focus when the Return went: the field itself, or an option of its list.
+        for (key, said) in keyboard { extra[key] = said }
       } else {
         try check(result, "AXConfirm")
         extra["confirmed"] = "ax_confirm"
@@ -2936,8 +3038,15 @@ public final class Runner<P: Platform> {
   private func focusFieldByClick(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, start: Date, foreground: Bool = false, _ d: Delivery) throws -> Bool {
     guard AXTree.textRoles.contains(info.role), !info.secure, let f = info.frame else { return false }
     // The click goes with a focus write, and a browser on WebKit comes forward for that write to a field of its
-    // page. From the background neither is sent, and the caller's refusal stands.
-    guard foreground || !focusWriteTakesFront(e, in: w) else { return false }
+    // page. From the background neither is sent, and the caller's refusal stands. Neither is sent where what the
+    // write would do could not be read, and that refusal is one to send again.
+    if !foreground {
+      switch focusWriteTakesFront(e, in: w) {
+      case .stays: break
+      case .comes: return false
+      case .unread: throw Self.focusHeld(.frontUnread, w, info)
+      }
+    }
     let p = WindowSpace.center(f)
     guard w.frame.contains(p) else { return false }
     // Nor at a field that is out of view, where the click would land on whatever is drawn in its place.
@@ -3444,15 +3553,17 @@ public final class Runner<P: Platform> {
   private func focusForKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo?, start: Date,
                             foreground: Bool, _ d: Delivery, _ extra: inout JSON) throws {
     guard Self.confirmsFocus(a, info), let info else {
-      // In a page of a WebKit browser that is not in front the write would bring the browser forward. An element
-      // the app already names has the keyboard, so nothing is written for it. For any other nothing is sent.
-      if !foreground, focusWriteTakesFront(e, in: w) {
-        var watch = FieldWatch<P.Element>()
-        if fieldFocus(e, pid: w.pid, &watch) == .onField { return }
-        throw Self.needsFrontForFocus(w, info)
+      // In a page of a WebKit browser that is not in front the write would bring the browser forward (focusWrite).
+      // An element the app already names has the keyboard, so nothing is written for it. For any other nothing is
+      // sent. That holds for a page, a group or a row that has the keyboard on something inside it: the keys would
+      // go to that, and nothing here asks what it is. It can be a password field.
+      switch focusWrite(to: e, info, in: w, foreground: foreground) {
+      case .there: return
+      case .held(let why): throw Self.focusHeld(why, w, info)
+      case .write:
+        if !platform.setFocused(e) { throw Self.keyboardRefused(a, info) }
+        return
       }
-      if !platform.setFocused(e) { throw Self.keyboardRefused(a, info) }
-      return
     }
     var wrote: Bool?
     var clicked = extra["focus_click"] != nil
@@ -3471,12 +3582,26 @@ public final class Runner<P: Platform> {
         // A page can turn a field into a password field as it takes the focus. It was named as a text field, and
         // text for a password field is never pasted, read back or named in a reply: no key goes on the strength of
         // the earlier read, and its value is not read for the caret below.
-        if wrote != nil || clicked, platform.state(e)?.secure == true { throw Self.becamePassword(written: false, clicked: clicked) }
+        // A field that does not answer then is not known to be no password field: a failed look is not a no.
+        if wrote != nil || clicked {
+          guard let focusedField = platform.state(e) else { throw Self.fieldUnread(clicked ? .clickedForKeys : .focusedForKeys) }
+          if focusedField.secure { throw Self.becamePassword(written: false, clicked: clicked) }
+        }
         // A click for focus leaves the caret where it landed, in the middle of what the field holds, and the text
         // would go in there. It is meant to follow what is there: the caret is put at the end, and the reply says
         // whether it could be. An empty field has no middle. A field whose value cannot be read has no end that can
         // be named, so nothing is written to its caret and the reply says that it was not moved.
         if clicked {
+          // The click went, and the looks after it took their time. The caret is moved in a field the person may be
+          // typing in by now: the stop and the lease, their own input and the lock are asked before it is.
+          do {
+            try checkCancelled(start, a, foreground)
+            if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
+          } catch var held as ScreenError {
+            held.extra["focus_click"] = true
+            held.retryable = false
+            throw held
+          }
           switch platform.value(e) {
           case nil: extra["caret_at_end"] = false
           case let held? where !held.isEmpty: extra["caret_at_end"] = caretPutAtEnd(e)
@@ -3493,8 +3618,15 @@ public final class Runner<P: Platform> {
       case .axFocus:
         // A field the app does not name gets the keyboard by a focus write, and a browser on WebKit answers that
         // write by coming to the front. From the background it is not written: nothing has been sent, and the
-        // caller decides whether the window comes forward for it.
-        if !foreground, focusWriteTakesFront(e, in: w) { throw Self.needsFrontForFocus(w, info) }
+        // caller decides whether the window comes forward for it. It is not written either where what it would do
+        // could not be read.
+        if !foreground {
+          switch focusWriteTakesFront(e, in: w) {
+          case .stays: break
+          case .comes: throw Self.focusHeld(.takesFront(inside: false), w, info)
+          case .unread: throw Self.focusHeld(.frontUnread, w, info)
+          }
+        }
         // The looks before this write can wait on an app that is slow to answer: the stop is asked after them.
         try holdTheWrite(start, a, foreground, behind: nil)
         let took = platform.setFocused(e)
@@ -3526,24 +3658,215 @@ public final class Runner<P: Platform> {
     return ScreenError(.failed, "the element refused focus; no key was sent. \(way)", retryable: false, extra: ["reason": "focus_refused"])
   }
 
-  /// Whether a keyboard focus written to `e` now would bring the window's app to the front (focusWriteComesForward),
+  /// Whether a keyboard focus written to `e` now would bring the window's app to the front (Platform.focusFront),
   /// which it cannot do for a window that is in front already: there is no front left to take.
-  func focusWriteTakesFront(_ e: P.Element, in w: WindowInfo) -> Bool {
-    if platform.focusedPid() == w.pid, platform.focusedWindow(pid: w.pid) == w.id { return false }
-    return platform.focusWriteComesForward(e)
+  func focusWriteTakesFront(_ e: P.Element, in w: WindowInfo) -> FocusFront {
+    if platform.focusedPid() == w.pid, platform.focusedWindow(pid: w.pid) == w.id { return .stays }
+    return platform.focusFront(e)
   }
 
-  /// The refusal for an element in a page of a WebKit browser that is not in front and does not have the keyboard.
-  /// The focus was not written, since that write brings the browser forward, and no click and no key was sent. So
-  /// the same call is safe with the window in front, and the reason is the one a choose gives for the same write.
-  /// A text field can be clicked first: the page then gives it the keyboard where it is, and the app names it. A
-  /// password field cannot, since no pointer event is sent to one, and it is only ever called that.
-  static func needsFrontForFocus(_ w: WindowInfo, _ info: NodeInfo?) -> ScreenError {
+  /// What an act does about a keyboard focus it is about to write. Every write of one asks here first, or asks
+  /// focusWriteTakesFront itself where a ladder of its own has looked at the app's focus: the write for keys or
+  /// text aimed at a ref, the one for a value or a text that is to be submitted, the one before the Return of a
+  /// `confirm`, a `focus` by ref, a click by point that accessibility answers by focusing a field, and the one a
+  /// toolbar's search field gets before its value.
+  ///
+  /// In a page of a WebKit browser that is not in front the write would bring the browser forward, so from the
+  /// background it is not sent there. An element the app already names as its focus has the keyboard (`there`):
+  /// nothing needs writing for it, whatever the write would have done. For any other the act stops (`held`). So
+  /// it does where a read failed: the one for whether the write would bring the app forward, or the one for which
+  /// element the app has its keyboard on. Neither is an answer, and nothing is written on a guess. Everywhere
+  /// else, and for a call that asked for the window to come forward, the focus is written as ever (`write`).
+  ///
+  /// The app names an element as its focus when it names the element itself, or what the element owns, such as
+  /// the active option of a combo box. For a text field an element inside it counts too: that is where its text is
+  /// edited. For anything else it does not. A page, a group or a row with the keyboard somewhere inside it does
+  /// not have the keyboard: keys sent on the strength of that would go to whatever is in there, a password field
+  /// included, and not to the element that was named.
+  func focusWrite(to e: P.Element, _ info: NodeInfo?, in w: WindowInfo, foreground: Bool) -> FocusWrite {
+    if foreground { return .write }
+    let front = focusWriteTakesFront(e, in: w)
+    if front == .stays { return .write }
+    var watch = FieldWatch<P.Element>()
+    let focus = fieldFocus(e, pid: w.pid, &watch)
+    let inside = watch.inside && info.map({ AXTree.textRoles.contains($0.role) }) != true
+    if focus == .onField, !inside { return .there }
+    if front == .unread { return .held(.frontUnread) }
+    return .held(focus == .unread ? .focusUnread : .takesFront(inside: inside))
+  }
+
+  /// The refusal for a keyboard focus that was not written from the background (focusWrite) before anything of
+  /// the act went. No click and no key was sent.
+  ///
+  /// `takesFront`: the element is in a page of a WebKit browser that is not in front and does not have the
+  /// keyboard, and the write brings the browser forward. The same call is safe with the window in front, and the
+  /// reason is the one a choose gives for the same write. A text field can be clicked first: the page then gives it
+  /// the keyboard where it is, and the app names it. A password field cannot, since no pointer event is sent to
+  /// one, and it is only ever called that. Where the app names an element inside the one that was aimed at, the
+  /// refusal says so, and never what that element is. Keys with no target go to it, with the looks such keys get.
+  ///
+  /// `frontUnread` and `focusUnread`: a read failed, and the write is not sent on a guess. The app may have been
+  /// busy and the same call reads again, so it is one to send again (`front_unknown`, `focus_unknown`).
+  ///
+  /// `what` is what the focus was for, and the sentence says what else was held back with it. For a value or a
+  /// text that is to be submitted that is the write itself: the field would submit it only from an editing session,
+  /// so nothing is written to a field that has none. It never says that nothing was submitted, which are a host's
+  /// words for a value that is written. For a `focus` by ref the focus is the whole act, and a click on a text
+  /// field gives it the keyboard where it is. For a click by point under method ax the focus is all that
+  /// accessibility has for the field under the point: the methods that send the click to the point are the way.
+  static func focusHeld(_ why: FocusHeld, _ w: WindowInfo, _ info: NodeInfo?, for what: FocusFor = .keys) -> ScreenError {
     let field = info.map { AXTree.textRoles.contains($0.role) && !$0.secure } == true
     let name = info.map(Self.called) ?? "the element"
-    return ScreenError(.needsForeground, "\(name) does not have the keyboard, and a keyboard focus written to an element of this page from the background brings \(w.app) to the front, "
-                         + "so it was not written and no key was sent; retry with method foreground" + (field ? ", or click the field first and send this again" : ""),
-                       retryable: true, extra: ["reason": "takes_front"])
+    let comes = "a keyboard focus written to an element of this page from the background brings \(w.app) to the front"
+    let because: String
+    switch why {
+    case .takesFront(let inside):
+      because = "\(name) does not have the keyboard\(inside ? ": an element inside it has it" : ""), and \(comes), "
+    case .frontUnread:
+      because = "whether a keyboard focus written to \(name) from the background would bring \(w.app) to the front is not known (\(w.app) did not answer when the element was read), "
+    case .focusUnread:
+      because = "\(w.app) did not answer which element has its keyboard focus, so \(name) is not known to have it, and \(comes), "
+    }
+    let heldBack: String
+    switch what {
+    case .keys: heldBack = "so it was not written and no key was sent; "
+    case .submission(let value):
+      heldBack = "so it was not written and neither was \(value ? "the value" : "the text"), which is submitted only from a field that has the keyboard: nothing was sent; "
+    case .focus: heldBack = "so it was not written and nothing was sent; "
+    case .click: heldBack = "so the focus that a click by accessibility writes to it was not written and nothing was clicked; "
+    }
+    let byPoint = "retry with method auto or event, which send the click to the point where it is"
+    guard case .takesFront(let inside) = why else {
+      var way = "\(w.app) may be busy, so send the call again, or "
+      if case .click = what { way += byPoint } else { way += "retry with method foreground" }
+      return ScreenError(.failed, because + heldBack + way, retryable: true,
+                         extra: ["reason": why == .frontUnread ? "front_unknown" : "focus_unknown"])
+    }
+    var way = "retry with method foreground"
+    switch what {
+    case .keys:
+      if inside { way += ", which gives it the keyboard, or send this with no target: it then goes to what has the keyboard" }
+      else if field { way += ", or click the field first and send this again" }
+    case .submission: if field { way += ", or click the field first and send this again" }
+    case .focus: if field { way += ", or click the field, which gives it the keyboard where it is" }
+    case .click: way = byPoint + ", or with method foreground"
+    }
+    return ScreenError(.needsForeground, because + heldBack + way, retryable: true, extra: ["reason": "takes_front"])
+  }
+
+  /// The refusal for the Return of a `confirm` that was not sent, because the keyboard focus it needs was not
+  /// written from the background (focusWrite). By then the value is written or the text has gone, so the refusal
+  /// says what went and that the Return did not, and never that nothing was sent. `input_sent` beside it says the
+  /// same.
+  ///
+  /// A value that accessibility wrote leaves the same value however often it is written, so that refusal is safe
+  /// to send again, and it begins with the words a caller reads for a value that is written and not submitted. So
+  /// does a Return that had no text before it. Text that went, and a value that went by keys, are not sent again
+  /// on the strength of a flag: the refusal is not retryable, and the window is read first. Its reason is the one
+  /// for a keyboard that moved midway where the field is known not to have the keyboard, and the one of the read
+  /// that failed where that is not known.
+  static func returnHeld(_ why: FocusHeld, _ w: WindowInfo, _ info: NodeInfo, value: Bool, sent: Bool, byKeys: Bool) -> ScreenError {
+    let field = AXTree.textRoles.contains(info.role) && !info.secure
+    let name = Self.called(info)
+    let comes = "a keyboard focus written to an element of this page from the background brings \(w.app) to the front"
+    // Nothing went that the same call would send a second time: a value that accessibility wrote, or nothing at all.
+    let safe = !byKeys && (value || !sent)
+    var known = false
+    let cause: String, reason: String
+    switch why {
+    case .takesFront(let inside):
+      known = true
+      cause = "\(name) does not have the keyboard\(safe ? "" : " any more")\(inside ? ": an element inside it has it" : ""), and \(comes), so it was not written"
+      reason = safe ? "takes_front" : "focus_changed"
+    case .frontUnread:
+      cause = "whether a keyboard focus written to \(name) from the background would bring \(w.app) to the front is not known (\(w.app) did not answer when the element was read), so it was not written"
+      reason = "front_unknown"
+    case .focusUnread:
+      cause = "\(w.app) did not answer which element has its keyboard focus, so \(name) is not known to have it, and \(comes), so it was not written"
+      reason = "focus_unknown"
+    }
+    if safe {
+      let holds = value ? "the value is written, and the Return that submits it was not sent" : "no text was sent, and neither was the Return that submits what the field holds"
+      let way = known ? "retry with method foreground" + (field ? ", or click the field first and send this again" : "")
+                      : "\(w.app) may be busy, so send the call again, or retry with method foreground"
+      return ScreenError(known ? .needsForeground : .failed, "nothing was submitted: \(holds). \(cause); \(way)",
+                         retryable: true, extra: ["reason": reason])
+    }
+    let went = value ? "the value was sent by keys" : "the text was sent"
+    let again = value ? "Once the field is seen to hold the value, the same call with method foreground sends no key for it and submits it"
+      : "The same call would send the text a second time: a Return alone goes by keys at this ref with method foreground"
+    return ScreenError(.failed, "\(went), and the Return that submits it was not: \(cause). Read the window before sending anything again. \(again)",
+                       retryable: false, extra: ["reason": reason])
+  }
+
+  /// The keyboard for the Return of a `confirm` (ConfirmReturn.swift). A Return goes where the app has its
+  /// keyboard, so before the key is sent:
+  /// - A window that belongs to the target window has the keyboard, and the field is not in it (windowOver): no
+  ///   key goes, and the refusal names that window.
+  /// - The app names the field as its keyboard focus (keyboardIsOn): the Return goes, with nothing written.
+  /// - It names anything else, or nothing: the focus is written to the field, where that is written from here
+  ///   (focusWrite), and the app is asked again for up to 0.3 s. The Return goes once it names the field. The
+  ///   field's own word for its focus is not asked.
+  /// - It did not answer: it is asked once more, nothing is written on its silence, and no key goes.
+  /// A refusal says what went before the Return (returnNotSent, returnHeld), and what was pressed or clicked to
+  /// bring the focus to the field (`marks`), as a refused write does: after a click it is not one to send again
+  /// unread.
+  ///
+  /// Answers what the reply says of the keyboard as the Return goes. `focused_at_confirm`: the app named the field
+  /// itself, so a later look that finds it naming something else saw the keyboard leave. `option_at_confirm`: it
+  /// named an option of a list the field owns in the field's place, which is where a combo box has its keyboard
+  /// while a row of its open list is active. What a Return does there is the list's to say, so the reply does not
+  /// read as a plain confirm. It names that option by role and label (`confirm_option`), as a reply names any
+  /// element, and never for a password field. Neither: it named something inside the field.
+  private func keyboardForReturn(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, start: Date, foreground: Bool,
+                                 _ d: Delivery, marks: JSON) throws -> JSON {
+    let value = a.op == .setValue
+    func marked(_ refusal: ScreenError) -> ScreenError {
+      var refusal = refusal
+      for key in ["focus_press", "focus_click"] where marks[key] != nil { refusal.extra[key] = true }
+      if refusal.extra["focus_click"] != nil { refusal.retryable = false }
+      return refusal
+    }
+    func refused(_ why: ReturnHeld) -> ScreenError {
+      marked(Self.returnNotSent(why, w, info, value: value, sent: d.sent, byKeys: d.typed > 0 || d.combosSent > 0, foreground: foreground))
+    }
+    if let over = windowOver(e, in: w) { throw refused(.window(over)) }
+    var watch = FieldWatch<P.Element>()
+    var focus = fieldFocus(e, pid: w.pid, &watch)
+    // An app that did not answer is asked once more and no further: a read that times out takes seconds.
+    if focus == .unread { platform.pause(0.05); focus = fieldFocus(e, pid: w.pid, &watch) }
+    if !Self.keyboardIsOn(focus, watch, info) {
+      var wrote: Bool?
+      switch focusWrite(to: e, info, in: w, foreground: foreground) {
+      case .there:
+        // The app names the field by now. Nothing is written, and the look that follows is the one that counts.
+        focus = fieldFocus(e, pid: w.pid, &watch)
+      case .held(let why):
+        throw marked(Self.returnHeld(why, w, info, value: value, sent: d.sent, byKeys: d.typed > 0 || d.combosSent > 0))
+      case .write:
+        // A read that failed is not an app that names nothing: nothing is written on it.
+        guard focus != .unread else { throw refused(.unread) }
+        // The looks before this write can wait on an app that is slow to answer: the stop is asked after them.
+        try holdTheWrite(start, a, foreground, behind: nil)
+        d.left = true
+        let took = platform.setFocused(e)
+        wrote = took
+        // Every answer but the field is waited on, an app that names nothing among them (focusAfterWrite).
+        if took { focus = focusAfterWrite(e, pid: w.pid, &watch) }
+      }
+      guard wrote != false, Self.keyboardIsOn(focus, watch, info) else {
+        // A window of this one can take the keyboard while the app is asked: the caller is sent to it.
+        if let over = windowOver(e, in: w) { throw refused(.window(over)) }
+        if wrote != false, focus == .unread { throw refused(.unread) }
+        throw refused(.notNamed(focus, other: watch.other.flatMap { platform.info($0) }.map(Self.called), wrote: wrote))
+      }
+    }
+    guard let option = watch.option else { return watch.inside ? [:] : ["focused_at_confirm": true] }
+    var said: JSON = ["option_at_confirm": true]
+    if !info.secure, let row = platform.info(option), !row.secure {
+      said["confirm_option"] = ["role": AXTree.shortRole(row.role), "label": AXTree.clean(AXTree.displayLabel(row), 40)]
+    }
+    return said
   }
 
   /// A table can report its entire content frame. Aim the wheel where the window and all enclosing
@@ -3986,6 +4309,25 @@ public final class Runner<P: Platform> {
     // what the other field holds, and that is known before anything is written. A field that says it has the
     // page's focus is written to, since that is where such a value goes, and any other text field the app names
     // is kept and read again after the write.
+    // A password field in a page is not pressed, and its value is not read. Where a written value goes to the
+    // field with the page's focus, it is written only while that focus is known to be on the password field: the
+    // field says so, and the app names no other element of this window. Anything less, a look that failed
+    // included, and the secret could go into a field that shows it.
+    if inWeb, info.secure, !platform.listsAttribute(e, "ChromeAXNodeId") {
+      var onIt = platform.state(e)?.focused == true
+      if onIt {
+        switch platform.focusReading(pid: w.pid) {
+        case .unread: onIt = false
+        case .nothing: break
+        case .named(let other):
+          if other != e {
+            let windows = platform.elementWindowIDs(other)
+            onIt = !windows.isEmpty && !windows.contains(w.id)
+          }
+        }
+      }
+      if !onIt { throw Self.passwordWithoutThePagesFocus(w) }
+    }
     var onPage = !inWeb
     var rival: (element: P.Element, info: NodeInfo, before: String?)?
     if inWeb, !info.secure, AXTree.textRoles.contains(info.role), ways.first != .keys {
@@ -4003,7 +4345,9 @@ public final class Runner<P: Platform> {
           platform.pause(0.03)
           // A page can turn a field into a password field as it takes the focus. Nothing is written to one on the
           // strength of what was read before, and nothing more is read from it.
-          if platform.state(e)?.secure == true { throw Self.becamePassword(written: true, clicked: false) }
+          // A field that does not answer after the press is not known to be no password field.
+          guard let pressedField = platform.state(e) else { throw Self.fieldUnread(.pressed) }
+          if pressedField.secure { throw Self.becamePassword(written: true, clicked: false) }
         }
       }
       // Chromium writes a value to the element it was written to, and its elements list this attribute. Any other

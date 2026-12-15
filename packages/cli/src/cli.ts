@@ -258,7 +258,8 @@ Commands
          with detail.sign, or error inconclusive (submit_not_seen) when nothing shows. --expect replaces that look.
          the signs: window_closed (its owner no longer lists it), title_changed (since the confirm went out, from a
          helper that says that title), field_gone (a fresh, whole read has no field of that role and name),
-         value_changed (the field is empty), focus_left (after Return, with the owner not at work in the window).
+         value_changed (the field is empty), focus_left (after Return, from a helper that says the app named the
+         field as it went, with the owner not at work in the window).
          a field that only holds other text, or a ref the helper dropped when the window changed size, is no sign
          already on a press or a write that reported no_effect: the tab was selected, the field had the keyboard
          or held the text. Nothing needed doing.

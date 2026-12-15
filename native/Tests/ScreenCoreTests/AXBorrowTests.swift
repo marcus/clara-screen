@@ -491,7 +491,11 @@ final class AXBorrowRunnerTests: XCTestCase {
     mac.keyWindow = 7
     XCTAssertEqual(error { try self.act(.setValue, "field") { $0.text = "address"; $0.confirm = true } }?.code, .failed)
     XCTAssertTrue(mac.posted.isEmpty, "the focus write succeeded, but readback still showed another field")
+    // The field's own word for its focus does not send the Return: the app has to name the field.
     mac.states["field"] = AXState(focused: true)
+    XCTAssertEqual(error { try self.act(.setValue, "field") { $0.text = "address"; $0.confirm = true } }?.extra["reason"] as? String, "focus_refused")
+    XCTAssertTrue(mac.posted.isEmpty)
+    mac.focused = "field"
     let r = try act(.setValue, "field") { $0.text = "address"; $0.confirm = true }
     XCTAssertEqual(r["confirmed"] as? String, "return")
     let codes: [UInt16] = mac.posted.compactMap { if case .key(let k) = $0 { k.keyCode } else { nil } }

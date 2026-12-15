@@ -146,6 +146,14 @@ struct FieldWatch<E> {
   var owned: [E]?
   /// The other element the app named as its focus at some look, if it named one.
   var other: E?
+  /// At the last look the app named an element inside the field, and not the field or something the field owns.
+  /// For a text field that is the keyboard on the field. For anything else (a page, a group, a row) it says only
+  /// that the keyboard is somewhere in there, and not on what.
+  var inside = false
+  /// What the app named at the last look, where that is something the field owns or is inside what it owns, and
+  /// the look counted it as the keyboard on the field: the active option of the field's list. What a Return does
+  /// there is the list's to say: it may take that option in place of what the field holds.
+  var option: E?
 }
 
 /// One step toward typing into a named field.
@@ -294,6 +302,8 @@ extension Runner {
   /// the first element the field is inside too: what is above that is above both, and says nothing more.
   func fieldFocus(_ field: P.Element, pid: Int32, _ watch: inout FieldWatch<P.Element>) -> FieldFocus {
     let reading = platform.focusReading(pid: pid)
+    watch.inside = false
+    watch.option = nil
     guard case .named(let focused) = reading else { return FieldFocus.judge(field: field, focused: reading, above: [], under: []) }
     if focused == field { return .onField }
     let under = watch.under ?? holders(of: field)
@@ -308,6 +318,8 @@ extension Runner {
     let focus = FieldFocus.judge(field: field, focused: reading, above: above.elements, under: under.elements, owned: owned,
                                  cut: under.cut || above.cut, ownedEditor: editor)
     if focus == .elsewhere { watch.other = focused }
+    watch.inside = focus == .onField && !inOwned
+    watch.option = focus == .onField && inOwned ? focused : nil
     return focus
   }
 

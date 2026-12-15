@@ -360,9 +360,12 @@ enum AX {
   private static let stateAttrs = stateAttrList as CFArray
 
   /// The light state an action is checked against. A secure field's value is never read.
+  /// Every element has a role. One whose role does not read here did not answer, and it has no state: a state made
+  /// without the role would say that a field which was not looked at is no password field.
   static func state(_ e: AXUIElement) -> AXState? {
     guard let v = copyAttributes(e, stateAttrList, stateAttrs), v.count == stateAttrList.count else { return nil }
-    let role = v[0] as? String ?? "", subrole = v[1] as? String ?? ""
+    guard let role = v[0] as? String else { return nil }
+    let subrole = v[1] as? String ?? ""
     let secure = NodeInfo.isSecure(role: role, subrole: subrole)
     let value = value(e, role: role, secure: secure)
     var expanded = AXState.open(disclosing: v[3] as? Bool, expanded: v[4] as? Bool)

@@ -363,6 +363,12 @@ final class FakeMac: Platform {
   /// The attributes an element names as its own, whatever a read of their value answers.
   var listed: [String: Set<String>] = [:]
   func listsAttribute(_ e: String, _ attribute: String) -> Bool { listed[e]?.contains(attribute) == true }
+  /// Elements the app does not answer for when it is asked what they are inside, and elements whose list of
+  /// attribute names does not come. A read that failed is neither a yes nor a no.
+  var walkUnread: Set<String> = []
+  var listUnread: Set<String> = []
+  func webAreaAbove(_ e: String) -> Bool? { walkUnread.contains(e) ? nil : isInsideWebArea(e) }
+  func attributeListed(_ e: String, _ attribute: String) -> Bool? { listUnread.contains(e) ? nil : listsAttribute(e, attribute) }
   var onPaste: ((String) -> String?)?
   /// What happens while a paste searches the menu bar for Edit > Paste, with its text on the pasteboard, and how
   /// many pastes were held after that and put the pasteboard back with nothing pressed.
@@ -1280,9 +1286,9 @@ final class RunnerTests: XCTestCase {
     let r = try act(.setValue, ref("field")) { $0.text = "/Users/example/.local"; $0.method = .foreground }
     XCTAssertEqual(r["method_used"] as? String, "ax")
     XCTAssertEqual(mac.values["field"], "/Users/example/.local")
-    // Confirm with Return fallback works under foreground once raising makes the window key.
+    // Confirm with Return fallback works under foreground once raising makes the window key and the app names the field.
     mac.keyWindow = 8
-    mac.states["field"] = AXState(focused: true)
+    mac.focused = "field"
     let r2 = try act(.setValue, ref("field")) { $0.text = "/Users/example/.config"; $0.method = .foreground; $0.confirm = true }
     XCTAssertEqual(r2["confirmed"] as? String, "return")
     XCTAssertTrue(mac.log.contains("activate 200"))
@@ -1499,7 +1505,7 @@ final class RunnerTests: XCTestCase {
     // In the foreground the same call goes through with Return.
     mac.blockerList = []
     try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
-    mac.states["stepper"] = AXState(focused: true)
+    mac.focused = "stepper"
     let r = try act(.setValue, ref("stepper")) { $0.text = "5"; $0.confirm = true; $0.method = .foreground }
     XCTAssertEqual(r["confirmed"] as? String, "return")
   }
@@ -1522,7 +1528,7 @@ final class RunnerTests: XCTestCase {
     // A field with no confirm action is sent Return, and the title is the one Return went out under.
     mac.onPerform = nil
     mac.nodes["field"]!.actions = []
-    mac.states["field"] = AXState(focused: true)
+    mac.focused = "field"
     mac.onPost = { [unowned self] _ in mac.windows[7]!.title = "Results" }
     let keyed = try act(.setValue, ref("field")) { $0.text = "Pier"; $0.confirm = true }
     XCTAssertEqual(keyed["confirmed"] as? String, "return")

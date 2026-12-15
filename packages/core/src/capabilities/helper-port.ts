@@ -226,7 +226,10 @@ const noPageOf = (raw: unknown): NoPage | undefined => {
   return { reason: p.reason, retryable: p.retryable === true, ...(covers.length ? { occludedBy: covers } : {}) }
 }
 
-/** The field a written value went into instead of the one it was sent to: its role and label, never what is in it. */
+/**
+ * The field a written value went into instead of the one it was sent to: its role and label, never what is in it.
+ * The option that had the keyboard when the Return of a confirm went is named the same way (`confirm_option`).
+ */
 function landedInOf(raw: unknown): { role: string; label: string } | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const { role, label } = raw as Record<string, unknown>
@@ -1358,6 +1361,7 @@ export class HelperClient {
     const basis = Array.isArray(reply.basis) && reply.basis.length && reply.basis.every((b: unknown) => typeof b === 'string') ? reply.basis as string[] : undefined
     const choice = choiceOf(reply)
     const timing = timingOf(reply.timing)
+    const confirmOption = landedInOf(reply.confirm_option)
 
     const items: unknown = reply.menu_items
     const menuItems = Array.isArray(items) && items.length && items.every(m => m === null || typeof m === 'string') ? items as (string | null)[] : undefined
@@ -1399,6 +1403,11 @@ export class HelperClient {
       ...(typeof reply.sort_direction === 'string' ? { sortDirection: reply.sort_direction } : {}),
       ...(typeof reply.confirmed === 'string' ? { confirmed: reply.confirmed } : {}),
       ...(typeof reply.title_at_confirm === 'string' ? { titleAtConfirm: reply.title_at_confirm } : {}),
+      // What the app named as its keyboard focus when the Return of a confirm went: the field itself, or an option
+      // of the field's list, which the helper names by role and label as it names any element.
+      ...(reply.focused_at_confirm === true ? { focusedAtConfirm: true } : {}),
+      ...(reply.option_at_confirm === true ? { optionAtConfirm: true } : {}),
+      ...(confirmOption ? { confirmOption } : {}),
       ...(typeof reply.fallback === 'string' ? { fallback: reply.fallback } : {}),
       ...(typeof reply.menu_item === 'string' ? { menuItem: reply.menu_item } : {}),
       ...(menuItems ? { menuItems } : {}),

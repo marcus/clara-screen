@@ -9036,11 +9036,11 @@ test('an act says each thing once: raw keeps only what no field says, and a comp
   // A typed field the helper had to paste into, as it answers on the socket: its request id and ok, then the act.
   said = {
     id: 7, ok: true, method_used: 'ax_menu', generation: 4, took_focus: false, effect: 'changed', restoration: 'restored', clipboard_changed: true,
-    fallback: 'paste', menu_item: 'Edit > Paste', confirmed: 'return', focus_click: true, raised: true, picked: 'textfield "Departs"',
+    fallback: 'paste', menu_item: 'Edit > Paste', confirmed: 'return', focused_at_confirm: true, focus_click: true, raised: true, picked: 'textfield "Departs"',
   }
   const receipt = {
     restoration: 'restored', clipboardChanged: true, methodUsed: 'ax_menu', generation: 4, tookFocus: false, effect: 'changed',
-    raised: true, confirmed: 'return', fallback: 'paste', focusClick: true, menuItem: 'Edit > Paste', picked: 'textfield "Departs"', sent: true,
+    raised: true, confirmed: 'return', focusedAtConfirm: true, fallback: 'paste', focusClick: true, menuItem: 'Edit > Paste', picked: 'textfield "Departs"', sent: true,
   }
   assert.deepEqual(await callTool(rt, 'desktop_act', type), receipt)
   const reply = await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_act', arguments: type } })

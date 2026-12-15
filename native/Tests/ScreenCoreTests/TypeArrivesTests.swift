@@ -715,6 +715,40 @@ final class TypeArrivesTests: XCTestCase {
     }
   }
 
+  /// The caret is put at the end after the click for focus and the looks that follow the click. What comes in that
+  /// time holds it: the caret is not moved in a field the person may be typing in by then, and no key goes. The
+  /// refusal is the one of what came, and it says that the click went.
+  func testWhatComesAfterTheClickForFocusHoldsTheCaret() {
+    let causes: [(what: String, code: ErrorCode)] = [
+      ("a stop", .stopped), ("the person's own key", .userActive), ("the lock", .locked), ("the end of the lease", .notLeased),
+    ]
+    for (what, code) in causes {
+      setUp()
+      mac.values["field"] = "harbour"
+      mac.focused = "other"
+      mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+      mac.onPost = { [unowned self] e in
+        guard case .mouse(.up, _, _, _, _, _) = e else { return }
+        self.mac.focused = "field"
+        switch what {
+        case "a stop": _ = self.leases.stop(now: self.t0.addingTimeInterval(1))
+        case "the person's own key": _ = self.leases.noteUserInput(window: 7, now: self.t0.addingTimeInterval(1), kind: "key")
+        case "the lock": self.mac.locked = true
+        default: self.runner.now = { [unowned self] in self.t0.addingTimeInterval(61) }
+        }
+      }
+      caretField("field", takesCaret: true)
+      let e = error { try self.act(.type, self.ref("field")) { $0.text = " master" } }
+      XCTAssertEqual(e?.code, code, what)
+      XCTAssertEqual(e?.extra["focus_click"] as? Bool, true, what)
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, true, "\(what): the click went")
+      XCTAssertEqual(e?.retryable, false, what)
+      XCTAssertFalse(mac.log.contains("caret-to-end field"), "\(what): the caret was moved")
+      XCTAssertEqual(keysPosted, "", what)
+      XCTAssertEqual(mac.values["field"], "harbour", what)
+    }
+  }
+
   func testAfterTheClickForFocusTheCaretGoesToTheEndOfWhatTheFieldHolds() throws {
     func clickedField(holding text: String, takesCaret: Bool) {
       setUp()

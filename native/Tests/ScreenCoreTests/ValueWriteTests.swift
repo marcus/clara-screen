@@ -2352,7 +2352,13 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(other?.detail, "the field did not accept the text; nothing was submitted")
     XCTAssertEqual(mac.values["field"], "Pier 9 (east)")
     mac.firstKindLeaves = [:]
-    // In a web page the field is pressed for the page's focus before the write. The refusal still says so.
+    // In a web page the field is pressed for the page's focus before the write. The refusal still says so. The
+    // window is in front: behind others a value that is to be submitted is not written into such a page at all.
+    // It is in front from the start of a run of its own. After the acts above, an app that comes forward is taken
+    // for one that an act brought forward, and is sent back.
+    setUp()
+    mac.nodes["field"]!.actions = ["AXPress", "AXConfirm"]
+    mac.front = 200
     mac.values["field"] = "Ferry ticket"
     page(focus: nil)
     mac.writesLandIn = { _ in nil }   // the page takes the write and puts it nowhere
@@ -2457,7 +2463,10 @@ final class ValueWriteTests: XCTestCase {
   func testAPasswordFieldKeepsItsOneWriteAndIsNeverReadPressedPastedOrTyped() throws {
     mac.webArea = ["pw", "other"]
     mac.elementWindows = ["pw": 7, "other": 7]
-    mac.focused = "other"
+    // The page's focus is on the password field. With it on another field the secret would go there, and that is
+    // refused before anything is written: section 9.
+    mac.focused = "pw"
+    mac.states["pw"] = AXState(focused: true)
     selectAllInTheMenu()
     mac.selectionResult = .ok
     mac.onPaste = { _ in "Edit > Paste" }
@@ -2723,6 +2732,150 @@ final class ValueWriteTests: XCTestCase {
       XCTAssertFalse(mac.log.contains("focus field"), "\(what): the keyboard was moved to the field")
       XCTAssertEqual(keysPosted, "", what)
       XCTAssertEqual(mac.values, ["field": "", "other": "Ada"], what)
+    }
+  }
+
+  // MARK: 10. a look that failed is not a no
+
+  /// A page can turn a field into a password field as it takes the focus, and the look after the press is what
+  /// catches it. A field that does not answer that look is not known to be none: nothing is written to it.
+  func testAFieldThatCannotBeReadAfterThePressForThePagesFocusIsNotWrittenTo() {
+    for method in [InputMethod.ax, .auto] {
+      setUp()
+      page(focus: "other")
+      mac.values = ["field": "", "other": "Ada"]
+      selectAllInTheMenu()
+      mac.onPaste = { _ in "Edit > Paste" }
+      let moves = mac.onPress
+      mac.onPress = { [unowned self] e in
+        moves?(e)
+        guard e == "field" else { return }
+        self.turnsIntoAPasswordField("field")
+        self.mac.unreadableStates = ["field"]
+      }
+      let e = error { try self.set("field", "Pier 9", method) }
+      XCTAssertEqual(e?.code, .failed, "\(method)")
+      XCTAssertEqual(e?.retryable, false, "\(method)")
+      XCTAssertEqual(e?.extra["reason"] as? String, "focus_unknown", "\(method)")
+      XCTAssertEqual(e?.extra["focus_press"] as? Bool, true, "\(method)")
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, true, "\(method)")
+      XCTAssertEqual(e?.detail, "the field could not be read after it was pressed for the page's focus, so nothing was written to it: whether it is a password field now is not known. Read the window again before sending this again", "\(method)")
+      XCTAssertEqual(writes, ["perform field AXPress"], "\(method): the press went, and nothing after it")
+      XCTAssertTrue(mac.posted.isEmpty, "\(method): no key went")
+      XCTAssertEqual(mac.values, ["field": "", "other": "Ada"], "\(method)")
+    }
+  }
+
+  /// The same for a field that takes the keyboard by a focus write: one that cannot be read after it gets no key
+  /// and no paste.
+  func testAFieldThatCannotBeReadAfterItTookTheKeyboardGetsNoKeyAndNoPaste() {
+    for method in [InputMethod.auto, .event] {
+      setUp()
+      mac.values = ["field": "", "other": "Ada"]
+      mac.focused = "other"
+      mac.onPaste = { _ in "Edit > Paste" }
+      keysLand { "field" }
+      mac.onFocus = { [unowned self] e in
+        guard e == "field" else { return }
+        self.turnsIntoAPasswordField("field")
+        self.mac.unreadableStates = ["field"]
+        self.mac.focused = "field"
+      }
+      let e = error { try self.act(.type, self.ref("field")) { $0.text = "ada@ferry.example"; $0.method = method } }
+      XCTAssertEqual(e?.code, .failed, "\(method)")
+      XCTAssertEqual(e?.retryable, false, "\(method)")
+      XCTAssertEqual(e?.extra["reason"] as? String, "focus_unknown", "\(method)")
+      XCTAssertNil(e?.extra["focus_click"], "\(method)")
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, "\(method): a focus write is not input")
+      XCTAssertEqual(e?.detail, "the field could not be read after it took the keyboard, so nothing was typed into it: whether it is a password field now is not known. Read the window again before sending this again", "\(method)")
+      XCTAssertTrue(mac.posted.isEmpty, "\(method): no key went")
+      XCTAssertFalse(mac.log.contains { $0.hasPrefix("paste ") }, "\(method): nothing was put on the pasteboard")
+      XCTAssertEqual(mac.values, ["field": "", "other": "Ada"], "\(method)")
+    }
+  }
+
+  /// A value for a password field is a secret. In a page a written value goes to the field with the page's focus,
+  /// so it is written only while that focus is known to be on the password field. With the focus on another field
+  /// it would show there: nothing is written, and the secret is in no part of the refusal.
+  func testASecretIsNotWrittenInAPageWhoseFocusIsNotKnownToBeOnThePasswordField() {
+    let cases: [(what: String, focus: String?, unread: Bool, saysFocused: Bool)] = [
+      ("another field has the page's focus", "other", false, false),
+      ("nothing has the page's focus", nil, false, false),
+      ("the password field says it has the focus and the app names another field", "other", false, true),
+      ("the password field says it has the focus and the app does not answer", "pw", true, true),
+    ]
+    for c in cases {
+      for method in [InputMethod.auto, .ax] {
+        setUp()
+        page(focus: c.focus, pressMoves: false)
+        mac.values = ["field": "", "other": "Ada"]
+        if c.saysFocused { mac.states["pw"] = AXState(focused: true) }
+        mac.focusUnread = c.unread
+        let what = "\(c.what), \(method)"
+        let e = error { try self.set("pw", "synthetic-passphrase", method) }
+        XCTAssertEqual(e?.code, .failed, what)
+        XCTAssertEqual(e?.retryable, false, what)
+        XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere", what)
+        XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, what)
+        XCTAssertEqual(e?.detail, "the password field does not have the page's focus as far as Target says, and a value written in this page goes to the field that has it, where it could be seen: nothing was written. Click the password field, then send this again", what)
+        for (key, value) in e?.extra ?? [:] { XCTAssertFalse("\(value)".contains("synthetic-passphrase"), "\(what): \(key)") }
+        XCTAssertEqual(writes, [], "\(what): nothing was written")
+        XCTAssertEqual(mac.values, ["field": "", "other": "Ada"], what)
+      }
+    }
+    // With the page's focus on the password field, and the app naming it, the secret goes there and nowhere else.
+    setUp()
+    page(focus: "pw", pressMoves: false)
+    mac.values = ["field": "", "other": "Ada"]
+    let r = try? set("pw", "synthetic-passphrase")
+    XCTAssertNotNil(r)
+    XCTAssertEqual(mac.values, ["field": "", "other": "Ada", "pw": "synthetic-passphrase"])
+    for (key, value) in r ?? [:] { XCTAssertFalse("\(value)".contains("synthetic-passphrase"), key) }
+    // A Chromium field takes a written value itself, whatever has the page's focus: it is written as before.
+    setUp()
+    page(focus: "other", pressMoves: false)
+    mac.writesLandIn = nil
+    mac.listed["pw"] = ["ChromeAXNodeId"]
+    mac.values = ["field": "", "other": "Ada"]
+    XCTAssertNotNil(try? set("pw", "synthetic-passphrase"))
+    XCTAssertEqual(writes, ["set pw synthetic-passphrase"])
+    XCTAssertEqual(mac.values, ["field": "", "other": "Ada", "pw": "synthetic-passphrase"])
+  }
+
+  /// A value that is submitted is written after a focus write, so that the field's editor takes the submit. A page
+  /// can turn the field into a password field at that write. The field then says it has the focus, so nothing
+  /// presses it, and nothing looked at it again: the value went into what was a password field by then. The look
+  /// is taken after that focus write, in a page and in a native window, and a field that cannot be read then is
+  /// not known to be none. The page's window is in front: behind others no focus is written into such a page, so
+  /// a field of it that does not have the keyboard gets no value to submit at all.
+  func testAFieldThatBecomesAPasswordFieldAtTheFocusWriteForASubmitIsNotWrittenTo() {
+    for inPage in [true, false] {
+      for unread in [false, true] {
+        setUp()
+        if inPage { mac.front = 200; page(focus: "other", pressMoves: false) } else { mac.focused = "other" }
+        mac.values = ["field": "", "other": "Ada"]
+        mac.onFocus = { [unowned self] e in
+          guard e == "field" else { return }
+          self.turnsIntoAPasswordField("field")
+          if unread { self.mac.unreadableStates = ["field"] }
+          self.mac.states["other"] = AXState()
+          self.mac.states["field"] = AXState(focused: true)
+          self.mac.focused = "field"
+        }
+        let what = "\(inPage ? "in a page" : "in a native window"), \(unread ? "and it cannot be read" : "and it says so")"
+        let e = error { try self.set("field", "Pier 9", .ax, confirm: true) }
+        XCTAssertEqual(e?.code, .failed, what)
+        XCTAssertEqual(e?.retryable, false, what)
+        XCTAssertEqual(e?.extra["reason"] as? String, unread ? "focus_unknown" : "secure_field", what)
+        XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, "\(what): a focus write is not input")
+        XCTAssertEqual(e?.detail, unread
+          ? "the field could not be read after it took the keyboard, so nothing was written to it and nothing was submitted: whether it is a password field now is not known. Read the window again before sending this again"
+          : "the field became a password field when it took the keyboard, so nothing was written to it and nothing was submitted. Read the window again, and send this again only if it is meant for a password field", what)
+        XCTAssertEqual(writes, [], "\(what): nothing was written")
+        XCTAssertTrue(mac.log.contains("focus field"), "\(what): the focus write went")
+        XCTAssertTrue(mac.posted.isEmpty, "\(what): no key went")
+        XCTAssertEqual(mac.values, ["field": "", "other": "Ada"], what)
+      }
     }
   }
 }
