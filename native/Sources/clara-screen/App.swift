@@ -227,6 +227,7 @@ final class Helper {
     case "browser_info": return try browserInfo(r)
     case "open_url": return try openURL(r)
     case "open_url_guard": return try openURLGuard(r)
+    case "launch_guard": return try launchGuard(r)
     case "stop": stop(reason: "request"); return ["armed": false]
     case "arm": arm(); return ["armed": true]
     default: throw ScreenError(.badRequest, "unknown op \"\(r.op)\"")
@@ -246,6 +247,8 @@ final class Helper {
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
                              "set_value_keys": true, "watch_launch": true, "watch_front": true, "watch_front_window": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true,
                              "ax_menubar_dialog": true, "open_url": true, "changes": true,
+                             // `launch_guard` is answered: core asks it before it starts an app that is not to come forward.
+                             "launch_guard": true,
                              // `open_url_guard` is answered: core asks it before it asks a person to approve a page.
                              "open_url_guard": true,
                              // An act request's `paste: false` is read: such an act never puts text on the pasteboard.
@@ -297,7 +300,8 @@ final class Helper {
   /// agent holds the foreground (BrowserOpener.heldBack), or nothing. A person's yes is not kept from one call to
   /// the next, so a page that is refused for the hold after they were asked would have them asked again at each
   /// retry. Nothing is sent to the browser, macOS is asked nothing, and nothing is recorded. `app` is the name
-  /// the refusal says for a browser that is not running, as the caller gave it.
+  /// the refusal says for a browser that is not running, as the caller gave it. Whether such a browser may be
+  /// started is not answered here: core asks `launch_guard` for that, before the person too.
   func openURLGuard(_ r: Request) throws -> JSON {
     let agent = try r.require(Agent.parse(r.raw["agent"]), "agent")
     let bundle = try r.require(r.string("bundle"), "bundle")
@@ -312,6 +316,30 @@ final class Helper {
     // The address is not read for this question.
     let asked = BrowserOpener.Request(agent: agent.id, url: "", reuse: reuse, activate: activate)
     if let held = opener.heldBack(asked, in: target, running: app != nil, foreground: { [self] in leases.foregroundLease?.agent }) { throw held }
+    return [:]
+  }
+
+  /// Asked by core right before it starts an app for an agent that is not to come forward: the refusal of a start
+  /// that may not go ahead now (LaunchGuard), or nothing. Core starts apps itself, through Launch Services, so
+  /// nothing is started here and nothing is sent to the app. `page`: the app is a browser that is started to show
+  /// a page, so what holds the window back that it is asked for next holds the start back as well. `app` is the
+  /// name the refusal says, as the caller gave it.
+  func launchGuard(_ r: Request) throws -> JSON {
+    let agent = try r.require(Agent.parse(r.raw["agent"]), "agent")
+    let bundle = try r.require(r.string("bundle"), "bundle")
+    let page = try r.flag("page", default: false)
+    if hiddenApps.contains(bundle) { throw ScreenError(.hiddenApp, "\(Agent.shown(bundle, limit: 80)) is hidden from agents") }
+    let named = Agent.shown(r.string("app") ?? "", limit: 80)
+    // For a page the process is the one a page is opened in, as `browser_info` told core of it.
+    let running = page ? Browsers.running(bundle: bundle) != nil
+                       : NSRunningApplication.runningApplications(withBundleIdentifier: bundle).contains { !$0.isTerminated }
+    // The foreground lease is asked about as the launch watch asks (Runner.watchLaunch): while the table has
+    // one, that watch is not armed, and nothing would see the app come forward.
+    if let refusal = LaunchGuard.refusal(app: named.isEmpty ? Agent.shown(bundle, limit: 80) : named, agent: agent.id, running: running,
+                                         page: page, family: page ? BrowserFamily.of(bundle: bundle) : nil,
+                                         holder: leases.foregroundLease?.agent, userActive: MacBrowserDesk(leases: leases).userActive()) {
+      throw refusal
+    }
     return [:]
   }
 

@@ -1232,7 +1232,8 @@ function noteVlaHandback(results: VlaRunResult[], handback: HandbackFields | und
  * browser's others is `inconclusive`, like any call that went out and cannot say what came of it. One that was
  * held back because an agent holds the foreground is `busy`, as a lease that is held is. Check `pageSent` if the hold changed during navigation.
  * `retryable` is the helper's word (false after navigation or for the caller holding the foreground and told to open
- * the page with `activate`). Anything else is passed on as it is.
+ * the page with `activate`). The start of an app that the helper held back under a hold (`launchGuard`) is said
+ * the same way, for a page and for an app that is started for itself. Anything else is passed on as it is.
  */
 function unconfirmedOpen(error: unknown): unknown {
   if (!(error instanceof ScreenRefusal)) return error
@@ -1255,6 +1256,20 @@ const TO_FRONT = new Set(['Page.bringToFront', 'Target.activateTarget'])
 function withFront(error: unknown, restored: boolean | undefined): unknown {
   if (!(error instanceof ScreenRefusal) || restored === undefined) return error
   return new ScreenRefusal(error.code, error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: { ...error.detail, tookFocus: true, focusRestored: restored } })
+}
+
+/**
+ * The refusal of a page that came after this call had started the browser (`app`). What such a refusal says was
+ * sent, it says of the page: "nothing was sent" is then true of the page and not of the call, which started an
+ * app. So the refusal says that too, with `detail.started` as the answer of an open that started the browser has
+ * it. What can be known before the start is asked before it (`launchGuard`), so this is left for what came after:
+ * a browser that never got ready, a person or a hold that came meanwhile, a permission macOS has not given.
+ */
+function afterStart(error: unknown, app: string | undefined): unknown {
+  if (!(error instanceof ScreenRefusal) || app === undefined) return error
+  return new ScreenRefusal(error.code, `${error.message}. ${app} was not running, and this call had started it by then`, {
+    ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: { ...error.detail, started: true },
+  })
 }
 
 /**
@@ -2148,6 +2163,12 @@ export class DesktopSession {
    * that followed it (`windowsThatStay`). A list that is still changing after `openSettleLimitMs` of that is
    * returned as it is, with `settling: true`, instead of being watched until `timeoutMs`. `activated` is what was
    * asked; `front` is what the window list shows afterwards.
+   *
+   * An app that starts can come forward whatever it was asked, and the helper's launch watch gives the front back.
+   * While an agent holds the foreground that watch stands down. So without `activate` the helper is asked right
+   * before the app is started (`launchGuard`), and under a hold an app that is not running is not started: the
+   * call is refused `busy` with `detail.reason: "foreground_held"` and the holder, and nothing was started. The
+   * caller that holds the foreground itself gets `retryable: false`: it starts the app with `activate`.
    */
   async open(caller: Caller, request: OpenRequest): Promise<OpenResult> {
     if (request.url !== undefined) return this.openPage(caller, request)
@@ -2173,11 +2194,15 @@ export class DesktopSession {
     try {
       if (activate) leave = await this.enterForeground(caller, `open ${app}`)
       await this.launchStop(caller)
+      // An app that starts can come forward, and while an agent holds the foreground nothing watches for that. The
+      // helper is asked, and refuses, before anything is started. With `activate` the lease taken above settles it.
+      if (!activate) await this.registry.helper?.launchGuard(bundle, caller, { app })
       await launcher.launch(app, { activate })
     } catch (error) {
       await watch?.cancel()
-      this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: refusalAudit(error), detail: { app, activate } })
-      throw error
+      const refusal = unconfirmedOpen(error)
+      this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: refusalAudit(refusal), detail: { app, activate } })
+      throw refusal
     } finally { await leave?.() }
     // The first window of a starting app may be its splash screen: the answer is what stays, by the rule a batch
     // binds "$new" with. If nothing does, the wait for a window goes on until the deadline.
@@ -2241,10 +2266,16 @@ export class DesktopSession {
    * browser that is not running is started first, as `open` starts any app; the windows it shows by itself are
    * a person's.
    *
-   * A hold is asked about before a person is. Where policy says to ask a person about the page, the helper is
-   * asked first whether a hold refuses it as things are (`openUrlGuard`), and what it refuses is refused with
-   * nobody asked: a yes is not kept from one call to the next, so each retry would ask again. With `activate`
-   * that call is then refused at once under another caller's hold, where one that asks nobody waits for the lease.
+   * What would refuse the window is asked before the browser is started for it (`launchGuard`), so a refusal that
+   * says nothing was sent is true of the start as well: without `activate` no browser is started while an agent
+   * holds the foreground, and no Chromium-family browser while the person is using the Mac. A refusal that comes
+   * after this call started the browser says that it did, with `detail.started` (`afterStart`).
+   *
+   * Both are asked before a person is. Where policy says to ask a person about the page, the helper is asked
+   * first whether a browser that is not running may be started now (`launchGuard`), and whether a hold refuses
+   * the page as things are (`openUrlGuard`). What it refuses is refused with nobody asked: a yes is not kept from
+   * one call to the next, so each retry would ask again. With `activate` that call is then refused at once under
+   * another caller's hold, where one that asks nobody waits for the lease.
    */
   private async openPage(caller: Caller, request: OpenRequest): Promise<OpenResult> {
     // Read first, with nothing looked up: what is no address a browser opens asks nothing of anyone.
@@ -2292,7 +2323,14 @@ export class DesktopSession {
     // again at each retry, for nothing. Where policy says to ask, the helper is asked about the hold first, and
     // what it refuses is refused here, on the audit trail as any page that was not opened, with nobody asked.
     const holdFirst = async (): Promise<void> => {
-      try { await helper.openUrlGuard({ bundle, app, agent: caller, reuse: request.reuse !== false, activate }) } catch (error) {
+      try {
+        // A browser that is not running is started for the page, and that start is asked about first, by the
+        // question that is asked again right before the start (`launchGuard`): under a hold nothing is started,
+        // whatever the family, and a Chromium-family browser is not started while the person is using the Mac.
+        // Nobody is asked to approve a page in a browser that would not be started for it.
+        if (!activate && !browser.running) await helper.launchGuard(bundle, caller, { app, page: true })
+        await helper.openUrlGuard({ bundle, app, agent: caller, reuse: request.reuse !== false, activate })
+      } catch (error) {
         const refusal = unconfirmedOpen(error)
         this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: refusalAudit(refusal), detail: { app, ...host, activate } })
         throw refusal
@@ -2328,15 +2366,23 @@ export class DesktopSession {
     }
     let leave: LeaveForeground | undefined
     let opened: OpenUrlReply
+    // Whether this call started the browser. A refusal that comes after that says so (`afterStart`).
+    let launched = false
     try {
       if (activate) leave = await this.enterForeground(caller, what)
       // A person who was asked took their time: a stop or a locked screen that came meanwhile is said as what it is,
       // before a browser is started or sent anything.
       await this.launchStop(caller)
       if (!browser.running) {
+        // What would refuse the window is asked before the browser is started for it, so that a refusal which says
+        // that nothing was sent is true of the start too: an agent that holds the foreground, under which nothing
+        // watches for an app that comes forward, and for a Chromium-family browser the person using the Mac. With
+        // `activate` the lease taken above settles it.
+        if (!activate) await helper.launchGuard(bundle, caller, { app, page: true })
         // Started as any app is. What it shows by itself (a start page, the windows it had last time) is given the
         // time `open` gives a first window, so that the page's window is not taken for one of them.
         await launcher.launch(app, { activate })
+        launched = true
         const hosts = new Map<string, boolean>()
         await windowsThatStay(() => this.appWindows(bundle, app, launcher, hosts, true), limit, Math.max(0, this.options.openSettleMs ?? OPEN_SETTLE_MS), APP_POLL_MS,
           Math.max(0, this.options.openSettleLimitMs ?? OPEN_SETTLE_LIMIT_MS))
@@ -2364,14 +2410,14 @@ export class DesktopSession {
       // person's app, and what it saw is said with the refusal.
       const seen = handed ? await watch?.check().catch(() => undefined) : undefined
       if (!handed) await watch?.cancel()
-      const refusal = withFront(unconfirmedOpen(error), seen)
+      const refusal = afterStart(withFront(unconfirmedOpen(error), seen), launched ? app : undefined)
       const unknown = refusal instanceof ScreenRefusal && (refusal.code === 'inconclusive' || refusal.detail?.reason === 'delivery_unknown')
       // A refusal that names a window says one of this caller's is there, with or without the page.
       const named = refusal instanceof ScreenRefusal && typeof refusal.detail?.window === 'number' ? { window: refusal.detail.window } : {}
       const pageSent = refusal instanceof ScreenRefusal ? refusal.detail?.pageSent : undefined
       this.record('screen.open', caller, {
         actionClass, bundle, effect: pageSent === true ? 'partial' : unknown ? 'unknown' : 'refused', reason: refusalAudit(refusal),
-        detail: { app, ...host, activate, ...named, ...(typeof pageSent === 'boolean' ? { pageSent } : {}), ...(seen !== undefined ? { tookFocus: true, focusRestored: seen } : {}) },
+        detail: { app, ...host, activate, ...(launched ? { started: true } : {}), ...named, ...(typeof pageSent === 'boolean' ? { pageSent } : {}), ...(seen !== undefined ? { tookFocus: true, focusRestored: seen } : {}) },
       })
       throw refusal
     } finally { await leave?.() }
