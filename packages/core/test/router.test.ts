@@ -2452,7 +2452,7 @@ test('keys that a dialog of the app holds back end set_field and choose as block
   // With the window brought forward first, the helper's refusal is a failure: the port leads it with the reason.
   const heldInFront = () => refusalFromHelper({ ok: false, error: 'failed', detail: inFront, retryable: false, reason: 'blocked', blocked_by: blockedBy })
   const readOnly = () => refusalFromHelper({ ok: false, error: 'failed', retryable: false, reason: 'not_settable',
-    detail: 'the element refused the value (AXValue is not settable); nothing was written. Send key events instead: type or keys' })
+    detail: 'the element refused the value (AXValue is not settable); nothing was written. Where it takes typing, send the value with method event, which selects what the field holds and types over it; a type would add to it' })
   const foreground = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).length
   const field = { verb: 'set_field' as const, window: MAIL, target: { ref: 'e5' }, text: 'Hello' }
   let checks = 0
@@ -10344,10 +10344,10 @@ test('a read-only value refused before anything was written lets set_field go on
   // The helper's own line for a value macOS says is read-only, as it is now and as it was before it gave a reason.
   // The same call would be refused again, so neither is retryable: the reason is what says that nothing was written.
   // The router sees what `refusalFromHelper` makes of each.
-  const now = { error: 'failed', detail: 'the element refused the value (AXValue is not settable); nothing was written. Send key events instead: type or keys', retryable: false, reason: 'not_settable' }
+  const now = { error: 'failed', detail: 'the element refused the value (AXValue is not settable); nothing was written. Where it takes typing, send the value with method event, which selects what the field holds and types over it; a type would add to it', retryable: false, reason: 'not_settable' }
   const was = { error: 'failed', detail: 'the element refused the value (AXValue is not settable)', retryable: false }
   for (const [line, ok, acts, said] of [
-    [now, true, ['set_value', 'type'], 'the element refused the value (AXValue is not settable); nothing was written. Send key events instead: type or keys'],
+    [now, true, ['set_value', 'type'], 'the element refused the value (AXValue is not settable); nothing was written. Where it takes typing, send the value with method event, which selects what the field holds and types over it; a type would add to it'],
     [was, false, ['set_value'], 'the element refused the value (AXValue is not settable)'],
   ] as const) {
     const { router, desktop } = setup()

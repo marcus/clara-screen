@@ -480,6 +480,83 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(try set("field", "Window seat", .ax)["effect"] as? String, "changed")
   }
 
+  /// The keys of a value stop for the same password field as the write does. Where one keeps the keyboard after
+  /// the field was focused, no key goes, and the refusal does not name method foreground, as it does for any
+  /// other element that keeps the keyboard: for a value that way is the write first, which is stopped for the
+  /// same password field. It names the click, as that stop does.
+  func testTheKeysOfAValueStopForAPasswordFieldThatKeepsTheKeyboardAndNameTheClick() throws {
+    let field = "\(AXTree.shortRole("AXTextField")) \"Cabin note\""
+    page(focus: "pw", pressMoves: false)
+    mac.values = ["field": "Ferry ticket"]
+    selectAllInTheMenu()
+    keysLand { [unowned self] in self.mac.focused }
+    let e = error { try self.set("field", "Window seat", .event) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false, "the same call would find the keyboard there again")
+    XCTAssertEqual(e?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(e?.detail, "Target kept its keyboard focus in a password field, where the keys of a value for \(field) would go; nothing was typed. Click \(field) first, then send the value again")
+    XCTAssertNil(e?.extra["focus_click"])
+    XCTAssertFalse(mac.log.contains("menu Edit > Select All"))
+    XCTAssertTrue(mac.posted.isEmpty, "no key and no click went")
+    XCTAssertEqual(mac.values, ["field": "Ferry ticket"])
+    // The way the refusal named before is stopped for the same field, which is why it is not named.
+    try foregroundLease()
+    let front = error { try self.set("field", "Window seat", .foreground) }
+    XCTAssertEqual(front?.code, .failed)
+    XCTAssertEqual(front?.extra["reason"] as? String, "secure_field")
+    XCTAssertTrue(mac.posted.isEmpty)
+
+    // A click that went for the keyboard and left it in the password field is said, and the window is read first.
+    setUp()
+    page(focus: "pw", pressMoves: false)
+    mac.values = ["field": "Ferry ticket"]
+    selectAllInTheMenu()
+    keysLand { [unowned self] in self.mac.focused }
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    let clicked = error { try self.set("field", "Window seat", .event) }
+    XCTAssertEqual(clicked?.code, .failed)
+    XCTAssertEqual(clicked?.retryable, false)
+    XCTAssertEqual(clicked?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(clicked?.extra["focus_click"] as? Bool, true)
+    XCTAssertEqual(clicked?.detail, "Target kept its keyboard focus in a password field, where the keys of a value for \(field) would go; nothing was typed. \(field) was clicked once for the keyboard, so read the window before sending anything more")
+    XCTAssertEqual(keysPosted, "")
+    XCTAssertEqual(mac.values, ["field": "Ferry ticket"])
+  }
+
+  /// What is not that stop keeps the refusal it had, with the way that works for it. Another field that keeps the
+  /// keyboard, a password field in another window of the app, and a window that is no web page, where a written
+  /// value reaches its own element: the foreground is a way on. A repair is left as it was too, since its refusal
+  /// says that a write went before the keys were tried.
+  func testWhatKeepsTheKeyboardFromTheKeysOfAValueIsAPasswordStopOnlyInThatPage() throws {
+    func refused(_ what: String, _ method: InputMethod = .event) -> ScreenError? {
+      mac.values = ["field": "Ferry ticket", "other": "Ada"]
+      selectAllInTheMenu()
+      let e = error { try self.set("field", "Window seat", method) }
+      XCTAssertEqual(e?.code, .needsForeground, what)
+      XCTAssertEqual(e?.retryable, true, what)
+      XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere", what)
+      XCTAssertTrue(e?.detail.hasSuffix("so nothing was typed; retry with method foreground") == true, "\(what): \(e?.detail ?? "")")
+      XCTAssertTrue(mac.posted.isEmpty, what)
+      return e
+    }
+    page(focus: "other", pressMoves: false)
+    _ = refused("another field of the page")
+    setUp()
+    page(focus: "pw", pressMoves: false)
+    mac.elementWindows["pw"] = 8
+    _ = refused("a password field in another window of the app")
+    setUp()
+    mac.focused = "pw"
+    mac.elementWindows = ["field": 7, "pw": 7]
+    _ = refused("a password field of a window that is no web page")
+    // A repair: the page takes the write nowhere and puts its focus in its password field as it does.
+    setUp()
+    page(focus: "other")
+    mac.writesLandIn = { [unowned self] _ in self.mac.focused = "pw"; return nil }
+    let repair = refused("the keys as a repair", .auto)
+    XCTAssertTrue(repair?.detail.contains("did not take the accessibility write, and it could not be typed instead") == true, repair?.detail ?? "")
+  }
+
   // MARK: 4. a write that is ignored, by role
 
   func testAnIgnoredWriteWithNothingElseSentNamesAnotherWayAndIsNotOneToSendAgain() {
@@ -504,6 +581,43 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(box?.extra["reason"] as? String, "write_ignored")
     XCTAssertTrue(box?.detail.contains("check or uncheck") == true, box?.detail ?? "")
     XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  /// A read-only value is refused before anything is written, and the refusal names the way that replaces what
+  /// the control holds. `type` and `keys` are not that way: a type adds to what a field holds, and keys carry no
+  /// value. A control that takes typed text is sent the same value by the keyboard, and that call does replace
+  /// it. A password field is never typed into by a set_value, so it is told what a type does.
+  func testAReadOnlyValueNamesTheWayThatReplacesWhatTheControlHolds() throws {
+    mac.setResult = .notSettable("AXValue")
+    let held = ["field": "Ferry ticket", "seats": "3", "volume": "0.5", "aisle": "0"]
+    mac.values = held
+    let byKeys = "Where it takes typing, send the value with method event, which selects what the field holds and types over it; a type would add to it"
+    let cases: [(element: String, value: String, method: InputMethod, names: String)] = [
+      ("field", "Pier 9", .auto, byKeys),
+      ("field", "Pier 9", .ax, byKeys),
+      ("seats", "15", .auto, byKeys),
+      ("volume", "0.8", .auto, "Use its increment and decrement actions, or arrow keys once it has the keyboard"),
+      ("aisle", "true", .auto, "Use action check or uncheck"),
+      ("pw", "Pier 9", .auto, "Type it by the field's ref instead: keys add to what the field holds"),
+    ]
+    for c in cases {
+      let what = "\(c.element), \(c.method)"
+      let e = error { try self.set(c.element, c.value, c.method) }
+      XCTAssertEqual(e?.code, .failed, what)
+      XCTAssertEqual(e?.retryable, false, "\(what): the same call would be refused again")
+      XCTAssertEqual(e?.extra["reason"] as? String, "not_settable", what)
+      XCTAssertEqual(e?.detail, "the element refused the value (AXValue is not settable); nothing was written. \(c.names)", what)
+    }
+    XCTAssertEqual(mac.values, held)
+    XCTAssertTrue(mac.posted.isEmpty, "no key went in its place")
+    // The way it names for a field is the keyboard alone: nothing is written, and what the field holds is replaced.
+    mac.focused = "field"
+    selectAllInTheMenu()
+    keysLand { "field" }
+    let r = try set("field", "Pier 9", .event)
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["method_used"] as? String, "event")
+    XCTAssertEqual(mac.values["field"], "Pier 9")
   }
 
   func testASliderThatSnapsToAnotherValueIsAMismatchWithoutLengths() {
@@ -627,6 +741,29 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(r["effect"] as? String, "changed")
     XCTAssertEqual(r["method_used"] as? String, "event")
     XCTAssertEqual(mac.values["seats"], "15")
+  }
+
+  /// The refusal for a Select All that did not show says what the app did say. A stepper's field is asked for its
+  /// own selection whatever the app names, so the app may well name it: the sentence then says that it does, and
+  /// names what the control offers besides typing, since a click would change nothing. One the app does not name
+  /// is told to click, as before.
+  func testAStepperTheAppNamesIsNotSaidToBeWithoutTheKeyboardWhenItsSelectionDoesNotShow() {
+    let stepper = "\(AXTree.shortRole("AXIncrementor")) \"Seats\""
+    mac.values["seats"] = "3"
+    selectAllInTheMenu()
+    keysLand { "seats" }
+    mac.selectionCovered = { _ in false }
+    mac.focused = "seats"
+    let named = error { try self.set("seats", "15", .event) }
+    XCTAssertEqual(named?.extra["reason"] as? String, "selection_unconfirmed")
+    XCTAssertEqual(named?.retryable, false)
+    XCTAssertEqual(named?.detail, "Target names \(stepper) as its keyboard focus, and \(stepper) did not show its text selected after Select All, so nothing was typed over it; read the window, then use its increment and decrement actions, or arrow keys once it has the keyboard")
+    mac.focused = nil
+    let unnamed = error { try self.set("seats", "15", .event) }
+    XCTAssertEqual(unnamed?.extra["reason"] as? String, "selection_unconfirmed")
+    XCTAssertEqual(unnamed?.detail, "Target does not say that \(stepper) has the keyboard, and \(stepper) did not show its text selected after Select All, so nothing was typed over it; click \(stepper) and send the value again")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.values["seats"], "3")
   }
 
   func testAStepperFieldThatRefusesTheKeyboardGetsNoSelectAllAndNoKey() {
