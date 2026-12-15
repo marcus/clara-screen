@@ -54,6 +54,8 @@ const PROBE: AddressProbe = {
 }
 /** The same machine with a resolver that is down: whatever it is asked, no answer comes in time. */
 const DOWN: AddressProbe = { ...PROBE, resolve: async name => { asked.push(name); throw new Error(`${name} did not resolve in time`) } }
+/** The same machine on no network: its interfaces have loopback and link-local addresses, and no other. */
+const OFF: AddressProbe = { ...PROBE, addresses: () => ['127.0.0.1', '::1', 'fe80::1%lo0', 'fe80::1c2d:3e4f:5a6b:7c8d%en0', '169.254.20.7'] }
 const nobody = (): undefined => undefined
 
 // The address
@@ -63,6 +65,8 @@ test('an address is read once, by the parser browsers share, and only a web addr
   assert.deepEqual(read('https://example.com/a?b=1#c'), ['https://example.com/a?b=1#c', 'example.com'])
   assert.deepEqual(read('HTTP://EXAMPLE.com'), ['http://example.com/', 'example.com'], 'what the browser is given is the reading, not the text')
   assert.deepEqual(read('https://example.com./'), ['https://example.com./', 'example.com'], 'a dot at the end names the same host')
+  assert.deepEqual(read('https://example.com../x'), ['https://example.com../x', 'example.com'], 'and so do two: however many dots a name ends in, the host is the name before them')
+  assert.deepEqual([webAddress('http://LOCALHOST../').host, webAddress('http://app.localhost.../').host], ['localhost', 'app.localhost'])
   assert.deepEqual(read('https://example.com:8443/x'), ['https://example.com:8443/x', 'example.com'])
   assert.deepEqual(read('http://[2001:DB8::7]/'), ['http://[2001:db8::7]/', '2001:db8::7'], 'an IPv6 host is compared without its brackets')
   // Every spelling of an address is one address by the time it is checked.
@@ -78,6 +82,8 @@ test('an address is read once, by the parser browsers share, and only a web addr
   for (const scheme of ['file:///etc/hosts', 'javascript:alert(1)', 'data:text/html,hello', 'about:blank', 'ftp://example.com/', 'chrome://settings', 'x-apple.systempreferences:com.apple.preference', 'mailto:someone@example.com', 'ws://example.com/']) {
     assert.throws(() => webAddress(scheme), refused('bad_request', false, 'url_scheme_refused'), scheme)
   }
+  // A host that is dots and nothing else names no host.
+  for (const dots of ['http://./', 'http://../x', 'https://.../']) assert.throws(() => webAddress(dots), refused('bad_request', false, 'url_scheme_refused', r => assert.match(r.message, /names no host/)), dots)
   for (const withUser of ['https://user:secret@example.com/', 'https://user@example.com/', 'https://:secret@example.com/']) {
     assert.throws(() => webAddress(withUser), refused('bad_request', false, 'url_scheme_refused', r => assert.equal(r.message.includes('secret'), false, 'the refusal does not repeat the password')), withUser)
   }
@@ -93,13 +99,13 @@ test('this Mac is refused in every spelling, by the address and by the name, bef
     return undefined
   }
   const here = [
-    'http://localhost/', 'http://LOCALHOST:8080/x', 'http://localhost./', 'http://app.localhost/', 'http://a.b.localhost:3000/',
+    'http://localhost/', 'http://LOCALHOST:8080/x', 'http://localhost./', 'http://localhost../', 'http://app.localhost/', 'http://app.localhost../x', 'http://a.b.localhost:3000/',
     'http://127.0.0.1/', 'http://127.1/', 'http://0x7f.1/', 'http://2130706433/', 'http://0177.0.0.1/', 'http://127.255.255.254/', 'http://0.0.0.0/', 'http://0/',
     'http://[::1]/', 'http://[::]/', 'http://[0:0:0:0:0:0:0:1]/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:7f00:1]/', 'http://[::127.0.0.1]/',
     // An address of one of its interfaces, and one of them inside an IPv6 address.
     'http://192.0.2.10/', 'http://[2001:db8::10]/', 'http://[2001:DB8:0:0::10]/', 'http://[::ffff:192.0.2.10]/',
     // Its own names: as it gives them, alone, and as the local network knows it.
-    'http://harbor-mac.local/', 'http://HARBOR-MAC.local./', 'http://harbor-mac/',
+    'http://harbor-mac.local/', 'http://HARBOR-MAC.local./', 'http://harbor-mac.local../', 'http://harbor-mac/',
     // A name that leads here, and one that leads here and elsewhere.
     'http://loop.example/', 'http://loop6.example/', 'http://mixed.example/', 'http://lan.example/',
   ]
@@ -116,13 +122,16 @@ test('this Mac is refused in every spelling, by the address and by the name, bef
   const refusal = await refusalOf(refuseHost(webAddress('http://lan.example/private/path?token=abc'), nobody, PROBE))
   assert.deepEqual(refusal.detail, { reason: 'url_host_refused', host: 'lan.example', why: 'this_mac', address: '192.0.2.10' })
   assert.equal(/private|token/.test(refusal.message), false)
-  // A host that is an address, or `localhost`, is judged as written: no name is looked up for it.
+  // A host that is an address, or `localhost`, is judged as written: no name is looked up for it. Nor is one for
+  // `localhost` or the Mac's own name with more than one dot at its end.
   asked.length = 0
-  for (const text of ['http://127.0.0.1/', 'http://localhost/', 'http://app.localhost/', 'http://198.51.100.7/', 'http://harbor-mac.local/']) await why(text)
+  for (const text of ['http://127.0.0.1/', 'http://localhost/', 'http://localhost../', 'http://app.localhost/', 'http://app.localhost../', 'http://198.51.100.7/', 'http://harbor-mac.local/', 'http://harbor-mac.local../']) await why(text)
   assert.deepEqual(asked, [])
+  // Any other name with dots at its end is looked up, and judged, as the name before them.
+  assert.deepEqual([await why('http://loop.example../'), await why('http://meta.example.../'), await why('https://example.com../'), asked], ['this_mac', 'link_local', undefined, ['loop.example', 'meta.example', 'example.com']])
 })
 
-test('a lookup that did not answer opens nothing and may be sent again, and only the resolver\'s own no lets a name through', async () => {
+test('a lookup that did not answer opens nothing and may be sent again, and only the word that a name leads nowhere lets it through', async () => {
   const from = asked.length
   // Too slow, failed, stopped: none of them says where the name leads, so none of them lets it through.
   for (const name of Object.keys(SILENT)) {
@@ -133,7 +142,10 @@ test('a lookup that did not answer opens nothing and may be sent again, and only
   }
   assert.deepEqual(asked.slice(from), Object.keys(SILENT), 'each name was asked for once')
   // The resolver's own word that a name leads nowhere is an answer: as Node's lookup gives it, or as an empty list.
-  for (const text of ['http://nowhere.invalid/', 'http://empty.example/']) assert.equal(await refuseHost(webAddress(text), nobody, PROBE), undefined, text)
+  // Node gives the same code when the system says so by itself, of a name it asks no resolver for: one with a part
+  // longer than a part can be (63 characters), or with an empty one. This machine has an address on a network, so
+  // either lets the name through.
+  for (const text of ['http://nowhere.invalid/', 'http://empty.example/', `http://${'c'.repeat(64)}.example/`, 'http://a..example/']) assert.equal(await refuseHost(webAddress(text), nobody, PROBE), undefined, text)
 
   // With the resolver down, what is decided as it is written is decided as ever, and the resolver is not asked: an
   // address, `localhost`, the Mac's own name, a name the policy file protects by name.
@@ -162,6 +174,64 @@ test('a lookup that did not answer opens nothing and may be sent again, and only
   assert.deepEqual(asked.slice(before), [])
   assert.deepEqual(shape(await refusalOf(refuseHost(webAddress(`http://${sized(253)}/`), nobody, DOWN))), ['unavailable', true, 'url_host_undecided'])
   assert.deepEqual(asked.slice(before), [sized(253)])
+})
+
+test('on a machine with no address on a network the word that a name leads nowhere is no answer, and the refusal says why', async () => {
+  const base = (name: string): string => `${name} could not be looked up, so it is not known whether it is this Mac, a link-local address or a protected host. Nothing was opened: send the same call again`
+  const off = ' once this Mac is on a network. It has no address on one now (none beyond loopback and link-local)'
+  const from = asked.length
+  // Node has one code for "leads nowhere", whoever said it, and with no resolver to ask it is no resolver's word.
+  // As Node's lookup gives it, and as an empty list.
+  for (const name of ['nowhere.invalid', 'empty.example']) {
+    const refusal = await refusalOf(refuseHost(webAddress(`https://${name}/private/path?token=abc`), nobody, OFF))
+    assert.deepEqual([refusal.code, refusal.retryable, refusal.detail, refusal.message], ['unavailable', true, { reason: 'url_host_undecided', host: name, why: 'no_network' }, `${base(name)}${off}`], name)
+  }
+  // A lookup that did not answer there says why as well.
+  for (const name of Object.keys(SILENT)) {
+    const refusal = await refusalOf(refuseHost(webAddress(`https://${name}/`), nobody, OFF))
+    assert.deepEqual([refusal.retryable, refusal.detail, refusal.message], [true, { reason: 'url_host_undecided', host: name, why: 'no_network' }, `${base(name)}${off}`], name)
+  }
+  assert.deepEqual(asked.slice(from), ['nowhere.invalid', 'empty.example', ...Object.keys(SILENT)], 'the system is asked all the same')
+  // What the system has an address for is judged as ever, and so is what is decided as it is written.
+  const outcome = (text: string, probe: AddressProbe = OFF): Promise<unknown> => refuseHost(webAddress(text), nobody, probe).then(() => 'let through', (e: unknown) => [...shape(e), (e as ScreenRefusal).detail?.why])
+  for (const [text, why] of [['http://loop.example/', 'this_mac'], ['http://meta.example/', 'link_local'], ['http://localhost/', 'this_mac'], ['http://127.1/', 'this_mac'], ['http://169.254.20.7/', 'link_local']] as const) {
+    assert.deepEqual(await outcome(text), ['policy_denied', false, 'url_host_refused', why], text)
+  }
+  for (const text of ['https://example.com/', 'http://198.51.100.7/']) assert.equal(await outcome(text), 'let through', text)
+  // One address that is neither loopback nor link-local puts the machine on a network, in either family. An address
+  // is read by its number: a loopback or a link-local one inside an IPv6 address is what it carries.
+  const networks: [addresses: string[], on: boolean][] = [
+    [['127.0.0.1', '192.0.2.10'], true], [['::1', '2001:db8::10'], true], [['fe80::1%lo0', 'fd00::10'], true], [['::ffff:192.0.2.10'], true],
+    [[], false], [['127.0.0.1', '::1'], false], [['0.0.0.0', '::'], false], [['169.254.20.7', 'fe80::1c2d:3e4f:5a6b:7c8d%en0'], false],
+    [['::ffff:127.0.0.1', '::ffff:169.254.20.7'], false], [['nonsense', ''], false],
+  ]
+  for (const [addresses, on] of networks) {
+    const probe: AddressProbe = { ...PROBE, addresses: () => addresses }
+    assert.deepEqual(await outcome('http://nowhere.invalid/', probe), on ? 'let through' : ['unavailable', true, 'url_host_undecided', 'no_network'], JSON.stringify(addresses))
+  }
+})
+
+test('the refusal of a name under .local whose lookup did not answer says what to make of that, and no other name\'s does', async () => {
+  // Every lookup here is made up: nothing asks the local network. A name that is not on it gets no answer at all
+  // there, so its lookup can end by the wait alone, every time the call is sent.
+  const base = (name: string): string => `${name} could not be looked up, so it is not known whether it is this Mac, a link-local address or a protected host. Nothing was opened: send the same call again`
+  const local = '. A name under .local is asked for on the local network only, where a name that is not there gets no answer at all: if this goes on, take it that the name is not on this network'
+  const said = async (text: string, probe: AddressProbe = DOWN): Promise<unknown[]> => { const refusal = await refusalOf(refuseHost(webAddress(text), nobody, probe)); return [refusal.message, refusal.retryable, refusal.detail] }
+  for (const text of ['http://printer.local/', 'http://PRINTER.Local./status?x=1', 'http://printer.local../']) {
+    assert.deepEqual(await said(text), [`${base('printer.local')}${local}`, true, { reason: 'url_host_undecided', host: 'printer.local' }], text)
+  }
+  // A lookup that failed or was stopped says the same of such a name: the sentence is about what to do if it goes on.
+  const failing: AddressProbe = { ...PROBE, resolve: async name => { throw Object.assign(new Error(`getaddrinfo EAI_AGAIN ${name}`), { code: 'EAI_AGAIN' }) } }
+  assert.equal((await said('http://shelf.printer.local/', failing))[0], `${base('shelf.printer.local')}${local}`)
+  // A name that only has the letters in it is no such name.
+  for (const name of ['printer.localx', 'notlocal', 'local', 'printer.local.example']) assert.deepEqual(await said(`http://${name}/`), [base(name), true, { reason: 'url_host_undecided', host: name }], name)
+  // On a machine with no address on a network, that is what the refusal says, of this name as of any.
+  assert.deepEqual(await said('http://printer.local/', { ...OFF, resolve: DOWN.resolve }),
+    [`${base('printer.local')} once this Mac is on a network. It has no address on one now (none beyond loopback and link-local)`, true, { reason: 'url_host_undecided', host: 'printer.local', why: 'no_network' }])
+  // A name under .local that the system has an address for is judged as any name, and the Mac's own is refused as written.
+  const found: AddressProbe = { ...PROBE, resolve: async () => ['192.0.2.44'] }
+  assert.equal(await refuseHost(webAddress('http://printer.local/'), nobody, found), undefined)
+  assert.deepEqual(shape(await refusalOf(refuseHost(webAddress('http://harbor-mac.local/'), nobody, DOWN))), ['policy_denied', false, 'url_host_refused'])
 })
 
 test('the address helpers read every spelling of an IPv6 address', () => {
@@ -450,8 +520,8 @@ test('a call that policy refuses asks for no name, and a name is asked for once,
   await assert.rejects(session.open(alice, { url: 'https://example.com/', app: 'Ferry Browser' }), refused('unavailable', undefined, 'no_such_app'))
   await assert.rejects(session.open(alice, { url: 'https://wiki.intranet.example/' }), refused('policy_denied', false, 'url_host_refused'))
   assert.deepEqual([lookups(), helper.asked(), asks, launched], [[], [], [], []])
-  // A browser that takes a person's yes: the name was asked for by the time they are, once, and a name that is
-  // refused by where it leads never reaches them or the helper.
+  // A browser that takes a person's yes, where somebody can be asked: the name was asked for by the time they are,
+  // once, and a name that is refused by where it leads never reaches them or the helper.
   await assert.rejects(session.open(alice, { url: 'http://lan.example/', app: 'Google Chrome' }), refused('policy_denied', false, 'url_host_refused'))
   assert.deepEqual([lookups(), helper.asked(), asks], [['lan.example'], [], []])
   assert.equal((await session.open(alice, { url: 'https://example.com/a', app: 'Google Chrome' })).window, 100)
@@ -459,6 +529,22 @@ test('a call that policy refuses asks for no name, and a name is asked for once,
   // An app no page opens in is still told so by the helper after the name was judged, as before.
   await assert.rejects(session.open(alice, { url: 'https://www.example.com/', app: 'Notes' }), refused('unavailable', false, 'browser_unsupported'))
   assert.deepEqual(lookups().slice(2), ['www.example.com'])
+  // A browser that takes a person's yes where nothing is set up to ask, as under the stock command line and server:
+  // nobody can approve the call, so policy refuses it for certain. It is refused as an act on that browser is,
+  // before the name is asked for and before the helper is asked what the app is.
+  const unasked = browsing({ config: { bundles: { 'com.google.Chrome': 'prompt' } } })
+  const mark = asked.length
+  for (const activate of [false, true]) {
+    await assert.rejects(unasked.session.open(alice, { url: 'https://www.example.com/', app: 'Google Chrome', activate }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'approval_unavailable', String(activate))
+  }
+  assert.deepEqual([asked.slice(mark), unasked.helper.asked(), unasked.launched, unasked.looked], [[], [], [], ['Google Chrome', 'Google Chrome']])
+  // The refusal is on the audit trail as the one of any act that nobody could approve, and the trail has no line of an open.
+  assert.deepEqual(unasked.audit.filter(e => e.event === 'policy.decision' && e.effect === 'deny').map(e => [e.bundle, e.actionClass, (e.detail as { code?: string }).code]),
+    [['com.google.Chrome', 'act.background', 'approval_unavailable'], ['com.google.Chrome', 'act.foreground', 'approval_unavailable']])
+  assert.deepEqual(unasked.audit.filter(e => e.event === 'screen.open'), [])
+  // In a browser of the same session that needs no yes, the name is asked for and the page is opened.
+  assert.equal((await unasked.session.open(alice, { url: 'https://www.example.com/' })).window, 100)
+  assert.deepEqual([asked.slice(mark), unasked.helper.asked()], [['www.example.com'], ['browser_info', 'open_url']])
 })
 
 test('a name whose lookup did not answer is refused to the caller as one to send again, and an address is opened all the same', async () => {
@@ -482,6 +568,13 @@ test('a name whose lookup did not answer is refused to the caller as one to send
   assert.deepEqual(asked.slice(mark), [])
   await assert.rejects(down.session.open(alice, { url: 'https://example.com/' }), refused('unavailable', true, 'url_host_undecided'))
   assert.deepEqual([down.helper.of('open_url').length, asked.slice(mark)], [1, ['example.com']])
+  // On a Mac with no address on a network, a name the system says does not exist is refused the same way, and the
+  // refusal says why. On a Mac that has one, such a name is opened as ever.
+  const off = browsing({ addressProbe: OFF })
+  await assert.rejects(off.session.open(alice, { url: 'http://nowhere.invalid/private?token=abc' }), refused('unavailable', true, 'url_host_undecided', r => assert.deepEqual([r.detail?.why, r.detail?.host], ['no_network', 'nowhere.invalid'])))
+  assert.deepEqual([off.helper.of('open_url').length, off.audit.filter(e => e.event === 'screen.open').map(e => [e.effect, e.reason, e.detail])],
+    [0, [['refused', 'unavailable: url_host_undecided', { app: 'Safari', host: 'nowhere.invalid', activate: false }]]])
+  assert.equal((await browsing().session.open(alice, { url: 'http://nowhere.invalid/' })).window, 100)
 })
 
 test('a person is shown a long host by its two ends with what lies between them, and a line of the trail holds it to 512 bytes', async () => {

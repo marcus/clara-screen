@@ -2468,10 +2468,11 @@ export class DesktopSession {
    * The address is read by the parser browsers share and judged as it is written before anything is looked up
    * about the browser: another scheme, credentials in it, this Mac in any spelling, a link-local address and a host
    * the policy file protects are refused (`web-address.ts`). Where a name leads is judged too, and that asks a
-   * resolver, so the name is looked up only once policy has not refused the call for that browser: a call that is
-   * refused has sent nothing anywhere, a name included. Policy then decides as it does for any act on that
-   * browser, and a person who is asked is told the host, as is the audit trail: never the rest of the address, and
-   * of a host longer than a sentence its two ends and how much lies between them.
+   * resolver, so the name is looked up only once policy has not refused the call for that browser, as it does
+   * too where the call needs a person's yes and nobody can be asked: a call that policy refuses has sent nothing
+   * anywhere, a name included. Policy then decides as it does for any act on that browser, and a person who is
+   * asked is told the host, as is the audit trail: never the rest of the address, and of a host longer than a
+   * sentence its two ends and how much lies between them.
    *
    * The helper opens the page: in a new window, or with `reuse` (the default) in the newest window this caller
    * opened in that browser before. A new window is the caller's only when the browser itself points at it. If it
@@ -2539,8 +2540,10 @@ export class DesktopSession {
     const decided = this.actionClassFor(actionClass, bundle)
     const target: WindowInfo = { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }
     // An app policy keeps this caller out of is refused as any act on it is, before the helper is asked what it is.
-    // Authorizing what is denied asks nobody.
-    if (this.policy.evaluate({ caller, actionClass: decided, bundle, userActive: false }).effect === 'deny') await this.authorize(caller, decided, target, what)
+    // So is a call that needs a person's yes where nothing is set up to ask, as under the stock command line and
+    // server: nobody can approve it, so it is certain to be refused. Authorizing either asks nobody.
+    const ahead = this.policy.evaluate({ caller, actionClass: decided, bundle, userActive: false }).effect
+    if (ahead === 'deny' || (ahead === 'prompt' && !this.policy.asks)) await this.authorize(caller, decided, target, what)
     // Where the host's name leads. This is the one question that goes to a resolver, beyond this Mac, so it waits
     // until policy has not refused the call: what is refused above has asked for no name. It comes before the
     // helper is asked about the browser and before a person is asked.

@@ -17,6 +17,13 @@
  * leads, so the page is not opened, and the call is refused as one to send again: `unavailable` with
  * `detail.reason: "url_host_undecided"`. An address needs no lookup, so a resolver that is down changes nothing
  * about one, nor about a host that is refused as it is written.
+ *
+ * "Leads nowhere" is not only a resolver's word: Node has one code (`ENOTFOUND`) for it, whoever said it, and the
+ * system says it by itself of a name it asks no resolver for, such as one with a part longer than a part can be.
+ * Where there is no resolver to ask, whatever the system says is no resolver's word. So "leads nowhere" counts as
+ * an answer only on a machine that has an address on a network, one that is neither loopback nor link-local. On
+ * any other the call is refused as undecided, with `detail.why: "no_network"`. A machine that has such an address
+ * and reaches no resolver all the same is not told apart from one whose resolver said no.
  */
 import { isIP } from 'node:net'
 import { hostname } from 'node:os'
@@ -30,7 +37,10 @@ export const WEB_ADDRESS_MAX = 4096
 export interface WebAddress {
   /** The address as the parser writes it out: what the browser is given. */
   href: string
-  /** Its host as it is compared and shown: lower case, an IPv6 address without brackets, no dot at the end. */
+  /**
+   * Its host as it is compared and shown: lower case, an IPv6 address without brackets, no dot at the end. However
+   * many dots a name ends in, it is judged as the name before them: `localhost..` is `localhost`.
+   */
   host: string
 }
 
@@ -42,8 +52,9 @@ export interface AddressProbe {
   names(): string[]
   /**
    * The addresses a host name leads to, found the way a connection to it finds them. A name the resolver says leads
-   * nowhere is an empty list, or an error with `code: "ENOTFOUND"` as Node's own lookup throws it. Any other throw
-   * is a lookup that did not answer, and the host is then not opened.
+   * nowhere is an empty list, or an error with `code: "ENOTFOUND"` as Node's own lookup throws it. Node throws the
+   * same when the system says so without asking a resolver, so it counts as an answer only on a machine that
+   * `addresses` puts on a network. Any other throw is a lookup that did not answer, and the host is then not opened.
    */
   resolve(name: string): Promise<string[]>
 }
@@ -89,7 +100,7 @@ export function webAddress(value: unknown): WebAddress {
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw schemeRefused(`only http and https addresses are opened: ${clipped(url.protocol, 20)} is refused`)
   if (url.username || url.password) throw schemeRefused('an address with a user name or a password in it is not opened')
-  const host = bareAddress(url.hostname).toLowerCase().replace(/\.$/, '')
+  const host = bareAddress(url.hostname).toLowerCase().replace(/\.+$/, '')
   if (!host) throw schemeRefused('the address names no host')
   return { href: url.href, host }
 }
@@ -126,16 +137,27 @@ const hostRefused = (host: string, why: HostRefusal, more: Record<string, unknow
 /**
  * The refusal of a name whose lookup did not answer. Nothing says where the name leads, so it is neither opened
  * nor refused for good: the same call may be sent again. The lookup's own error is not repeated, since it holds
- * the name whole.
+ * the name whole. Where the check knows more of why, the sentence goes on to say it: this machine has no address
+ * on a network (`why`), or the name is under `.local`. Nobody answers on the local network for a name that is not
+ * there, so the lookup of one can end by its wait alone, each time the call is sent.
  */
-const hostUndecided = (host: string): ScreenRefusal => {
+const hostUndecided = (host: string, why?: 'no_network'): ScreenRefusal => {
   const named = clipped(host)
-  return new ScreenRefusal('unavailable', `${named} could not be looked up, so it is not known whether it is this Mac, a link-local address or a protected host. Nothing was opened: send the same call again`, { retryable: true, detail: { reason: 'url_host_undecided', host: named } })
+  const more = why === 'no_network' ? ' once this Mac is on a network. It has no address on one now (none beyond loopback and link-local)'
+    : host.endsWith('.local') ? '. A name under .local is asked for on the local network only, where a name that is not there gets no answer at all: if this goes on, take it that the name is not on this network' : ''
+  return new ScreenRefusal('unavailable', `${named} could not be looked up, so it is not known whether it is this Mac, a link-local address or a protected host. Nothing was opened: send the same call again${more}`, { retryable: true, detail: { reason: 'url_host_undecided', host: named, ...(why ? { why } : {}) } })
 }
 
 /** The entry of `protectedHosts` that covers a host or its addresses, as the policy file answers. */
 type ProtectedBy = (host: string, addresses: readonly string[]) => string | undefined
 const ownAddresses = (probe: AddressProbe): ReadonlySet<string> => new Set(probe.addresses().map(plainAddress).filter((plain): plain is string => plain !== undefined))
+const NONE: ReadonlySet<string> = new Set()
+/**
+ * Whether this machine has an address on a network: one of its interfaces has an address that is neither loopback
+ * nor link-local. A machine without one is taken to have no resolver to ask, so what the system answers there is
+ * not a resolver's word.
+ */
+const onNetwork = (probe: AddressProbe): boolean => probe.addresses().some(address => plainAddress(address) !== undefined && placeOf(address, NONE) === undefined)
 
 /**
  * Refuses a host no page is opened on: `policy_denied` with `detail.reason: "url_host_refused"` and `why`. The
@@ -181,12 +203,20 @@ export async function refuseNamedHost(address: WebAddress, protectedBy: Protecte
   const { host } = address
   // An address is its own answer, and a name longer than a name can be is in no resolver: neither is looked up.
   if (isIP(host) || host.length > NAME_MAX) return
+  // Said with a refusal where it is so: this machine has no address on a network.
+  const offline = (): 'no_network' | undefined => onNetwork(probe) ? undefined : 'no_network'
   let addresses: string[]
   try { addresses = await probe.resolve(host) } catch (error) {
-    // The resolver's own answer that the name leads nowhere: let through, see the note at the top.
-    if ((error as { code?: unknown } | null | undefined)?.code === 'ENOTFOUND') return
     // Too slow, failed or stopped: that is no answer, and silence does not open a page.
-    throw hostUndecided(host)
+    if ((error as { code?: unknown } | null | undefined)?.code !== 'ENOTFOUND') throw hostUndecided(host, offline())
+    addresses = []
+  }
+  // "Leads nowhere" lets the name through, see the note at the top, but only where it can be a resolver's word.
+  // On a machine with no address on a network it is not, whoever said it.
+  if (!addresses.length) {
+    const why = offline()
+    if (why) throw hostUndecided(host, why)
+    return
   }
   const own = ownAddresses(probe)
   for (const found of addresses) {
