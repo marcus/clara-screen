@@ -311,6 +311,15 @@ test('an act that left its app in front says why beside the false, and a front t
   assert.equal('focusNote' in await press(), false)
 })
 
+test('an act that failed with its app in front says so on its refusal, with the reason beside a false', () => {
+  const why = 'the user clicked elsewhere, pressed a shortcut or swiped since the act began, so the app in front was left there'
+  const left = refusalFromHelper({ error: 'timeout', detail: 'press did not return within 2 s', retryable: false, reason: 'delivery_unknown', took_focus: true, focus_restored: false, focus_note: why })
+  assert.deepEqual([left.code, left.detail?.tookFocus, left.detail?.focusRestored, left.detail?.focusNote], ['timeout', true, false, why])
+  const back = refusalFromHelper({ error: 'timeout', retryable: false, reason: 'delivery_unknown', took_focus: true, focus_restored: true, focus_note: 'not passed on' }).detail!
+  assert.deepEqual([back.tookFocus, back.focusRestored, 'focusNote' in back], [true, true, false])
+  assert.equal('focusNote' in refusalFromHelper({ error: 'failed', took_focus: true, focus_restored: false, focus_note: 7 }).detail!, false, 'only the helper\'s words')
+})
+
 test('what a type did to get the keyboard onto its field is on the result itself, not only in raw', async () => {
   let reply: Record<string, unknown> = { method_used: 'event', effect: 'changed', focus_click: true, focus_confirmed: false, caret_at_end: true }
   const client = new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {}))
