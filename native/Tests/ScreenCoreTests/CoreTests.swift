@@ -536,11 +536,14 @@ final class TapTests: XCTestCase {
   }
 
   func testWhichKeysCouldOpenWhatIsSelected() {
-    for key: Int64 in [36, 76, 49] { XCTAssertTrue(TapClassifier.couldOpen(.keyDown, keyCode: key, flags: []), "Return, Enter and Space: \(key)") }
+    for key: Int64 in [36, 76] { XCTAssertTrue(TapClassifier.couldOpen(.keyDown, keyCode: key, flags: []), "Return and Enter: \(key)") }
     XCTAssertTrue(TapClassifier.couldOpen(.keyDown, keyCode: 36, flags: .maskShift))
     XCTAssertFalse(TapClassifier.couldOpen(.keyDown, keyCode: 0, flags: []), "typing a letter opens nothing")
+    // Space is in nearly every two seconds of a person who types and almost never opens an app: counted, it would
+    // leave an agent's app in front exactly while they type.
+    XCTAssertFalse(TapClassifier.couldOpen(.keyDown, keyCode: 49, flags: []), "Space does not hold a hand-back")
     XCTAssertFalse(TapClassifier.couldOpen(.keyDown, keyCode: 36, flags: .maskCommand), "with Command it is a shortcut, and counted as one")
-    XCTAssertFalse(TapClassifier.couldOpen(.keyDown, keyCode: 49, flags: .maskControl))
+    XCTAssertFalse(TapClassifier.couldOpen(.keyDown, keyCode: 76, flags: .maskControl))
     XCTAssertFalse(TapClassifier.couldOpen(.leftMouseDown, keyCode: 36, flags: []), "a click is noted with the app it lands in")
   }
 }

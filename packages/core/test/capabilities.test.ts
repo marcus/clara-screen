@@ -300,7 +300,7 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
 })
 
 test('an act that left its app in front says why beside the false, and a front that was handed back has no reason to give', async () => {
-  const why = 'the user clicked or pressed Return, Enter or Space just before the app came forward, so it was left in front'
+  const why = 'the user clicked or pressed Return or Enter just before the app came forward, so it was left in front'
   let reply: Record<string, unknown> = { method_used: 'ax', effect: 'changed', took_focus: true, focus_restored: false, focus_note: why }
   const client = new HelperClient(new MemoryHelper(op => op === 'act' ? reply : {}))
   const press = () => client.act({ act: 'press', window: 11, target: { ref: 'e5' } })

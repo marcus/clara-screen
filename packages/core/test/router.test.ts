@@ -8266,7 +8266,7 @@ test('a page act tells the helper when the browser in front is its own doing, an
   const click = { act: 'click', window: MAIL, target: { point: { x: 300, y: 200 } }, method: 'cdp' } as const
   const read = (): Record<string, any> => desktop.of('watch_front').at(-1)!
   // A front the helper left as it is comes with its reason: the person's click or key just before may explain it.
-  const why = 'the user clicked or pressed Return, Enter or Space just before the app came forward, so it was left in front'
+  const why = 'the user clicked or pressed Return or Enter just before the app came forward, so it was left in front'
   found = { took_focus: true, focus_restored: false, focus_note: why }
   const left = await session.act(alice, click) as { tookFocus?: unknown; focusRestored?: unknown; focusNote?: unknown }
   assert.deepEqual([left.tookFocus, left.focusRestored, left.focusNote], [true, false, why])

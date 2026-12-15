@@ -490,7 +490,7 @@ public final class Runner<P: Platform> {
   enum FrontLeft: Equatable {
     /// A shortcut, a swipe or a click outside the app in front since the act began: the person may have switched.
     case switched
-    /// A click in the app in front, or Return, Enter or Space, shortly before: the person may have opened it.
+    /// A click in the app in front, or Return or Enter, shortly before: the person may have opened it.
     case opened
     /// The front had changed since the act began by nothing the helper saw, so where the person is is not known.
     case moved
@@ -503,7 +503,7 @@ public final class Runner<P: Platform> {
     var note: String {
       switch self {
       case .switched: return "the user clicked elsewhere, pressed a shortcut or swiped since the act began, so the app in front was left there"
-      case .opened: return "the user clicked or pressed Return, Enter or Space just before the app came forward, so it was left in front"
+      case .opened: return "the user clicked or pressed Return or Enter just before the app came forward, so it was left in front"
       case .moved: return "another app had come to the front since the act began by nothing the helper saw, so no app was brought back"
       case .late: return "the app came forward after its act's time, so it was left in front"
       case .held: return "screen control is stopped, the screen is locked or a foreground hold is running, so no app was brought back"
@@ -2124,7 +2124,7 @@ public final class Runner<P: Platform> {
   /// What the person's own input says about `brought` being in front where `back` was, for an act that began at
   /// `start`. One judgment for every hand-back. A click in the app that came forward, or in the act's `window`, is
   /// theirs for certain. A shortcut, a swipe or a click outside the app they were in may have switched apps. A
-  /// click in the app they were in, or Return, Enter or Space, may have opened what came forward: a link, a button
+  /// click in the app they were in, or Return or Enter, may have opened what came forward: a link, a button
   /// that opens a page, a file, a launcher's result. That counts for as long as an act's own input is given to
   /// bring its app forward (`lateFocusWatch`), counted back from now, and not when the act itself says that it
   /// brought the app forward (`byAct`).
@@ -2209,7 +2209,7 @@ public final class Runner<P: Platform> {
 
   /// Report activation to the agent, and hand the front back to where the person was unless something says that
   /// it is not the act's doing or that the person is no longer there (`FrontLeft`): their own click, shortcut,
-  /// gesture, Return, Enter or Space, a front that had moved on by nothing the helper saw, or an app that came
+  /// gesture, Return or Enter, a front that had moved on by nothing the helper saw, or an app that came
   /// forward after its act's time. Plain typing cannot switch apps and should stay in the previous app.
   /// On the last check, an unresolved click counts as a possible user switch. `byAct`: see `readFront`.
   private func checkWatch(_ id: Int, last: Bool = false, byAct: Bool = false) -> Bool {

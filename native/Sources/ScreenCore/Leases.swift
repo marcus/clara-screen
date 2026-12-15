@@ -70,7 +70,7 @@ public final class LeaseTable {
   private var lastForegroundInput: Date?
   private var lastUserActivity: Date?
   private var foregroundGraceUntil: Date?
-  /// `opens`: a plain Return, Enter or Space. It cannot switch apps, as a shortcut can, but it opens what is selected.
+  /// `opens`: a plain Return or Enter. It cannot switch apps, as a shortcut can, but it opens what is selected.
   private struct SwitchInput { let at: Date; let click: Bool; var placed: Bool; var pid: Int32?; var opens = false }
   private var switchInputs: [SwitchInput] = []
   private var _armed = true
@@ -336,7 +336,7 @@ public final class LeaseTable {
   public func placeSwitchInput(at: Date, pid: Int32?) {
     lock.withLock { if let i = switchInputs.lastIndex(where: { $0.at == at }) { switchInputs[i].pid = pid; switchInputs[i].placed = true } }
   }
-  /// A plain Return, Enter or Space of the person's (`TapClassifier.couldOpen`). It switches no app by itself, so
+  /// A plain Return or Enter of the person's (`TapClassifier.couldOpen`). It switches no app by itself, so
   /// `switchInput` does not count it. It opens what is selected where they are, a link, a file or a launcher's
   /// result, and the app that shows it comes forward a moment later (`openedSince`).
   public func noteOpenInput(now: Date) {
@@ -365,7 +365,7 @@ public final class LeaseTable {
   }
 
   /// Whether the person may have opened something from where they were since `start`: a click in `front`, which
-  /// `switchInput` reads as unable to switch apps, or a Return, Enter or Space. A link, a button that opens a page,
+  /// `switchInput` reads as unable to switch apps, or a Return or Enter. A link, a button that opens a page,
   /// a file or a launcher's result opened that way brings its app forward a moment later, and that is the person's
   /// choice: the helper cannot tell it from an app that an agent's act brought forward at the same time.
   public func openedSince(_ start: Date, front: Int32) -> Bool {

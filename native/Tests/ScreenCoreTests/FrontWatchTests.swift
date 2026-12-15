@@ -236,7 +236,7 @@ extension RunnerTests {
   func testThatClickJustBeforeTheActBeganLeavesTheBrowserInFrontToo() {
     leftForThePersonsInput { clickOwnApp(at: -1.5) }
   }
-  func testReturnEnterOrSpaceJustBeforeLeavesTheBrowserInFrontAndSaysWhy() {
+  func testReturnOrEnterJustBeforeLeavesTheBrowserInFrontAndSaysWhy() {
     leftForThePersonsInput { leases.noteOpenInput(now: t0.addingTimeInterval(0.3)) }   // as in a launcher or a terminal
   }
   private func clickOwnApp(at offset: TimeInterval) {

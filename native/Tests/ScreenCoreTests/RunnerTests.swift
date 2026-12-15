@@ -667,7 +667,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertFalse(leases.openedSince(at, front: 100), "only input since then")
     XCTAssertFalse(leases.openedSince(t0, front: 300), "a click in another app is a switch, not an opening")
     leases.noteOpenInput(now: at.addingTimeInterval(1))
-    XCTAssertTrue(leases.openedSince(at, front: 300), "Return, Enter or Space, wherever they are")
+    XCTAssertTrue(leases.openedSince(at, front: 300), "Return or Enter, wherever they are")
     XCTAssertEqual(leases.switchInput(since: at, front: 300, target: 200), .none, "and it is no shortcut: it switches no app by itself")
   }
 
