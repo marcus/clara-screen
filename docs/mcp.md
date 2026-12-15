@@ -75,6 +75,6 @@ To preview a refusal without sending input, call `desktop_policy` with
 {"action":"check","actionClass":"act.background","bundle":"com.apple.TextEdit"}
 ```
 
-Expect `effect: deny` under `readonly`. To allow background input, review the [risk profiles](security-and-policy.md) and restart the server with the profile you choose. `supervised` allows background actions. Policy prompts need an approval handler, which the standard server does not install.
+Expect `effect: deny` under `readonly`. The reply's `leftOut` names what a check without a window was decided without. Give `"window"` with a number from `desktop_windows` in place of `bundle` to have it decided as a call on that window is. To allow background input, review the [risk profiles](security-and-policy.md) and restart the server with the profile you choose. `supervised` allows background actions. Policy prompts need an approval handler, which the standard server does not install.
 
 If discovery fails, run the launcher with `tools` from Terminal and check the path and permissions. If discovery works but desktop calls fail, check the app, grants and socket. For tool names and routing see [Architecture](architecture.md).

@@ -31,7 +31,7 @@ import { Leases, listedAs, shownName, type EndReason } from '../leases.ts'
 import type { Lease, LeaseKey } from '../leases.ts'
 import { PolicyEngine, isActClass, refusalFor } from '../policy/index.ts'
 import { guardedHelper, pinAction } from './target-facts.ts'
-import type { ActionClass, PolicyConfig, TargetFacts } from '../policy/index.ts'
+import type { ActionClass, PolicyConfig, PolicyDecision, PolicyRequest, TargetFacts } from '../policy/index.ts'
 import { Shots, shotRegion, windowPoint, windowRegion } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal, auditCaller } from '../types.ts'
@@ -754,6 +754,26 @@ export interface AppLauncher {
   installed?(): Promise<string[]>
 }
 export interface SessionHealth { surface: SurfaceTarget; backends: HealthReport; blocker?: BlockerInfo; leases: { key: LeaseKey; caller: string; since: number }[]; profile: string }
+
+/** What a preview of a policy decision was made without (`DesktopSession.previewPolicy`). */
+export type PolicyLeftOut = 'app' | 'window' | 'userActivity' | 'target'
+/** A policy decision that nobody was asked about and no call was made for. */
+export interface PolicyPreview extends PolicyDecision {
+  /**
+   * What the decision was made without, so that it is not taken for the call's:
+   * - `app`: neither a window nor a bundle id was given. No app's rule was applied (hidden, look-only, ask first),
+   *   and no app was looked for on the sensitive list.
+   * - `window`: no window was given. Whether it shows a page held to another app's rule, or is one of the system's
+   *   own that has no app id, is not in the decision.
+   * - `userActivity`: a foreground act under a profile that gives the foreground only while the person is idle,
+   *   decided without what the session knows of the person and without the helper's own asking for the foreground:
+   *   on what the request said of the person, or, for a window, before the session has watched long enough to know.
+   * - `target`: the session decides each act on the element it goes to (a target policy), and only the act reads it.
+   *
+   * Absent when nothing was: the decision is then the one a call of that class on that window gets at this moment.
+   */
+  leftOut?: PolicyLeftOut[]
+}
 
 /**
  * The lock screen and the system's own password, Touch ID, privacy consent and Gatekeeper prompts: every window
@@ -1557,22 +1577,16 @@ export class DesktopSession {
     if (isActClass(actionClass)) this.refuseStopped(caller)
     // When the live helper owns foreground handoff prompting, let `lease_set` decide (auto-pass if idle, show the
     // non-activating pill if the user is active) rather than pre-blocking or sleeping idleMs before asking.
-    const foregroundHandoff = actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
+    const foregroundHandoff = this.handsOverForeground(actionClass)
     if (actionClass === 'act.foreground' && !foregroundHandoff && this.userActive() === undefined && this.watchingSince !== undefined && !this.options.userActive) {
       // Just connected: watch for input for the idle window instead of guessing either way.
       await sleep(Math.max(0, this.idleMs - (this.now() - this.watchingSince!)))
       // The person may have used that time to stop the caller.
       this.refuseStopped(caller)
     }
-    const userActive = this.userActive()
-    const request = {
-      caller, actionClass,
+    const request: PolicyRequest = {
+      ...this.policyRequest(caller, actionClass, info),
       ...(approvedEarlier ? { approvedEarlier } : {}),
-      ...(info?.bundle ? { bundle: info.bundle } : {}),
-      ...unidentified(info),
-      ...(info?.systemChrome ? { systemChrome: true } : {}),
-      ...(foregroundHandoff ? { foregroundHandoff: true } : {}),
-      ...(userActive !== undefined ? { userActive } : {}),
       ...(facts ? { facts } : targetDescription ? { targetDescription } : {}),
     }
     if (beforeAsking && this.policy.evaluate(request).effect === 'prompt') beforeAsking()
@@ -1591,9 +1605,67 @@ export class DesktopSession {
     throw blocker ? new ScreenRefusal(refusal.code, refusal.message, { ...(refusal.retryable !== undefined ? { retryable: refusal.retryable } : {}), detail: { ...refusal.detail, blocker } }) : refusal
   }
 
+  /** Whether the helper asks the person for the foreground itself, so that policy lets a foreground act through to it. */
+  private handsOverForeground(actionClass: ActionClass): boolean {
+    return actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
+  }
+
+  /**
+   * What policy is asked about a call of this class on this window: the window's own facts (its app, a page held to
+   * another app's rule, one of the system's own windows) and what the session knows of the person. `authorize` asks
+   * this and a preview asks it too (`previewPolicy`), so the two cannot come apart.
+   */
+  private policyRequest(caller: Caller, actionClass: ActionClass, info?: WindowInfo): PolicyRequest {
+    const userActive = this.userActive()
+    return {
+      caller, actionClass,
+      ...(info?.bundle ? { bundle: info.bundle } : {}),
+      ...unidentified(info),
+      ...(info?.systemChrome ? { systemChrome: true } : {}),
+      ...(this.handsOverForeground(actionClass) ? { foregroundHandoff: true } : {}),
+      ...(userActive !== undefined ? { userActive } : {}),
+    }
+  }
+
   /** The class an act on this app is decided under, for a preview as for the act: `act.sensitive` on a sensitive app, whatever was asked. */
   actionClassFor(actionClass: ActionClass, bundle?: string): ActionClass {
     return isActClass(actionClass) && bundle !== undefined && this.sensitive.has(bundle.toLowerCase()) ? 'act.sensitive' : actionClass
+  }
+
+  /**
+   * What policy would decide for a call of this class, with nobody asked and nothing written to the trail.
+   *
+   * With `window` it is the decision the call gets at this moment. The window is read as a call reads it, so one
+   * that is not there, or that nothing may be asked of, is refused as the call is. Policy is then asked what
+   * `authorize` asks: with the window's app, a page held to another app's rule, one of the system's own windows,
+   * and what the session knows of the person. The window says which app it is and the session knows the person, so
+   * `bundle` and `userActive` are refused beside it. The clipboard is the person's and no app's: its class is
+   * decided with no app, as a clipboard call decides it, and a copy from a window is an act in it besides.
+   *
+   * Without a window it is decided on what the request says and on nothing of the session's: the class, the
+   * caller's profile, the rule of the app whose `bundle` is given, `userActive` as given. `leftOut` then says what
+   * that left out (see PolicyPreview).
+   */
+  async previewPolicy(caller: Caller, actionClass: ActionClass, at: { window?: number; bundle?: string; userActive?: boolean } = {}): Promise<PolicyPreview> {
+    const leftOut: PolicyLeftOut[] = []
+    let request: PolicyRequest
+    if (at.window !== undefined) {
+      if (at.bundle !== undefined || at.userActive !== undefined) {
+        throw new ScreenRefusal('bad_request', 'a preview for a window takes the app from the window and the person\'s activity from the session: leave out bundle and userActive, or leave out window')
+      }
+      const info = await this.windowInfo(at.window)
+      request = actionClass === 'clipboard' ? this.policyRequest(caller, actionClass) : this.policyRequest(caller, this.actionClassFor(actionClass, info.bundle), info)
+    } else {
+      request = { caller, actionClass: this.actionClassFor(actionClass, at.bundle), ...(at.bundle !== undefined ? { bundle: at.bundle } : {}), ...(at.userActive !== undefined ? { userActive: at.userActive } : {}) }
+      // A clipboard call is decided with no app and no window, so a preview of its class left neither out.
+      if (actionClass !== 'clipboard') leftOut.push(...(at.bundle === undefined ? ['app' as const] : []), 'window')
+    }
+    const decision = this.policy.evaluate(request)
+    // Whether the person is idle decides a foreground act under an idle-only profile, unless the helper asks them itself.
+    const idleOnly = request.actionClass === 'act.foreground' && this.policy.profileFor(caller).profile.idleOnlyForeground === true
+    if (idleOnly && !request.foregroundHandoff && (at.window === undefined || request.userActive === undefined)) leftOut.push('userActivity')
+    if (isActClass(request.actionClass) && this.policy.requiresFacts) leftOut.push('target')
+    return { ...decision, ...(leftOut.length ? { leftOut } : {}) }
   }
 
   private actClass(info: WindowInfo, foreground: boolean, sensitive = false): ActionClass {
@@ -1650,10 +1722,31 @@ export class DesktopSession {
     return browser.undecided === true || this.policy.access(this.policy.pageBundle(browser), !browser.bundle) === 'hidden'
   }
 
-  /** The window to ask about a blocker: none when it is a page nothing may read. */
-  private async unhidden(window?: number): Promise<number | undefined> {
-    const page = window !== undefined && window < 0 ? this.registry.cdpFor(window) : undefined
-    return page && this.unread(await page.browserNow()) ? undefined : window
+  /**
+   * The window to ask about a blocker, for this caller: none when it has a page that may not be read for it. The
+   * look at a page is a read of the page's title and of its text, made in the page (CdpBackend.blocker), and where
+   * it finds a wall the caller is given the title. So it is made only where policy lets the caller read the page's
+   * text without asking. Not on a page that policy hides or whose browser lookup has not told, with no window of
+   * its own or bound to one. Not for a caller whose reads there are denied or go to a person: nobody is asked for
+   * this look. Not without a caller. A page bound to a window goes by that window's app, so where the window was
+   * not looked up (`info`) its page is not read. With no window to ask about, the look is at the desktop alone:
+   * the helper's word on the lock screen and the system's own prompts, which reads no page.
+   */
+  private async unhidden(caller: Caller | undefined, window?: number, info?: WindowInfo): Promise<number | undefined> {
+    const page = window !== undefined ? this.registry.cdpFor(window) : undefined
+    if (window === undefined || !page) return window
+    if (!caller) return undefined
+    let whose: Pick<PolicyRequest, 'bundle' | 'unidentified' | 'undecided' | 'unasked' | 'systemChrome'>
+    if (window < 0) {
+      const browser = await page.browserNow()
+      if (this.unread(browser)) return undefined
+      // As the page is listed (CapabilityRegistry.virtualWindows): under the rule it is held to, and said to be held to it.
+      whose = { bundle: this.policy.pageBundle(browser), ...(browser.bundle ? {} : { unidentified: browser.reason ?? 'unknown', ...(browser.unasked ? { unasked: true as const } : {}) }) }
+    } else {
+      if (!info) return undefined
+      whose = { ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}) }
+    }
+    return this.policy.evaluate({ caller, actionClass: 'observe.ax', ...whose, userActive: false }).effect === 'allow' ? window : undefined
   }
 
   private async listWindows(options?: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: Caller }, whole = false): Promise<WindowInfo[]> {
@@ -2011,14 +2104,14 @@ export class DesktopSession {
       this.leases.touch(window)
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect, detail: { window, matched, moved, resized } })
       // A window that is not where it was asked to be answers `ok: false`, and like any failure names what is in the way.
-      const blocker = matched ? undefined : await this.blockerNow(window)
+      const blocker = matched ? undefined : await this.blockerNow(caller, window, info)
       return { window, ok: matched, before, after, requested, moved, resized, effect, ...(blocker ? { blocker } : {}) }
     } catch (thrown) {
       const error = this.explain(caller, thrown, lease)
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect: 'refused', reason: refusalAudit(error), detail: { window } })
       if (leftNothing(thrown)) await this.giveBack(caller, lease)
       // A change refused while it was being made names what a person must clear, as a refused act does.
-      throw await this.withBlocker(error, window)
+      throw await this.withBlocker(caller, error, window, info)
     } finally {
       this.windowCache.delete(window)
     }
@@ -2863,9 +2956,12 @@ export class DesktopSession {
     }
   }
 
-  /** What the OS has put in the way right now, if anything. Never throws. */
-  private async blockerNow(window?: number): Promise<BlockerInfo | undefined> {
-    try { return await this.registry.detectBlocker(await this.unhidden(window)) } catch { return undefined }
+  /**
+   * What is in the way right now, if anything: what the OS has put there, and a wall on the page of `window` where
+   * `caller` may read that page (unhidden). `info` is the window as it was looked up. Never throws.
+   */
+  private async blockerNow(caller: Caller | undefined, window?: number, info?: WindowInfo): Promise<BlockerInfo | undefined> {
+    try { return await this.registry.detectBlocker(await this.unhidden(caller, window, info)) } catch { return undefined }
   }
 
   /**
@@ -2885,9 +2981,9 @@ export class DesktopSession {
   }
 
   /** A refusal with the blocker on the desktop named in its detail, so a failed act says what a person must clear. */
-  private async withBlocker(error: unknown, window: number): Promise<unknown> {
+  private async withBlocker(caller: Caller, error: unknown, window: number, info: WindowInfo): Promise<unknown> {
     if (!(error instanceof ScreenRefusal) || error.detail?.blocker) return error
-    const blocker = await this.blockerNow(window)
+    const blocker = await this.blockerNow(caller, window, info)
     if (!blocker) return error
     return new ScreenRefusal(error.code, error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: { ...error.detail, blocker } })
   }
@@ -3929,7 +4025,7 @@ export class DesktopSession {
       }
       // An act that answers `ok: false` names what a person must clear, where a refused one does.
       if (result.ok === false && result.error && !result.error.detail?.blocker) {
-        const blocker = await this.blockerNow(request.window)
+        const blocker = await this.blockerNow(caller, request.window, info)
         if (blocker) result.error = { ...result.error, detail: { ...result.error.detail, blocker } }
       }
       if (request.act === 'keys' && result.methodUsed === 'ax_menu') {
@@ -3956,7 +4052,7 @@ export class DesktopSession {
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'refused', reason: guarded ? 'Action refused' : actRefusal(request, error), detail: { ...actAudit(request, guarded, undefined, error), ...awayAudit(away()), ...focusAudit(error instanceof ScreenRefusal ? error.detail : undefined), ...pasteboardOf(error instanceof ScreenRefusal ? error.detail : undefined), ...shotAudit(after) } })
       // Refused before anything went out, and nothing was scrolled into view for it: the window is as it was.
       if (found?.scrolledIntoView !== true && (!handed || leftNothing(thrown))) await this.giveBack(caller, lease)
-      throw await this.withBlocker(pictured(error, after), request.window)
+      throw await this.withBlocker(caller, pictured(error, after), request.window, info)
     } finally {
       const restored = await leave?.()
       if (result && foreground) {
@@ -4209,6 +4305,8 @@ export class DesktopSession {
     let routed: Intent
     let verify: CheckedRoute['verify']
     let leased: Lease | undefined
+    // The window once it was looked up: a refusal before that has no window to say whose page it would read.
+    let lookedUp: WindowInfo | undefined
     // Policy decides every route and every read again, but a person answers once per kind of thing in one intent:
     // a yes covers the later routes of the same kind, and a no ends the intent. Input that takes the front or the
     // real pointer is a kind of its own with its own memory, because one class can stand for both kinds: every act
@@ -4223,7 +4321,7 @@ export class DesktopSession {
     let approvedAct = false
     try {
       this.refuseStopped(caller)
-      info = await this.windowInfo(intent.window)
+      info = lookedUp = await this.windowInfo(intent.window)
       // Nothing an intent does is allowed here: say so once instead of once per route.
       const classes: ActionClass[] = this.actClass(info, false) === 'act.sensitive' ? ['act.sensitive'] : ['act.background', 'act.foreground']
       const verdicts = classes.map(actionClass => this.policy.evaluate({ caller, actionClass, bundle: info.bundle, ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false }))
@@ -4236,7 +4334,7 @@ export class DesktopSession {
       if (leased) await this.giveBack(caller, leased)
       const result = refused(error)
       // A prompt only a person can clear is named even when nothing was attempted.
-      const blocker = await this.blockerNow(Number.isInteger(intent.window) ? intent.window : undefined)
+      const blocker = await this.blockerNow(caller, Number.isInteger(intent.window) ? intent.window : undefined, lookedUp)
       if (blocker) result.blocker = blocker
       this.record('intent.result', caller, { effect: 'refused', reason: this.policy.requiresFacts ? result.error?.code : result.error && refusalAudit(result.error, intent), detail: { verb: intent.verb, window: intent.window, code: result.error?.code } })
       return result
@@ -4269,6 +4367,9 @@ export class DesktopSession {
       guarded, verify, systemChrome: info.systemChrome, lease: lease.id, frame: info.frame, ...this.pasteRule(caller),
       // For the look after a submit: a closed window by the same list as an expect's, and the owner's own input.
       windowGone: () => this.goneFromOwner(info), ownerActive: () => this.userActive(),
+      // What is in the way when a route has failed, looked for as this caller may look. Under a target policy the
+      // router is given a registry with no pages, and asks that.
+      ...(guarded ? {} : { blocker: () => this.blockerNow(caller, intent.window, info) }),
       pageFrame: () => this.pageFrame(caller, info),
       scrolled: () => { for (const id of this.shots.noteScroll(intent.window, caller.id)) own.add(id) },
       // A name is looked up before a route is asked for, so the tree is read before the first gate. A guarded
@@ -4345,7 +4446,7 @@ export class DesktopSession {
     if (guarded && (!this.registry.helper || info.window < 0)) {
       await this.giveBack(caller, lease)
       const result = refused(new ScreenRefusal('policy_denied', 'Target policy requires native actions'))
-      const blocker = await this.blockerNow(intent.window)
+      const blocker = await this.blockerNow(caller, intent.window, info)
       if (blocker) result.blocker = blocker
       return result
     }
@@ -4376,7 +4477,7 @@ export class DesktopSession {
     if (late) result.lateFocus = late
     // The router already checked a failed plan. Successful actions and refusals before planning need one check too.
     if (!result.blocker && (result.ok || (!result.attempts.length && !result.skipped.length))) {
-      const blocker = await this.blockerNow(intent.window)
+      const blocker = await this.blockerNow(caller, intent.window, info)
       if (blocker) result.blocker = blocker
     }
     // Input that ended because its lease did says why, as an act does, and so does input that the helper refused
@@ -4437,6 +4538,14 @@ export class DesktopSession {
     }
   }
 
-  /** A blocker on the desktop or on one window's page, if there is one. A page policy hides is not asked. */
-  async blocker(window?: number): Promise<BlockerInfo | undefined> { return this.registry.detectBlocker(await this.unhidden(window)) }
+  /**
+   * A blocker on the desktop or on one window's page, if there is one. A page is asked only for a `caller` that
+   * policy lets read its text without asking (unhidden): not a page that policy hides, and none without a caller.
+   */
+  async blocker(window?: number, caller?: Caller): Promise<BlockerInfo | undefined> {
+    let info: WindowInfo | undefined
+    // A page bound to a window goes by the window's app. One that cannot be looked up has no page to read.
+    if (caller && window !== undefined && window >= 0 && this.registry.cdpFor(window)) info = await this.windowInfo(window).catch(() => undefined)
+    return this.registry.detectBlocker(await this.unhidden(caller, window, info))
+  }
 }

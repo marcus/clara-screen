@@ -304,7 +304,8 @@ test('policy show, profiles and check print the engine\'s answers as JSON', asyn
   assert.equal((await run(...OFF, '--profile', 'readonly', 'policy', 'show')).json.profile.name, 'readonly')
 
   const idle = await run(...OFF, 'policy', 'check', '--class', 'act.foreground', '--bundle', 'com.apple.Mail', '--user-idle', '--compact')
-  assert.deepEqual(idle.json, { effect: 'allow', reason: 'the default profile (concurrent) allows act.foreground', profile: 'concurrent', matchedRule: 'profile:concurrent:act.foreground', requireApproval: false })
+  // Decided on what the command says and with no window: the reply names what that left out.
+  assert.deepEqual(idle.json, { effect: 'allow', reason: 'the default profile (concurrent) allows act.foreground', profile: 'concurrent', matchedRule: 'profile:concurrent:act.foreground', requireApproval: false, leftOut: ['window', 'userActivity'] })
   assert.equal(idle.out.includes('\n'), false, '--compact is one line')
   // One line is also what a reader that is not a terminal gets unasked. --pretty asks for the indented form.
   const check = [...OFF, 'policy', 'check', '--class', 'act.foreground', '--bundle', 'com.apple.Mail', '--user-idle']
@@ -340,6 +341,40 @@ test('policy show, profiles and check print the engine\'s answers as JSON', asyn
   assert.deepEqual([bad.code, bad.json.error.code], [1, 'bad_request'])
   const noProfile = await run(...OFF, '--profile', 'cowboy', 'policy', 'show')
   assert.deepEqual([noProfile.code, noProfile.json.error.code], [1, 'bad_config'])
+})
+
+test('a policy check for a window is decided as a call on that window is, and a check without one says what it left out', async () => {
+  const { helper, rt } = await runtime()
+  const check = async (args: object) => await callTool(rt, 'desktop_policy', { action: 'check', ...args }) as Record<string, unknown>
+  // Notes is look-only in the policy file. A check that names no app says allow for a read, and what it went without.
+  const bare = await check({ actionClass: 'observe.pixels' })
+  assert.deepEqual([bare.effect, bare.leftOut], ['allow', ['app', 'window']])
+  // For the window the answer is the call's: the act is refused there, and nothing was left out.
+  const notes = await check({ actionClass: 'act.background', window: 12 })
+  assert.deepEqual([notes.effect, notes.code, notes.matchedRule, 'leftOut' in notes], ['deny', 'look_only', 'bundle:com.apple.Notes:look', false])
+  await assert.rejects(callTool(rt, 'desktop_act', { act: 'press', window: 12, target: { ref: 'e3' } }), refusedAs('look_only'))
+  // The foreground: this server's helper asks the person itself, so policy lets the act through to it. Named by
+  // its app alone, the check goes by what it is told of the person, which is nothing here, and says so.
+  const front = await check({ actionClass: 'act.foreground', window: 11 })
+  assert.deepEqual([front.effect, front.matchedRule, 'leftOut' in front], ['allow', 'profile:concurrent:act.foreground', false])
+  const named = await check({ actionClass: 'act.foreground', bundle: 'com.apple.Mail' })
+  assert.deepEqual([named.effect, named.code, named.leftOut], ['deny', 'user_active', ['window', 'userActivity']])
+  // A window takes neither beside it, and one that is not there is refused as a call on it is.
+  await assert.rejects(check({ actionClass: 'act.background', window: 12, bundle: 'com.apple.Notes' }), /leave out bundle and userActive, or leave out window/)
+  await assert.rejects(check({ actionClass: 'act.foreground', window: 11, userActive: false }), refusedAs('bad_request'))
+  await assert.rejects(check({ actionClass: 'act.background', window: 99 }), refusedAs('no_window'))
+  await assert.rejects(check({ actionClass: 'act.background', window: 'front' }), refusedAs('bad_request'))
+  // Nothing was sent and nothing is held for a check.
+  assert.deepEqual([helper.of('act').length, helper.of('lease_set').length], [0, 0])
+  rt.session.close()
+
+  // From the command line the window goes to the tool as a number, and no word stands in for one.
+  assert.deepEqual(toolCall(['policy', 'check'], { class: 'act.background', window: '12' }), { name: 'desktop_policy', args: { action: 'check', actionClass: 'act.background', window: 12 } })
+  const worded = await run(...OFF, 'policy', 'check', '--class', 'act.background', '--window', 'foreground')
+  assert.deepEqual([worded.code, worded.out, worded.err.split('\n')[0]], [2, '', 'clara-screen: --window must be a number'])
+  // With no helper a window cannot be read, and the check says so as a call on it does.
+  const off = await run(...OFF, 'policy', 'check', '--class', 'act.background', '--window', '12')
+  assert.deepEqual([off.code, off.json.error.code], [1, 'unavailable'])
 })
 
 test('a policy file with an app rule that cannot be read answers no check, where it used to answer allow', async () => {
@@ -4673,6 +4708,45 @@ test('an orient call shows a caller nothing that the calls it stands for refuse 
   assert.deepEqual([noYes.code, unasked.orient.ax, unasked.orient.policy?.may['observe.ax']], ['approval_unavailable', { error: noYes.toJSON() }, 'prompt'])
   assert.equal(asking.helper.of('ax_tree').length, 0)
   for (const made of [hidden, blind, treeless, listless, asking]) await made.rt.session.close()
+})
+
+test('the page in a window is read for a wall only for a caller that policy lets read that window: a failed step and an orient call name none on the page of an app policy hides, or to a caller whose reads are denied or would go to a person', async () => {
+  type Failure = { code: string; detail?: { blocker?: unknown } }
+  type Batch = { results: { ok: boolean; result?: { blocker?: unknown; error?: Failure }; error?: Failure }[] }
+  const wall = { kind: 'verification_gate', message: 'a human verification page is waiting for a person (Just a moment)', surface: 'local-macos', detectedBy: 'page_text', title: 'Just a moment' }
+  /** A runtime whose window 4800 shows a page that is a wall. `looks` is how often the page was asked whether it is one. */
+  const walled = async (options: Parameters<typeof ferry>[0] = {}) => {
+    const made = await ferry(options)
+    let looks = 0
+    made.rt.registry.attachCdp(Object.assign(new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.ferrydesk', title: 'Timetable', webSocket: () => { throw new Error('the fake page has no socket') } }), { blocker: async () => { looks += 1; return wall as BlockerInfo } }), { window: 4800 })
+    return { ...made, looks: () => looks }
+  }
+  // A press that the helper takes and that shows no change: the batch fails the step, and looks for what is in the way.
+  const press = { tool: 'desktop_act', args: { act: 'press', window: 4800, target: 'ref:e3' }, requireEffect: 'changed' }
+  /** What the one step of that batch says: whether it passed, its code, and the blocker it names. */
+  const step = async (rt: Runtime) => {
+    const { results } = await callTool(rt, 'desktop_batch', { steps: [press] }) as Batch
+    const said = results[0]!
+    return [said.ok, said.error?.code ?? said.result?.error?.code, said.error?.detail?.blocker ?? said.result?.error?.detail?.blocker ?? said.result?.blocker]
+  }
+
+  // A caller that may read the window: the failed step names the wall of its page, and so does an orient call.
+  const open = await walled()
+  assert.deepEqual([await step(open.rt), (await open.orient()).orient.blocker], [[false, 'no_effect', { ...wall, window: 4800 }], { ...wall, window: 4800 }])
+
+  // An app that policy hides: the step is refused, and the page in its window is asked nothing.
+  const hidden = await walled({ bundles: { 'com.example.ferrydesk': 'hidden' } })
+  assert.deepEqual([await step(hidden.rt), hidden.looks()], [[false, 'hidden_app', undefined], 0])
+
+  // A profile that denies the read of a window, or puts it to a person with nobody set up to ask: the press goes and
+  // the step fails as it did, and neither it nor an orient call reads the page for a wall. The replies have no blocker.
+  for (const [profile, reads] of [['unread', 'deny'], ['unasked', 'prompt']] as const) {
+    const blind = await walled({ profile, effects: { 'observe.ax': reads } })
+    const oriented = await blind.orient()
+    assert.deepEqual([await step(blind.rt), 'blocker' in oriented.orient, blind.looks()], [[false, 'no_effect', undefined], false, 0], reads)
+    await blind.rt.session.close()
+  }
+  for (const made of [open, hidden]) await made.rt.session.close()
 })
 
 test('an orient call is recorded as the calls it stands for are: the same lines on the audit trail, in the order it makes them', async () => {

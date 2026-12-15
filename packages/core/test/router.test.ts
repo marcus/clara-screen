@@ -4504,6 +4504,116 @@ test('sensitive apps, look-only apps and profile bindings are honoured per call'
   assert.equal(desktop.of('act').length, 3)
 })
 
+test('a preview of policy for a window is decided as a call on that window is, and one without a window says what it left out', async () => {
+  type Class = Parameters<DesktopSession['previewPolicy']>[1]
+  const told = (d: Awaited<ReturnType<DesktopSession['previewPolicy']>>) => [d.effect, d.code ?? null, d.matchedRule, d.leftOut ?? null]
+  const previews = (session: DesktopSession) => ({
+    at: async (actionClass: Class, window: number) => told(await session.previewPolicy(alice, actionClass, { window })),
+    bare: async (actionClass: Class, given: { bundle?: string; userActive?: boolean } = {}) => told(await session.previewPolicy(alice, actionClass, given)),
+  })
+  const asked: ApprovalRequest[] = []
+  const { desktop, session, audit } = sessionFor({
+    config: { bundles: { 'com.apple.Notes': 'look', 'com.apple.Mail': 'prompt' } },
+    approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } },
+  })
+  // One of the system's own prompts, and one of its windows that has no app id.
+  const PROMPT = 16, CHROME = 17
+  desktop.windows.push(
+    { window: PROMPT, pid: 6, bundle: 'com.apple.SecurityAgent', app: 'SecurityAgent', title: '', frame: { x: 0, y: 0, width: 400, height: 300 }, onscreen: true },
+    { window: CHROME, pid: 7, bundle: '', app: 'Control Center', title: 'Sound', frame: { x: 900, y: 0, width: 30, height: 24 }, onscreen: true, system_chrome: true },
+  )
+  const { at, bare } = previews(session)
+  const written = audit.length
+
+  // With no app and no window a read has only the profile to go by, and an act is held to the rule for an app
+  // without an id. Both say what they were decided without.
+  assert.deepEqual(await bare('observe.pixels'), ['allow', null, 'profile:concurrent:observe.pixels', ['app', 'window']])
+  assert.deepEqual(await bare('act.background'), ['deny', 'look_only', 'bundle:unidentified:look', ['app', 'window']])
+  // With the app named its rule is applied, and the window is what was left out.
+  assert.deepEqual(await bare('act.background', { bundle: 'com.apple.Notes' }), ['deny', 'look_only', 'bundle:com.apple.Notes:look', ['window']])
+  // For a window the decision is the call's, and nothing is left out: an app that is hidden, one that is look-only,
+  // one that asks first (for an act, and not for a read), one of the system's own prompts (sensitive for an act,
+  // whichever class is named), one of the system's own windows without an app id, and an app without one.
+  assert.deepEqual(await at('observe.pixels', VAULT), ['deny', 'hidden_app', 'default:com.1password.*:hidden', null])
+  assert.deepEqual(await at('act.background', NOTES), ['deny', 'look_only', 'bundle:com.apple.Notes:look', null])
+  assert.deepEqual(await at('act.background', MAIL), ['prompt', null, 'bundle:com.apple.Mail:prompt', null])
+  assert.deepEqual(await at('observe.ax', MAIL), ['allow', null, 'profile:concurrent:observe.ax', null])
+  assert.deepEqual(await at('act.background', PROMPT), ['prompt', null, 'profile:concurrent:act.sensitive', null])
+  assert.deepEqual(await at('observe.ax', PROMPT), ['allow', null, 'profile:concurrent:observe.ax', null])
+  assert.deepEqual(await at('act.background', CHROME), ['allow', null, 'profile:concurrent:act.background', null])
+  assert.deepEqual(await at('act.background', NAMELESS), ['deny', 'look_only', 'bundle:unidentified:look', null])
+  // The clipboard is the person's and no app's: its class is decided with no app, with a window or without, and
+  // left nothing out. The window is read all the same, as a copy from it reads it.
+  assert.deepEqual(await bare('clipboard'), ['prompt', null, 'profile:concurrent:clipboard', null])
+  assert.deepEqual(await at('clipboard', NOTES), ['prompt', null, 'profile:concurrent:clipboard', null])
+  await assert.rejects(session.previewPolicy(alice, 'clipboard', { window: 999 }), refusal('no_window'))
+  // A window says which app it is, and the session knows the person: neither is taken beside one.
+  await assert.rejects(session.previewPolicy(alice, 'act.background', { window: MAIL, bundle: 'com.apple.Mail' }), refusal('bad_request'))
+  await assert.rejects(session.previewPolicy(alice, 'act.foreground', { window: MAIL, userActive: false }), refusal('bad_request'))
+  await assert.rejects(session.previewPolicy(alice, 'observe.ax', { window: 999 }), refusal('no_window'))
+  // Nobody was asked, nothing was written to the trail, and nothing was sent or held.
+  assert.deepEqual([asked, audit.slice(written), desktop.of('act'), desktop.of('lease_set'), session.leases.all()], [[], [], [], [], []])
+
+  // The calls themselves, on the same windows: each gets what its preview said.
+  await assert.rejects(session.look(alice, { window: VAULT }), refusal('hidden_app'))
+  await assert.rejects(session.act(alice, { act: 'press', window: NOTES, target: { ref: 'e3' } }), refusal('look_only'))
+  await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } })
+  assert.deepEqual(asked.map(r => [r.actionClass, r.bundle]), [['act.background', 'com.apple.Mail']])
+  assert.equal((await session.ax(alice, { window: MAIL })).window, MAIL)
+  await session.act(alice, { act: 'press', window: PROMPT, target: { ref: 'e3' } })
+  assert.deepEqual(asked.map(r => [r.actionClass, r.bundle]), [['act.background', 'com.apple.Mail'], ['act.sensitive', 'com.apple.SecurityAgent']])
+  assert.equal((await session.act(alice, { act: 'press', window: CHROME, target: { ref: 'e3' } })).methodUsed, 'auto')
+  assert.equal((await session.intent(alice, { verb: 'click', window: NAMELESS, target: 'OK' })).error?.code, 'look_only')
+  await session.close()
+
+  // A page whose browser lookup has not told is held to an app's rule and refused until it has. Named by that
+  // app's id alone, the same read is allowed: the window is what the answer was missing.
+  const why = 'the listening process could not be read: /usr/sbin/lsof did not answer in time'
+  const page = unboundPage({}, { reason: why, undecided: true })
+  const held = await page.session.previewPolicy(alice, 'observe.ax', { window: page.window })
+  assert.deepEqual([...told(held), held.retryable, held.undecided, held.unidentified], ['deny', 'unavailable', 'undecided:default:hidden', null, true, true, why])
+  assert.deepEqual(await previews(page.session).bare('observe.ax', { bundle: 'org.chromium.Chromium' }), ['allow', null, 'profile:concurrent:observe.ax', ['window']])
+  await assert.rejects(page.session.ax(alice, { window: page.window }), refusal('unavailable'))
+  assert.deepEqual([page.reads, page.log], [[], []], 'nothing was asked of the page')
+
+  // The foreground under the default profile, which gives it only while the person is idle. A helper that asks
+  // the person itself is handed the act by policy, so for a window the preview says allow, as the call is let
+  // through. Without a window it goes by what the request says of the person, and says that it did.
+  const handing = new Desktop()
+  const live = new DesktopSession({ registry: new CapabilityRegistry({ helper: handing }) })
+  assert.deepEqual(await previews(live).at('act.foreground', MAIL), ['allow', null, 'profile:concurrent:act.foreground', null])
+  assert.deepEqual(await previews(live).bare('act.foreground', { bundle: 'com.apple.Mail' }), ['deny', 'user_active', 'profile:concurrent:idleOnlyForeground', ['window', 'userActivity']])
+  assert.deepEqual(await previews(live).bare('act.foreground', { bundle: 'com.apple.Mail', userActive: false }), ['allow', null, 'profile:concurrent:act.foreground', ['window', 'userActivity']])
+  assert.equal((await live.act(alice, { act: 'click', window: MAIL, target: { point: { x: 1, y: 1 } }, method: 'foreground' })).methodUsed, 'foreground')
+  assert.equal(handing.of('lease_set').some(l => l.foreground === true), true, 'the helper was asked for the foreground')
+  await live.close()
+  // A host that asks about the foreground itself, on a session that has only just connected: it does not know
+  // yet whether the person is idle, and a call would wait to learn it. The preview does not wait, and says what
+  // it lacked. Once the session has watched for the idle time it knows, and the preview is the call's answer.
+  const watching = new DesktopSession({ registry: new CapabilityRegistry({ helper: new Desktop() }), userIdleMs: 40, promptForeground: false })
+  assert.deepEqual(await previews(watching).at('act.foreground', MAIL), ['deny', 'user_active', 'profile:concurrent:idleOnlyForeground', ['userActivity']])
+  await sleep(80)
+  assert.deepEqual(await previews(watching).at('act.foreground', MAIL), ['allow', null, 'profile:concurrent:act.foreground', null])
+  assert.equal((await watching.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' }, method: 'foreground' })).methodUsed, 'foreground')
+  await watching.close()
+  // A session that knows the person is working says so for a window, with nothing left out, and the call is refused.
+  const busy = sessionFor({ userActive: () => true })
+  assert.deepEqual(await previews(busy.session).at('act.foreground', MAIL), ['deny', 'user_active', 'profile:concurrent:idleOnlyForeground', null])
+  await assert.rejects(busy.session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 1, y: 1 } }, method: 'foreground' }), refusal('user_active'))
+  // Under a profile that does not go by the person's activity, it is not among what was left out.
+  const supervised = sessionFor({ config: { defaultProfile: 'supervised' } })
+  assert.deepEqual(await previews(supervised.session).bare('act.foreground', { bundle: 'com.apple.Mail' }), ['prompt', null, 'profile:supervised:act.foreground', ['window']])
+
+  // A session that decides each act on the element it goes to: only the act reads that element, so a preview of
+  // an act says the target was left out, with a window too, and the classifier is not asked.
+  let classified = 0
+  const guarded = sessionFor({ policy: new PolicyEngine({}, { classify: () => { classified += 1; return 'allow' } }) })
+  assert.deepEqual(await previews(guarded.session).at('act.background', MAIL), ['allow', null, 'profile:concurrent:act.background', ['target']])
+  assert.deepEqual(await previews(guarded.session).bare('act.background'), ['deny', 'look_only', 'bundle:unidentified:look', ['app', 'window', 'target']])
+  assert.deepEqual(await previews(guarded.session).at('observe.ax', MAIL), ['allow', null, 'profile:concurrent:observe.ax', null])
+  assert.equal(classified, 0)
+})
+
 // The clipboard class and the pastes the helper makes on its own inside an act
 
 /** A profile under which a caller may act, with the clipboard as given. With none it is a profile from before the class: it has no `clipboard` key. */
@@ -4763,7 +4873,7 @@ test('a page with no native window answers to the rule on the browser that serve
     assert.deepEqual(await pageTools(hidden.session, hidden.window, dir), all('hidden_app'))
     const refused = await hidden.session.intent(alice, { verb: 'click', window: hidden.window, target: { selector: '#save' } })
     assert.deepEqual([refused.error?.code, refused.blocker], ['hidden_app', undefined])
-    assert.equal(await hidden.session.blocker(hidden.window), undefined)
+    assert.equal(await hidden.session.blocker(hidden.window, alice), undefined)
     assert.deepEqual([hidden.reads, hidden.log], [[], []])
 
     // prompt: seen freely, driven only with a yes. With nobody to ask, that is a no.
@@ -4883,7 +4993,7 @@ test('a page whose browser lookup has not told is listed unread and refused ever
       assert.deepEqual([routed.error?.code, routed.error?.retryable, routed.error?.message, routed.error?.detail, routed.blocker, routed.attempts], ['unavailable', true, floor, waiting('undecided:default:hidden'), undefined, []])
       await assert.rejects(open.session.hold(alice, open.window), (error: unknown) =>
         error instanceof ScreenRefusal && error.code === 'unavailable' && error.detail?.reason === 'browser_undecided')
-      assert.equal(await open.session.blocker(open.window), undefined)
+      assert.equal(await open.session.blocker(open.window, alice), undefined)
       assert.deepEqual([open.reads, open.log], [[], []])
       assert.ok(trail.some(entry => entry.event === 'policy.decision' && entry.effect === 'deny' && entry.detail?.code === 'unavailable' && entry.detail?.undecided === true), 'the audit trail says what was waited for')
     }
@@ -4959,6 +5069,37 @@ test('a page bound to a native window keeps that window\'s rules, whichever brow
   const open = sessionFor({ page: served() })
   assert.deepEqual(await open.session.cdp(alice, { window: MAIL, method: 'Page.reload' }), { ok: true })
   assert.deepEqual((await open.session.windows(alice)).filter(w => w.window === MAIL).map(w => w.bundle), ['com.apple.Mail'])
+})
+
+test('a page with no native window is read for a wall only for a caller that policy lets read its text', async () => {
+  const wall = { kind: 'verification_gate' as const, message: 'a verification gate is waiting for a person (Board)', surface: 'headless-cdp' as const, detectedBy: 'page_text' as const, title: 'Board' }
+  /** A page that is a wall. `looks` is how often it was asked whether it is one. */
+  const walled = (config: PolicyConfig, options: Partial<SessionOptions> = {}) => {
+    const made = unboundPage(config, { bundle: HARBOR }, options)
+    let looks = 0
+    Object.assign(made.cdp, { blocker: async () => { looks += 1; return wall } })
+    return { ...made, looks: () => looks }
+  }
+  const click = (made: ReturnType<typeof walled>) => made.session.intent(alice, { verb: 'click', window: made.window, target: { selector: '#save' } })
+
+  // A caller that may read the page: an intent that went through names the wall, and so does the look a tool asks for.
+  const open = walled({})
+  const named = { ...wall, window: open.window }
+  assert.deepEqual([(await click(open)).blocker, await open.session.blocker(open.window, alice)], [named, named])
+  // Asked by nobody, the page is not read: there is no caller to ask the rules about.
+  const before = open.looks()
+  assert.deepEqual([await open.session.blocker(open.window), open.looks() - before], [undefined, 0])
+
+  // A profile that lets a caller act and denies it the text of what it acts on, or puts that read to a person: the
+  // click goes, the page is not read for a wall, the result has no blocker, and nobody is asked.
+  for (const reads of ['deny', 'prompt'] as const) {
+    const asked: ApprovalRequest[] = []
+    const hands = walled(
+      { defaultProfile: 'hands', profiles: { hands: { name: 'hands', effects: { 'observe.metadata': 'allow', 'observe.ax': reads, 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'allow' } } } },
+      { approvals: { requestApproval: async request => { asked.push(request); return { approved: true } } } })
+    const went = await click(hands)
+    assert.deepEqual([went.ok, 'blocker' in went, await hands.session.blocker(hands.window, alice), hands.looks(), asked], [true, false, undefined, 0, []], reads)
+  }
 })
 
 test('a page is not one of the windows its browser shows, so open and quit still go by native windows', async () => {

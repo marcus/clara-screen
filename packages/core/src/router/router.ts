@@ -245,6 +245,11 @@ export type CheckedRoute = RouteContext & {
   windowGone?: () => Promise<boolean>
   /** Whether the owner is at work in the window now, as far as the host knows. What the owner may have done is not put down to a submit. */
   ownerActive?: () => boolean | undefined
+  /**
+   * What is in the way of an intent that failed, as its session looks for it: a page is read for a wall only where
+   * the caller may read it (DesktopSession.unhidden). Without it the registry is asked, which knows no policy.
+   */
+  blocker?: () => Promise<BlockerInfo | undefined>
 }
 
 /** A target as a ref. `found` is there when it was not in view: it was found past the visible part of the window, and this says whether it was brought into view before the act. */
@@ -574,7 +579,7 @@ export class IntentRouter {
         attempts.push({ backend: step, ok: true, ms: this.now() - t0 })
         if (verification && verification.outcome !== 'verified') {
           // A postcondition that is not met is a failure like any other: it names what a person must clear.
-          try { blocker = await this.registry.detectBlocker(intent.window) } catch { /* nothing to add */ }
+          try { blocker = await (ctx.blocker ? ctx.blocker() : this.registry.detectBlocker(intent.window)) } catch { /* nothing to add */ }
           return finish({ ok: false, backendUsed: step, detail: outcome.detail, ...(blocker ? { blocker } : {}),
             error: IntentRouter.notVerified(verification, { what: intent.verb, how: step, effect: outcome.detail?.effect }).toJSON() })
         }
@@ -596,7 +601,7 @@ export class IntentRouter {
       if (blocker || outcome.terminal || TERMINAL.has(outcome.code)) break
     }
 
-    if (!blocker) { try { blocker = await this.registry.detectBlocker(intent.window) } catch { /* nothing to add */ } }
+    if (!blocker) { try { blocker = await (ctx.blocker ? ctx.blocker() : this.registry.detectBlocker(intent.window)) } catch { /* nothing to add */ } }
     error ??= strategy === 'auto'
       ? { code: 'no_route', message: `nothing could attempt this ${intent.verb}: ${skipped.map(s => `${s.backend} (${s.reason})`).join('; ') || 'no backend is registered'}` }
       : skipError ?? { code: 'no_route', message: `no ${strategy} backend is registered` }

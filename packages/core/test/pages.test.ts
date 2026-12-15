@@ -2519,3 +2519,140 @@ test('a real page: a click over DevTools on an element that something covers is 
     assert.equal((await session.act(agent, { act: 'click', window, target: await at('#other') })).unlooked, 'cross_origin_frame')
   } finally { await chrome.stop() }
 })
+
+// The look for a wall is a read of the page. Its import stands here so that all of it is one block.
+import type { PolicyConfig } from '../src/policy/index.ts'
+
+/** What a session evaluates in a page to see whether it is a wall that only a person can pass: its title and its text (CdpBackend.blocker). */
+const WALL_READ = '[document.title, (document.body && document.body.innerText || "").slice(0, 4000)]'
+const WALL_TITLE = 'Harbour sign-in'
+
+/** The desktop of OneWindow, whose helper answers an op, or refuses it, as it is told to. */
+class ToldDesk extends OneWindow {
+  told: Record<string, () => HelperReply | Promise<HelperReply>> = {}
+  async request(op: string): Promise<HelperReply> {
+    const answer = this.told[op]
+    return answer ? answer() : super.request(op)
+  }
+}
+
+/**
+ * A page that is such a wall, bound to window 7 of that desktop, in a session of its own. `read` is how often the
+ * page was read for a wall, counted on its connection, where the read is made.
+ */
+function walled(options: Partial<SessionOptions> = {}) {
+  const made = scriptedPage(call => {
+    const asked = call.method === 'Runtime.evaluate' ? String(call.params.expression) : ''
+    if (asked === WALL_READ) return { result: { value: [WALL_TITLE, 'Please complete the security check to continue.'] } }
+    return asked.includes('"selector":"#gone"') ? { result: { value: null } } : onePage(call)
+  })
+  const desk = new ToldDesk()
+  const registry = new CapabilityRegistry({ helper: desk })
+  registry.attachCdp(made.page, { window: 7 })
+  const read = () => made.sockets.flatMap(socket => socket.sent).filter(call => call.method === 'Runtime.evaluate' && call.params.expression === WALL_READ).length
+  return { ...made, desk, read, session: new DesktopSession({ registry, userActive: () => false, ...options }) }
+}
+
+/** A profile of the owner's own for a caller that may act and may not read: the text of a window is denied to it, or goes to a person. */
+const hands = (read: 'deny' | 'prompt'): PolicyConfig => ({
+  defaultProfile: 'hands',
+  profiles: { hands: { name: 'hands', effects: { 'observe.metadata': 'allow', 'observe.ax': read, 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'allow' } } },
+})
+/** The title of the wall that a result names, or the word none. */
+const wallOf = (blocker: unknown): unknown => blocker === undefined ? 'none' : (blocker as { title?: unknown }).title
+/** A call that is refused: the refusal as its caller reads it. */
+const refusedAs = (run: Promise<unknown>) => run.then(() => assert.fail('the call was not refused'), (error: unknown) => { assert.ok(error instanceof ScreenRefusal, String(error)); return error.toJSON() })
+
+/**
+ * Every call of a session that looks for what a person must clear, each made once on the page's window: an intent
+ * whose route failed and one that went through, an act that the helper refused once it had its window, its
+ * permission and its lease and one that answers ok: false, a window that did not go where it was asked to and a
+ * change of it that the helper refused, and the look that a tool asks for after a failed step. `replies` is what the
+ * caller read, `answered` how each call ended, and `walls` the wall that each named.
+ */
+async function everyLook({ session, desk }: ReturnType<typeof walled>) {
+  const click = () => session.act(agent, { act: 'click', window: 7, target: { point: { x: 60, y: 22 } }, method: 'event' })
+  const move = () => session.windowFrame(agent, { window: 7, x: 40 })
+  const missed = await session.intent(agent, { verb: 'click', window: 7, target: { selector: '#gone' }, strategy: 'cdp' })
+  const went = await session.intent(agent, { verb: 'click', window: 7, target: { selector: '#book' }, strategy: 'cdp' })
+  desk.told.act = () => { throw new ScreenRefusal('unavailable', 'the window did not take the click', { retryable: false }) }
+  const refused = await refusedAs(click())
+  desk.told.act = () => ({ method_used: 'ax_press', effect: 'no_effect', column_header: true })
+  const header = await click()
+  const frame = { x: 0, y: 0, width: 800, height: 600 }
+  desk.told.window_frame = () => ({ window: 7, before: frame, after: frame, requested: { ...frame, x: 40 }, matched: false, moved: false, resized: false, effect: 'no_effect' })
+  const unmoved = await move()
+  desk.told.window_frame = () => { throw new ScreenRefusal('unavailable', 'the window did not move', { retryable: false }) }
+  const stuck = await refusedAs(move())
+  const asked = await session.blocker(7, agent)
+  return {
+    replies: { missed, went, refused, header, unmoved, stuck },
+    answered: [missed.error?.code, went.ok, refused.code, header.error?.code, unmoved.ok, stuck.code],
+    walls: [missed.blocker, went.blocker, refused.detail?.blocker, header.error?.detail?.blocker, unmoved.blocker, stuck.detail?.blocker, asked].map(wallOf),
+  }
+}
+
+test('a page is read for a wall only for a caller that policy lets read its text: not for one whose reads are denied or would go to a person, who is not asked', async () => {
+  const answered = ['not_found', true, 'unavailable', 'no_effect', false, 'unavailable']
+  const all = (wall: string) => Array.from({ length: 7 }, () => wall)
+
+  // A caller that may read the page: every call names the wall, with the page's title.
+  const open = walled()
+  const seen = await everyLook(open)
+  assert.deepEqual([seen.answered, seen.walls], [answered, all(WALL_TITLE)])
+  await open.session.close()
+
+  // A profile that lets a caller act and denies it the text of what it acts on, or puts that read to a person. The
+  // calls end as they did, the page is not read for a wall, nothing in a reply speaks of one, and nobody is asked.
+  for (const reads of ['deny', 'prompt'] as const) {
+    const questions: string[] = []
+    const approvals = { requestApproval: async (request: { actionClass?: string }) => { questions.push(String(request.actionClass)); return { approved: true } } }
+    const blind = walled({ policy: hands(reads), approvals })
+    const unread = await everyLook(blind)
+    assert.deepEqual([unread.answered, unread.walls, blind.read(), questions], [answered, all('none'), 0, []], reads)
+    assert.doesNotMatch(JSON.stringify(unread.replies), /blocker|Harbour sign-in/, reads)
+    await blind.session.close()
+  }
+
+  // What the desktop itself shows is named as it was: a consent prompt, to a caller that may not read the page.
+  const prompted = walled({ policy: hands('deny') })
+  const prompt = { window: 77, pid: 9, bundle: 'com.apple.UserNotificationCenter', app: 'UserNotificationCenter', title: '', frame: { x: 0, y: 0, width: 300, height: 200 }, onscreen: true }
+  prompted.desk.told.windows = async () => ({ windows: [...(await new OneWindow().request('windows')).windows, prompt] })
+  const behind = await prompted.session.intent(agent, { verb: 'click', window: 7, target: { selector: '#gone' }, strategy: 'cdp' })
+  assert.deepEqual([behind.error?.code, behind.blocker?.kind, behind.blocker?.window, prompted.read()], ['not_found', 'tcc_modal', 77, 0])
+  await prompted.session.close()
+})
+
+test('the page of an app that policy hides is never read for a wall: bound to a window of that app it is asked nothing, and no refusal names a wall or gives its title', async () => {
+  const book = { verb: 'click', window: 7, target: { selector: '#book' }, strategy: 'cdp' } as const
+  // Every call on the window is refused. The intent is the call that read the page for a wall, and the look that a
+  // tool asks for after a failed step read it too.
+  const hidden = walled({ policy: { bundles: { 'com.example.harbor': 'hidden' } } })
+  const turned = await hidden.session.intent(agent, book)
+  const calls = [
+    await refusedAs(hidden.session.act(agent, { act: 'click', window: 7, target: { point: { x: 60, y: 22 } }, method: 'event' })),
+    await refusedAs(hidden.session.windowFrame(agent, { window: 7, x: 40 })),
+  ]
+  assert.deepEqual([turned.error?.code, calls.map(call => call.code), await hidden.session.blocker(7, agent), hidden.heard().flat()], ['hidden_app', ['hidden_app', 'hidden_app'], undefined, []])
+  assert.doesNotMatch(JSON.stringify([turned, calls]), /blocker|Harbour sign-in/)
+  await hidden.session.close()
+
+  // The helper itself refuses to say whose window that is, as it does for an app that its client's rules hide. With
+  // no app to ask the rules about, the page that is bound to the window is not read.
+  const unlisted = walled({ policy: { bundles: { 'com.example.harbor': 'hidden' } } })
+  unlisted.desk.told.window_info = () => { throw new ScreenRefusal('hidden_app', 'Harbor is hidden from agents') }
+  const unseen = await unlisted.session.intent(agent, book)
+  assert.deepEqual([unseen.error?.code, 'blocker' in unseen, await unlisted.session.blocker(7, agent), unlisted.heard().flat()], ['hidden_app', false, undefined, []])
+  await unlisted.session.close()
+
+  // A look rule turns the intent away before a route too, and lets the caller read the page: there the wall is named.
+  const looking = walled({ policy: { bundles: { 'com.example.harbor': 'look' } } })
+  const kept = await looking.session.intent(agent, book)
+  assert.deepEqual([kept.error?.code, wallOf(kept.blocker)], ['look_only', WALL_TITLE])
+  await looking.session.close()
+
+  // Asked by nobody, a session reads no page: there is no caller to ask the rules about.
+  const anyone = walled()
+  assert.deepEqual([await anyone.session.blocker(7), anyone.read()], [undefined, 0])
+  await anyone.session.close()
+})

@@ -128,7 +128,9 @@ export interface IntentResult {
   sent: boolean
   /**
    * Something only a person can clear. Set whenever one is on the desktop, whatever came of the intent: a consent
-   * prompt that is up while a press went through is still worth stopping for.
+   * prompt that is up while a press went through is still worth stopping for. A wall on the window's page is looked
+   * for only where the caller may read that page, so without this field no wall was seen: where the page was not
+   * looked at, that says nothing of the page.
    */
   blocker?: BlockerInfo
   /** The JavaScript dialog the window's page is waiting on now, whether this intent raised it or was refused because of it. */

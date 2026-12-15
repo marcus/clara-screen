@@ -366,8 +366,8 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_policy',
-    description: 'Policy: show (the caller\'s profile, app rules, the hosts no page is opened on and the systemChrome preference), profiles (every profile and its effects), check (what would be decided for an action class and app).',
-    inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['show', 'profiles', 'check'] }, actionClass: { type: 'string', enum: [...ACTION_CLASSES] }, bundle: { type: 'string' }, userActive: { type: 'boolean' }, caller: { type: 'string' }, trustTier: { type: 'string' } } },
+    description: 'Policy: show (the caller\'s profile, app rules, the hosts no page is opened on and the systemChrome preference), profiles (every profile and its effects), check (what policy decides for an action class, nobody asked: with window, as a call on that window is decided now; without, on the class, bundle and userActive given, and leftOut names what was left out: app, window, userActivity, target).',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['show', 'profiles', 'check'] }, actionClass: { type: 'string', enum: [...ACTION_CLASSES] }, window: { type: 'integer', description: 'With check: decide for this window, as a call on it. Then give no bundle and no userActive.' }, bundle: { type: 'string' }, userActive: { type: 'boolean' }, caller: { type: 'string' }, trustTier: { type: 'string' } } },
   },
 ]
 
@@ -905,12 +905,15 @@ const naming = (error: Failure, blocker: BlockerInfo | undefined): Failure => bl
  * What is in the way right now, for a failure that does not say. The caller is being told all of it, or that there is
  * none. The look is at the window the failed call named, read as that call read it (a number, or its digits as a
  * string), since a page's wall is found only through its window. A call that named none is looked at on the desktop.
+ * A page is read for this caller, and only where policy lets it read the page (DesktopSession.blocker). Where it is
+ * not, none is named, which says nothing of that page: the last blocker told is forgotten all the same, so the
+ * next one is said in full.
  */
 async function lookForBlocker(runtime: Runtime, window: unknown): Promise<BlockerInfo | undefined> {
   let blocker: BlockerInfo | undefined
   let where: number | undefined
   try { where = windowOf({ window }) } catch { /* no window, or none that can be read: the desktop */ }
-  try { blocker = await runtime.session.blocker(where) } catch { /* nothing to add */ }
+  try { blocker = await runtime.session.blocker(where, runtime.caller) } catch { /* nothing to add */ }
   tellBlocker(runtime, blocker)
   return blocker
 }
@@ -1737,9 +1740,12 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       if (action === 'profiles') return { profiles: session.policy.profiles() }
       if (action === 'check') {
         if (!ACTION_CLASSES.includes(args.actionClass as ActionClass)) throw bad(`actionClass is one of ${ACTION_CLASSES.join(', ')}`)
-        // Decided as the act would be: the session makes any act on one of the system's own prompts act.sensitive.
-        const actionClass = session.actionClassFor(args.actionClass as ActionClass, typeof args.bundle === 'string' ? args.bundle : undefined)
-        return session.policy.evaluate({ caller: who, actionClass, ...(typeof args.bundle === 'string' ? { bundle: args.bundle } : {}), ...(typeof args.userActive === 'boolean' ? { userActive: args.userActive } : {}) })
+        // For a window it is decided as a call on it would be. Without one the reply says what it left out. Either
+        // way the session makes any act on one of the system's own prompts act.sensitive (previewPolicy).
+        return session.previewPolicy(who, args.actionClass as ActionClass, {
+          ...(args.window !== undefined ? { window: windowOf(args) } : {}),
+          ...(typeof args.bundle === 'string' ? { bundle: args.bundle } : {}), ...(typeof args.userActive === 'boolean' ? { userActive: args.userActive } : {}),
+        })
       }
       if (action !== 'show') throw bad('action is show, profiles or check')
       const binding = session.policy.profileFor(who)
