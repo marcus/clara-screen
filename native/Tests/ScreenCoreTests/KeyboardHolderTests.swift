@@ -267,4 +267,45 @@ final class KeyboardHolderTests: XCTestCase {
       XCTAssertEqual(keysDown, 1, name)
     }
   }
+
+  // MARK: 4. a sheet of the window counts as the window
+
+  /// By design, and said in the documents: where the app names its key window, a sheet, a popover, a dialog or an
+  /// alert that belongs to window 7 counts as window 7 (ownsFocusedWindow). Keys and text that name no element go
+  /// into it while it has the keyboard, behind and in front. The reply names it in `blocked_by` while it is still
+  /// up afterwards, and names no window once a key has closed it. This test holds what is there, so that a change
+  /// to either half is a decision.
+  func testKeysWithNoTargetGoIntoASheetOfTheWindowWhichTheReplyNamesOnlyWhileItStays() throws {
+    let sheet = WindowInfo(id: 55, pid: 200, bundle: "com.example.target", app: "Target", title: "Save", frame: CGRect(x: 200, y: 120, width: 400, height: 200))
+    for foreground in [false, true] {
+      for modal in [true, false] {
+        let method: InputMethod = foreground ? .foreground : .auto
+        let name = "\(foreground ? "in front" : "behind"), the sheet marked modal: \(modal)"
+        // The app names the sheet as its key window, and the sheet belongs to window 7.
+        func sheetUp() {
+          setUp(); inFront((sheet, modal: modal)); mac.keyWindow = 55; mac.ownsFocused = true
+          if foreground { mac.front = 200 }
+        }
+        // It stays up: the keys went into it, and the reply names it.
+        sheetUp()
+        var reply = try act(.keys, nil) { $0.keys = self.keys("down"); $0.method = method }
+        XCTAssertEqual(keysDown, 1, name)
+        XCTAssertEqual(blockedBy(reply), 55, name)
+        sheetUp()
+        reply = try act(.type, nil) { $0.text = "hi"; $0.method = method }
+        XCTAssertEqual(keysDown, 2, name)
+        XCTAssertEqual(blockedBy(reply), 55, name)
+        // A Return answers it and it goes: the key went the same way, and the reply names no window.
+        sheetUp()
+        mac.onPost = { [unowned self] e in
+          guard case .key(let k) = e, !k.down else { return }
+          self.mac.windows[55] = nil; self.mac.keyWindow = 7; self.mac.ownsFocused = false; self.mac.blockerList = []
+        }
+        reply = try act(.keys, nil) { $0.keys = self.keys("return"); $0.method = method }
+        XCTAssertEqual(keysDown, 1, name)
+        XCTAssertNil(reply["blocked_by"], name)
+        XCTAssertEqual(reply["input_sent"] as? Bool, true, name)
+      }
+    }
+  }
 }
