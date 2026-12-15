@@ -79,6 +79,8 @@ The preview evaluates rules without requesting approval or acquiring a lease. It
 
 A key the file or one of its profiles does not take, such as a misspelt `defaultProfile`, stops the CLI and the MCP server with `bad_config`. A misspelt rule has no stricter reading to fall to: left unread, it is the default instead of the rule that was meant. The error names the key and the one it plainly meant. A key that begins with `$` or `_`, such as `$schema`, `$comment` or `_comment`, is yours: the file and a profile in it may carry them, and they are passed over.
 
+A key written twice in one object stops them the same way, at any depth: a second `bundles`, an app written twice in one spelling, a caller, a profile, a class in `effects`. JSON keeps the last of two and says nothing, so the first was not read, and an app that it hid was open. The error names the key, the keys it stands under and the lines of the two, and nothing that either holds. A key of your own may be written as often as you like where it is passed over, which is in the file itself and in a profile, with whatever stands under it. Anywhere else a key that begins with `$` or `_` is a key like any other: in `callers` it is a caller, and written twice it stops the file.
+
 The MCP server does not start on an option it does not take, such as a misspelt `--profile`, or on an empty value for one, such as `--policy ""` from a shell variable that is not set. Either would serve under the default instead of the rules that were meant.
 
 ## Apps an agent starts

@@ -8522,6 +8522,27 @@ test('a policy file with a key it does not take stops the command and the server
   assert.deepEqual([right.code, right.json.profile.name, right.json.warnings], [0, 'readonly', undefined])
 })
 
+test('a policy file that writes a key twice stops the command and the server, naming the key and its lines', async () => {
+  const twice = join(scratch, 'twice-policy.json')
+  writeFileSync(twice, '{\n  "version": 1,\n  "bundles": { "com.example.till": "hidden" },\n  "callers": { "night-desk": "readonly" },\n  "bundles": { "com.example.roster": "look" }\n}\n')
+  const message = 'the policy file writes "bundles" twice, on lines 3 and 5: only the last would be read. Write it once'
+  // Read as the parser reads it, the second `bundles` was the file's: the till was not hidden, a check of an act on
+  // it answered allow, and the server served the same.
+  const check = await run('--socket', 'off', '--policy', twice, 'policy', 'check', '--class', 'act.background', '--bundle', 'com.example.till', '--compact')
+  assert.deepEqual([check.code, check.json.error, check.json.effect], [1, { code: 'bad_config', message, detail: { reason: 'key_twice', key: 'bundles', in: [], lines: [3, 5] } }, undefined])
+  const shown = await run('--socket', 'off', '--policy', twice, 'policy', 'show', '--compact')
+  assert.deepEqual([shown.code, shown.json.error.message, shown.err], [1, message, ''])
+  const server = await shell(MCP, ['--policy', twice])
+  assert.deepEqual([server.code, server.stdout, server.stderr.trim()], [1, '', `clara-screen-mcp: ${message}`])
+  const viaCli = await shell(CLI, ['mcp', '--policy', twice])
+  assert.deepEqual([viaCli.code, viaCli.stdout, viaCli.stderr.trim().split('\n')], [1, '', [`clara-screen: ${message}`, 'The MCP server did not start.']])
+  // Written once, the file decides, and the till is hidden.
+  const once = join(scratch, 'once-policy.json')
+  writeFileSync(once, '{\n  "version": 1,\n  "bundles": { "com.example.till": "hidden", "com.example.roster": "look" },\n  "callers": { "night-desk": "readonly" }\n}\n')
+  const decided = await run('--socket', 'off', '--policy', once, 'policy', 'check', '--class', 'act.background', '--bundle', 'com.example.till', '--compact')
+  assert.deepEqual([decided.json.effect, decided.json.code], ['deny', 'hidden_app'])
+})
+
 test('the help names every option a command takes, and none that no command does', async () => {
   const help = (await run('help')).out
   const named = new Set([...help.matchAll(/--([a-z][a-z-]*)/g)].map(match => match[1]!))

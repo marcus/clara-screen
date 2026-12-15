@@ -1,8 +1,8 @@
 /**
  * The policy file. Read loosely so a hand edit cannot stop the service, but never loosely in the permissive
  * direction: an entry that cannot be understood falls to the stricter reading (an app becomes `hidden`, a profile
- * reference becomes `readonly`, a missing effect becomes `deny`, an app written twice keeps the stricter of its two
- * rules) and is named in `warnings`.
+ * reference becomes `readonly`, a missing effect becomes `deny`, an app written twice in two spellings keeps the
+ * stricter of its two rules) and is named in `warnings`.
  *
  * What has no stricter reading is the exception, and stops the file as `bad_config`: an app rule whose key cannot
  * be read. It names no app to be strict about, so read loosely it is the default instead of the rule that was
@@ -13,6 +13,12 @@
  * with `$` or `_` is the writer's own, a note or an editor's schema, and is passed over. A file or a section that
  * is no object stops it the same way, and so does a protected host that cannot be read (`protectedHosts`): it
  * protects nothing, and read loosely nothing would say so.
+ *
+ * A key written twice in one object stops it too, at any depth (writtenTwice). The parser keeps the last of two and
+ * says nothing, so a second `bundles` replaced the first, and an app the first one hid was open. Which of two was
+ * meant cannot be told, and the stricter of two sections, two profiles or two lists is not a thing a reader could
+ * check by eye. So neither is read. A key of the writer's own is no rule in the file or in a profile, and may be
+ * written there as often as its writer likes.
  *
  * Every one of those stops goes through one function (`unreadable` in parsePolicyConfig), so whether such a file
  * stops or loads without the part and with a warning is decided in one place.
@@ -50,6 +56,51 @@ function fileKeys(what: string, value: Record<string, unknown>, accepted: readon
     unreadable(error.message, error.detail)
   }
 }
+/**
+ * The first key that the text of a policy file writes twice in one object, at any depth, with the keys it stands
+ * under and the lines of the two. `text` is JSON that the parser has read, so no grammar is checked here: a string
+ * is passed over whole, and inside an object a string is a key where it follows `{` or `,`. A key is compared as the
+ * parser reads it, by reading its own token with the parser. So two spellings of one key are one key (a letter and
+ * its escape, `/` and its escape), and two keys that the parser keeps apart are two (another case).
+ *
+ * `unread` says of a key, by the keys it stands under and itself, that the file reads neither it nor what stands
+ * under it. Written twice, such a key stops nothing.
+ *
+ * A text that is no JSON does not come here. The pass would end on one all the same: a text that is not closed is
+ * passed over to the end.
+ */
+function writtenTwice(text: string, unread: (path: (string | number)[]) => boolean): { key: string; under: (string | number)[]; lines: [number, number] } | undefined {
+  // One entry for each object or list that is open: the keys an object has had and where each began, the key or the
+  // place in the list whose value is being read, and whether a string that comes now is a key.
+  const open: { keys?: Map<string, number>; name: string; index: number; key: boolean }[] = []
+  const line = (offset: number): number => text.slice(0, offset).split('\n').length
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i], top = open.at(-1)
+    if (c === '"') {
+      const start = i
+      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === '\\') i++
+      if (!top?.keys || !top.key) continue
+      const key: string = JSON.parse(text.slice(start, i + 1))
+      const first = top.keys.get(key)
+      top.name = key
+      top.key = false
+      if (first === undefined) { top.keys.set(key, start); continue }
+      const path = open.map(entry => entry.keys ? entry.name : entry.index)
+      if (!unread(path)) return { key, under: path.slice(0, -1), lines: [line(first), line(start)] }
+    } else if (c === '{') open.push({ keys: new Map(), name: '', index: 0, key: true })
+    else if (c === '[') open.push({ name: '', index: 0, key: false })
+    else if (c === '}' || c === ']') open.pop()
+    else if (c === ',' && top) { if (top.keys) top.key = true; else top.index++ }
+  }
+  return undefined
+}
+/** Whether a key stands where the file reads nothing: a key of the writer's own in the file or in a profile, or anything under one. */
+const unreadKey = (path: (string | number)[]): boolean => {
+  const own = (name: string | number | undefined): boolean => typeof name === 'string' && ownKey(name)
+  return own(path[0]) || (path[0] === 'profiles' && own(path[2]))
+}
+/** The most keys of the place of a key that a message names: the file's own sections are four deep. */
+const PLACE_KEYS = 4
 /** A few names in a sentence: all of up to three, else the first three and how many more there are. */
 const some = (names: readonly string[]): string => names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ')
 
@@ -62,7 +113,8 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     }
   }
   const warnings: string[] = []
-  const shown = (value: unknown): string => { const text = JSON.stringify(value); return text.length > 40 ? `${text.slice(0, 40)}...` : text }
+  const cut = (text: string): string => text.length > 40 ? `${text.slice(0, 40)}...` : text
+  const shown = (value: unknown): string => cut(JSON.stringify(value))
   // A part of the file that cannot be read and has no stricter reading: a key the file does not take, a file or a
   // section that is no object, an app rule whose key names no app. The file stops. Every such stop is made here,
   // and each caller goes on as it would have to if this returned, by leaving the part out. So whether a file like
@@ -72,6 +124,17 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   // A file or a section that is something else has no rules to read, and no stricter reading: taken as empty, a
   // list of apps to hide hid none of them.
   if (raw !== undefined && raw !== null && !isObject(raw)) unreadable(`the policy file is an object, not ${shown(raw)}`)
+  // A key written twice in one object: only the last was read. Seen in the text alone, so a file given as an object
+  // has none. The message names keys, each cut as `shown` cuts, and nothing a key holds.
+  const twice = typeof input === 'string' ? writtenTwice(input, unreadKey) : undefined
+  if (twice) {
+    const under = twice.under.slice(0, PLACE_KEYS), more = twice.under.length > PLACE_KEYS
+    const where = under.length ? ` in ${under.map(shown).join(' > ')}${more ? ' > ...' : ''}` : ''
+    const [first, second] = twice.lines
+    unreadable(`the policy file writes ${shown(twice.key)} twice${where}, on ${first === second ? `line ${first}` : `lines ${first} and ${second}`}: only the last would be read. Write it once`, {
+      reason: 'key_twice', key: cut(twice.key), in: under.map(name => typeof name === 'string' ? cut(name) : name), lines: twice.lines,
+    })
+  }
   for (const name of ['bundles', 'callers', 'trustTiers', 'profiles', 'apps']) {
     if (file[name] !== undefined && file[name] !== null && !isObject(file[name])) unreadable(`${name} in the policy file is an object, not ${shown(file[name])}`)
   }

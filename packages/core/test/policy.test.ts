@@ -744,6 +744,90 @@ test('a key the file does not take stops it: a misspelt rule has no stricter rea
   assert.deepEqual(parsePolicyConfig(JSON.parse(serializePolicyConfig(parsePolicyConfig(whole).config))).warnings, [])
 })
 
+test('a key written twice in one object stops the file: the parser kept the last of two, and nothing said so', () => {
+  /** The refusal the text of a file is stopped with. */
+  const refused = (text: string): ScreenRefusal => { try { parsePolicyConfig(text) } catch (error) { assert.ok(badConfig(error), String(error)); return error as ScreenRefusal } return assert.fail(`read: ${text.slice(0, 200)}`) }
+  const all = (effect: Effect): string => JSON.stringify(Object.fromEntries(ACTION_CLASSES.map(actionClass => [actionClass, effect])))
+  const tail = 'only the last would be read. Write it once'
+
+  // A second `bundles` replaced the first: the till that the first one hides was open. A file given as the object
+  // the parser makes of this text still reads so, since the object has the key once.
+  const sections = '{\n  "version": 1,\n  "bundles": { "com.example.till": "hidden" },\n  "defaultProfile": "readonly",\n  "bundles": { "com.example.roster": "look" }\n}\n'
+  assert.deepEqual(parsePolicyConfig(JSON.parse(sections)).config.bundles, { 'com.example.roster': 'look' })
+  assert.deepEqual(refused(sections).toJSON(), {
+    code: 'bad_config', message: `the policy file writes "bundles" twice, on lines 3 and 5: ${tail}`,
+    detail: { reason: 'key_twice', key: 'bundles', in: [], lines: [3, 5] },
+  })
+
+  // Every place a key can stand: the file, a section, a profile, its effects, and any object the file holds beside
+  // them. The key is named with the keys it stands under, and with nothing that either copy holds.
+  const places: [text: string, key: string, under: (string | number)[]][] = [
+    ['{"defaultProfile":"readonly","defaultProfile":"unattended"}', 'defaultProfile', []],
+    ['{"version":1,"systemChrome":false,"systemChrome":true}', 'systemChrome', []],
+    ['{"protectedHosts":["bank.example"],"protectedHosts":[]}', 'protectedHosts', []],
+    ['{"bundles":{"com.example.till":"hidden","com.example.till":"drive"}}', 'com.example.till', ['bundles']],
+    ['{"apps":{"com.example.till":"hidden","com.example.till":"drive"}}', 'com.example.till', ['apps']],
+    ['{"callers":{"night-desk":"readonly","night-desk":"unattended"}}', 'night-desk', ['callers']],
+    ['{"trustTiers":{"local":"readonly","local":"unattended"}}', 'local', ['trustTiers']],
+    [`{"defaultProfile":"careful","profiles":{"careful":{"effects":${all('deny')}},"careful":{"effects":${all('allow')}}}}`, 'careful', ['profiles']],
+    [`{"defaultProfile":"careful","profiles":{"careful":{"effects":${all('deny')},"effects":${all('allow')}}}}`, 'effects', ['profiles', 'careful']],
+    [`{"profiles":{"careful":{"effects":${all('allow')},"idleOnlyForeground":true,"idleOnlyForeground":false}}}`, 'idleOnlyForeground', ['profiles', 'careful']],
+    [`{"profiles":{"careful":{"effects":${all('deny').replace('}', ',"act.background":"allow"}')}}}}`, 'act.background', ['profiles', 'careful', 'effects']],
+    ['{"protectedHosts":["bank.example",{"host":"till.example","host":"roster.example"}]}', 'host', ['protectedHosts', 1]],
+    ['{"callers":{"night-desk":{"profile":"readonly","profile":"unattended"}}}', 'profile', ['callers', 'night-desk']],
+  ]
+  for (const [text, key, under] of places) {
+    const { message, detail } = refused(text)
+    assert.equal(message, `the policy file writes "${key}" twice${under.length ? ` in ${under.map(name => JSON.stringify(name)).join(' > ')}` : ''}, on line 1: ${tail}`, text)
+    assert.deepEqual(detail, { reason: 'key_twice', key, in: under, lines: [1, 1] }, text)
+    assert.doesNotMatch(JSON.stringify([message, detail]), /readonly|unattended|hidden|drive|deny|allow|true|false|(bank|till|roster)\.example/, text)
+  }
+  // The first key that is written twice is the one named, with the lines of its two copies.
+  assert.equal(refused('{\n"version": 1,\n"callers": {},\n"version": 1,\n"callers": {}\n}').message, `the policy file writes "version" twice, on lines 2 and 4: ${tail}`)
+
+  // A key is what the parser reads it as. A letter and its escape are one key, and so are a slash and its escape.
+  assert.equal(refused('{"callers":{"night":"readonly","\\u006eight":"unattended"}}').message, `the policy file writes "night" twice in "callers", on line 1: ${tail}`)
+  assert.equal(refused('{"trustTiers":{"desk/night":"readonly","desk\\/night":"unattended"}}').message, `the policy file writes "desk/night" twice in "trustTiers", on line 1: ${tail}`)
+  // A key that holds a quote, braces and a backslash is read whole, and what follows it is still a value.
+  assert.equal(refused('{"callers":{"a\\"}{\\\\":"readonly","b":"readonly","a\\"}{\\\\":"readonly"}}').detail?.key, 'a"}{\\')
+
+  // What is no key written twice is read as it was. The same key in two objects. A text that is a value, though it
+  // reads like the key before it or like a key beside it. The entries of a list. Two cases of one name, which the
+  // parser keeps apart. And a text that holds what looks like an object with a key written twice.
+  const read = (text: string) => parsePolicyConfig(text).config
+  const shared = read('{"callers":{"night-desk":"readonly"},"trustTiers":{"night-desk":"supervised"}}')
+  assert.deepEqual([shared.callers, shared.trustTiers], [{ 'night-desk': 'readonly' }, { 'night-desk': 'supervised' }])
+  assert.deepEqual(read('{"callers":{"readonly":"readonly","supervised":"readonly"}}').callers, { readonly: 'readonly', supervised: 'readonly' })
+  assert.deepEqual(read('{"protectedHosts":["bank.example","bank.example","till.example"]}').protectedHosts, ['bank.example', 'till.example'])
+  assert.deepEqual(read('{"callers":{"Night":"readonly","night":"supervised"}}').callers, { Night: 'readonly', night: 'supervised' })
+  assert.equal(read(`{"defaultProfile":"careful","profiles":{"careful":{"description":"{\\"effects\\": 1, \\"effects\\": 2}","effects":${all('deny')}}}}`).profiles.careful?.description, '{"effects": 1, "effects": 2}')
+
+  // A key of the writer's own is no rule where the file passes it over, which is in the file and in a profile.
+  // Written twice there, with whatever stands under it, it stops nothing.
+  const noted = parsePolicyConfig(`{"_comment":"the night desk","_comment":"reviewed in spring","$schema":"a","$schema":"b","_draft":{"bundles":{},"bundles":{}},"version":1,"defaultProfile":"careful","profiles":{"careful":{"_why":"slow","_why":"slower","_tried":{"effects":1,"effects":2},"effects":${all('deny')}}}}`)
+  assert.deepEqual([noted.config.defaultProfile, Object.keys(noted.config.profiles), noted.warnings], ['careful', ['careful'], []])
+  // Anywhere else such a key is a key like any other: a caller, an app, a profile, a class.
+  assert.equal(refused('{"callers":{"_x":"readonly","_x":"unattended"}}').message, `the policy file writes "_x" twice in "callers", on line 1: ${tail}`)
+  assert.equal(refused('{"bundles":{"$x":"hidden","$x":"drive"}}').message, `the policy file writes "$x" twice in "bundles", on line 1: ${tail}`)
+  assert.equal(refused(`{"profiles":{"_p":{"effects":${all('deny')}},"_p":{"effects":${all('allow')}}}}`).message, `the policy file writes "_p" twice in "profiles", on line 1: ${tail}`)
+  assert.equal(refused('{"profiles":{"careful":{"effects":{"_x":"deny","_x":"allow"}}}}').message, `the policy file writes "_x" twice in "profiles" > "careful" > "effects", on line 1: ${tail}`)
+  assert.equal(refused('{"callers":{"night-desk":{"_note":"a","_note":"b"}}}').message, `the policy file writes "_note" twice in "callers" > "night-desk", on line 1: ${tail}`)
+  // And beside one that is passed over, a key of the file that is written twice still stops it.
+  assert.equal(refused('{"_comment":"a","_comment":"b","version":1,"version":1}').message, `the policy file writes "version" twice, on line 1: ${tail}`)
+
+  // A message names keys, each cut as a text of the file is cut wherever one is shown, and the place of a key by
+  // four of the keys above it at most. A file holds what it likes, and none of that makes a message long.
+  const long = 'k'.repeat(5000)
+  const wide = refused(`{"callers":{"${long}":"readonly","${long}":"readonly"}}`)
+  assert.deepEqual([wide.message, wide.detail], [`the policy file writes "${'k'.repeat(39)}... twice in "callers", on line 1: ${tail}`, { reason: 'key_twice', key: `${'k'.repeat(40)}...`, in: ['callers'], lines: [1, 1] }])
+  const deep = refused(`{"callers":{"${long}":{"b":{"c":{"d":{"e":{"x":1,"x":2}}}}}}}`)
+  assert.deepEqual([deep.message, deep.detail], [`the policy file writes "x" twice in "callers" > "${'k'.repeat(39)}... > "b" > "c" > ..., on line 1: ${tail}`, { reason: 'key_twice', key: 'x', in: ['callers', `${'k'.repeat(40)}...`, 'b', 'c'], lines: [1, 1] }])
+  assert.ok(JSON.stringify(deep.toJSON()).length < 400, String(JSON.stringify(deep.toJSON()).length))
+  // Nothing that a key holds is in a message, a megabyte of it no more than a word.
+  const heavy = refused(`{"defaultProfile":"${'v'.repeat(1_000_000)}","defaultProfile":"readonly"}`)
+  assert.deepEqual([heavy.message, JSON.stringify(heavy.toJSON()).length < 300], [`the policy file writes "defaultProfile" twice, on line 1: ${tail}`, true])
+})
+
 // Preferences
 
 test('system chrome is a preference that is on by default, under every profile, and only a plain false switches it off', () => {
