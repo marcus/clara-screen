@@ -373,6 +373,10 @@ public extension Platform {
   func askForWebContent(in w: WindowInfo) -> Bool { false }
   func missingPage(in w: WindowInfo, settling: Bool) -> WebContent.Missing? { nil }
   func listsAttribute(_ e: Element, _ attribute: String) -> Bool { false }
+  /// Whether a keyboard focus written to `e` through accessibility brings its app to the front. A browser on WebKit
+  /// activates itself when an element of its page is given the focus that way. Every element of a Chromium page
+  /// lists ChromeAXNodeId and takes the write where it is, and so does an app's own control.
+  func focusWriteComesForward(_ e: Element) -> Bool { isInsideWebArea(e) && !listsAttribute(e, "ChromeAXNodeId") }
   func setValue(_ e: Element, _ s: String, otherKind: Bool) -> AXOutcome {
     otherKind ? .unsupported("the element takes one kind of value") : setValue(e, s)
   }
@@ -2303,6 +2307,9 @@ public final class Runner<P: Platform> {
   /// the point in this window. True when the click went.
   private func focusFieldByClick(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, start: Date, foreground: Bool = false, _ d: Delivery) throws -> Bool {
     guard AXTree.textRoles.contains(info.role), !info.secure, let f = info.frame else { return false }
+    // The click goes with a focus write, and a browser on WebKit comes forward for that write to a field of its
+    // page. From the background neither is sent, and the caller's refusal stands.
+    guard foreground || !focusWriteTakesFront(e, in: w) else { return false }
     let p = WindowSpace.center(f)
     guard w.frame.contains(p) else { return false }
     let allUnder = platform.pickCandidates(pid: w.pid, at: p)
@@ -2721,6 +2728,13 @@ public final class Runner<P: Platform> {
   private func focusForKeys(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo?, start: Date,
                             foreground: Bool, _ d: Delivery, _ extra: inout JSON) throws {
     guard Self.confirmsFocus(a, info), let info else {
+      // In a page of a WebKit browser that is not in front the write would bring the browser forward. An element
+      // the app already names has the keyboard, so nothing is written for it. For any other nothing is sent.
+      if !foreground, focusWriteTakesFront(e, in: w) {
+        var watch = FieldWatch<P.Element>()
+        if fieldFocus(e, pid: w.pid, &watch) == .onField { return }
+        throw Self.needsFrontForFocus(w, info)
+      }
       if !platform.setFocused(e) { throw Self.keyboardRefused(a, info) }
       return
     }
@@ -2761,6 +2775,10 @@ public final class Runner<P: Platform> {
         }
         return
       case .axFocus:
+        // A field the app does not name gets the keyboard by a focus write, and a browser on WebKit answers that
+        // write by coming to the front. From the background it is not written: nothing has been sent, and the
+        // caller decides whether the window comes forward for it.
+        if !foreground, focusWriteTakesFront(e, in: w) { throw Self.needsFrontForFocus(w, info) }
         let took = platform.setFocused(e)
         wrote = took
         focus = took ? settledFieldFocus(e, pid: w.pid, &watch) : fieldFocus(e, pid: w.pid, &watch)
@@ -2788,6 +2806,26 @@ public final class Runner<P: Platform> {
     let text = a.op == .type || a.keys.contains(where: Keys.isTextKey)
     let way = info?.secure == true && text ? "Use set_value, which needs no keyboard focus" : "Click it first: keys sent with no target then go to it"
     return ScreenError(.failed, "the element refused focus; no key was sent. \(way)", retryable: false, extra: ["reason": "focus_refused"])
+  }
+
+  /// Whether a keyboard focus written to `e` now would bring the window's app to the front (focusWriteComesForward),
+  /// which it cannot do for a window that is in front already: there is no front left to take.
+  func focusWriteTakesFront(_ e: P.Element, in w: WindowInfo) -> Bool {
+    if platform.focusedPid() == w.pid, platform.focusedWindow(pid: w.pid) == w.id { return false }
+    return platform.focusWriteComesForward(e)
+  }
+
+  /// The refusal for an element in a page of a WebKit browser that is not in front and does not have the keyboard.
+  /// The focus was not written, since that write brings the browser forward, and no click and no key was sent. So
+  /// the same call is safe with the window in front, and the reason is the one a choose gives for the same write.
+  /// A text field can be clicked first: the page then gives it the keyboard where it is, and the app names it. A
+  /// password field cannot, since no pointer event is sent to one, and it is only ever called that.
+  static func needsFrontForFocus(_ w: WindowInfo, _ info: NodeInfo?) -> ScreenError {
+    let field = info.map { AXTree.textRoles.contains($0.role) && !$0.secure } == true
+    let name = info.map(Self.called) ?? "the element"
+    return ScreenError(.needsForeground, "\(name) does not have the keyboard, and a keyboard focus written to an element of this page from the background brings \(w.app) to the front, "
+                         + "so it was not written and no key was sent; retry with method foreground" + (field ? ", or click the field first and send this again" : ""),
+                       retryable: true, extra: ["reason": "takes_front"])
   }
 
   /// A table can report its entire content frame. Aim the wheel where the window and all enclosing

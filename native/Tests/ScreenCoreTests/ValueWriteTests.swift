@@ -1357,10 +1357,72 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(mac.values["field"], "Pier")
   }
 
+  /// The keys of a value need the keyboard in the field first. In a page of a WebKit browser that is not in front a
+  /// focus written for that brings the browser forward (TypeArrivesTests), so the keys do not start there: no
+  /// focus write, no click, no Select All and no key. Sent by keys alone it is refused with the reason. As the
+  /// repair of a write the page ignored, the refusal says that the write went and why the keys could not follow.
+  /// Either may be sent again with the window in front. A field the app names already gets the keys where it is.
+  func testTheKeysOfAValueWriteNoFocusIntoAWebKitPageThatIsNotInFront() throws {
+    let field = "\(AXTree.shortRole("AXTextField")) \"Cabin note\""
+    let gate = "\(field) does not have the keyboard, and a keyboard focus written to an element of this page from the background brings Target to the front, "
+      + "so it was not written and no key was sent; retry with method foreground, or click the field first and send this again"
+    func untouched(_ what: String) {
+      XCTAssertFalse(mac.log.contains("focus field"), "\(what): no focus was written")
+      XCTAssertFalse(mac.log.contains("menu Edit > Select All"), what)
+      XCTAssertTrue(mac.posted.isEmpty, "\(what): no key and no click went")
+      XCTAssertEqual(mac.front, 100, "\(what): the app that was in front still is")
+    }
+    page(focus: "other", pressMoves: false)
+    mac.stealFocusOnFocus = true
+    mac.values = ["field": "Ferry ticket", "other": "Ada"]
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]   // it could be clicked
+    selectAllInTheMenu()
+    keysLand { [unowned self] in self.mac.focused }
+    let e = error { try self.set("field", "Pier 9", .event) }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.retryable, true, "nothing was sent")
+    XCTAssertEqual(e?.extra["reason"] as? String, "takes_front")
+    XCTAssertEqual(e?.detail, gate)
+    untouched("by keys alone")
+    XCTAssertEqual(mac.values, ["field": "Ferry ticket", "other": "Ada"])
+
+    // As a repair: the page takes the write nowhere, and the keys that would follow are held back the same way.
+    setUp()
+    page(focus: nil, pressMoves: false)
+    mac.stealFocusOnFocus = true
+    mac.writesLandIn = { _ in nil }
+    mac.values = ["field": "Ferry ticket"]
+    selectAllInTheMenu()
+    mac.onPaste = { _ in "Edit > Paste" }
+    keysLand { [unowned self] in self.mac.focused }
+    let repair = error { try self.set("field", "Pier 9") }
+    XCTAssertEqual(repair?.code, .needsForeground)
+    XCTAssertEqual(repair?.retryable, true, "the write is one that may be sent again, and nothing else went")
+    XCTAssertEqual(repair?.extra["reason"] as? String, "takes_front")
+    XCTAssertEqual(repair?.detail, "\(field) did not take the accessibility write, and it could not be typed instead: \(gate)")
+    untouched("as a repair")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("paste ") })
+    XCTAssertEqual(mac.values, ["field": "Ferry ticket"])
+
+    // A field the app names already has the keyboard: nothing is written for it, and the value goes by keys.
+    setUp()
+    page(focus: "field")
+    mac.stealFocusOnFocus = true
+    mac.values = ["field": "Ferry ticket"]
+    selectAllInTheMenu()
+    keysLand { [unowned self] in self.mac.focused }
+    let r = try set("field", "Pier 9", .event)
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(mac.values["field"], "Pier 9")
+    XCTAssertFalse(mac.log.contains("focus field"))
+    XCTAssertEqual(mac.front, 100)
+  }
+
   func testAPasteThatDoesNotShowIsAMissAndNoKeyFollowsIt() {
     mac.ignoreSetValue = true
     mac.values = ["field": "Ferry ticket", "area": "Draft"]
     mac.webArea = ["area"]   // a text area in a page gets the write first, then the keyboard
+    mac.listed["area"] = ["ChromeAXNodeId"]   // a Chromium page, which takes a keyboard focus where it is
     selectAllInTheMenu()
     mac.onPaste = { _ in "Edit > Paste" }   // pressed, and the field does not show it
     keysLand { "field" }                    // keys would land, if any were sent
@@ -1415,7 +1477,9 @@ final class ValueWriteTests: XCTestCase {
       func put(_ s: String) { look(); if selected { document = "" }; selected = false; document += s }
       mac.nodes["web"] = NodeInfo(role: "AXWebArea", label: "Editor")
       mac.parents = ["area": "web"]
-      if shape.inPage { mac.webArea = ["area"]; mac.elementWindows = ["area": 7, "web": 7] }
+      // The page is a Chromium one, which takes a keyboard focus where it is. A WebKit page that is not in front
+      // gets none written: testTheKeysOfAValueWriteNoFocusIntoAWebKitPageThatIsNotInFront.
+      if shape.inPage { mac.webArea = ["area"]; mac.elementWindows = ["area": 7, "web": 7]; mac.listed["area"] = ["ChromeAXNodeId"] }
       mac.values["area"] = ""
       mac.ignoreSetValue = true
       mac.focused = shape.named
