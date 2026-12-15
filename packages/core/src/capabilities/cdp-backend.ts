@@ -69,12 +69,16 @@ export interface CdpLocated {
   notField?: PageNotField
 }
 /**
- * An element that a search for a field found and that is not one for text. `name` is the element in the words of
- * a refusal, its role and its label, never a value. `kind` is there where the element is known to take no text,
- * because it is a control of another kind: a word such as `button`, `link`, `checkbox` or `select`. With
- * `label` the element is the label of such a control, or inside one, and the kind is the control's.
+ * An element that a search for a field found and that is not one for text. `kind` is there where the element is
+ * known to take no text, because it is a control of another kind: a word such as `button`, `link`, `checkbox` or
+ * `select`. With `label` the element is the label of such a control, or inside one, and the kind is the control's.
+ * `secure`: the element is a credential field (SECRET_FIELD).
+ *
+ * Nothing the page wrote is in it: no label, and no role or tag in the page's own words. Nothing was sent for
+ * this answer, and a caller that may act on a page need not be one that may read it, so an answer that quoted the
+ * element would read a page out to such a caller, one search at a time.
  */
-export interface PageNotField { name?: string; kind?: string; label?: true }
+export interface PageNotField { kind?: string; label?: true; secure?: true }
 /**
  * What a page has at a point, looked at before a click is pressed there (LOOK). `covered`: what is on top there is
  * neither the element the click is meant for nor inside it, and `cover` names it by its role and its label. A
@@ -136,6 +140,28 @@ const heldTo = (text: string, bytes: number): string => {
 /** The most bytes of a cover's label a refusal carries, as the helper's cover label. */
 const COVER_LABEL_BYTES = 512
 
+/** A role or a tag that says what an element is, in the words of a refusal (namedKind). */
+const NAMED_KINDS: Readonly<Record<string, string>> = {
+  input: 'the input', textarea: 'the text area', textbox: 'the text box', searchbox: 'the search box', combobox: 'the combo box', select: 'the select', label: 'the label',
+  button: 'the button', a: 'the link', link: 'the link', checkbox: 'the checkbox', radio: 'the radio button', switch: 'the switch', tab: 'the tab', menuitem: 'the menu item', option: 'the option',
+}
+
+/**
+ * An element that a click was sent to, or was meant for, in the words of a refusal: by its kind alone. A look
+ * calls the element by its role and its label, both as the page writes them (PageUnder.name). Neither is
+ * repeated: the role is said in this file's words where it is one of NAMED_KINDS and is "the element" otherwise,
+ * and the label is not said at all. That holds for every caller. One that may act on a page need not be one that
+ * may read it, and a refusal that quoted the element would read the page out to it: the start of any element's
+ * text for one selector, with nothing sent or with one click. A credential field is the password field, as a look
+ * calls it. Undefined where the look named no element, as for a click at a bare point.
+ */
+const namedKind = (name: unknown): string | undefined => {
+  if (typeof name !== 'string' || !name.trim()) return undefined
+  if (name === 'the password field') return name
+  const role = name.split(' "')[0]!.trim().toLowerCase()
+  return Object.hasOwn(NAMED_KINDS, role) ? NAMED_KINDS[role]! : 'the element'
+}
+
 /**
  * The refusal of a click over DevTools that would not land where it is meant to, from what the page had at its
  * point before the press (PageUnder, LOOK). Nothing was sent, and the same click would be refused again. The
@@ -146,7 +172,9 @@ const COVER_LABEL_BYTES = 512
  * gives for an element that stayed out of view): a press there does not reach the element, since a real page gives
  * it to its root, so a click that went would be answered as done with the element never pressed. The point of an
  * element is its middle, and one that is outside is still outside after the page was asked to scroll it in
- * (LOCATE): no scroll reaches it.
+ * (LOCATE): no scroll reaches it. That refusal is this route's own, and it says the element by its kind alone
+ * (namedKind). The words for a cover, and for a password field at the middle of the element, name the element as
+ * a look does.
  * What the page said is held to its limits again here: a page answers a look with its own script.
  * Undefined when the click may go.
  */
@@ -155,8 +183,9 @@ export function clickRefusal(under: PageUnder | undefined): ScreenRefusal | unde
   const name = typeof under.name === 'string' && under.name.trim() ? heldTo(under.name, 120) : undefined
   const field = 'To act on the field, name it: an intent with a selector or its label, and strategy cdp'
   if (under.away === true) {
-    const where = name
-      ? `the middle of ${name} is outside the part of the page that shows and stayed there when the page was asked to scroll it into view, so a click there would not reach it; nothing was clicked. A page parks what a person is not meant to see that way. Read the page to tell, and where part of it shows, click that part at a point`
+    const kind = namedKind(under.name)
+    const where = kind
+      ? `the middle of ${kind} is outside the part of the page that shows and stayed there when the page was asked to scroll it into view, so a click there would not reach it; nothing was clicked. A page parks what a person is not meant to see that way. Read the page to tell, and where part of it shows, click that part at a point`
       : 'that point is outside the part of the page that shows, so a click there would not reach anything the page shows; nothing was clicked. Aim at a point inside the page'
     return new ScreenRefusal('bad_point', where, { retryable: false, detail: { reason: 'out_of_view' } })
   }
@@ -182,11 +211,13 @@ export function clickRefusal(under: PageUnder | undefined): ScreenRefusal | unde
  * would have gone to whatever has the keyboard. The click went out, so input was sent: `focusClick` is the
  * helper's word for a click that went for the keyboard, and the press and the release are counted as a page act
  * counts them. The reason is the helper's for a keyboard that another element kept (`focus_elsewhere`), and the code
- * is the one for input that was seen not to do what it was sent for. `name` is the field in the words of a refusal
- * (PageUnder.name), and nothing for a click at a bare point.
+ * is the one for input that was seen not to do what it was sent for. `name` is the field as a look calls it
+ * (PageUnder.name), and nothing for a click at a bare point. The sentence says the field by its kind alone, never by
+ * its label (namedKind).
  */
 export function keyboardElsewhere(name?: string): ScreenRefusal {
-  const what = typeof name === 'string' && name.trim() ? `the click on ${heldTo(name, 120)} went out and it` : 'the click at that point went out and what is there'
+  const kind = namedKind(name)
+  const what = kind ? `the click on ${kind} went out and it` : 'the click at that point went out and what is there'
   return new ScreenRefusal('no_effect', `${what} did not take the keyboard, so nothing was selected and nothing was typed: the text would have gone to whatever has the keyboard. A field that is disabled takes none, and a page can keep the keyboard where it is. Read the page before sending anything else`, {
     retryable: false, detail: { reason: 'focus_elsewhere', focusClick: true, pressesSent: 1, releasesSent: 1 },
   })
@@ -209,26 +240,40 @@ const controlKind = (found: PageNotField | string): ControlKind => {
 const fitting = (tool: ControlKind['tool']) => tool === 'choose' ? 'To pick one of its options, send an intent choose' : tool === 'choose it' ? 'To pick it, send an intent choose that names its select' : tool === 'click' ? 'To press it, send an intent click' : undefined
 
 /**
+ * How a field is named so that a set_field finds it: the way on of a set_field whose words found no field. A
+ * selector names any field. Words find less (LOCATE): only what a page script knows to take text, and only by
+ * what that element carries itself or by its label element. So the sentence does not send a caller back to the
+ * label. A field that another element names (`aria-labelledby`) is not found by the words of that element, and a
+ * field the page built is not found by words at all, not by the words of a label element whose control it is
+ * either: a press on such a label could as well tick a box the page built.
+ */
+const FIELD_BY = 'To fill a field, name it by a selector. Words find only an input, a text area or an editable element, and only by what it carries itself, such as a placeholder or an aria-label, or by its label element'
+
+/**
  * What a set_field by words says of the element that has the words, where that is not one for text (LOCATE with
  * `field`): the sentence that follows "was not found". Nothing was pressed for it. A set_field puts text into a
  * field, and the words are on something else: a button, a link, a heading. A press there would press that, and the
  * text, and the Return of a submit, would go to whatever has the keyboard afterwards.
+ *
+ * The element is said by its kind alone, in the words of this file (CONTROL_KINDS): no label and no role of the
+ * page's is quoted, to any caller (PageNotField). A credential field is the password field, as a look names it.
  */
 export function noFieldWords(found: PageNotField): string {
   const kind = found.kind ? controlKind(found) : undefined
-  const has = typeof found.name === 'string' && found.name.trim() ? heldTo(found.name, 120) : 'another element'
+  const has = found.secure === true ? 'the password field' : kind ? kind.said : 'another element'
   const way = fitting(kind?.tool)
-  return `no field that takes text has those words. ${has} has them${kind ? `, which is ${kind.said}` : ''}, and a set_field does not press it: nothing was clicked and nothing was typed. ${way ? `${way}. ` : ''}To fill a field, name it by its label, its placeholder or a selector`
+  return `no field that takes text has those words. ${has} has them, and a set_field does not press it: nothing was clicked and nothing was typed. ${way ? `${way}. ` : ''}${FIELD_BY}`
 }
 
 /**
  * The refusal of a set_field whose selector names a control of another kind (LOCATE with `field`): a button, a
  * link, a checkbox, a select. It takes no text, so it is not pressed, and nothing is typed. The reason is the one
- * for an element that does not take an act, and the sentence names the kind and the intent that fits it.
+ * for an element that does not take an act, and the sentence names the kind and the intent that fits it. It quotes
+ * nothing of the element either (PageNotField): the caller named it by a selector, and may not be one to read it.
  */
 export function controlRefusal(found: PageNotField): ScreenRefusal {
   const kind = controlKind(found)
-  const what = typeof found.name === 'string' && found.name.trim() ? heldTo(found.name, 120) : 'the element'
+  const what = found.secure === true ? 'the password field' : 'the element'
   const way = fitting(kind.tool)
   return new ScreenRefusal('unavailable', `${what} is ${kind.said}, which takes no text, so a set_field does not press it: nothing was clicked and nothing was typed${way ? `. ${way}` : ''}`, {
     retryable: false, detail: { reason: 'unsupported_action' },
@@ -240,11 +285,12 @@ export function controlRefusal(found: PageNotField): ScreenRefusal {
  * button, a link, a checkbox. That takes no text, and the Return of a submit would press it, so nothing was
  * selected or typed and no Return was sent. The click went out and reached that control: what it did there is not
  * known, which is the reason for input that went out with its effect unknown. `kind` is the control in a word, as
- * the page says it, and `name` the element that was clicked in the words of a refusal (PageUnder.name), or nothing
- * for a click at a bare point.
+ * the page says it, and `name` the element that was clicked as a look calls it (PageUnder.name), or nothing for a
+ * click at a bare point. The sentence says that element by its kind alone too, never by its label (namedKind).
  */
 export function keyboardOnControl(kind: string, name?: string): ScreenRefusal {
-  const what = typeof name === 'string' && name.trim() ? `the click on ${heldTo(name, 120)}` : 'the click at that point'
+  const clicked = namedKind(name)
+  const what = clicked ? `the click on ${clicked}` : 'the click at that point'
   return new ScreenRefusal('unavailable', `${what} went out and the keyboard is on ${controlKind(kind).said} after it, which takes no text, so nothing was selected, nothing was typed and no Return was sent. What the click did there is not known: read the page before sending anything else`, {
     retryable: false, detail: { reason: 'delivery_unknown', focusClick: true, pressesSent: 1, releasesSent: 1 },
   })
@@ -658,6 +704,8 @@ const LOOK = `(secret => {
  * lookup chose and nobody named: a button, a link, a heading. An element that a selector names
  * was named by its caller, so only a control of another kind is held back there, and a label of one: a box around a
  * field, or an element the page built, is pressed, and what has the keyboard after the click is looked at (TOOK).
+ * What is said of an element that is not pressed is its kind in a word, whether it is the label of that kind, and
+ * whether it is a credential field: nothing that the page wrote, so no label and no role (PageNotField).
  */
 const LOCATE = `(q => {
   const secret = ${SECRET_FIELD};
@@ -688,7 +736,7 @@ const LOCATE = `(q => {
     const own = field.other(el), kind = own || (field.takes(el) ? '' : field.other(field.control(el)));
     if (q.selector ? kind : own || !(field.takes(el) || field.leads(el))) {
       const b = el.getBoundingClientRect(), x = b.left + b.width / 2, y = b.top + b.height / 2;
-      return { x, y, frame: { x: b.left, y: b.top, width: b.width, height: b.height }, tag: el.tagName.toLowerCase(), notField: { name: look(x, y, el).name, ...(kind ? { kind } : {}), ...(kind && !own ? { label: true } : {}) } };
+      return { x, y, frame: { x: b.left, y: b.top, width: b.width, height: b.height }, tag: el.tagName.toLowerCase(), notField: { ...(kind ? { kind } : {}), ...(kind && !own ? { label: true } : {}), ...(secret(el) ? { secure: true } : {}) } };
     }
   }
   let r = el.getBoundingClientRect();
