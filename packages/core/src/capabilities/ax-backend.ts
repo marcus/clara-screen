@@ -713,8 +713,8 @@ export class AxBackend implements CapabilityBackend {
       }
     }
     const first = alike[0]
-    // An act needs one definite match. A toolbar match can have a namesake on the missing page.
-    if (options.unsure && noPage && alike.length <= 1) {
+    // A named target needs one definite match. A toolbar match can have a namesake on the missing page.
+    if (noPage && alike.length <= 1) {
       return {
         message: `The window's page was missing from the read: ${withoutPage(noPage)}. ${first ? 'Use the ref if you meant the visible match.' : 'Read the page before choosing a target.'}`,
         retryable: noPage.retryable,

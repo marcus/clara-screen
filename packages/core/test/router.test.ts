@@ -4187,6 +4187,11 @@ test('a word target cannot pick a toolbar match or claim absence without the pag
         ['stale_ref', false, expected.retryable, matches, expected, expected.reason])
       return true
     })
+    for (const target of [name, { name }]) {
+      const intent = await session.intent(alice, { window: MAIL, verb: 'click', target })
+      assert.deepEqual([intent.ok, intent.sent, intent.error?.retryable, intent.error?.detail?.matches, intent.error?.detail?.noPage, intent.error?.detail?.reason],
+        [false, false, expected.retryable, matches, expected, expected.reason])
+    }
   }
   assert.deepEqual(desktop.acts(), [])
   await session.close()
