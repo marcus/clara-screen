@@ -1,5 +1,5 @@
 export type {
-  AfterShot, ChooseIntent, ClickIntent, DragIntent, Intent, IntentResult, IntentVerb, MenuIntent, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
+  AfterShot, Changed, ChangedLines, ChooseIntent, ClickIntent, DragIntent, Intent, IntentResult, IntentVerb, MenuIntent, OpenedWindow, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
   ScrollUntilIntent, SetFieldIntent, Strategy, TargetInput, TargetSpec, VlaControls,
 } from './types.ts'
 export { AUTO_ROUTES, INTENT_VERBS, STRATEGIES } from './types.ts'
