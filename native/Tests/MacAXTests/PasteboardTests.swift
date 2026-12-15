@@ -64,4 +64,26 @@ final class PasteboardTests: XCTestCase {
     }
     XCTAssertEqual(board.string(forType: .string), "new copy")
   }
+
+  /// A paste can be held between the staging of its text and the press, by what the act asks right before it
+  /// presses Edit > Paste. Its press is asked with the text on the board. What it throws is thrown on, and the
+  /// board holds again what it held before.
+  func testAPasteHeldBeforeItsPressPutsTheBoardBack() throws {
+    struct Held: Error {}
+    let board = NSPasteboard.ofThisProcess()
+    defer { board.releaseGlobally() }
+    board.clearContents()
+    board.setString("previous copy", forType: .string)
+    var staged: String?, status: String?
+    XCTAssertThrowsError(try AX.heldPaste("abc@example.test", on: board, restoration: { status = $0 }) {
+      staged = board.string(forType: .string)
+      throw Held()
+    }) { XCTAssertTrue($0 is Held, "\($0)") }
+    XCTAssertEqual(staged, "abc@example.test", "the press is asked with the text staged")
+    XCTAssertEqual(board.string(forType: .string), "previous copy")
+    XCTAssertEqual(status, "restored")
+    // A press that is not held answers its path, and the board is put back as after any paste.
+    XCTAssertEqual(try AX.heldPaste("abc@example.test", on: board) { "Edit > Paste" }, "Edit > Paste")
+    XCTAssertEqual(board.string(forType: .string), "previous copy")
+  }
 }
