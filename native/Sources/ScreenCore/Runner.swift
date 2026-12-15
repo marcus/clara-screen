@@ -748,7 +748,12 @@ public final class Runner<P: Platform> {
     if w.minimized { throw ScreenError(.minimized, "window \(a.window) is minimized; restore it first") }
     if platform.isHidden(bundle: w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
     let foreground = a.method == .foreground
-    let lease = try leases.check(lease: a.lease, window: a.window, foreground: foreground, now: now())
+    // An act that may bring its app forward for a key (`borrow_focus`) is input in front to the lease, as an act
+    // by method foreground is: it needs the foreground lease, and the person's input anywhere holds it, before it
+    // begins and at every check while it runs (checkCancelled). In every other way it stays a background act:
+    // where its events go, and that the front it took is handed back by the act itself.
+    let frontInput = foreground || a.borrowFocus
+    let lease = try leases.check(lease: a.lease, window: a.window, foreground: frontInput, now: now())
     let gen = refs.observe(a.window, size: w.frame.size).generation
     if let g = a.generation, g != gen {
       throw ScreenError(.staleGeneration, "window \(a.window) is at generation \(gen), not \(g); look again")
@@ -819,7 +824,7 @@ public final class Runner<P: Platform> {
     platform.glide(agent: lease.agent, window: w, to: globalPoint, label: describe(a, w, elementInfo))
     timing.mark(.glide)
     defer {
-      let interrupted = !leases.armed || leases.userInputSince(start, window: a.window, foreground: foreground)
+      let interrupted = !leases.armed || leases.userInputSince(start, window: a.window, foreground: frontInput)
       platform.finishCursor(agent: lease.agent, interrupted: interrupted)
     }
     try checkCancelled(start, a, foreground)
@@ -4192,8 +4197,11 @@ public final class Runner<P: Platform> {
 
   private func checkCancelled(_ start: Date, _ a: ActRequest, _ foreground: Bool) throws {
     // Foreground acts normally carry the window lease. Its survival alone says nothing about the pointer lease.
-    _ = try leases.check(lease: a.lease, window: a.window, foreground: foreground, now: now())
-    if leases.userInputSince(start, window: a.window, foreground: foreground) {
+    // An act that may bring its app forward (`borrow_focus`) is asked as one in front, whichever of its ways is
+    // next: the person who started typing somewhere else must not have an app come forward over it.
+    let frontInput = foreground || a.borrowFocus
+    _ = try leases.check(lease: a.lease, window: a.window, foreground: frontInput, now: now())
+    if leases.userInputSince(start, window: a.window, foreground: frontInput) {
       throw ScreenError(.userActive, "The user started using the window. Action cancelled. Check again in a few seconds")
     }
   }

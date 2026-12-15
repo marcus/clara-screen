@@ -407,6 +407,12 @@ final class ClickLadderRunnerTests: XCTestCase {
   }
   /// The browser is the app in front, as when its owner is in it or asked for it.
   private func inFront(focus: String? = nil) { mac.front = 200; mac.focused = focus }
+  /// The caller's own hold on the foreground, taken as a client takes it. A click that may bring its app forward
+  /// (`borrowFocus`) needs it, as a click by method foreground does.
+  private func holdFront() throws {
+    let window = try XCTUnwrap(leases.lease(forWindow: 7))
+    try runner.setForegroundLease(Lease(id: "F", agent: window.agent, window: nil, expires: window.expires), prompt: false)
+  }
   /// What the page hears of a click: a press, a key, a pointer release.
   private func hear(_ heard: @escaping (String) -> Void) {
     mac.onPress = { _ in heard("press") }
@@ -1064,6 +1070,7 @@ final class ClickLadderRunnerTests: XCTestCase {
     // A page whose focus write leaves its app where it is, as Chromium's does: nothing comes forward.
     for method in [InputMethod.auto, .ax] {
       setUp()
+      try holdFront()
       mac.onFocus = { [unowned self] e in mac.focused = e }
       openPort(onKey: 125)
       let r = try click("port") { $0.method = method; $0.borrowFocus = true }
@@ -1111,9 +1118,11 @@ final class ClickLadderRunnerTests: XCTestCase {
   }
 
   func testAllowedToComeForwardAPageGetsItsKeyAndTheFrontIsHandedBack() throws {
-    // The write brings this browser forward, as WebKit does, and the caller allowed that for this click.
+    // The write brings this browser forward, as WebKit does, and the caller allowed that for this click. The
+    // caller holds the foreground for it, as for any input in front.
     for method in [InputMethod.auto, .ax] {
       setUp()
+      try holdFront()
       mac.stealFocusOnFocus = true
       mac.onFocus = { [unowned self] e in mac.focused = e }
       openPort(onKey: 125)
@@ -1134,9 +1143,150 @@ final class ClickLadderRunnerTests: XCTestCase {
     }
   }
 
+  func testAClickThatMayBringItsAppForwardIsInputInFrontToTheLease() throws {
+    let needsLease = "foreground input needs the foreground lease"
+    let paused = "The user is using the Mac. The foreground lease is paused"
+    /// A page whose focus write brings its browser forward, and whose picker opens on Down or on a pointer release.
+    func page() {
+      mac.stealFocusOnFocus = true
+      mac.onFocus = { [unowned self] e in mac.focused = e }
+      openPort(onKey: 125, onPointer: true)
+    }
+    /// Nothing reached the app and nothing came forward.
+    func untouched(_ what: String) {
+      XCTAssertTrue(presses.isEmpty, what)
+      XCTAssertFalse(mac.log.contains("focus port"), what)
+      XCTAssertTrue(mac.posted.isEmpty, what)
+      XCTAssertEqual(mac.front, 100, what)
+    }
+    for method in [InputMethod.auto, .ax] {
+      // On its window lease alone it is refused as a click by method foreground is, before anything is pressed or
+      // written. That is what a client gets that sends the word without holding the foreground.
+      setUp()
+      page()
+      let bare = error { try self.click("port") { $0.method = method; $0.borrowFocus = true } }
+      XCTAssertEqual(bare?.code, .notLeased, "\(method)")
+      XCTAssertEqual(bare?.detail, needsLease, "\(method)")
+      XCTAssertEqual(bare?.extra["input_sent"] as? Bool, false, "\(method)")
+      untouched("\(method), no hold")
+      let front = error { try self.click("port") { $0.method = .foreground } }
+      XCTAssertEqual(front?.code, .notLeased)
+      XCTAssertEqual(front?.detail, needsLease)
+      // The lease is asked first, as it is of any act: before the read of the window that the click names.
+      let stale = error { try self.click("port") { $0.method = method; $0.borrowFocus = true; $0.generation = -1 } }
+      XCTAssertEqual(stale?.code, .notLeased, "\(method)")
+      // The word decides alone, as it does in the session, which takes the lease for every act that says it: with
+      // the browser in front already there is nothing to borrow, and the click is still held to the lease.
+      setUp()
+      page()
+      inFront()
+      let there = error { try self.click("port") { $0.method = method; $0.borrowFocus = true } }
+      XCTAssertEqual(there?.code, .notLeased, "\(method)")
+      XCTAssertEqual(there?.detail, needsLease, "\(method)")
+      XCTAssertTrue(presses.isEmpty, "\(method)")
+      XCTAssertTrue(mac.posted.isEmpty, "\(method)")
+      // Another agent's hold on the foreground is not the caller's: under it the click sends nothing, and no app
+      // comes forward into what that agent is doing in front.
+      setUp()
+      page()
+      try leases.set(Lease(id: "F", agent: Agent(id: "doc", name: "Doc", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+      let theirs = error { try self.click("port") { $0.method = method; $0.borrowFocus = true } }
+      XCTAssertEqual(theirs?.code, .notLeased, "\(method)")
+      XCTAssertEqual(theirs?.detail, needsLease, "\(method)")
+      XCTAssertEqual(theirs?.extra["input_sent"] as? Bool, false, "\(method)")
+      untouched("\(method), another agent's hold")
+
+      // Under the caller's hold the person's input anywhere pauses it, with the refusal a click by method
+      // foreground gets: no app comes forward over what they are typing.
+      setUp()
+      try holdFront()
+      page()
+      XCTAssertTrue(leases.noteUserInput(window: nil, now: t0.addingTimeInterval(-1)))
+      let held = error { try self.click("port") { $0.method = method; $0.borrowFocus = true } }
+      XCTAssertEqual(held?.code, .userActive, "\(method)")
+      XCTAssertEqual(held?.detail, paused, "\(method)")
+      XCTAssertEqual(held?.extra["input_sent"] as? Bool, false, "\(method)")
+      untouched("\(method), the person is typing")
+      let same = error { try self.click("port") { $0.method = .foreground } }
+      XCTAssertEqual(same?.code, .userActive)
+      XCTAssertEqual(same?.detail, paused)
+      untouched("\(method), by method foreground")
+      // Once they have been idle for the interval it goes, and the front it took is handed back.
+      setUp()
+      try holdFront()
+      page()
+      XCTAssertTrue(leases.noteUserInput(window: nil, now: t0.addingTimeInterval(-LeaseTable.userIdleInterval)))
+      let idle = try click("port") { $0.method = method; $0.borrowFocus = true }
+      XCTAssertEqual(idle["method_used"] as? String, "ax_focus_key", "\(method)")
+      XCTAssertEqual(keysDown, [125], "\(method)")
+      XCTAssertEqual(mac.front, 100, "\(method)")
+
+      // The person arrives while it runs, after its press and before its focus write: the write and the key are
+      // held, the cursor says that it was interrupted, and the refusal says that the press had gone.
+      setUp()
+      try holdFront()
+      page()
+      mac.onPress = { [unowned self] _ in _ = leases.noteUserInput(window: nil, now: t0.addingTimeInterval(0.1)) }
+      let arrived = error { try self.click("port") { $0.method = method; $0.borrowFocus = true } }
+      XCTAssertEqual(arrived?.code, .userActive, "\(method)")
+      XCTAssertEqual(presses, ["perform port AXPress"], "\(method)")
+      XCTAssertFalse(mac.log.contains("focus port"), "\(method): no focus write that could bring the browser forward")
+      XCTAssertTrue(mac.posted.isEmpty, "\(method): and no key")
+      XCTAssertEqual(mac.front, 100, "\(method)")
+      XCTAssertEqual(arrived?.extra["input_sent"] as? Bool, true, "\(method)")
+      XCTAssertEqual(mac.cursorInterruptions, [true], "\(method)")
+      // The same once the pause has run out while the click was still under way: what they did since it began
+      // ends it, as it ends a click by method foreground.
+      setUp()
+      try holdFront()
+      page()
+      mac.onPress = { [unowned self] _ in
+        _ = leases.noteUserInput(window: nil, now: t0.addingTimeInterval(0.1))
+        runner.now = { [unowned self] in t0.addingTimeInterval(LeaseTable.userIdleInterval + 1) }
+      }
+      let later = error { try self.click("port") { $0.method = method; $0.borrowFocus = true } }
+      XCTAssertEqual(later?.code, .userActive, "\(method)")
+      XCTAssertEqual(later?.detail, "The user started using the window. Action cancelled. Check again in a few seconds", "\(method)")
+      XCTAssertFalse(mac.log.contains("focus port"), "\(method)")
+      XCTAssertTrue(mac.posted.isEmpty, "\(method)")
+      XCTAssertEqual(mac.front, 100, "\(method)")
+      // The hold ends while the click runs: the focus write that follows needs it as the first press did not.
+      setUp()
+      try holdFront()
+      page()
+      mac.onPress = { [unowned self] _ in _ = leases.clear("F") }
+      let ended = error { try self.click("port") { $0.method = method; $0.borrowFocus = true } }
+      XCTAssertEqual(ended?.code, .notLeased, "\(method)")
+      XCTAssertEqual(ended?.detail, needsLease, "\(method)")
+      XCTAssertEqual(presses, ["perform port AXPress"], "\(method)")
+      XCTAssertFalse(mac.log.contains("focus port"), "\(method)")
+      XCTAssertTrue(mac.posted.isEmpty, "\(method)")
+      XCTAssertEqual(mac.front, 100, "\(method)")
+    }
+
+    // Without the word the same click is a background click: it needs no hold, and input outside its window does
+    // not hold it, before it begins or while it runs.
+    setUp()
+    page()
+    XCTAssertFalse(leases.noteUserInput(window: nil, now: t0.addingTimeInterval(-1)), "no hold and not this window: nobody's work is touched")
+    let plain = try click("port")
+    XCTAssertEqual(plain["method_used"] as? String, "event")
+    XCTAssertEqual(tried(plain), ["ax no_change", "ax_focus_key not_in_front"])
+    setUp()
+    try holdFront()
+    page()
+    XCTAssertTrue(leases.noteUserInput(window: nil, now: t0.addingTimeInterval(-1)))
+    mac.onPress = { [unowned self] _ in _ = leases.noteUserInput(window: nil, now: t0.addingTimeInterval(0.1)) }
+    let behind = try click("port")
+    XCTAssertEqual(behind["method_used"] as? String, "event", "under a hold too: the click itself asked for nothing in front")
+    XCTAssertFalse(mac.log.contains("focus port"))
+    XCTAssertEqual(mac.cursorInterruptions, [false])
+  }
+
   func testAFrontThatAClickBorrowedGoesBackWhateverThePersonPressedJustBefore() throws {
     // The caller allowed this click to bring its app forward, so the app in front is the click's own doing. The
     // person's Return a moment before, which could have opened an app, does not leave it there.
+    try holdFront()
     mac.stealFocusOnFocus = true
     mac.onFocus = { [unowned self] e in mac.focused = e }
     openPort(onKey: 125)
@@ -1152,6 +1302,7 @@ final class ClickLadderRunnerTests: XCTestCase {
   func testAKeyWayGivenUpAfterItsFocusWriteHandsTheFrontBackBeforeThePointerEvent() throws {
     // The write brought the browser forward and the keyboard stayed where it was, so no key goes. The pointer event
     // that follows is not sent with the browser still in front on the click's account.
+    try holdFront()
     mac.stealFocusOnFocus = true
     openPort(onPointer: true)
     let r = try click("port") { $0.borrowFocus = true }
@@ -1203,6 +1354,7 @@ final class ClickLadderRunnerTests: XCTestCase {
 
     // Where the key went as well, accessibility has no other way left, and there is nothing more to allow.
     setUp()
+    XCTAssertNoThrow(try holdFront())
     mac.onFocus = { [unowned self] e in mac.focused = e }
     let sent = error { try self.click("port") { $0.method = .ax; $0.borrowFocus = true } }
     XCTAssertEqual(sent?.code, .failed)
@@ -1706,6 +1858,7 @@ final class ClickLadderRunnerTests: XCTestCase {
 
     // Allowed by the caller, the key goes although the link is over the picker, and no pointer event does.
     setUp()
+    try holdFront()
     coverThePort()
     mac.onFocus = { [unowned self] e in mac.focused = e }
     openPort(onKey: 125)
