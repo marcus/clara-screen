@@ -5584,6 +5584,87 @@ test('transient resolution refuses missing, ambiguous, busy, replaced or stale c
   }
 })
 
+// The menu bar's window as the helper lists it: system chrome whose owner is named Window Server, with a bundle id
+// or with none. What an act there opens is no new window of that owner, so "$new" has nothing to find after it.
+const menuBarWindow = (bundle?: string) => ({ window: 61, pid: 410, ...(bundle !== undefined ? { bundle } : {}), app: 'Window Server', title: 'Menubar', frame: { x: 0, y: 0, width: 1728, height: 37 }, onscreen: true, system_chrome: true })
+const NOT_AFTER_THE_MENU_BAR = 'Window 61 is the menu bar\'s: "$new" watches for a new window of the window\'s own app, and none comes after an act there. Nothing was sent. For a status item\'s menu, press the item, read the same window with desktop_ax, ref set to the status item and fresh: true, and press the menu entry by its own ref.'
+/** A batch that acts in a window and then names "$new", on a desktop that lists that window: its answer, and what reached the helper. */
+const actThenNew = async (listed: Record<string, unknown>, opening: object, policyPath = POLICY) => {
+  const helper = new ScriptedHelper()
+  helper.extraWindows.unshift(listed)
+  const rt = await createRuntime({ helper, policyPath, caller: 'tester', openSettleMs: 40 })
+  const batch = await callTool(rt, 'desktop_batch', { steps: [opening, { tool: 'desktop_act', waitMs: 60, args: { window: '$new', act: 'press', target: 'ref:e2' } }, { tool: 'desktop_ax', args: { window: '$new' } }] }) as any
+  await rt.session.close()
+  return { batch, acts: helper.of('act').map(a => [a.act, a.window]), leases: helper.of('lease_set').map(l => l.window) }
+}
+const barPress = (window: number) => ({ tool: 'desktop_act', args: { act: 'press', window, target: 'ref:e4' } })
+const barClick = (window: number) => ({ tool: 'desktop_intent', args: { verb: 'click', window, target: 'ref:e4' } })
+
+test('"$new" after an act in the menu bar\'s window is refused before that act, with the way to a status item\'s menu: a window listed with no bundle id', async () => {
+  for (const bundle of ['', undefined]) {
+    for (const opening of [barPress(61), barClick(61)]) {
+      const { batch, acts, leases } = await actThenNew(menuBarWindow(bundle), opening)
+      assert.deepEqual([batch.ok, batch.completed, batch.total, batch.failedAt, batch.results.length], [false, 0, 3, 0, 1], JSON.stringify(batch))
+      assert.deepEqual(batch.results[0].error, { code: 'no_window', sent: false, message: NOT_AFTER_THE_MENU_BAR, detail: { reason: 'menu_bar', window: 61 } })
+      assert.deepEqual([acts, leases], [[], []], 'no act and no lease reached the helper')
+    }
+  }
+  // The skill says so where it teaches "$new", in the words of its own steps for a status item.
+  for (const word of ['A `"$new"` step does not follow an act in the menu bar\'s window', 'as `no_window` with `error.detail.reason` `menu_bar`', 'read the same window with `desktop_ax`, `ref` set to the status item and `fresh: true`. Press the menu entry by its own ref.']) assert.ok(skillSource.includes(word), word)
+})
+
+test('"$new" after an act in the menu bar\'s window is refused before that act, with the way to a status item\'s menu: a window listed with a bundle id', async () => {
+  for (const opening of [barPress(61), barClick(61)]) {
+    // With a bundle id on the window the click used to go out, and the "$new" step then waited for a window that never came.
+    const { batch, acts, leases } = await actThenNew(menuBarWindow('com.apple.WindowServer'), opening)
+    assert.deepEqual([batch.ok, batch.completed, batch.total, batch.failedAt, batch.results.length], [false, 0, 3, 0, 1], JSON.stringify(batch))
+    assert.deepEqual(batch.results[0].error, { code: 'no_window', sent: false, message: NOT_AFTER_THE_MENU_BAR, detail: { reason: 'menu_bar', window: 61 } })
+    assert.deepEqual([acts, leases], [[], []], 'the click did not go out')
+  }
+  // The same press with no "$new" after it goes out as ever: it is the watch that is refused, not the act.
+  const helper = new ScriptedHelper()
+  helper.extraWindows.unshift(menuBarWindow('com.apple.WindowServer'))
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const plain = await callTool(rt, 'desktop_batch', { steps: [barPress(61), { tool: 'desktop_ax', args: { window: 61, ref: 'e4', fresh: true } }] }) as any
+  assert.deepEqual([plain.ok, plain.completed, helper.of('act').map(a => [a.act, a.window])], [true, 2, [['press', 61]]])
+  await rt.session.close()
+  // Nobody is asked to approve a press that is not sent. Under a rule that asks before the owner is driven, with
+  // nobody set up to ask, the refusal is the same: it comes before the question.
+  const asks = join(scratch, 'bar-asks.json')
+  writeFileSync(asks, JSON.stringify({ version: 1, bundles: { 'com.apple.WindowServer': 'prompt' } }))
+  const unasked = await actThenNew(menuBarWindow('com.apple.WindowServer'), barPress(61), asks)
+  assert.deepEqual([unasked.batch.failedAt, unasked.batch.results[0].error, unasked.acts], [0, { code: 'no_window', sent: false, message: NOT_AFTER_THE_MENU_BAR, detail: { reason: 'menu_bar', window: 61 } }, []])
+})
+
+test('"$new" after an act in the menu bar\'s window says nothing of that window to a caller whom policy keeps from it: its owner hidden, or system chrome switched off', async () => {
+  const policy = (name: string, body: object) => { const path = join(scratch, name); writeFileSync(path, JSON.stringify({ version: 1, ...body })); return path }
+  const hidden = policy('bar-hidden.json', { bundles: { 'com.apple.WindowServer': 'hidden' } }), noChrome = policy('bar-no-chrome.json', { systemChrome: false })
+  // The refusal that names the menu bar is for a caller who may know of the window, by the test of every listing.
+  // These are answered as any other window is, in the words there always were, with nothing sent.
+  for (const [listed, policyPath, message] of [
+    [menuBarWindow('com.apple.WindowServer'), hidden, 'A new window needs a visible native owner.'],
+    [menuBarWindow(''), noChrome, 'A new window needs a visible native owner.'],
+    [menuBarWindow('com.apple.WindowServer'), noChrome, 'The original window is gone or has changed owner.'],
+  ] as const) {
+    for (const opening of [barPress(61), barClick(61)]) {
+      const { batch, acts } = await actThenNew(listed, opening, policyPath)
+      assert.deepEqual([batch.completed, batch.failedAt, batch.results[0].error, acts], [0, 0, { code: 'no_window', sent: false, message }, []], JSON.stringify(batch))
+    }
+  }
+})
+
+test('"$new" after an act in any other window is watched for as before: an app window with no bundle id keeps its refusal, and system chrome that is not the menu bar\'s is acted in', async () => {
+  // An app with no bundle id: refused in the words there always were, with no reason, and nothing sent.
+  const bare = await actThenNew({ window: 71, pid: 500, bundle: '', app: 'Ledger Lane', title: 'Ledger', frame: { x: 40, y: 60, width: 640, height: 480 }, onscreen: true }, barPress(71))
+  assert.deepEqual([bare.batch.completed, bare.batch.failedAt, bare.batch.results[0].error, bare.acts], [0, 0, { code: 'no_window', sent: false, message: 'A new window needs a visible native owner.' }, []])
+  // The window is told by both: system chrome, and the owner's name. The Dock's is system chrome of another owner,
+  // and an app may be named as it likes. In each the press goes out, and "$new" waits for a window of that owner.
+  const dock = await actThenNew({ window: 62, pid: 420, bundle: 'com.apple.dock', app: 'Dock', title: 'Dock', frame: { x: 0, y: 1040, width: 1728, height: 77 }, onscreen: true, system_chrome: true }, barPress(62))
+  assert.deepEqual([dock.batch.failedAt, dock.batch.results[1].error.code, dock.batch.results[1].error.message, dock.acts], [1, 'timeout', 'No new window appeared for the owner.', [['press', 62]]])
+  const named = await actThenNew({ window: 72, pid: 510, bundle: 'com.example.windowserver', app: 'Window Server', title: 'Menubar', frame: { x: 40, y: 60, width: 640, height: 480 }, onscreen: true }, barPress(72))
+  assert.deepEqual([named.batch.failedAt, named.batch.results[1].error.code, named.acts], [1, 'timeout', [['press', 72]]])
+})
+
 test('in a batch "$new" is the window that stays: one that closes first is passed over, and two that stay are named', async () => {
   const sheet = { bundle: 'com.apple.Mail', app: 'Mail', generation: 7, frame: { x: 40, y: 60, width: 480, height: 320 } }
   const open = { tool: 'desktop_intent', args: { window: 11, verb: 'click', target: 'ref:e3' } }

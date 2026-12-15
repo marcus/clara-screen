@@ -3253,11 +3253,22 @@ export class DesktopSession {
    * `waitMs` is the wait for the window to show. Binding it takes longer than that: it is watched for
    * `openSettleMs`, then taken. A caller that goes on to wait for something in the window with what is left of the
    * same `waitMs` passes `took`, and gets back in `bindingMs` the part that was the binding's own and is not to be
-   * charged to that wait. */
+   * charged to that wait.
+   *
+   * No watch is set for an act in the menu bar's window: what is watched for is a new window of the window's own
+   * app, and none comes after an act there. That window is told as the helper tells it (`StatusBar.isMenuBar`
+   * starts so): system chrome whose owner is named Window Server, with a bundle id or with none. It is refused
+   * here, before the act, with the way to a status item's menu in the sentence. That is said to a caller who may
+   * know of the window, by the test of every listing: where policy hides its owner or system chrome is switched
+   * off, the call is answered as for any other window, and no word says what the window is. */
   async watchOpened(caller: Caller, window: number, options: { foreground?: boolean; sensitive?: boolean } = {}): Promise<(waitMs?: number, took?: { bindingMs?: number }) => Promise<WindowInfo>> {
     this.refuseStopped(caller)
     await this.authorize(caller, 'observe.metadata')
     const info = await this.windowInfo(window)
+    if (info.systemChrome === true && info.app === 'Window Server' && this.systemChrome && this.policy.access(info.bundle) !== 'hidden') {
+      throw new ScreenRefusal('no_window', `Window ${window} is the menu bar's: "$new" watches for a new window of the window's own app, and none comes after an act there. Nothing was sent. For a status item's menu, press the item, read the same window with desktop_ax, ref set to the status item and fresh: true, and press the menu entry by its own ref.`,
+        { detail: { reason: 'menu_bar', window } })
+    }
     if (window < 0 || !info.bundle || this.policy.access(info.bundle) === 'hidden') throw new ScreenRefusal('no_window', 'A new window needs a visible native owner.')
     await this.authorize(caller, this.actClass(info, options.foreground === true, options.sensitive), info, 'Open a window from ' + window)
     // Do not include windows someone else opened while we waited for the parent.

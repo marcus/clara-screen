@@ -157,6 +157,8 @@ The first `"$new"` step takes those 350 ms on top of the wait for the window. A 
 
 When two or more new windows stay, the `"$new"` step is refused as `stale_ref` with nothing sent to either, and `error.detail.candidates` lists each one's `window`, `title`, `width` and `height`, and its `layer` when it is not an ordinary window (101 is a pop-up menu, 8 an alert or a modal panel, 3 a floating panel; a sheet has none): use the number you mean in your next call. A `timeout` means none stayed (`error.detail.gone` lists what showed and went) or they were still changing when the wait ended.
 
+A `"$new"` step does not follow an act in the menu bar's window: `"$new"` watches for a new window of the window's own app and none comes there, so in such a batch that act is refused before it is sent, as `no_window` with `error.detail.reason` `menu_bar`, and a status item's menu is read in the same window by the item's ref (see "Find a menu or status item").
+
 `desktop_open` waits out a starting app's first windows by the same rule, for a second and a half at most. `settling: true` in its reply means they were still changing then: list them again with `desktop_windows` before you choose one.
 
 ## Open a web page in a window of your own
