@@ -16,6 +16,12 @@ final class Helper {
     leases.lease(forWindow: w)?.agent.id
   }
   var server: Server!
+  /// What changed in each window under a lease that a caller asked about, in memory only (ScreenCore/ChangeLog.swift).
+  /// Nothing is logged and no app is observed until a `changes` request is answered. A helper that restarts begins
+  /// every number anew, with other random bits in them.
+  let changes = ChangeLog(firstSeq: ChangeLog.firstSeq(startedAt: Date(), run: Int.random(in: 0..<(1 << ChangeLog.runBits))))
+  lazy var axWatch = AXWatch(changes: changes)
+  lazy var changeWatch = ChangeWatch(log: changes, source: axWatch, own: selfPid)
   let grantWatch = GrantWatch { (AXIsProcessTrusted(), CGPreflightScreenCaptureAccess()) }
   /// Stopped survives a restart (KeepAlive, doctor, install): only re-arming clears it.
   private let stoppedFlag = supportDir + "/stopped"
@@ -34,8 +40,17 @@ final class Helper {
     server = Server { [unowned self] req, conn in try handle(req, client: conn.id) }
     server.onClose = { [unowned self] conn in clientGone(conn.id) }
     AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2)
+    _ = changeWatch   // made here, on one thread, before any request can ask for it
+    // Told to the connections the log names, and to no other: each asked for this window's changes itself.
+    changes.onDirty = { [unowned self] clients, window, seq in
+      server.send(["event": "window_dirty", "window": Int(window), "seq": seq], to: clients)
+    }
     Session.shared.onChange = { [unowned self] locked in
-      if locked { streams.stopAll(ScreenError(.locked, "the screen is locked or asleep")) }
+      if locked {
+        streams.stopAll(ScreenError(.locked, "the screen is locked or asleep"))
+        // Nothing is heard of any app while the screen is locked. A log begins anew with the next `changes` request.
+        changeWatch.unwatchAll(ScreenError(.locked, "the screen is locked or asleep"))
+      }
       server.broadcast(["event": locked ? "locked" : "unlocked"])
     }
     Session.shared.start()
@@ -125,6 +140,7 @@ final class Helper {
     case "stream_frame": return try streams.frame(r, leases: leases)
     case "stream_stop": streams.stop(try r.streamID()); return ["stopped": true]
     case "ax_tree": return try axTree(r)
+    case "changes": return try changesSince(r, client: client)
     case "watch_launch":
       let token = try r.require(r.string("launch"), "launch")
       if let bundle = r.string("bundle") {
@@ -228,9 +244,11 @@ final class Helper {
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
                              "set_value_keys": true, "watch_launch": true, "watch_front": true, "watch_front_window": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true,
-                             "ax_menubar_dialog": true, "open_url": true,
+                             "ax_menubar_dialog": true, "open_url": true, "changes": true,
                              // An act request's `paste: false` is read: such an act never puts text on the pasteboard.
-                             "act_no_paste": true]]
+                             "act_no_paste": true,
+                             // An act request's `borrow_focus` is read: a click may send its control's key behind other apps.
+                             "borrow_focus": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a
@@ -449,6 +467,33 @@ final class Helper {
                        "generation": refs.observe(wid, size: window.size).generation, "ms": Int(Date().timeIntervalSince(t0) * 1000)]
     if !covers.isEmpty { reply["occluded"] = true; reply["occludedBy"] = covers.map(Int.init) }
     return reply
+  }
+
+  /// What changed in a window under a lease since `after_seq`, from the helper's log of it (ChangeLog): entries
+  /// with a kind, a count, what saw them and, when a short read gave them, a role and a label. Never a value. With
+  /// `timeout_ms` the call holds until an entry is newer, for `ChangeLog.maxHold` at most. The reply names what feeds
+  /// the log and never says that a window is unchanged: an app may post nothing for a change.
+  ///
+  /// Judged as a read of the window is (`axTree`): the screen is not locked, the window is there, and its app is
+  /// not hidden under the rules this request states. Once answered, the connection that asked is told the next
+  /// time the window changes (`window_dirty`), once; one that is refused here is told nothing.
+  ///
+  /// The first answered request for a window under a lease is what begins its log and its app's observer
+  /// (`ChangeWatch.answer`): a lease alone begins neither, so a client that never sends `changes` has no app
+  /// observed for it. The lease is looked at again once the log is begun: one that a stop, a lock or a client that
+  /// went away ended meanwhile leaves no log and no observer behind it.
+  func changesSince(_ r: Request, client: String?) throws -> JSON {
+    if Session.shared.locked { throw ScreenError(.locked, "the screen is locked or asleep") }
+    let asked = try r.changesOptions()
+    guard let w = Windows.info(asked.window, systemChrome: try r.systemChrome()) else { throw ScreenError(.noWindow, "window \(asked.window) is gone") }
+    if hiddenApps.contains(w.bundle) {
+      if let client { changeWatch.gone(client: client, window: asked.window) }
+      throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents")
+    }
+    axWatch.refresh(pid: w.pid)
+    return try changeWatch.answer(window: asked.window, pid: w.pid, after: asked.after, timeout: asked.timeout, client: client) { [self] in
+      !Session.shared.locked && leases.lease(forWindow: asked.window) != nil
+    }.json
   }
 
   static func axViewport(clip: CGRect?, ref: String?, systemChrome: Bool, scoped: () -> CGRect) -> CGRect? {
@@ -804,6 +849,8 @@ final class Helper {
     overlay.stopped(true)
     runner.foregroundStopped()
     streams.stopAll(ScreenError(.stopped, "screen control is stopped"))
+    // A stop does not pass through `dropped`: every change log and every observer ends here.
+    changeWatch.unwatchAll(ScreenError(.stopped, "screen control is stopped"))
     trackLock.withLock { tracked = [:] }
     log("stopped (\(reason)); ended \(gone.count) leases")
   }
@@ -829,6 +876,8 @@ final class Helper {
     // The watches on the front that it armed and had not read end with it, as its leases do: nothing is brought
     // forward for an act nobody is there to answer for.
     runner.endWatches(client: client)
+    // What it asked the change log about: a window it was the last to ask about is observed no longer.
+    changeWatch.gone(client: client)
     let gone = leases.clear(client: client)
     guard !gone.isEmpty else { return }
     log("a client went away; ended \(gone.count) leases")
@@ -841,6 +890,8 @@ final class Helper {
     for l in ls {
       if l.foreground { overlay.foregroundBorder(nil); handback = runner.foregroundHandback(l) } else { overlay.removeOutline(lease: l.id) }
       trackLock.withLock { tracked[l.id] = nil }
+      // The window's change log ends with its lease, unless another lease has taken the window over.
+      if let w = l.window, leases.lease(forWindow: w) == nil { changeWatch.unwatch(window: w) }
     }
     let holders = Set(leases.all.map(\.agent.id))
     for id in Set(ls.map(\.agent.id)) where !holders.contains(id) { overlay.hide(agent: id) }
@@ -853,6 +904,8 @@ final class Helper {
       guard let wid = l.window else { continue }
       guard let w = Windows.info(wid) else {
         refs.forget(wid)
+        // Said before the lease and its log end, so that a call held on the window answers with it.
+        changes.append(ChangeNote(kind: .closed, source: .poll), window: wid)
         _ = leases.clear(l.id); dropped([l])
         server.broadcast(["event": "window_changed", "window": Int(wid), "closed": true])
         continue
@@ -864,7 +917,13 @@ final class Helper {
       if let last, last != gen { server.broadcast(["event": "window_changed", "window": Int(wid), "generation": gen]) }
       let moved = trackLock.withLock { () -> Bool in let m = tracked[l.id] != w.frame; tracked[l.id] = w.frame; return m }
       if moved || changed { overlay.outline(lease: l.id, agent: l.agent, window: w) }
+      // What the tick saw of the window goes into its change log, when a caller asked for one, for an app that
+      // posts nothing: the log leaves out what a notification said already.
+      if changed { changes.append(ChangeNote(kind: .resized, source: .poll), window: wid) } else if moved { changes.append(ChangeNote(kind: .moved, source: .poll), window: wid) }
     }
+    // An app that quit takes its observer with it at once; its windows' leases end as the windows go. Signal 0
+    // sends nothing: it asks whether the process is there.
+    for pid in changeWatch.observed where kill(pid, 0) != 0 && errno == ESRCH { changeWatch.retire(pid: pid) }
     overlay.restack()
   }
 

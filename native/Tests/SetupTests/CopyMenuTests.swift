@@ -3,13 +3,21 @@ import XCTest
 import ScreenCore
 @testable import clara_screen
 
+extension NSPasteboard {
+  /// A board of this test process alone. `withUniqueName()` names a board after a clock, so two test processes that
+  /// ask in the same moment get one name, and with it one board. This name holds the process id and a UUID.
+  static func ofThisProcess() -> NSPasteboard {
+    NSPasteboard(name: NSPasteboard.Name("clara-screen-tests.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString)"))
+  }
+}
+
 /// What takes Copy in one of the app's windows, standing in for a text view. It copies to a board of its own,
 /// never the general one, and has something to copy only while something is selected.
 private final class Selection: NSResponder, NSUserInterfaceValidations {
   var selected = ""
   var copies = 0
   var asked = [Selector?]()
-  let board = NSPasteboard.withUniqueName()
+  let board = NSPasteboard.ofThisProcess()
 
   @objc func copy(_ sender: Any?) {
     copies += 1

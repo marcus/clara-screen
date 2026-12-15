@@ -23,6 +23,10 @@ public struct ActRequest {
   public var mods: [Modifier] = []
   public var text: String?
   public var confirm = false
+  /// The caller allows a click on a ref to write keyboard focus into an app that is behind others and to send the
+  /// control's key there (the ladder's second way, Runner.climb). The write can bring the app forward for a moment,
+  /// and the key goes wherever that app has its keyboard. Without it that way is left out as `not_in_front`.
+  public var borrowFocus = false
   public var keys: [Keys.Combo] = []
   public var action: String?
   public var dx: Double = 0, dy: Double = 0
@@ -40,6 +44,7 @@ public struct ActRequest {
   public var paste = true
 
   public static let maxText = 10_000
+  static let textTooLong = "text is at most \(maxText) characters in one act, for set_value as for type; send a longer text in parts, each a type of its own"
   static let focusNeedsTarget = "focus needs target, or method foreground to bring the window forward"
   public init(op: ActOp, window: UInt32) { self.op = op; self.window = window }
 
@@ -72,6 +77,7 @@ public struct ActRequest {
     }
     a.text = r.string("text")
     if r.raw["confirm"] != nil { a.confirm = try r.require(r.bool("confirm"), "boolean confirm") }
+    if r.raw["borrow_focus"] != nil { a.borrowFocus = try r.require(r.bool("borrow_focus"), "boolean borrow_focus") }
     if r.raw["keys"] != nil { a.keys = try Keys.parseSequence(r.raw["keys"]) }
     else if op == .keys, let key = a.text {
       // One key name in `text` with `mods`, as core sends it.
@@ -83,7 +89,8 @@ public struct ActRequest {
     a.action = r.string("name")
     a.dx = r.double("dx") ?? 0; a.dy = r.double("dy") ?? 0
     guard a.dx.isFinite, a.dy.isFinite, abs(a.dx) <= 10_000, abs(a.dy) <= 10_000 else { throw ScreenError(.badRequest, "dx and dy are at most 10000") }
-    if let t = a.text, t.count > Self.maxText { throw ScreenError(.badRequest, "text is at most \(Self.maxText) characters; use set_value for more") }
+    // The limit is on the text of any act, set_value's too, so the way on for a longer text is parts, each typed.
+    if let t = a.text, t.count > Self.maxText { throw ScreenError(.badRequest, Self.textTooLong) }
     if let u = r.string("unit") { guard let v = ScrollUnit(rawValue: u) else { throw ScreenError(.badRequest, "unit is line or pixel") }; a.unit = v }
     if let m = r.string("method") { guard let v = InputMethod(rawValue: m) else { throw ScreenError(.badRequest, "method is auto, ax, event or foreground") }; a.method = v }
     a.generation = r.int("generation")
@@ -118,6 +125,13 @@ public struct ActRequest {
     if case .point = target, [.action, .setValue, .focus].contains(op) { throw ScreenError(.badRequest, "\(op.rawValue) needs an element ref, not a point") }
     if confirm {
       guard op == .type || op == .setValue, case .ref = target else { throw ScreenError(.badRequest, "confirm needs type or set_value on an element ref") }
+    }
+    if borrowFocus {
+      // The one place that asks for it is the key way of a click on a ref. Method event sends a pointer event and
+      // method foreground has the front already, so neither has anything to borrow.
+      guard op == .click || op == .press, case .ref = target, method == .auto || method == .ax else {
+        throw ScreenError(.badRequest, "borrow_focus goes with a click or press on an element ref, under method auto or ax")
+      }
     }
     if op == .scroll, dx == 0, dy == 0 { throw ScreenError(.badRequest, "scroll needs dx or dy") }
   }

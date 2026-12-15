@@ -586,8 +586,9 @@ enum AX {
     return (f as! AXUIElement)
   }
 
-  /// Presses the menu item a key combination is the equivalent of; its path, or nil when none matches or the item
-  /// certainly refused the press, so the keys can go as events instead.
+  /// Presses the menu item a key combination is the equivalent of; its path, or nil when no item was pressed: none
+  /// matches, the menu bar was not read to the end (MenuShortcuts.search), or the item certainly refused the press.
+  /// Only where the caller knows that no menu lists the combination can the keys go as events instead.
   static func triggerMenuShortcut(pid: pid_t, combo: Keys.Combo, matching path: String? = nil) -> String? {
     guard let bar = menuBar(pid: pid), let hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: combo) else { return nil }
     if let path, path != hit.path { return nil }
@@ -606,6 +607,7 @@ enum AX {
   /// AppKit/WebKit disables Edit > Paste until plain text is present).
   private struct AnyMenuAX: AXSource {
     let base = MenuAX()
+    var unanswered: Int { base.unanswered }
     func info(_ e: El) -> NodeInfo { var n = base.info(e); n.enabled = true; return n }
     func children(_ e: El) -> [El] { base.children(e) }
   }
@@ -921,9 +923,15 @@ struct LiveAX: AXSource {
 struct MenuAX: AXSource {
   static let attrs = [kAXRoleAttribute, kAXTitleAttribute, kAXEnabledAttribute, kAXMenuItemCmdCharAttribute,
                       kAXMenuItemCmdVirtualKeyAttribute, kAXMenuItemCmdModifiersAttribute] as CFArray
+  /// Reads the app left unanswered: an item's attributes, or the items of a menu. The item a search looks for may
+  /// be among them, so the search does not take such a bar for one that lists no such item (MenuShortcuts.search).
+  let silence = LiveAX.Silence()
+  var unanswered: Int { silence.count }
   func info(_ e: El) -> NodeInfo {
     var out: CFArray?
-    guard AXUIElementCopyMultipleAttributeValues(e.e, Self.attrs, [], &out) == .success, let v = out as? [AnyObject], v.count == 6 else {
+    let answer = AXUIElementCopyMultipleAttributeValues(e.e, Self.attrs, [], &out)
+    guard answer == .success, let v = out as? [AnyObject], v.count == 6 else {
+      if AXCode.unanswered(answer.rawValue) { silence.count += 1 }
       return NodeInfo(role: "AXUnknown", enabled: false)
     }
     // Missing attributes come back as AXValue errors, which the casts below turn into nil.
@@ -933,7 +941,11 @@ struct MenuAX: AXSource {
       ? MenuShortcut(char: char, virtualKey: vk, modifiers: (v[5] as? NSNumber)?.intValue ?? 0) : nil
     return NodeInfo(role: role, label: v[1] as? String ?? "", enabled: (v[2] as? Bool) ?? true, shortcut: shortcut)
   }
-  func children(_ e: El) -> [El] { AX.children(e.e).map(El.init) }
+  func children(_ e: El) -> [El] {
+    let read = AX.childrenRead(e.e)
+    if !read.answered { silence.count += 1 }
+    return read.elements.map(El.init)
+  }
 }
 
 extension MacPlatform {

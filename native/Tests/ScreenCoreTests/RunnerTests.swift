@@ -265,11 +265,14 @@ final class FakeMac: Platform {
   /// Menu items by key equivalent; a hit is logged and its path returned.
   var menu: [(MenuShortcut, String)] = []
   var unpressedMenu: FakeAX?
+  /// A menu bar that a test searches through a source of its own, such as one whose app leaves reads unanswered.
+  var searchedMenu: ((Keys.Combo) -> MenuEquivalent)?
   var menuReads = 0, menuPresses = 0
-  func menuEquivalent(pid: Int32, combo: Keys.Combo) -> (path: String, disabled: Bool)? {
+  func menuEquivalent(pid: Int32, combo: Keys.Combo) -> MenuEquivalent {
     menuReads += 1
-    if let hit = menu.first(where: { $0.0.matches(combo) }) { return (hit.1, false) }
-    return unpressedMenu.flatMap { ShortcutInventory($0).match(root: "bar", combo: combo) }
+    if let hit = menu.first(where: { $0.0.matches(combo) }) { return .item(path: hit.1, disabled: false) }
+    if let searchedMenu { return searchedMenu(combo) }
+    return unpressedMenu.map { ShortcutInventory($0).match(root: "bar", combo: combo) } ?? .unlisted
   }
   var replacementMenuPath: String?
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String? {
@@ -1885,10 +1888,11 @@ final class SafetyTests: XCTestCase {
     XCTAssertEqual(e?.extra["reason"] as? String, "focus_changed")
     XCTAssertEqual(e?.extra["typed_chars"] as? Int, 4)
     XCTAssertEqual(e?.retryable, false)
+    // Each letter goes on the key a US keyboard has for it (A is 0, B is 11), between the Tab and the Return.
     XCTAssertEqual(mac.posted.compactMap { event -> UInt16? in
       if case let .key(k) = event { return k.keyCode }
       return nil
-    }, [0, 0, 48, 48, 0, 0, 36, 36])
+    }, [0, 0, 48, 48, 11, 11, 36, 36])
   }
 
   func testAnUnchangedFirstFieldNeverReplaysMultiFieldText() throws {

@@ -174,6 +174,11 @@ final class Server {
   func broadcast(_ event: JSON) {
     for c in lock.withLock({ Array(conns.values) }) { c.send(event) }
   }
+  /// An event for the connections with these ids only.
+  func send(_ event: JSON, to ids: [String]) {
+    let wanted = Set(ids)
+    for c in lock.withLock({ conns.values.filter { wanted.contains($0.id) } }) { c.send(event) }
+  }
   var connectionCount: Int { lock.withLock { conns.count } }
   /// Whether the client with this connection id is still there.
   func isConnected(_ id: String) -> Bool { lock.withLock { conns.values.contains { $0.id == id } } }

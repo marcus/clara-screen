@@ -1113,7 +1113,18 @@ export class HelperClient {
   }
 
   async act(request: ActRequest, timeoutMs?: number): Promise<ActResult> {
-    const { settleMs, ...rest } = await this.prepareAct(request)
+    // A helper reads only the fields it knows. One from before borrow_focus would drop the word, and its click
+    // would pass for the one that was asked for. Said before anything else of the act is prepared or asked.
+    if (request.borrowFocus === true) {
+      const hello = await this.hello()
+      if (hello.capabilities?.borrow_focus !== true) {
+        const version = typeof hello.helper_version === 'string' ? ` (${hello.helper_version})` : ''
+        throw new ScreenRefusal('unavailable', `the running Clara Screen helper${version} is older than borrowFocus and would drop it, so nothing was sent. Update the app, or send the click without it`, {
+          retryable: false, detail: { reason: 'borrow_focus_unsupported', ...(typeof hello.helper_version === 'string' ? { helperVersion: hello.helper_version } : {}) },
+        })
+      }
+    }
+    const { settleMs, borrowFocus, ...rest } = await this.prepareAct(request)
     const standsIn = rest.method !== request.method
     const typesOver = standsIn && (await this.hello()).capabilities?.set_value_keys === true
     // A text that goes by keys takes its time. The lease the act goes under is made to last it, and so is the wait.
@@ -1121,7 +1132,7 @@ export class HelperClient {
     if (keys && rest.lease) await this.keepLease?.(rest.lease, keys, rest.method === 'foreground')
     let reply: HelperReply
     try {
-      reply = await this.request('act', defined({ ...rest, settle_ms: settleMs }), timeoutMs ?? (keys ? REQUEST_MS + keys : undefined))
+      reply = await this.request('act', defined({ ...rest, settle_ms: settleMs, borrow_focus: borrowFocus === true ? true : undefined }), timeoutMs ?? (keys ? REQUEST_MS + keys : undefined))
     } catch (error) {
       if (sentBefore(error)) noteSent()
       throw standsIn ? sentInPlaceOfAuto(error, String(rest.method), typesOver) : error
