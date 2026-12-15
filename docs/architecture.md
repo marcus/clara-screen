@@ -419,7 +419,7 @@ An entry is `{seq, kind, count, source, mono_ms, at_ms}`, with `span_ms` when it
 A plain left click on a ref inside a web page is a short ladder in the helper, not one method.
 
 1. A press on the element, or on the link or button around a text or an icon. `acted` names what was pressed.
-2. Keyboard focus on the control and the key for its role: Return on a link, Space on a button, a pop-up or a checkbox, Down on a combo box that only offers a list. Only in an app that is already in front.
+2. Keyboard focus on the control and the key for its role: Return on a link, Space on a button, a pop-up or a checkbox, Down on a combo box that only offers a list. This requires the app to be in front or an act with `borrowFocus: true` and foreground permission.
 3. A window-targeted pointer event at the middle of the ref.
 
 `method: "ax"` stops after the second, and `method: "event"` is the third alone.

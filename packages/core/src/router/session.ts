@@ -3567,7 +3567,8 @@ export class DesktopSession {
     const info = await this.windowInfo(request.window)
     // Whether the helper may paste is the policy's to say (pasteRule). A request that states it is not read.
     const { sensitive, targetDescription, method, target, to, path, expect, afterShot, paste: _stated, ...rest } = request as SessionActRequest & { paste?: unknown }
-    const foreground = method === 'foreground'
+    // Writing keyboard focus can raise the app even when the delivery method stays AX.
+    const foreground = method === 'foreground' || request.borrowFocus === true
     // A picture afterwards: this act asked for one, or the session takes one after every act. Only of an act that
     // was let through to the helper or the page (`handed`, below): one refused before that (its arguments, the
     // rules, a person, a window another caller holds) has changed nothing to take a picture of. Under a target
@@ -3599,6 +3600,9 @@ export class DesktopSession {
       if (method === 'cdp' || info.window < 0 || request.act === 'dialog') this.unsupportedTarget()
       await this.authorize(caller, 'observe.ax', info)
     } else {
+      if (request.borrowFocus === true && actionClass === 'act.sensitive') {
+        await this.authorize(caller, 'act.foreground', info, describe)
+      }
       // A picture that went stale, or a point that is a pixel of one, is refused before a person is asked to approve the click.
       await this.authorize(caller, actionClass, info, describe, undefined, undefined, () => {
         try {

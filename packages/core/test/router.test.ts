@@ -264,6 +264,23 @@ test('a changed title or a window above the app only unsettles a click whose ver
   assert.deepEqual([elsewhere.detail?.effect, elsewhere.detail?.basis, elsewhere.detail?.incidentalChange], ['unknown', ['chrome'], true])
 })
 
+test('borrowFocus requires foreground permission even when the key goes through AX', async () => {
+  const press = { act: 'press', window: MAIL, target: { ref: 'e3' }, method: 'ax', borrowFocus: true } as const
+  const busy = sessionFor({ config: { defaultProfile: 'concurrent' }, userActive: () => true })
+  const asked: string[] = []
+  const supervised = sessionFor({ config: { defaultProfile: 'supervised' }, approvals: {
+    requestApproval: async request => { asked.push(request.actionClass); return { approved: false } },
+  } })
+  for (const s of [busy, supervised]) {
+    s.desktop.hello = { ...s.desktop.hello, capabilities: { ...(s.desktop.hello.capabilities as object), borrow_focus: true } }
+  }
+  await assert.rejects(busy.session.act(alice, press), refusal('user_active'))
+  await assert.rejects(busy.session.act(alice, { ...press, sensitive: true }), refusal('user_active'))
+  await assert.rejects(supervised.session.act(alice, press), refusal('approval_denied'))
+  assert.deepEqual(asked, ['act.foreground'])
+  for (const s of [busy, supervised]) assert.equal(s.desktop.of('act').length, 0)
+})
+
 test('an act is told the word that sends the key a click left out behind other apps, and an intent, which takes no such word, is not', async () => {
   // Focus plus the control's key is left out while the app is behind others, and `tried` says so. Only an act can
   // allow it (borrowFocus), so the session adds the word to an act's refusal. The helper's sentence has none, and
