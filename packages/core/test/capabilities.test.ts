@@ -274,6 +274,10 @@ test('a missing helper is unavailable at once, a silent one times out, and a dro
   // A click went and the app then did not answer: input whose effect is not known, with the click named.
   const afterClick = refusalFromHelper({ error: 'failed', retryable: false, reason: 'delivery_unknown', focus_click: true })
   assert.deepEqual([afterClick.code, afterClick.retryable, afterClick.detail?.reason, afterClick.detail?.focusClick, 'typedChars' in afterClick.detail!], ['unavailable', false, 'delivery_unknown', true, false])
+  // A field's own selection that was written before the refusal has no count, so it has a mark of its own.
+  const selected = refusalFromHelper({ error: 'failed', retryable: false, reason: 'selection_unconfirmed', input_sent: true, selection_written: true })
+  assert.deepEqual([selected.sent, selected.detail?.reason, selected.detail?.selectionWritten, 'combosSent' in selected.detail!], [true, 'selection_unconfirmed', true, false])
+  assert.equal('selectionWritten' in refusalFromHelper({ error: 'failed', reason: 'selection_unconfirmed', selection_written: 'yes' }).detail!, false, 'only true is the mark')
   // A field that would not take the keyboard: nothing was sent, and the reason says the same call will not work.
   const refusedFocus = refusalFromHelper({ error: 'failed', retryable: false, reason: 'focus_refused' })
   assert.deepEqual([refusedFocus.code, refusedFocus.retryable, refusedFocus.detail?.reason, 'focusClick' in refusedFocus.detail!], ['unavailable', false, 'focus_refused', false])

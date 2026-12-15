@@ -354,6 +354,10 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(typeof message.typed_length === 'number' ? { typedLength: message.typed_length } : {}),
       ...(message.focus_click === true ? { focusClick: true } : {}),
       ...(message.focus_press === true ? { focusPress: true } : {}),
+      // The whole of a field's text was written to it as its selection before the refusal (a `set_value` by keys
+      // where the app has no Select All to press). It has no count, as a Select All has, so it is named: the text
+      // may still be selected, and the next key into the field would replace it.
+      ...(message.selection_written === true ? { selectionWritten: true } : {}),
       ...(landedIn ? { landedIn } : {}),
       ...(blockedBy ? { blockedBy } : {}),
       // Text that named no element was not sent into a browser's window: its page is out of the accessibility
