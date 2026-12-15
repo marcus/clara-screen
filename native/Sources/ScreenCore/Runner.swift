@@ -435,6 +435,12 @@ final class Delivery {
   /// The act came to a place where it pastes its text, and the request kept the pasteboard out of it (`paste: false`).
   var pasteWithheld = false
   var combosSent = 0
+  /// The whole of a field's text was written to that field as its selection, for the keys of a `set_value` where the
+  /// app has no Select All to press (Runner.selectOwnText). A refusal after it says so (`selection_written`). A
+  /// Select All has its count, and a click for the keyboard its mark: without this one a refusal after the write
+  /// would name nothing the act sent besides its value, while what the field holds may still be selected, so that
+  /// the next key into it replaces it.
+  var selectionWritten = false
   var typed = 0   // characters whose key went down
   /// One look at the app's keyboard focus while text goes into a text field named by ref: what the app names, by
   /// role and label, when that is another element than the field. Set once the keyboard is on the field.
@@ -697,6 +703,7 @@ public final class Runner<P: Platform> {
       if d.combosSent > 0 { e.extra["combos_sent"] = d.combosSent }
       if e.retryable == nil { e.retryable = !d.left }
       if d.typed > 0, e.extra["typed_chars"] == nil { e.extra["typed_chars"] = d.typed }
+      if d.selectionWritten { e.extra["selection_written"] = true }
       if d.pasteWithheld { e = Self.keptFromPasting(e) }
       e.extra["input_sent"] = d.sent
       throw e
@@ -1405,7 +1412,8 @@ public final class Runner<P: Platform> {
       if axEffect == .noEffect || (a.op == .setValue && !info.secure && !Self.sameValue(platform.value(element) ?? "", a.text ?? "", role: info.role)) {
         throw Self.notSubmitted(info, before: stateBefore?.value, now: info.secure ? nil : platform.value(element), wanted: a.text ?? "",
                                 keysWent: d.typed > 0 || pastedType || extra["fallback"] as? String == "paste",
-                                pressed: extra["focus_press"] != nil, clicked: extra["focus_click"] != nil)
+                                pressed: extra["focus_press"] != nil, clicked: extra["focus_click"] != nil,
+                                combos: d.combosSent, selected: d.selectionWritten)
       }
       // The window's title as the confirm goes out (`title_at_confirm`). A caller that looks for a new title after a
       // submit compares with this one and not with a title from before the act: the write can change a title too, as
@@ -3511,14 +3519,25 @@ public final class Runner<P: Platform> {
       if last == .other, AXTree.textRoles.contains(info.role) { break }
     }
 
-    // With confirm the caller's check has the last word, before anything is submitted.
-    if a.confirm { return (method, nil) }
+    // With confirm the caller's check has the last word, before anything is submitted. That check knows of the
+    // writes alone, and says of a field that reads as it did before them that nothing else was sent. So where the
+    // keys that repair the writes were refused after input of their own (a Select All that was pressed, a click for
+    // the keyboard, the field's own selection written), that refusal is the answer, as it is without confirm, and
+    // it says first that nothing was submitted.
+    let repairSent = Self.sentBesidesTheWrite(d, extra)
+    if a.confirm {
+      if let keysRefused, repairSent {
+        let refused = Self.notTyped(info, verdict: last, expected: text, actual: platform.value(e), why: keysRefused, sent: true)
+        throw ScreenError(refused.code, "nothing was submitted: \(refused.detail)", retryable: refused.retryable, extra: refused.extra)
+      }
+      return (method, nil)
+    }
     switch last {
     case .holds: return (method, already || !d.left ? .noEffect : .changed)
     case .unreadable: return (method, nil)
     case .ignored, .other:
       let now = platform.value(e)
-      if let keysRefused { throw Self.notTyped(info, verdict: last, expected: text, actual: now, why: keysRefused) }
+      if let keysRefused { throw Self.notTyped(info, verdict: last, expected: text, actual: now, why: keysRefused, sent: repairSent) }
       if last == .other, let now {
         throw AXTree.textRoles.contains(info.role) ? Self.valueMismatch(expected: text, actual: now) : Self.holdsAnother(info, empty: now.isEmpty)
       }
@@ -3638,6 +3657,8 @@ public final class Runner<P: Platform> {
     // A selection that is written is input: the text it covers is what the next key replaces. The write answers yes
     // or no, and a no does not say that nothing happened, so it counts as sent either way.
     d.went()
+    // A refusal after it names it (`selection_written`), as one after a Select All carries its count.
+    d.selectionWritten = true
     guard platform.selectWholeText(e) else { return false }
     // An app can report a selection a moment after it took the write.
     var shown = false
