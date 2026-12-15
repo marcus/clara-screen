@@ -70,6 +70,8 @@ Commands
                                         settling: true means its windows were still changing when the wait for them to
                                         hold still ended: list them again before choosing one
                                         unexpectedActivation flags a background launch that came forward. Check focusRestored
+                                        while an agent holds the foreground an app that is not running is started only with
+                                        --activate (busy, reason foreground_held): nothing watches a start under a hold
                                         --app is a name, a bundle id (com.apple.TextEdit) or the full path of the .app, for quit too
                                         --url opens a web page in a browser window of this caller's own, in Safari unless
                                         --app names another browser (Chrome, Chromium, Edge, Brave). window is that window,
@@ -81,6 +83,8 @@ Commands
                                         foreground a new window waits the same way (busy, reason foreground_held; the Safari
                                         family while that browser is in front): again once the foreground is free, or with
                                         --activate under this caller's own hold.
+                                        a browser that is not running is not started under a hold, nor a Chromium-family one
+                                        while the person is active. detail.started: a refused call had started the browser
                                         frontRestored: false: the new window is in front of the browser's others, as in a
                                         browser that is behind
                                         occluded: the window is wholly covered, and a Chromium-family browser then has no page

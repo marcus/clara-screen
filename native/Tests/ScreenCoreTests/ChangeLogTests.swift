@@ -272,12 +272,456 @@ final class ChangeLogTests: XCTestCase {
     XCTAssertEqual(told, 0)
   }
 
-  func testAnElementThatWasNotReadIsCountedOnce() {
-    // It may be a password field, and the count of its value changes would be the length of what was typed.
-    XCTAssertEqual(ChangeDetail.count(12, kind: .value, detail: nil), 1)
-    XCTAssertEqual(ChangeDetail.count(12, kind: .selection, detail: nil), 1)
-    XCTAssertEqual(ChangeDetail.count(12, kind: .value, detail: .element(role: "AXTextField", label: "Departure")), 12)
-    XCTAssertEqual(ChangeDetail.count(12, kind: .layout, detail: nil), 12)
+  // MARK: the keyboard and password fields
+
+  /// What stands for the helper's reads in a drain: where the app's keyboard is and what each element is. An
+  /// element that is not listed was not read.
+  final class FakeApp {
+    var keyboard: ChangeKeyboard = .clear
+    var elements: [Int: ChangeRead] = [:]
+    var asked: [String] = []
+  }
+  static let root = 40, password = 41, departure = 42
+  /// A page in a window: its root, a password field and a text field.
+  func page(window: UInt32 = 7) -> FakeApp {
+    let app = FakeApp()
+    app.elements[Self.root] = ChangeRead(detail: .element(role: "AXWebArea", label: "Timetable"), placed: window)
+    app.elements[Self.password] = ChangeRead(detail: .secure, placed: window)
+    app.elements[Self.departure] = ChangeRead(detail: .element(role: "AXTextField", label: "Departure"), placed: window)
+    return app
+  }
+  /// One drain of what an app posted about its elements, as the helper's observers hand it to the log.
+  @discardableResult
+  func drain(_ log: ChangeLog, _ app: FakeApp, _ posted: [(kind: ChangeKind, element: Int)], pid: Int32 = 1,
+             at: TimeInterval) -> [Int32: TimeInterval] {
+    var intake = ChangeIntake<Int>()
+    for p in posted { intake.note(pid: pid, window: nil, kind: p.kind, element: p.element, at: at) }
+    return log.drain(intake.drain(), keyboard: { _ in app.asked.append("keyboard"); return app.keyboard },
+                     read: { element, kind in app.asked.append("\(kind.rawValue) \(element)"); return app.elements[element] ?? ChangeRead() })
+  }
+  /// A reply as a caller gets it, without its two clocks.
+  func seen(_ reply: ChangeLog.Reply) -> String {
+    var j = reply.json
+    j["mono_ms"] = nil; j["waited_ms"] = nil
+    let data = (try? JSONSerialization.data(withJSONObject: j, options: [.sortedKeys])) ?? Data()
+    return String(decoding: data, as: UTF8.self)
+  }
+
+  func testKeysTypedIntoAPasswordFieldOfAPageLeaveNothing() throws {
+    let clock = Clock()
+    let log = makeLog(clock: clock)
+    log.begin(window: 7, pid: 1, notify: .on)
+    log.begin(window: 8, pid: 1)
+    log.begin(window: 9, pid: 2, notify: .on)
+    var told: [UInt32] = []
+    log.onDirty = { _, window, _ in told.append(window) }
+    let seven = try log.read(window: 7, after: nil, client: "a").seq
+    let eight = try log.read(window: 8, after: nil, client: "a").seq
+    let nine = try log.read(window: 9, after: nil, client: "a").seq
+    let app = page()
+
+    // The keyboard goes into the password field of the page in window 7. The app says that its focus moved, and
+    // the drain reads where the keyboard is before it looks at anything else.
+    app.keyboard = .secure
+    clock.t += 1
+    drain(log, app, [(.focus, Self.password)], at: clock.t)
+    XCTAssertEqual(app.asked, ["keyboard"], "an app whose keyboard is in a password field is asked nothing more")
+    let quiet = try log.read(window: 7, after: seven)
+    XCTAssertEqual(quiet.notify, .off("password"))
+    XCTAssertEqual(quiet.json["notify"] as? String, "off")
+    XCTAssertEqual(quiet.json["notify_why"] as? String, "password")
+    XCTAssertEqual(quiet.sources, ["poll"])
+    XCTAssertTrue(quiet.entries.isEmpty)
+    XCTAssertFalse(quiet.gap)
+    XCTAssertEqual(quiet.seq, seven)
+    XCTAssertEqual(quiet.heard, 0)
+    // The state is the app's: its other window is not logged either, and its reply says why.
+    XCTAssertEqual(try log.read(window: 8, after: eight).notify, .off("password"))
+
+    // Twelve keys, each a drain of its own as at typing speed. A page may say a field's value and selection of the
+    // field and of the page's root as well, and the root is no password field.
+    let before = seen(quiet)
+    XCTAssertFalse(before.isEmpty)
+    for _ in 0..<12 {
+      clock.t += 0.15
+      drain(log, app, [(.value, Self.root), (.value, Self.password), (.selection, Self.root), (.selection, Self.password)], at: clock.t)
+      let now = try log.read(window: 7, after: seven)
+      XCTAssertEqual(seen(now), before, "no key, no count and no time of a key")
+    }
+    XCTAssertEqual(app.asked.filter { $0 != "keyboard" }, [], "no element was asked")
+    XCTAssertEqual(try log.read(window: 8, after: eight).heard, 0)
+    XCTAssertEqual(told, [])
+
+    // Another app is logged as before.
+    let other = FakeApp()
+    other.elements[5] = ChangeRead(detail: .element(role: "AXButton", label: "Save"), placed: 9)
+    drain(log, other, [(.title, 5)], pid: 2, at: clock.t)
+    let third = try log.read(window: 9, after: nine)
+    XCTAssertEqual(third.entries.map(\.kind), [.title])
+    XCTAssertEqual(third.notify, .on)
+    XCTAssertEqual(told, [9])
+  }
+
+  func testAnAppIsLoggedAgainOnceItsKeyboardHasLeftThePasswordFieldForAWhile() throws {
+    let clock = Clock()
+    let log = makeLog(clock: clock)
+    log.begin(window: 7, pid: 1, notify: .on)
+    var told: [Int] = []
+    log.onDirty = { _, _, seq in told.append(seq) }
+    let app = page()
+    let early = try log.read(window: 7, after: nil, client: "a").seq
+    app.keyboard = .secure
+    XCTAssertEqual(drain(log, app, [(.focus, Self.password)], at: clock.t)[1], ChangeLog.quietFloor, "read again, while it is quiet")
+
+    // The keyboard leaves the field. The app stays quiet: what it says of a key pressed just before may come late.
+    app.keyboard = .clear
+    clock.t += 1
+    XCTAssertEqual(drain(log, app, [(.focus, Self.departure)], at: clock.t)[1], ChangeLog.quietFloor)
+    XCTAssertEqual(try log.read(window: 7, after: early).notify, .off("password"))
+    clock.t += 0.03125
+    drain(log, app, [(.value, Self.root)], at: clock.t)
+    XCTAssertTrue(try log.read(window: 7, after: early).entries.isEmpty)
+    // Read again too soon: how long is left.
+    clock.t += 0.96875
+    XCTAssertEqual(log.keyboard(pid: 1, .clear), ChangeLog.quietFloor - 1)
+    // Back in the field before the time is up: the wait starts over.
+    clock.t += 0.5
+    log.keyboard(pid: 1, .secure)
+    clock.t += 1
+    XCTAssertEqual(log.keyboard(pid: 1, .clear), ChangeLog.quietFloor)
+    clock.t += ChangeLog.quietFloor - 0.125
+    XCTAssertEqual(log.keyboard(pid: 1, .clear), 0.125)
+    XCTAssertEqual(try log.read(window: 7, after: early).notify, .off("password"))
+    XCTAssertEqual(told, [], "nobody is told while the app is quiet")
+
+    // Out of it for long enough: the log begins again. A cursor from before is a gap, and the connection that
+    // waits is told, or it would wait on what was not logged.
+    clock.t += 0.125
+    let ended = clock.t
+    XCTAssertNil(log.keyboard(pid: 1, .clear))
+    let again = try log.read(window: 7, after: early, client: "a")
+    XCTAssertTrue(again.gap)
+    XCTAssertTrue(again.entries.isEmpty)
+    XCTAssertEqual(again.notify, .on)
+    XCTAssertEqual(again.sources, ["notify", "poll"])
+    XCTAssertNotEqual(again.seq, early)
+    XCTAssertEqual(told, [again.seq])
+
+    // What came before that moment is not logged afterwards either: it may be of the password field. A run on one
+    // element that went on past the moment is one change at its last time.
+    var intake = ChangeIntake<Int>()
+    intake.note(pid: 1, window: nil, kind: .value, element: Self.root, at: ended - 0.25)
+    for at in [ended - 0.25, ended + 0.25, ended + 0.5] { intake.note(pid: 1, window: nil, kind: .selection, element: Self.departure, at: at) }
+    clock.t += 0.5
+    log.drain(intake.drain(), keyboard: { _ in .clear }, read: { element, _ in app.elements[element] ?? ChangeRead() })
+    let after = try log.read(window: 7, after: again.seq)
+    XCTAssertEqual(after.entries.map(\.kind), [.selection])
+    XCTAssertEqual(after.entries.first?.count, 1)
+    XCTAssertEqual(after.entries.first?.label, "Departure")
+    XCTAssertEqual(after.heard, 1)
+    XCTAssertEqual(ChangeLog.quietFloor, 2)
+  }
+
+  func testEveryQuietTimeEndsInALogThatBeginsAgain() throws {
+    let clock = Clock()
+    let log = makeLog(clock: clock)
+    log.begin(window: 7, pid: 1, notify: .on)
+    var told: [Int] = []
+    log.onDirty = { _, _, seq in told.append(seq) }
+    _ = try log.read(window: 7, after: nil, client: "a")
+    func quietTime() {
+      log.keyboard(pid: 1, .secure)
+      clock.t += 1
+      log.keyboard(pid: 1, .clear)
+      clock.t += ChangeLog.quietFloor
+      log.keyboard(pid: 1, .clear)
+    }
+    quietTime()
+    guard let number = told.first, told.count == 1 else { return XCTFail("told \(told.count) times, not once") }
+    // The connection asks nothing and takes the number its event carried as its cursor. The app is quiet once
+    // more: what it did then is not in the log, so that number must not pass for a cursor that missed nothing.
+    quietTime()
+    let reply = try log.read(window: 7, after: number)
+    XCTAssertTrue(reply.gap)
+    XCTAssertEqual(told.count, 1, "told once: it has not asked since")
+  }
+
+  func testALogBeginsAgainAfterItsEventHandedOutANumber() throws {
+    let log = makeLog()
+    log.begin(window: 7, pid: 1, notify: .off("pending"))
+    var told: [Int] = []
+    log.onDirty = { _, _, seq in told.append(seq) }
+    _ = try log.read(window: 7, after: nil, client: "a")
+    log.setNotify(pid: 1, .webOff)
+    guard let number = told.first, told.count == 1 else { return XCTFail("told \(told.count) times, not once") }
+    // The connection asks nothing and takes the number of its event as its cursor. Then more is heard once more.
+    log.setNotify(pid: 1, .on)
+    XCTAssertTrue(try log.read(window: 7, after: number).gap)
+  }
+
+  func testAnAppWhoseKeyboardCannotBeReadIsNotLogged() throws {
+    let clock = Clock()
+    let log = makeLog(clock: clock)
+    log.begin(window: 7, pid: 1, notify: .on)
+    let cursor = try log.read(window: 7, after: nil, client: "a").seq
+    let app = page()
+    // The app does not answer in time where its keyboard is. It may be in a password field: off until it is read.
+    app.keyboard = .unread
+    for _ in 0..<3 {
+      clock.t += 5
+      XCTAssertEqual(drain(log, app, [(.value, Self.departure), (.title, Self.departure)], at: clock.t)[1], ChangeLog.quietFloor,
+                     "it is asked again, however long it does not answer")
+      let reply = try log.read(window: 7, after: cursor)
+      XCTAssertEqual(reply.json["notify"] as? String, "off")
+      XCTAssertEqual(reply.json["notify_why"] as? String, "unread")
+      XCTAssertEqual(reply.sources, ["poll"])
+      XCTAssertTrue(reply.entries.isEmpty)
+      XCTAssertEqual(reply.heard, 0)
+    }
+    XCTAssertEqual(app.asked.filter { $0 != "keyboard" }, [])
+    // What the tick sees is still logged, and the reply says that the tick alone feeds the log.
+    log.append(note(.moved, source: .poll), window: 7)
+    XCTAssertEqual(try log.read(window: 7, after: cursor).entries.map(\.source), [.poll])
+    // Read in a password field after all: the reply says so, and keeps saying so when a later read is not
+    // answered, or the reason would change with the keys.
+    app.keyboard = .secure
+    drain(log, app, [(.value, Self.root)], at: clock.t)
+    XCTAssertEqual(try log.read(window: 7, after: nil).notify, .off("password"))
+    app.keyboard = .unread
+    drain(log, app, [(.value, Self.root)], at: clock.t)
+    XCTAssertEqual(try log.read(window: 7, after: nil).notify, .off("password"))
+    // It answers again, outside a password field, and still does a while later: logged again, from a new number.
+    app.keyboard = .clear
+    clock.t += 1
+    drain(log, app, [(.title, Self.departure)], at: clock.t)
+    clock.t += ChangeLog.quietFloor
+    XCTAssertNil(log.keyboard(pid: 1, .clear))
+    XCTAssertTrue(try log.read(window: 7, after: cursor).gap)
+    let on = try log.read(window: 7, after: nil)
+    XCTAssertEqual(on.notify, .on)
+    clock.t += 1
+    drain(log, app, [(.title, Self.departure)], at: clock.t)
+    XCTAssertEqual(try log.read(window: 7, after: on.seq).entries.map(\.kind), [.title])
+  }
+
+  func testWhereTheKeyboardIsComesFromWhatTheAppAnswers() {
+    func of(_ reading: FocusReading<Int>, _ detail: ChangeDetail?) -> ChangeKeyboard { ChangeKeyboard.of(reading) { _ in detail } }
+    let field = ChangeDetail.element(role: "AXTextField", label: "Departure")
+    XCTAssertEqual(of(.named(1), .secure), .secure)
+    XCTAssertEqual(of(.named(1), field), .clear)
+    // The app named an element that then did not answer: it may be a password field.
+    XCTAssertEqual(of(.named(1), nil), .unread)
+    // The app did not answer, or the read failed: never read as an app whose keyboard is nowhere.
+    XCTAssertEqual(of(.unread, field), .unread)
+    for code in [AXCode.cannotComplete, AXCode.failure, AXCode.notImplemented, AXCode.apiDisabled, AXCode.invalidUIElement] {
+      XCTAssertEqual(of(FocusReading<Int>.read(code: code, element: nil), field), .unread, "\(code)")
+    }
+    XCTAssertEqual(of(FocusReading<Int>.read(code: AXCode.success, element: nil), field), .unread, "an answer that names nothing it can use")
+    // It answers that no element has its keyboard, or that it has no such thing: nobody types into it.
+    XCTAssertEqual(of(.nothing, .secure), .clear)
+    XCTAssertEqual(of(FocusReading<Int>.read(code: AXCode.noValue, element: nil), nil), .clear)
+    XCTAssertEqual(of(FocusReading<Int>.read(code: AXCode.attributeUnsupported, element: nil), nil), .clear)
+  }
+
+  func testAPasswordFieldThatIsFilledWithoutTheKeyboardMakesItsAppQuiet() throws {
+    let clock = Clock()
+    let log = makeLog(clock: clock)
+    log.begin(window: 7, pid: 1, notify: .on)
+    var told = 0
+    log.onDirty = { _, _, _ in told += 1 }
+    let cursor = try log.read(window: 7, after: nil, client: "a").seq
+    let app = page()   // its keyboard is in another element, or nowhere
+    // The page says the new value of its root too, and the root came first. Nothing of a drain is logged before
+    // all of it is read.
+    clock.t += 1
+    let again = drain(log, app, [(.value, Self.root), (.value, Self.password)], at: clock.t)
+    XCTAssertEqual(app.asked, ["keyboard", "value 40", "value 41"])
+    let reply = try log.read(window: 7, after: cursor)
+    XCTAssertTrue(reply.entries.isEmpty)
+    XCTAssertEqual(reply.heard, 0)
+    XCTAssertEqual(reply.notify, .off("password"))
+    XCTAssertEqual(told, 0)
+    XCTAssertEqual(again[1], ChangeLog.quietFloor, "its keyboard was read outside the field: logged again after this long")
+    // Until then nothing is logged, and a root that is drained later than its field says nothing.
+    clock.t += 1
+    drain(log, app, [(.value, Self.root), (.value, Self.departure)], at: clock.t)
+    XCTAssertTrue(try log.read(window: 7, after: cursor).entries.isEmpty)
+    XCTAssertEqual(app.asked.count, 4, "the keyboard, and no element")
+    clock.t += 1
+    XCTAssertNil(log.keyboard(pid: 1, .clear))
+    XCTAssertTrue(try log.read(window: 7, after: cursor).gap)
+    XCTAssertEqual(told, 1)
+  }
+
+  /// What is left of a field that is filled without the keyboard in it: the root's word, when a drain falls between
+  /// it and the field's own. One entry with a count of one.
+  func testARootThatIsDrainedBeforeItsPasswordFieldIsOneEntry() throws {
+    let clock = Clock()
+    let log = makeLog(clock: clock)
+    log.begin(window: 7, pid: 1, notify: .on)
+    let cursor = try log.read(window: 7, after: nil).seq
+    let app = page()
+    clock.t += 1
+    drain(log, app, [(.value, Self.root)], at: clock.t)
+    clock.t += 0.0625
+    drain(log, app, [(.value, Self.password)], at: clock.t)
+    let reply = try log.read(window: 7, after: cursor)
+    XCTAssertEqual(reply.entries.map(\.kind), [.value])
+    XCTAssertEqual(reply.entries.first?.count, 1)
+    XCTAssertEqual(reply.entries.first?.role, "AXWebArea")
+    XCTAssertEqual(reply.heard, 1)
+    XCTAssertEqual(reply.notify, .off("password"))
+  }
+
+  func testAVisitToAPasswordFieldBetweenTwoDrainsLeavesNothing() throws {
+    let clock = Clock()
+    let log = makeLog(clock: clock)
+    log.begin(window: 7, pid: 1, notify: .on)
+    let cursor = try log.read(window: 7, after: nil).seq
+    let app = page()
+    // The keyboard came to the field, four keys were typed and it left, while the drain was held up behind another
+    // app. The drain reads the keyboard outside the field, and the root's words came before the field's.
+    var intake = ChangeIntake<Int>()
+    for i in 1...4 {
+      for element in [Self.root, Self.password] {
+        intake.note(pid: 1, window: nil, kind: .value, element: element, at: clock.t + Double(i) / 8)
+        intake.note(pid: 1, window: nil, kind: .selection, element: element, at: clock.t + Double(i) / 8)
+      }
+    }
+    intake.note(pid: 1, window: nil, kind: .focus, element: Self.departure, at: clock.t + 0.75)
+    clock.t += 1
+    log.drain(intake.drain(), keyboard: { _ in .clear }, read: { element, _ in app.elements[element] ?? ChangeRead() })
+    let reply = try log.read(window: 7, after: cursor)
+    XCTAssertTrue(reply.entries.isEmpty)
+    XCTAssertEqual(reply.heard, 0)
+    XCTAssertEqual(reply.seq, cursor)
+    XCTAssertEqual(reply.notify, .off("password"))
+  }
+
+  func testAValueOrASelectionOfAnElementThatWasNotReadMakesItsAppQuiet() throws {
+    let field = ChangeDetail.element(role: "AXTextField", label: "Departure")
+    for kind in ChangeKind.allCases {
+      XCTAssertFalse(ChangeDetail.logs(kind, of: .secure), "\(kind): nothing of a password field")
+      XCTAssertTrue(ChangeDetail.logs(kind, of: field), "\(kind)")
+      // An element that was not read may be a password field, where each key typed is a value and a selection
+      // change. Counting them as one is not enough: at typing speed each key is a drain of its own.
+      XCTAssertEqual(ChangeDetail.logs(kind, of: nil), kind != .value && kind != .selection, "\(kind)")
+    }
+    let clock = Clock()
+    let log = makeLog(clock: clock)
+    log.begin(window: 7, pid: 1, notify: .on)
+    log.begin(window: 8, pid: 1)
+    var told = 0
+    log.onDirty = { _, _, _ in told += 1 }
+    let seven = try log.read(window: 7, after: nil, client: "a").seq
+    let eight = try log.read(window: 8, after: nil, client: "a").seq
+    let app = page()
+    // Twelve keys into a field that does not answer in time, or is gone when the drain runs, each a drain of its
+    // own. An entry for each, even with a count of one, would be the length of what was typed and when each came.
+    for _ in 0..<12 {
+      clock.t += 0.125
+      drain(log, app, [(.layout, Self.departure), (.value, 44), (.selection, 44)], at: clock.t)
+    }
+    for (window, cursor) in [(UInt32(7), seven), (UInt32(8), eight)] {
+      let reply = try log.read(window: window, after: cursor)
+      XCTAssertTrue(reply.entries.isEmpty, "window \(window): nor the layout change of that drain, which was read")
+      XCTAssertEqual(reply.heard, 0, "window \(window)")
+      XCTAssertEqual(reply.seq, cursor, "window \(window)")
+      XCTAssertEqual(reply.notify, .off("unread"), "window \(window)")
+    }
+    XCTAssertEqual(told, 0)
+    XCTAssertEqual(app.asked.filter { $0 != "keyboard" }, ["layout 42", "value 44"], "once quiet, the app is asked for its keyboard only")
+  }
+
+  func testWhatADrainDidNotTellApartByElementIsNotRead() throws {
+    let clock = Clock()
+    let log = makeLog(clock: clock)
+    log.begin(window: 7, pid: 1, notify: .on)
+    let cursor = try log.read(window: 7, after: nil).seq
+    let slots = ChangeIntake<Int>.slots
+    let app = FakeApp()
+    // The elements that fill the table are in a window of the app that nobody leased: in no log.
+    for i in 0..<slots { app.elements[i] = ChangeRead(detail: .element(role: "AXCell", label: ""), placed: 9) }
+    func storm(values: Int) -> [ChangeIntake<Int>.Bucket] {
+      var intake = ChangeIntake<Int>()
+      for i in 0..<slots { intake.note(pid: 1, window: nil, kind: .created, element: i, at: clock.t) }
+      // Past the table an app's notifications are counted by kind alone, with no element to ask.
+      for i in 0..<values { intake.note(pid: 1, window: nil, kind: .value, element: 1000 + i, at: clock.t) }
+      for i in 0..<5 { intake.note(pid: 1, window: nil, kind: .layout, element: 2000 + i, at: clock.t) }
+      return intake.drain()
+    }
+    var asked: [Int] = []
+    log.drain(storm(values: 0), keyboard: { _ in .clear }, read: { element, _ in asked.append(element); return app.elements[element] ?? ChangeRead() })
+    XCTAssertEqual(asked.sorted(), Array(0..<slots), "only an element that was told apart is asked")
+    let first = try log.read(window: 7, after: cursor)
+    XCTAssertEqual(first.entries.map(\.kind), [.layout], "what is not a value or a selection is logged for the app as before")
+    XCTAssertEqual(first.entries.first?.count, 5)
+    XCTAssertNil(first.entries.first?.role)
+    XCTAssertEqual(first.entries.first?.appWide, true)
+    XCTAssertEqual(first.heard, 5)
+    // With values among them: they are of elements nobody read, and nothing of that drain is logged.
+    clock.t += 1
+    log.drain(storm(values: 12), keyboard: { _ in .clear }, read: { element, _ in app.elements[element] ?? ChangeRead() })
+    let second = try log.read(window: 7, after: first.seq)
+    XCTAssertTrue(second.entries.isEmpty)
+    XCTAssertEqual(second.heard, 5)
+    XCTAssertEqual(second.notify, .off("unread"))
+  }
+
+  func testWhatFeedsALogIsSaidInOnePlace() throws {
+    let clock = Clock()
+    let log = makeLog(clock: clock)
+    log.begin(window: 7, pid: 1, notify: .webOff)
+    let cursor = try log.read(window: 7, after: nil).seq
+    log.keyboard(pid: 1, .secure)
+    // The observer looks at an app again whenever a caller asks, and says what it found. That does not put the app
+    // back on while its keyboard is in a password field.
+    log.setNotify(pid: 1, .on)
+    XCTAssertEqual(try log.read(window: 7, after: cursor).notify, .off("password"))
+    log.setNotify(pid: 1, .webOff)
+    XCTAssertEqual(try log.read(window: 7, after: cursor).notify, .off("password"))
+    // A log that begins for another window of the app says the same.
+    log.begin(window: 8, pid: 1)
+    XCTAssertEqual(try log.read(window: 8, after: nil).notify, .off("password"))
+    // What the observer said last holds once the app is logged again.
+    log.setNotify(pid: 1, .on)
+    log.keyboard(pid: 1, .clear)
+    clock.t += ChangeLog.quietFloor
+    log.keyboard(pid: 1, .clear)
+    XCTAssertEqual(try log.read(window: 8, after: nil).notify, .on)
+    XCTAssertTrue(try log.read(window: 7, after: cursor).gap)
+    // An app that is not observed says why it is not, whatever is read of its keyboard.
+    log.setNotify(pid: 1, .off("no_grant"))
+    log.keyboard(pid: 1, .secure)
+    XCTAssertEqual(try log.read(window: 7, after: nil).notify, .off("no_grant"))
+    // With an app's last log goes what was known of its keyboard.
+    log.end(window: 7)
+    log.end(window: 8)
+    log.begin(window: 7, pid: 1, notify: .on)
+    XCTAssertEqual(try log.read(window: 7, after: nil).notify, .on)
+    // A read of the keyboard of an app that has no log is nothing.
+    XCTAssertNil(log.keyboard(pid: 3, .secure))
+  }
+
+  /// No test runs the helper's observers. What these hold of the live files is read from their source: everything
+  /// the observers heard and read goes to the log, which decides, and a helper that does so says it in its hello.
+  func testTheObserversHandWhatTheyHeardAndReadToTheLog() throws {
+    let sources = URL(fileURLWithPath: "\(#filePath)").deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent("Sources/clara-screen")
+    let source = try String(contentsOf: sources.appendingPathComponent("AXWatch.swift"), encoding: .utf8)
+    XCTAssertTrue(source.contains("changes.drain(buckets, keyboard:"))
+    XCTAssertTrue(source.contains("changes.keyboard(pid: pid, Self.keyboard(o.keys))"))
+    for call in [".append(", "ChangeNote(", "ChangeLog.route("] {
+      XCTAssertFalse(source.contains(call), "AXWatch.swift must not use \(call)")
+    }
+    // Where the file says what feeds an app's logs, it has read where the app's keyboard is on the line before.
+    let lines = source.components(separatedBy: "\n")
+    let says = lines.indices.filter { lines[$0].contains("changes.setNotify(pid: pid, Self.feeds(") }
+    XCTAssertEqual(says.count, 2)
+    for i in says where i > 0 { XCTAssertTrue(lines[i - 1].contains("sample(pid)"), "line \(i + 1)") }
+    let app = try String(contentsOf: sources.appendingPathComponent("App.swift"), encoding: .utf8)
+    XCTAssertTrue(app.contains("\"changes\": true,"))
+    XCTAssertTrue(app.contains("\"changes_quiet\": true,"))
   }
 
   func testAChangeGoesToTheLogOfItsOwnWindowOnly() {
