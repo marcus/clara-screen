@@ -419,7 +419,19 @@ export interface LookOptions {
   crop?: Frame | ShotRegion
 }
 export interface LookResult {
-  shot: string; path: string; size: { width: number; height: number }; scale: number; window: number; generation?: number; ax?: string
+  shot: string; path: string; size: { width: number; height: number }; scale: number; window: number; generation?: number
+  /**
+   * With `annotate`: the legend of the marks drawn on the picture. It is the window's tree as a read lists it, a
+   * line for each element with its ref, role, label, value and state, and so it is given only to a caller that may
+   * read that tree without anyone being asked (`observe.ax`).
+   */
+  ax?: string
+  /**
+   * With `annotate`, in place of `ax`: why the legend was left out. The picture has its marks all the same. The
+   * word is the code a read of the tree would be refused with (`policy_denied`), or `needs_approval` where a
+   * person would be asked for the read: a look asks nobody for it, and `desktop_ax` does.
+   */
+  axWithheld?: string
   /** Other windows fully cover this image's region. Pixels may be stale even when AX is live. */
   occluded?: boolean
   occludedBy?: number[]
@@ -2912,7 +2924,7 @@ export class DesktopSession {
         id, caller: caller.id, kind: 'window', window: options.window, frame: reply.frame, scale: reply.scale, size: reply.size, at, path: reply.path,
         ...(reply.windowFrame ? { windowFrame: reply.windowFrame } : {}), ...(reply.generation !== undefined ? { generation: reply.generation } : {}),
       }
-      result = { shot: id, path: reply.path, size: reply.size, scale: reply.scale, window: options.window, ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.ax ? { ax: reply.ax } : {}) }
+      result = { shot: id, path: reply.path, size: reply.size, scale: reply.scale, window: options.window, ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...this.legend(caller, info, reply.ax) }
       if (reply.raw.occluded === true) {
         result.occluded = true
         const covers = reply.raw.occludedBy ?? reply.raw.occluded_by
@@ -2927,8 +2939,24 @@ export class DesktopSession {
     if (after) shot.after = true
     this.shots.add(shot)
     this.foregroundHolds.get(caller.id)?.looks.add(id)
-    this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id, ...(after ? { after: true } : {}) } })
+    this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id, ...(after ? { after: true } : {}), ...(result.axWithheld ? { axWithheld: result.axWithheld } : {}) } })
     return result
+  }
+
+  /**
+   * The legend of an annotated look, for the caller it may go to. The helper draws a mark on each element and
+   * sends the window's tree with the picture, as a read lists it: roles, labels, the values of fields, state. That
+   * is more than the picture shows (a label that is not drawn, the whole window when the picture is a crop of it),
+   * and it is what `observe.ax` decides, whatever let the look through. So the text goes only to a caller that may
+   * read this window's tree without anyone being asked. Any other gets the picture with its marks and one word for
+   * why the text is not there. Nobody is asked: a look that was allowed does not wait on a second question, and a
+   * read of the tree asks for itself.
+   */
+  private legend(caller: Caller, info: WindowInfo, ax: string | undefined): Pick<LookResult, 'ax' | 'axWithheld'> {
+    if (!ax) return {}
+    const decision = this.policy.evaluate({ caller, actionClass: 'observe.ax', ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false })
+    if (decision.effect === 'allow') return { ax }
+    return { axWithheld: decision.effect === 'prompt' ? 'needs_approval' : refusalFor(decision).code }
   }
 
   /**

@@ -5051,6 +5051,50 @@ test('look keeps the shot and reports native occlusion only for the captured reg
   await session.close()
 })
 
+test('an annotated look gives its legend to a caller that may read the tree, and the picture with its marks to one that may only look', async () => {
+  // The helper draws a mark on each element and sends the window's tree with the picture, as a read lists it.
+  const legendary = (made: ReturnType<typeof sessionFor>) => {
+    const request = made.desktop.request.bind(made.desktop)
+    made.desktop.request = async (op, fields) => {
+      const reply = await request(op, fields)
+      return op === 'capture' && fields?.annotate === true ? { ...reply, ax: TREE, refs: 5, truncated: false } : reply
+    }
+    return made
+  }
+  // A caller that may look and may read: the legend comes with the picture as it did, and nothing says otherwise.
+  const both = legendary(sessionFor())
+  const read = await both.session.look(alice, { window: MAIL, annotate: true })
+  assert.deepEqual([read.ax, 'axWithheld' in read, both.desktop.of('capture').at(-1)!.annotate], [TREE, false, true])
+  assert.deepEqual(both.audit.filter(e => e.event === 'screen.look').map(e => e.detail), [{ window: MAIL, shot: read.shot }])
+  // A look that is not annotated has neither key.
+  const plain = await both.session.look(alice, { window: MAIL })
+  assert.deepEqual(['ax' in plain, 'axWithheld' in plain], [false, false])
+  await both.session.close()
+
+  // A caller that may look and may not read the tree, by a rule that denies the read or by one that asks a person
+  // for it. The picture is taken with its marks. The text of the marks is the tree (roles, labels, the values of
+  // fields), so it is not handed over, and one word says why.
+  const effects = new PolicyEngine().profileFor(alice).profile.effects
+  for (const [ax, word] of [['deny', 'policy_denied'], ['prompt', 'needs_approval']] as const) {
+    const asked: string[] = []
+    const made = legendary(sessionFor({
+      config: { profiles: { looks: { name: 'looks', description: 'Looks, and reads no tree unasked', effects: { ...effects, 'observe.ax': ax } } }, defaultProfile: 'looks' },
+      approvals: { requestApproval: async request => { asked.push(request.actionClass); return { approved: true } } },
+    }))
+    const look = await made.session.look(alice, { window: MAIL, annotate: true })
+    assert.deepEqual([look.path, 'ax' in look, look.axWithheld, made.desktop.of('capture').at(-1)!.annotate], ['/tmp/shot-11.jpg', false, word, true], ax)
+    assert.equal(/Subject|Inbox|AXButton/.test(JSON.stringify(look)), false, 'no role or label of the tree is in the answer')
+    // Nobody is asked for a read by a look, no read is made, and the trail has the look with the same word.
+    assert.deepEqual([asked, made.desktop.of('ax_tree').length], [[], 0], ax)
+    assert.deepEqual(made.audit.filter(e => e.event === 'screen.look').map(e => [e.actionClass, e.detail]), [['observe.pixels', { window: MAIL, shot: look.shot, axWithheld: word }]], ax)
+    assert.equal(made.audit.some(e => e.event === 'policy.decision' && e.actionClass === 'observe.ax'), false, 'no decision is written for a read that nobody made')
+    // The read itself is refused, or asked for, as it always was.
+    if (ax === 'deny') await assert.rejects(made.session.ax(alice, { window: MAIL }), refusal('policy_denied'))
+    else assert.deepEqual([(await made.session.ax(alice, { window: MAIL })).text, asked], [TREE, ['observe.ax']])
+    await made.session.close()
+  }
+})
+
 test('a crop given in the pixels of an earlier look reaches the helper in window points, also from inside a crop', async () => {
   const { session, desktop } = sessionFor()
   // This helper crops: the image is the rectangle asked for, at 4 pixels a point.
