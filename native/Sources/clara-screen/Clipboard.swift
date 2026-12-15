@@ -27,7 +27,18 @@ struct Clipboard {
     let text: String?
     let types: [String]?
     let restoration: Restoration
+    /// The board holds an item marked concealed, and nothing of it was read (`read`).
+    var concealed = false
   }
+
+  /// The marks an app puts on what it writes to say that it is not the person's to keep (nspasteboard.org).
+  /// Transient is content that is on the board only for a moment: the text this type stages for a paste, and what
+  /// another tool stages the same way. Concealed is a secret, as a password manager's copy.
+  static let transientMark = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+  static let concealedMark = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+
+  /// Whether anything on the board carries `mark`. A look at type names only: no data is asked for.
+  private func marked(_ mark: NSPasteboard.PasteboardType) -> Bool { board.types?.contains(mark) == true }
 
   // A Copy callback can enter Runner while another Runner operation tries to paste.
   // Never wait for this lock, including on reentry from the same thread.
@@ -159,7 +170,11 @@ struct Clipboard {
     guard canRead else { return .failure(Failure(.accessDenied)) }
     return Self.onBoard {
       let count = board.changeCount
-      let result = contents(includeTypes: includeTypes)
+      // An item marked concealed is a secret. It is not read, and the answer says only that it is there: no text,
+      // no length and no type names, since what is returned here goes into an agent's answer and onto its trail.
+      let result: Result<Content, Code> = marked(Self.concealedMark)
+        ? .success(Content(text: nil, types: nil, restoration: .notRequested, concealed: true))
+        : contents(includeTypes: includeTypes)
       guard board.changeCount == count else { return .failure(Failure(.changed, .skippedChanged)) }
       return result.mapError { Failure($0) }
     }
@@ -300,7 +315,7 @@ struct Clipboard {
     case .failure(let failure): return .failure(failure)
     case .success(let was): saved = was.items
     }
-    let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    let transient = Self.transientMark
     let (count, staged) = Self.onBoard {
       Self.ownWrites += 1
       let count = board.declareTypes([.string, transient], owner: nil)
@@ -352,11 +367,18 @@ struct Clipboard {
   /// on it is looked at again until it holds something, for `moment` at most. One that stays empty that long is
   /// empty. A board that this process left empty itself is saved at first sight: its last restore still owns it,
   /// so nobody has cleared it since, and the wait is paid once after another's clear and not on every paste.
+  ///
+  /// A board that is marked transient or concealed is not saved at all, and the answer is `busy` with nothing read
+  /// from it. What is on it is not the person's to put back: a tool's staged text would go back to them as their
+  /// own, over what that tool was about to put back, and a secret would be read and written again under a new
+  /// count and owner. So a paste stages and presses nothing there, and a copy sends nothing. The text this type
+  /// stages carries the transient mark itself, so a second helper stands off from it the same way.
   private func save() -> Result<(count: Int, items: [NSPasteboardItem]), Failure> {
     var deadline: ContinuousClock.Instant?
     while true {
       let (look, cleared): (Result<(count: Int, items: [NSPasteboardItem]), Failure>, Bool) = Self.onBoard {
         let count = board.changeCount
+        if marked(Self.transientMark) || marked(Self.concealedMark) { return (.failure(Failure(.busy)), false) }
         switch snapshot() {
         case .failure(let code): return (.failure(Failure(code)), false)
         case .success(let items):
@@ -547,6 +569,7 @@ extension Clipboard {
         var reply: JSON = ["restoration": content.restoration.rawValue]
         reply["text"] = content.text
         reply["types"] = content.types
+        if content.concealed { reply["concealed"] = true }
         return reply
       } catch let failure as Failure {
         let code: ErrorCode = deliveryError ?? (failure.code == .timeout ? .timeout :

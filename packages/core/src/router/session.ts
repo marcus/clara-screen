@@ -303,6 +303,8 @@ export interface ClipboardResult {
   text?: string
   types?: string[]
   clipboardChanged?: boolean
+  /** A read found an item marked concealed on the clipboard, as a password manager marks a secret it copies. Nothing of it was read, so neither `text` nor `types` comes with this. */
+  concealed?: true
 }
 
 /** The kinds of JavaScript dialog a page shows (PageDialog.type), as a `dialog` act may name the one it answers. */
@@ -1950,8 +1952,11 @@ export class DesktopSession {
       const restoration = window ? 'restored' : 'notRequested'
       if (reply.restoration !== restoration) throw new ScreenRefusal('unavailable', 'Missing clipboard receipt')
       const result: ClipboardResult = { restoration }
-      if (action !== 'write' && typeof reply.text === 'string') result.text = reply.text
-      if (fields.include_types && Array.isArray(reply.types) && reply.types.every((s: unknown) => typeof s === 'string')) result.types = reply.types
+      // An answer that says the clipboard holds an item marked concealed hands on nothing of it, whatever came beside that word.
+      const concealed = reply.concealed === true
+      if (concealed) result.concealed = true
+      if (!concealed && action !== 'write' && typeof reply.text === 'string') result.text = reply.text
+      if (!concealed && fields.include_types && Array.isArray(reply.types) && reply.types.every((s: unknown) => typeof s === 'string')) result.types = reply.types
       if (reply.clipboard_changed === true) result.clipboardChanged = true
       if (window) this.leases.touch(window)
       this.record('screen.clipboard', caller, { ...audit, effect: restoration })

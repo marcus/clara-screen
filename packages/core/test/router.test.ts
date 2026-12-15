@@ -6722,6 +6722,22 @@ test('a stop that comes while a person is asked about the clipboard: a yes after
   }
 })
 
+test('a read of a clipboard that holds an item marked concealed says so, and hands on no text and no type names', async () => {
+  const { desktop, session, audit } = sessionFor({ config: typist('allow') })
+  const request = desktop.request.bind(desktop)
+  const read = () => session.clipboard(alice, { action: 'read', includeTypes: true })
+  desktop.request = async (op, fields) => op === 'clipboard' ? { restoration: 'notRequested', concealed: true } : request(op, fields)
+  assert.deepEqual(await read(), { restoration: 'notRequested', concealed: true })
+  // A helper that says concealed and sends the text beside it is not believed for the text.
+  desktop.request = async (op, fields) => op === 'clipboard' ? { restoration: 'notRequested', concealed: true, text: 'synthetic-passphrase', types: ['public.utf8-plain-text'] } : request(op, fields)
+  assert.deepEqual(await read(), { restoration: 'notRequested', concealed: true })
+  assert.equal(JSON.stringify(audit).includes('synthetic-passphrase'), false, 'the audit holds nothing of it')
+  // A clipboard with nothing concealed on it is read as before.
+  desktop.request = async (op, fields) => op === 'clipboard' ? { restoration: 'notRequested', text: 'plain', types: ['public.utf8-plain-text'] } : request(op, fields)
+  assert.deepEqual(await read(), { restoration: 'notRequested', text: 'plain', types: ['public.utf8-plain-text'] })
+  await session.close()
+})
+
 test('a stop that comes while a person is asked about quitting an app that is not running: the answer is the stop, not that the app has quit', async () => {
   const quit = (session: DesktopSession, who: Caller) => session.quit(who, { app: 'Ledger', timeoutMs: 0 })
   // Asked as an act behind the other windows.
