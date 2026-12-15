@@ -3289,6 +3289,21 @@ final class AXBorrowRunnerTests: XCTestCase {
     XCTAssertEqual(performed("pop.m", "AXCancel"), 1)
   }
 
+  func testARefusalNeverSaysTheFrontIsBackWhileAMenuItPutUpHoldsTheKeyboard() {
+    // The press that puts up the menu brings its app forward as well. The act fails with the menu still up: the
+    // front goes back to the person's app, and the refusal still says that the keyboard is not back.
+    popUp(["Main deck", "Upper deck"], value: "", listsClosed: false, web: true)
+    mac.menuCancelCloses = false
+    let draw = mac.onPress
+    mac.onPress = { [unowned self] e in draw?(e); if e == "pop" { mac.front = 200 } }
+    let stuck = error { try self.choose("pop", "Lunch") }
+    XCTAssertEqual(stuck?.extra["reason"] as? String, "option_not_found")
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(stuck?.extra["took_focus"] as? Bool, true)
+    XCTAssertEqual(stuck?.extra["focus_restored"] as? Bool, false, "the menu still holds the keyboard")
+    XCTAssertEqual(stuck?.extra["closed"] as? Bool, false)
+  }
+
   func testARowIsNotPressedOnceItsOptionTookAPress() throws {
     // The option takes a press, and so does the row around it. The option's press was accepted and nothing shows
     // it: the row is not pressed as well, for that would be the same choice a second time.

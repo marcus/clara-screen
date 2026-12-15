@@ -88,8 +88,10 @@ extension RunnerTests {
       mac.front = 200
     }
     let reply = try act(.press, ref("item"))
-    XCTAssertEqual(reply["took_focus"] as? Bool, false)
-    held.removeFirst()()
+    XCTAssertEqual(reply["took_focus"] as? Bool, true, "the owner is in front where another app was: said, with the reason")
+    XCTAssertEqual(reply["focus_restored"] as? Bool, false)
+    XCTAssertEqual(reply["focus_note"] as? String, Left.clicked.note)
+    XCTAssertTrue(held.isEmpty, "the reply said it: no watch is left to say it again")
     XCTAssertTrue(late.isEmpty)
     XCTAssertEqual(mac.front, 200)
     XCTAssertFalse(mac.log.contains("activate 100"))
@@ -205,6 +207,22 @@ extension RunnerTests {
     XCTAssertEqual(mac.front, 100)
     XCTAssertEqual(late.first?["pid"] as? Int, 200)
     XCTAssertEqual(late.first?["restored"] as? Bool, true)
+  }
+
+  func testBackgroundLaunchHandsTheFrontBackWhateverThePersonPressedJustBefore() {
+    watchTimerLaunch()
+    // A person who is writing presses Return and clicks in their own app every few seconds. Neither is read as
+    // what opened the app that the launch brought forward.
+    leases.noteOpenInput(now: t0.addingTimeInterval(0.1))
+    let click = t0.addingTimeInterval(0.2)
+    leases.noteSwitchInput(now: click, click: true)
+    leases.placeSwitchInput(at: click, pid: 100)
+    mac.front = 200
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(late.first?["launch"] as? String, "request")
+    XCTAssertEqual(late.first?["restored"] as? Bool, true)
+    XCTAssertNil(late.first?["user_input"])
   }
 
   func testLaunchWatchThatHasRunOutIsArmedAnewRightBeforeTheAppIsAskedForAWindow() {

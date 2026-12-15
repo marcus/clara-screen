@@ -343,24 +343,59 @@ final class ForegroundHandoffTests: XCTestCase {
     XCTAssertEqual(mac.front, 100)
   }
 
-  func testAHoldDoesNotTakeOverWhatAnActLeftInFrontForThePersonsOwnKey() throws {
+  func testAHoldDoesNotTakeOverWhatAnActLeftInFrontForASwitchOfThePersonsOwn() throws {
     try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
     mac.nodes["ok"] = NodeInfo(role: "AXButton", label: "OK", actions: ["AXPress"], frame: CGRect(x: 150, y: 150, width: 60, height: 30))
     runner.refs.observe(7, size: mac.windows[7]!.frame.size)
     var a = ActRequest(op: .click, window: 7); a.lease = "L"; a.target = .ref(runner.refs.ref(for: "ok", window: 7))
-    leases.noteOpenInput(now: t.addingTimeInterval(-0.4))     // the person presses Return where they are
-    mac.onPerform = { [unowned self] _ in mac.front = 200 }   // and the act's app comes forward as the act runs
+    leases.noteSwitchInput(now: t.addingTimeInterval(0.1))    // the person presses a shortcut as the act begins
+    // and the act's app is in front half a second into the act
+    mac.onPerform = { [unowned self] _ in mac.front = 200; t += 0.5 }
     let reply = try runner.act(a)
     mac.onPerform = nil
     XCTAssertEqual(reply["took_focus"] as? Bool, true)
     XCTAssertEqual(reply["focus_restored"] as? Bool, false)
-    XCTAssertEqual(reply["focus_note"] as? String, Runner<FakeMac>.FrontLeft.opened.note)
-    t += 3   // the key is older now than a hold looks back for: what the act left to the person stays theirs
+    XCTAssertEqual(reply["focus_note"] as? String, Runner<FakeMac>.FrontLeft.switched.note)
+    // The shortcut is from before the act ended, where a hold begins to count: only that the act left its app
+    // to the person keeps it theirs.
     _ = try runner.setForegroundLease(fg())
     XCTAssertEqual(try foregroundClick()["took_focus"] as? Bool, false)
     XCTAssertNil(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))))
     XCTAssertEqual(mac.front, 200)
     XCTAssertFalse(mac.log.contains("activate 100"))
+  }
+
+  func testAHoldTakesOverWhatItsAgentsLastActLeftInFrontWhateverThePersonPressedSince() throws {
+    try pressThatLeavesTheAppInFront()
+    leases.noteOpenInput(now: t.addingTimeInterval(0.1))      // their Return goes into the app that was left in front
+    _ = try runner.setForegroundLease(fg())
+    XCTAssertEqual(try foregroundClick()["took_focus"] as? Bool, true)
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)
+    XCTAssertEqual(mac.front, 100)
+  }
+
+  func testAHoldTakesOverWhatAnActOfTheHelpersOwnOwedWhateverThePersonPressedJustBefore() throws {
+    try backgroundPress()
+    leases.noteOpenInput(now: t.addingTimeInterval(0.1))      // the person presses Return where they are
+    mac.front = 200                                            // and the act's app comes forward, late
+    _ = try runner.setForegroundLease(fg())
+    XCTAssertEqual(try foregroundClick()["took_focus"] as? Bool, true)
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)
+    XCTAssertEqual(mac.front, 100)
+  }
+
+  func testAHoldJudgesAPageActsHandBackByTheLaunchBesideIt() throws {
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+    mac.apps[200] = ("Target", "com.example.target")
+    runner.watchFront(window: 7, token: "act-1", agent: clara)   // a page act past the helper
+    t += 0.1
+    runner.watchLaunch(bundle: "com.example.target", token: "open-1", agent: clara)   // and a launch of the same app
+    leases.noteOpenInput(now: t.addingTimeInterval(0.1))          // the person presses Return where they are
+    mac.front = 200
+    _ = try runner.setForegroundLease(fg())
+    XCTAssertEqual(try foregroundClick()["took_focus"] as? Bool, true, "a launch brings its app forward itself")
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)
+    XCTAssertEqual(mac.front, 100)
   }
 
   func testAHoldLeavesAloneWhatAnActLeftInFrontSomeTimeAgo() throws {
@@ -391,6 +426,19 @@ final class ForegroundHandoffTests: XCTestCase {
     mac.apps[200] = ("Target", "com.example.target")
     runner.watchFront(window: 7, token: "act-1", agent: clara)   // a page act past the helper
     leases.noteOpenInput(now: t.addingTimeInterval(0.1))          // the person presses Return where they are
+    mac.front = 200
+    _ = try runner.setForegroundLease(fg())
+    XCTAssertEqual(try foregroundClick()["took_focus"] as? Bool, false)
+    XCTAssertNil(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))))
+    XCTAssertEqual(mac.front, 200, "the person's own doing is not undone")
+    XCTAssertFalse(mac.log.contains("activate 100"))
+  }
+
+  func testAHoldDoesNotTakeOverAFrontThatASwitchOfThePersonsJustBeforeTheWatchMayExplain() throws {
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+    mac.apps[200] = ("Target", "com.example.target")
+    leases.noteSwitchInput(now: t.addingTimeInterval(-0.1))      // Command-Tab: the app is on its way forward
+    runner.watchFront(window: 7, token: "act-1", agent: clara)   // and a page act past the helper begins
     mac.front = 200
     _ = try runner.setForegroundLease(fg())
     XCTAssertEqual(try foregroundClick()["took_focus"] as? Bool, false)
@@ -457,6 +505,23 @@ final class ForegroundHandoffTests: XCTestCase {
     mac.activateWorks = false
     XCTAssertEqual(runner.readFront(token: "act-1")["focus_restored"] as? Bool, false)
     mac.activateWorks = true
+    _ = try runner.setForegroundLease(fg())
+    XCTAssertEqual(try foregroundClick()["took_focus"] as? Bool, true)
+    XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)
+    XCTAssertEqual(mac.front, 100)
+  }
+
+  func testAHoldTakesOverAFrontAWatchCouldNotHandBackWhateverThePersonPressedSince() throws {
+    try leases.set(Lease(id: "L", agent: clara, window: 7, expires: t.addingTimeInterval(600)))
+    mac.apps[200] = ("Target", "com.example.target")
+    runner.watchFront(window: 7, token: "act-1", agent: clara)
+    mac.front = 200
+    mac.activateWorks = false
+    XCTAssertEqual(runner.readFront(token: "act-1")["focus_restored"] as? Bool, false)
+    mac.activateWorks = true
+    // The look judged the front the act's doing and could not hand it back. The app has been in front since,
+    // so the person's Return after that did not open it.
+    leases.noteOpenInput(now: t.addingTimeInterval(0.1))
     _ = try runner.setForegroundLease(fg())
     XCTAssertEqual(try foregroundClick()["took_focus"] as? Bool, true)
     XCTAssertEqual(runner.foregroundEnded(try XCTUnwrap(leases.clear("F"))), true)

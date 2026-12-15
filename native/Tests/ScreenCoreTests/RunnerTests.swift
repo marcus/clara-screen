@@ -533,19 +533,30 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(late.first?["user_input"] as? Bool, true)
   }
 
-  func testAClickInUsersOwnFrontAppJustBeforeLeavesWhatCameForwardInFront() throws {
+  func testAClickInUsersOwnFrontAppDoesNotStopTheRestore() throws {
     holdWatches()
     _ = try act(.click, ref("ok"))
-    // A click in the current app cannot switch apps by itself. It can open what then comes forward, a link or a
-    // file, so for as long as an act's own input is given it explains the app in front.
+    // A click in the current app cannot switch apps. After an act of the helper's own it is not read as what
+    // opened the app that came forward either: what the act sent is what brings its app forward.
     leases.noteSwitchInput(now: t0.addingTimeInterval(0.3), click: true)
     leases.placeSwitchInput(at: t0.addingTimeInterval(0.3), pid: 100)
     mac.front = 200
     held.removeFirst()()
-    XCTAssertEqual(mac.front, 200)
-    XCTAssertFalse(mac.log.contains("activate 100"))
-    XCTAssertEqual(late.first?["restored"] as? Bool, false)
-    XCTAssertEqual(late.first?["user_input"] as? Bool, true)
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(late.first?["restored"] as? Bool, true)
+    XCTAssertNil(late.first?["user_input"])
+  }
+
+  func testThePersonsReturnDoesNotStopTheRestoreAfterAnActOfTheHelpersOwn() throws {
+    holdWatches()
+    _ = try act(.click, ref("ok"))
+    leases.noteOpenInput(now: t0.addingTimeInterval(0.3))       // a person who is writing presses Return all the time
+    mac.front = 200
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(late.first?["restored"] as? Bool, true)
+    XCTAssertNil(late.first?["user_input"])
+    XCTAssertNil(late.first?["note"])
   }
 
   func testAnOlderClickInUsersOwnFrontAppDoesNotStopTheRestore() throws {
@@ -559,15 +570,143 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(late.first?["restored"] as? Bool, true)
   }
 
-  func testAnActLeavesItsAppInFrontWhenThePersonsKeyJustBeforeMayHaveOpenedIt() throws {
+  func testAnActHandsItsAppsFrontBackWhateverThePersonPressedJustBefore() throws {
     mac.stealFocusOnFocus = true                                // the act's app comes forward while the act runs
     leases.noteOpenInput(now: t0.addingTimeInterval(-0.4))      // and the person pressed Return a moment before
+    let click = t0.addingTimeInterval(0.1)
+    leases.noteSwitchInput(now: click, click: true)
+    leases.placeSwitchInput(at: click, pid: 100)                // and clicked in the app they are in
     let r = try act(.type, ref("field")) { $0.text = "hi" }
     XCTAssertEqual(r["took_focus"] as? Bool, true)
-    XCTAssertEqual(r["focus_restored"] as? Bool, false, "never said as handed back")
-    XCTAssertEqual(r["focus_note"] as? String, Left.opened.note)
+    XCTAssertEqual(r["focus_restored"] as? Bool, true, "the act's own focus write brought it forward, not their key")
+    XCTAssertNil(r["focus_note"])
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertTrue(mac.log.contains("activate 100"))
+  }
+
+  // MARK: an act whose app is in front where another was says so, in its reply or in its refusal
+
+  func testAnActSaysAFrontItLeftForASwitchOfThePersonsOwn() throws {
+    holdWatches()
+    mac.stealFocusOnFocus = true                                // the act's app comes forward while the act runs
+    leases.noteSwitchInput(now: t0.addingTimeInterval(0.1))     // and the person pressed a shortcut since it began
+    let r = try act(.type, ref("field")) { $0.text = "hi" }
+    XCTAssertEqual(r["took_focus"] as? Bool, true, "never took_focus false with the app left in front")
+    XCTAssertEqual(r["focus_restored"] as? Bool, false)
+    XCTAssertEqual(r["focus_note"] as? String, Left.switched.note)
     XCTAssertEqual(mac.front, 200)
     XCTAssertFalse(mac.log.contains("activate 100"))
+    XCTAssertTrue(held.isEmpty, "the reply said it: no watch is left to say it again")
+  }
+
+  func testAnActSaysAFrontItLeftBecauseThePersonClickedInTheApp() throws {
+    mac.stealFocusOnFocus = true
+    let click = t0.addingTimeInterval(0.1)
+    leases.noteSwitchInput(now: click, click: true)
+    leases.placeSwitchInput(at: click, pid: 200)                // the person clicked in the app that came forward
+    let r = try act(.type, ref("field")) { $0.text = "hi" }
+    XCTAssertEqual(r["took_focus"] as? Bool, true)
+    XCTAssertEqual(r["focus_restored"] as? Bool, false)
+    XCTAssertEqual(r["focus_note"] as? String, Left.clicked.note)
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertFalse(mac.log.contains("activate 100"))
+  }
+
+  func testAClickOfThePersonsThatIsNotPlacedYetIsSaidAsASwitch() throws {
+    mac.stealFocusOnFocus = true
+    leases.noteSwitchInput(now: t0.addingTimeInterval(0.1), click: true)   // its hit test does not come back
+    let r = try act(.type, ref("field")) { $0.text = "hi" }
+    XCTAssertEqual(r["took_focus"] as? Bool, true)
+    XCTAssertEqual(r["focus_restored"] as? Bool, false)
+    XCTAssertEqual(r["focus_note"] as? String, Left.switched.note)
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertFalse(mac.log.contains("activate 100"))
+  }
+
+  func testAClickOfThePersonsThatIsPlacedALookLaterInTheirOwnAppDoesNotStopTheRestore() throws {
+    holdWatches()
+    mac.stealFocusOnFocus = true
+    runner.lateFocusPoll = 0.0725                               // a length that no other wait of this act has
+    let click = t0.addingTimeInterval(0.1)
+    leases.noteSwitchInput(now: click, click: true)             // its hit test has not come back when the act looks
+    mac.onPause = { [unowned self] in if mac.paused.last == 0.0725 { leases.placeSwitchInput(at: click, pid: 100) } }
+    let r = try act(.type, ref("field")) { $0.text = "hi" }
+    XCTAssertEqual(r["took_focus"] as? Bool, true)
+    XCTAssertEqual(r["focus_restored"] as? Bool, true, "in the app they were in: it did not bring the act's app forward")
+    XCTAssertNil(r["focus_note"])
+    XCTAssertEqual(mac.front, 100)
+  }
+
+  /// A press that opens a dialog: its app comes forward for the dialog, and the press does not return while the
+  /// dialog is up. The act ends as a timeout.
+  private func pressThatDoesNotReturn() -> ScreenError? {
+    mac.onPerform = { [unowned self] _ in mac.front = 200 }
+    mac.axResult = .stillRunning
+    var refused: ScreenError?
+    XCTAssertThrowsError(try act(.click, ref("ok"))) { refused = $0 as? ScreenError }
+    XCTAssertEqual(refused?.code, .timeout)
+    return refused
+  }
+
+  func testAnActThatFailsHandsTheFrontBackWhateverThePersonPressedJustBefore() {
+    holdWatches()
+    leases.noteOpenInput(now: t0.addingTimeInterval(-0.4))      // the person pressed Return a moment before
+    let refused = pressThatDoesNotReturn()
+    XCTAssertEqual(mac.front, 100, "the person's next Return does not answer the dialog")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("activate") }, ["activate 100"])
+    XCTAssertEqual(refused?.extra["took_focus"] as? Bool, true, "and the refusal says what a reply would")
+    XCTAssertEqual(refused?.extra["focus_restored"] as? Bool, true)
+    XCTAssertNil(refused?.extra["focus_note"])
+    XCTAssertEqual(held.count, 1, "its app is watched for the two seconds after, as after any act")
+  }
+
+  func testAnActThatFailsSaysAFrontItLeftInItsRefusal() {
+    holdWatches()
+    leases.noteSwitchInput(now: t0.addingTimeInterval(0.1))     // a shortcut of the person's since the act began
+    let refused = pressThatDoesNotReturn()
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertFalse(mac.log.contains("activate 100"))
+    XCTAssertEqual(refused?.extra["took_focus"] as? Bool, true)
+    XCTAssertEqual(refused?.extra["focus_restored"] as? Bool, false)
+    XCTAssertEqual(refused?.extra["focus_note"] as? String, Left.switched.note)
+    XCTAssertTrue(held.isEmpty)
+  }
+
+  func testAnActThatFailsWhereTheFrontMayNotBeBroughtBackSaysSoInItsRefusal() throws {
+    // Another agent holds the foreground: the front is theirs to arrange, and the refusal says what a reply would.
+    try leases.set(Lease(id: "F", agent: Agent(id: "doc", name: "Doc", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    let refused = pressThatDoesNotReturn()
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") })
+    XCTAssertEqual(refused?.extra["took_focus"] as? Bool, true)
+    XCTAssertEqual(refused?.extra["focus_restored"] as? Bool, false)
+    XCTAssertNil(refused?.extra["focus_note"])
+  }
+
+  func testAnActThatThePersonsClickInItsWindowEndedSaysWhyItsAppIsInFront() {
+    mac.onPost = { [unowned self] _ in
+      mac.front = 200
+      _ = leases.noteUserInput(window: 7, now: t0.addingTimeInterval(1), kind: "click")
+    }
+    var refused: ScreenError?
+    XCTAssertThrowsError(try act(.type, nil) { $0.text = "abc" }) { refused = $0 as? ScreenError }
+    XCTAssertEqual(refused?.code, .userActive)
+    XCTAssertEqual(mac.front, 200, "theirs: not handed back")
+    XCTAssertFalse(mac.log.contains("activate 100"))
+    XCTAssertEqual(refused?.extra["took_focus"] as? Bool, true)
+    XCTAssertEqual(refused?.extra["focus_restored"] as? Bool, false)
+    XCTAssertEqual(refused?.extra["focus_note"] as? String, Left.clicked.note)
+  }
+
+  func testAnActThatFailsWithItsAppBehindSaysNothingOfTheFront() {
+    mac.axResult = .stillRunning
+    var refused: ScreenError?
+    XCTAssertThrowsError(try act(.click, ref("ok"))) { refused = $0 as? ScreenError }
+    XCTAssertEqual(refused?.code, .timeout)
+    XCTAssertNil(refused?.extra["took_focus"])
+    XCTAssertNil(refused?.extra["focus_restored"])
+    XCTAssertNil(refused?.extra["focus_note"])
+    XCTAssertTrue(mac.log.filter { $0.hasPrefix("activate") }.isEmpty)
   }
 
   func testWatchesForConcurrentActionsOnOtherWindowsBothStand() throws {
@@ -683,6 +822,12 @@ final class RunnerTests: XCTestCase {
     leases.noteOpenInput(now: at.addingTimeInterval(1))
     XCTAssertTrue(leases.openedSince(at, front: 300), "Return or Enter, wherever they are")
     XCTAssertEqual(leases.switchInput(since: at, front: 300, target: 200), .none, "and it is no shortcut: it switches no app by itself")
+    // A click in the app that came forward is theirs for certain only while nothing after it may have taken them
+    // away again.
+    leases.placeSwitchInput(at: at, pid: 200)
+    XCTAssertEqual(leases.switchInput(since: t0, front: 100, target: 200), .intoTarget, "Return after the click switches no app")
+    leases.noteSwitchInput(now: at.addingTimeInterval(2))
+    XCTAssertEqual(leases.switchInput(since: t0, front: 100, target: 200), .could, "a shortcut after the click: they may have left again")
   }
 
   func testUserClickingTheTargetIsNoGrab() throws {

@@ -428,6 +428,9 @@ final class Delivery {
   var pasteWithheld = false
   var combosSent = 0
   var typed = 0   // characters whose key went down
+  /// What became of the front for an act that failed after its app came forward: whether it was handed back, and
+  /// why not when the person's own input left it there. The refusal says it as a reply would (`act`).
+  var front: (restored: Bool, note: String?)?
   /// One look at the app's keyboard focus while text goes into a text field named by ref: what the app names, by
   /// role and label, when that is another element than the field. Set once the keyboard is on the field.
   var look: (() -> String?)?
@@ -526,8 +529,12 @@ public final class Runner<P: Platform> {
   enum FrontLeft: Equatable {
     /// A shortcut, a swipe or a click outside the app in front since the act began: the person may have switched.
     case switched
-    /// A click in the app in front, or Return or Enter, shortly before: the person may have opened it.
+    /// A click in the app in front, or Return or Enter, shortly before: the person may have opened it. Read by
+    /// a page act's watch alone, for a browser the person may be using too.
     case opened
+    /// A click of the person's in the app that came forward, or in the act's window: they are there themselves.
+    /// An act's own reply says it. A watch says nothing of a front that is the person's for certain.
+    case clicked
     /// The app came forward after its act's time.
     case late
     /// Everything is stopped, the screen is locked or a foreground hold is running: nothing is brought forward.
@@ -538,6 +545,7 @@ public final class Runner<P: Platform> {
       switch self {
       case .switched: return "the user clicked elsewhere, pressed a shortcut or swiped since the act began, so the app in front was left there"
       case .opened: return "the user clicked or pressed Return or Enter just before the app came forward, so it was left in front"
+      case .clicked: return "the user clicked in the app that came forward, so it was left in front"
       case .late: return "the app came forward after its act's time, so it was left in front"
       case .held: return "screen control is stopped, the screen is locked or a foreground hold is running, so no app was brought back"
       }
@@ -547,8 +555,9 @@ public final class Runner<P: Platform> {
   enum PersonsInput: Equatable { case none, pending, theirs, switched, opened }
   /// What a front watch found before it was read: whether the front was handed back, why not when it was left, and
   /// for a front left to the person's input (`opened`) where it would go back to, should the act say at its read
-  /// that it brought the app forward itself.
-  private struct FrontOutcome { var restored: Bool; var left: FrontLeft?; var owed: (back: Int32, brought: Int32)? }
+  /// that it brought the app forward itself, and when the look was that left it (`at`): the read hands back only
+  /// what a look just before it left.
+  private struct FrontOutcome { var restored: Bool; var left: FrontLeft?; var owed: (back: Int32, brought: Int32, at: Date)? }
   private var frontOutcomes: [String: FrontOutcome] = [:]
   /// The front an act of an agent took and could not hand back, for the foreground hold that follows it at once.
   private var unrestored: [String: (back: Int32, brought: Int32, at: Date)] = [:]
@@ -558,7 +567,9 @@ public final class Runner<P: Platform> {
   /// an app that `matches` be in front by `until` with nothing the person did since `since` to explain it. The hold
   /// ends every watch, so it takes over what they owed (`setForegroundLease`). `back` is the app that was in front
   /// at the watch's latest look.
-  private struct Owed { let back: Int32; let since: Date; let until: Date; let window: UInt32?; let matches: (Int32) -> Bool }
+  /// `front`: a front watch's. The person's input counts for it as it does for the watch (`checkWatch`): for the
+  /// two seconds before the look, and with their click or key just before as a reason to leave the front.
+  private struct Owed { let back: Int32; let since: Date; let until: Date; let window: UInt32?; var front = false; let matches: (Int32) -> Bool }
   private let watchLock = NSLock()
   private var watches: [Int: FocusWatch] = [:]   // one per recent action; actions on other windows run concurrently
   private var watchSeq = 0
@@ -686,6 +697,15 @@ public final class Runner<P: Platform> {
       if e.retryable == nil { e.retryable = !d.left }
       if d.typed > 0, e.extra["typed_chars"] == nil { e.extra["typed_chars"] = d.typed }
       if d.pasteWithheld { e = Self.keptFromPasting(e) }
+      // The app of an act that failed came forward: its refusal says so, as a reply does. Never as handed back
+      // where the refusal itself says it is not: a menu the act put up and could not close holds the keyboard,
+      // whichever app is in front.
+      if let front = d.front {
+        let restored = front.restored && (e.extra["focus_restored"] as? Bool ?? true)
+        e.extra["took_focus"] = true
+        e.extra["focus_restored"] = restored
+        if let note = front.note { e.extra["focus_note"] = note }   // there is a reason only where the front was left
+      }
       e.extra["input_sent"] = d.sent
       throw e
     }
@@ -821,18 +841,30 @@ public final class Runner<P: Platform> {
     let focusBefore = foreground ? nil : platform.focusedPid()
     // Whatever happens next, put the user's front app back if the action took it (Safari came forward on an AX focus).
     var focusReport: (took: Bool, restored: Bool) = (false, false)
-    // Why a front this act took was left as it is, when the person's own input may explain it.
+    // Why a front this act took was left as it is, when the person's own input may explain it: a switch of
+    // theirs (`switched`), or a click in the app that came forward (`clicked`).
     var focusLeft: FrontLeft?
     func restoreFocus() {
       guard let focusBefore, !focusReport.took || focusReport.restored,
             let after = platform.focusedPid(), after != focusBefore, watchPid == nil || after == watchPid else { return }
-      // A click that was allowed to bring its app forward (`borrow_focus`) did so itself: the front it borrowed
-      // goes back whatever the person pressed just before.
-      switch personsInput(since: start, back: focusBefore, brought: after, window: a.window, byAct: a.borrowFocus) {
-      case .none: break
-      // The person may have opened it themselves a moment ago: it stays in front, and the reply says so.
-      case .opened: focusReport = (true, false); focusLeft = .opened; return
-      case .pending, .theirs, .switched: return
+      // Where the person's own input may explain the app in front, it stays there, and the reply or the refusal
+      // says so with the reason. An act whose app is in front where another was never says that it took nothing:
+      // under its caller's own foreground hold no watch follows that could say it later.
+      //
+      // Their click in the app they were in, or Return or Enter just before, does not count here (`byAct`). An
+      // act of the helper's own brings its app forward by what it sends, a focus write into a WebKit page every
+      // time, and a person who is writing presses Return every few seconds: read as theirs, it would leave the
+      // agent's app in front in a large share of those acts, with their next keys going into it.
+      func input() -> PersonsInput { personsInput(since: start, back: focusBefore, brought: after, window: a.window, byAct: true) }
+      var doing = input()
+      // A click of theirs whose place is not known yet is given the time of one look: in the app they were in it
+      // explains nothing, and the front goes back. Still not placed after that, it is read as one that may have
+      // switched apps, as a watch reads it at its last look.
+      if doing == .pending { platform.pause(lateFocusPoll); doing = input() }
+      switch doing {
+      case .none, .opened: break   // `opened` is a page act's reason alone: not read here, and no reason to leave
+      case .theirs: focusReport = (true, false); focusLeft = .clicked; return
+      case .switched, .pending: focusReport = (true, false); focusLeft = .switched; return
       }
       // The front is not handed back over another agent's foreground lease, after a stop or under a locked
       // screen. The reply still says that it was taken.
@@ -841,11 +873,16 @@ public final class Runner<P: Platform> {
       platform.pause(0.15)
       focusReport = (true, platform.focusedPid() == focusBefore)
     }
-    var checked = false
+    var replied = false   // set as the reply is handed out: an act that leaves any other way has failed
     var sent = false   // input may have reached the app, so it may come forward later
     defer {
       if sent && (!menuBar || d.left) {
-        if !checked { restoreFocus() }
+        if !replied {
+          restoreFocus()
+          // The refusal says it as a reply would. Not for an act in front: its front belongs to the foreground
+          // lease, and only the end of that lease reports the hand-back.
+          if !foreground, focusReport.took { d.front = (focusReport.restored, focusLeft?.note) }
+        }
         if let focusBefore, !focusReport.took || focusReport.restored {
           watchFocus(.action(w, watchPid, lease), before: focusBefore, start: start)
         } else if focusLeft == nil, let focusBefore, let brought = platform.focusedPid(), brought != focusBefore {
@@ -1446,7 +1483,6 @@ public final class Runner<P: Platform> {
     }
     var reply: JSON = ["method_used": methodUsed, "generation": refs.generation(a.window)]
     restoreFocus()
-    checked = true
     if let focusBefore, focusBefore == watchPid, leases.userRecentlyActive(now: now()) {
       reply["target_already_front"] = true
     }
@@ -1634,6 +1670,7 @@ public final class Runner<P: Platform> {
     // Where the time went, in whole milliseconds. Only a reply has it: an act that is refused or fails says none.
     timing.mark(.evidence)
     reply["timing"] = timing.json
+    replied = true
     return reply
   }
 
@@ -2153,7 +2190,7 @@ public final class Runner<P: Platform> {
   ///
   /// `byAct`: the act itself says that it brought its app forward (a dialog it raised, a window it opened, a
   /// bring-to-front it sent). The person's click or key just before does not hold the hand-back then, at this look
-  /// or for what an earlier look left in front on that account.
+  /// or for what a look no longer ago than `lateFocusWatch` left in front on that account.
   public func readFront(token: String, byAct: Bool = false) -> JSON {
     let id = watchLock.withLock {
       watches.values.first {
@@ -2168,7 +2205,13 @@ public final class Runner<P: Platform> {
       watchLock.withLock { watches[id]?.left = looks(lateFocusWatch); watches[id]?.read = true }
     }
     guard var found = watchLock.withLock({ frontOutcomes.removeValue(forKey: token) }) else { return [:] }
-    if byAct, let owed = found.owed, !noHandbacks, platform.focusedPid() == owed.brought {
+    // What an earlier look left in front for the person's click or key goes back on the act's word only while that
+    // look is as near as an act's own input is given to bring its app forward. A watch can be read two minutes
+    // after it left an app in front, and the person may have been working in it since. Nor after a click of theirs
+    // in that app, or a switch of their own, since the look: they are there by their own doing now.
+    if byAct, let owed = found.owed, !noHandbacks, platform.focusedPid() == owed.brought,
+       now().timeIntervalSince(owed.at) <= lateFocusWatch,
+       personsInput(since: owed.at, back: owed.back, brought: owed.brought, byAct: true) == .none {
       found = FrontOutcome(restored: handBack(to: owed.back))
     }
     var reply: JSON = ["took_focus": true, "focus_restored": found.restored]
@@ -2185,7 +2228,7 @@ public final class Runner<P: Platform> {
   /// click in the app they were in, or Return or Enter, may have opened what came forward: a link, a button
   /// that opens a page, a file, a launcher's result. That counts for as long as an act's own input is given to
   /// bring its app forward (`lateFocusWatch`), counted back from now, and not when the act itself says that it
-  /// brought the app forward (`byAct`).
+  /// brought the app forward, or is one of the helper's own or a launch, which do (`byAct`).
   func personsInput(since start: Date, back: Int32, brought: Int32, window: UInt32? = nil, byAct: Bool = false) -> PersonsInput {
     if let window, leases.userClickedSince(start, window: window) { return .theirs }
     switch leases.switchInput(since: start, front: back, target: brought) {
@@ -2222,8 +2265,10 @@ public final class Runner<P: Platform> {
       // A front watch hands back for as long as its act runs by its client's word, and no longer than its looks.
       let looksEnd = t.addingTimeInterval(Double(fw.left) * lateFocusPoll)
       return Owed(back: fw.front, since: fw.start, until: fw.actsUntil.map { min($0, looksEnd) } ?? looksEnd, window: window,
-                  matches: { [platform] in fw.matches($0, platform: platform) })
+                  front: fw.token != nil, matches: { [platform] in fw.matches($0, platform: platform) })
     }
+    // What a look tried to hand back and could not was judged at that look. The app has been in front since: a
+    // click or a key of the person's after that did not open it, and only a switch of theirs leaves it.
     if let u = unrestored[agent] {
       owed.append(Owed(back: u.back, since: u.at, until: u.at.addingTimeInterval(unrestoredFor), window: nil, matches: { $0 == u.brought }))
     }
@@ -2239,10 +2284,14 @@ public final class Runner<P: Platform> {
     guard !open.isEmpty, let f = platform.focusedPid() else { return }
     let t = now()
     for (id, owed) in open {
-      // The judgment a watch makes (`checkWatch`): nothing of the person's explains it. It goes back where the
-      // watch would have put it: to the app that was in front at its latest look.
-      guard let o = owed.first(where: { $0.back != f && $0.until >= t && $0.matches(f) }),
-            personsInput(since: o.since, back: o.back, brought: f, window: o.window) == .none else { continue }
+      // The judgment a watch makes (`checkWatch`): nothing of the person's explains it. A page act's rule (the
+      // two seconds before the look, and their click or key just before as a reason) holds where every hand-back
+      // owed for this app is a page act's, and not beside one of an act of the helper's own or of a launch. It
+      // goes back where the watch would have put it: to the app that was in front at its latest look.
+      let due = owed.filter { $0.back != f && $0.until >= t && $0.matches(f) }
+      guard let o = due.first else { continue }
+      let pages = due.allSatisfy(\.front)
+      guard personsInput(since: pages ? t.addingTimeInterval(-lateFocusWatch) : o.since, back: o.back, brought: f, window: o.window, byAct: !pages) == .none else { continue }
       foregroundLock.withLock {
         guard var h = foregroundHolds[id], !h.took else { return }
         h.took = true; h.back = o.back; h.brought = f; h.tookAt = o.since; h.inherited = true
@@ -2302,11 +2351,17 @@ public final class Runner<P: Platform> {
       let same = watches.values.filter { $0.matches(f, platform: platform) }
       if fw.unknownOwner, same.contains(where: { !$0.unknownOwner }) { return false }
       let back = fw.front
-      // A front watch has looked ten times a second since it was armed. A shortcut or a swipe from longer ago than
-      // an act's own input is given did not bring the app forward now, however long the act has been running.
+      // A front watch counts the person's input for as long back as an act's own input is given to bring its app
+      // forward, whenever the watch was armed. A shortcut or a swipe from longer ago did not bring the app forward
+      // now, however long the act has been running. One from just before the watch was armed may have: the person
+      // who switches to the browser as an act begins is there by their own doing, and each act arms a new watch.
       var since = same.map(\.start).min() ?? fw.start
-      if same.allSatisfy({ $0.token != nil }) { since = max(since, now().addingTimeInterval(-lateFocusWatch)) }
-      var doing = personsInput(since: since, back: back, brought: f, byAct: byAct)
+      let pages = same.allSatisfy { $0.token != nil }
+      if pages { since = now().addingTimeInterval(-lateFocusWatch) }
+      // The person's click in their own app, Return or Enter just before leaves the front only for a page act's
+      // watch: a browser the person uses too comes forward for what they open. After an act of the helper's own,
+      // or a launch, the app in front is that act's doing, and the front goes back (`restoreFocus`).
+      var doing = personsInput(since: since, back: back, brought: f, byAct: byAct || !pages)
       if doing == .pending { if !last { return false }; doing = .switched }
       // Watches for the same app end together; the latest action is named, since nothing tells them apart.
       let named = same.filter { $0.unknownOwner == fw.unknownOwner }.max { $0.id < $1.id } ?? fw
@@ -2338,7 +2393,7 @@ public final class Runner<P: Platform> {
       }
       // A front that was taken and not given back is said in the act's reply, with the reason. Where the person's
       // click or key just before is the reason, where it would go back to is kept for the read (`byAct`).
-      keepOutcome(FrontOutcome(restored: restored, left: why, owed: why == .opened ? (back: back, brought: f) : nil), for: fronts)
+      keepOutcome(FrontOutcome(restored: restored, left: why, owed: why == .opened ? (back: back, brought: f, at: t) : nil), for: fronts)
       var e: JSON = ["event": "took_focus", "late": true, "pid": Int(f), "restored": restored,
                      "after_ms": Int(now().timeIntervalSince(named.start) * 1000)]
       let identity: (app: String, bundle: String)?
