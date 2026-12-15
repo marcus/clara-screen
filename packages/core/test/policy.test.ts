@@ -514,7 +514,7 @@ test('a rule in the file for apps on the built-in hidden list is kept, opens non
   const underApple = ['com.apple.keychainaccess', 'com.apple.Passwords', 'com.apple.Passwords.MenuBarExtra', 'com.apple.AuthenticationServices*',
     'com.apple.PassKit.PaymentAuthorizationUIExtension', 'com.apple.AMSUIPaymentViewService', 'com.apple.Passbook', 'com.apple.PassbookUIService']
   assert.deepEqual(warnings, [
-    stays('com.1password.1password'), stays('COM.Bitwarden.*'), stays('com.agilebits.onepassword7*'), 'app com.apple.Passbook has unknown access nonsense; hiding it',
+    stays('com.1password.1password'), stays('COM.Bitwarden.*'), stays('com.agilebits.onepassword7*'), 'app com.apple.Passbook has an access that is not drive, look, prompt or hidden; hiding it',
     'app com.apple.Passwords* does not open com.apple.Passwords, com.apple.Passwords.MenuBarExtra: they are on the built-in hidden list, which no rule opens',
     // A broad family names the first three and counts the rest: the warning is in every status reply.
     `app com.apple.* does not open ${underApple.slice(0, 3).join(', ')} and ${underApple.length - 3} more: they are on the built-in hidden list, which no rule opens`,
@@ -1018,6 +1018,47 @@ test('a caller or a tier bound by a name that nobody has stops the file, and so 
   assert.deepEqual([hidden.config.bundles, hidden.warnings.length], [{ 'com.example.till': 'hidden', 'com.example.roster': 'hidden' }, 2])
 })
 
+test('a warning names keys and nothing that a key holds, each key cut, and a file is read with twenty at most and a count of the rest', () => {
+  const effects = BUILTIN_PROFILES.concurrent.effects, big = 'v'.repeat(5000)
+  const notAccess = 'has an access that is not drive, look, prompt or hidden; hiding it'
+
+  // What a key holds was repeated whole, and the warnings ride every answer that lists them.
+  const { config, warnings } = parsePolicyConfig({
+    bundles: { 'com.example.till': big, 'com.example.Roster': 'look', 'com.example.roster': 'hidden', 'com.example.safe': 7 },
+    profiles: { careful: { effects: { ...effects, 'act.sensitive': big }, idleOnlyForeground: big } },
+  })
+  assert.deepEqual(warnings, [
+    'profile careful: act.sensitive has no valid effect, so it is denied',
+    'profile careful: idleOnlyForeground is true or false; keeping the foreground for when the user is idle',
+    `app com.example.till ${notAccess}`,
+    'app com.example.roster is also written com.example.Roster; keeping the stricter of the two rules, hidden',
+    `app com.example.safe ${notAccess}`,
+  ])
+  assert.deepEqual([config.bundles, config.profiles.careful!.effects['act.sensitive'], config.profiles.careful!.idleOnlyForeground], [{ 'com.example.till': 'hidden', 'com.example.Roster': 'hidden', 'com.example.safe': 'hidden' }, 'deny', true])
+
+  // A key is cut as a stop cuts it, in every warning that names one: a profile, an app, the other spelling of an app.
+  const app = `com.example.${'k'.repeat(200)}`, profile = `p${'n'.repeat(100)}`, cut = (key: string): string => `${key.slice(0, 40)}...`
+  assert.deepEqual(parsePolicyConfig({
+    bundles: { [app]: 'nope', [app.toUpperCase()]: 'look', ['K'.repeat(100)]: 'look', [`com.1password.${'k'.repeat(100)}`]: 'drive', 'com.apple.PassKit.PaymentAuthorizationUIExten*': 'drive' },
+    profiles: { [profile]: { effects: { ...effects, 'act.sensitive': 'ask' }, idleOnlyForeground: 'yes' } },
+  }).warnings, [
+    `profile ${cut(profile)}: act.sensitive has no valid effect, so it is denied`,
+    `profile ${cut(profile)}: idleOnlyForeground is true or false; keeping the foreground for when the user is idle`,
+    `app ${cut(app)} ${notAccess}`,
+    `app ${cut(app.toUpperCase())} is also written ${cut(app)}; keeping the stricter of the two rules, hidden`,
+    `app ${cut('K'.repeat(100))} has no "." in it, which reads like an app's name and not its bundle id (such as com.example.bank). The rule applies only to an app whose id is exactly so`,
+    `app ${cut(`com.1password.${'k'.repeat(100)}`)} stays hidden: it is on the built-in hidden list, which no rule opens`,
+    `app ${cut('com.apple.PassKit.PaymentAuthorizationUIExten*')} does not open com.apple.PassKit.PaymentAuthorizationUIExtension: it is on the built-in hidden list, which no rule opens`,
+  ])
+
+  // Each warning is short, and how many there are is the file's to choose: twenty are kept, and the rest counted.
+  const apps = (count: number): Record<string, string> => Object.fromEntries(Array.from({ length: count }, (_, i) => [`com.example.app${i}`, 'nope']))
+  const many = parsePolicyConfig({ bundles: apps(30) })
+  assert.deepEqual([many.warnings.length, many.warnings[19], many.warnings[20], Object.keys(many.config.bundles).length], [21, `app com.example.app19 ${notAccess}`, 'and 10 more', 30])
+  assert.deepEqual([parsePolicyConfig({ bundles: apps(20) }).warnings.length, parsePolicyConfig({ bundles: apps(21) }).warnings.at(-1)], [20, 'and 1 more'])
+  assert.ok(JSON.stringify(parsePolicyConfig({ bundles: Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`com.example.${'k'.repeat(200)}${i}`, big])) }).warnings).length < 3000)
+})
+
 // Preferences
 
 test('system chrome is a preference that is on by default, under every profile, and only a plain false switches it off', () => {
@@ -1301,5 +1342,5 @@ test('idleOnlyForeground that is there and cannot be read keeps the restriction,
     const { config, warnings } = parsePolicyConfig({ profiles: { careful: { effects, ...(given !== undefined ? { idleOnlyForeground: given } : {}) } } })
     assert.deepEqual([config.profiles.careful!.idleOnlyForeground, warnings.length], [read, warned], JSON.stringify(given))
   }
-  assert.deepEqual(parsePolicyConfig({ profiles: { careful: { effects, idleOnlyForeground: 'false' } } }).warnings, ['profile careful: idleOnlyForeground is true or false, not "false"; keeping the foreground for when the user is idle'])
+  assert.deepEqual(parsePolicyConfig({ profiles: { careful: { effects, idleOnlyForeground: 'false' } } }).warnings, ['profile careful: idleOnlyForeground is true or false; keeping the foreground for when the user is idle'])
 })

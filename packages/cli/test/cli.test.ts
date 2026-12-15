@@ -8575,6 +8575,38 @@ test('a policy file that would be read looser than it was written stops the comm
   assert.deepEqual([front.json.code, look.json.effect, shown.json.systemChrome, shown.json.warnings], ['user_active', 'deny', false, undefined])
 })
 
+test('a server that starts on a policy file with warnings says each once on its standard error, by the keys alone', async () => {
+  const noisy = join(scratch, 'noisy-policy.json')
+  writeFileSync(noisy, JSON.stringify({ version: 1, defaultProfile: 'readonly', bundles: { 'com.example.till': 'v'.repeat(3000), Roster: 'look' } }))
+  const warnings = [
+    'policy: app com.example.till has an access that is not drive, look, prompt or hidden; hiding it',
+    'policy: app Roster has no "." in it, which reads like an app\'s name and not its bundle id (such as com.example.bank). The rule applies only to an app whose id is exactly so',
+  ]
+  /** A server started on a policy file: what it says on its standard error, and the warnings an agent is told. */
+  const serve = async (entry: string[], path: string, more: Record<string, string> = {}): Promise<{ code: number | null; said: string; warnings: unknown }> => {
+    const child = spawn(process.execPath, [...entry, '--policy', path], { env: { ...ENV, ...more }, stdio: ['pipe', 'pipe', 'pipe'], timeout: 20_000 })
+    const closed = new Promise<number | null>(resolve => child.on('close', resolve))
+    let said = ''
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { said += chunk })
+    const line = new Promise<string>((resolve, reject) => createInterface({ input: child.stdout }).once('line', resolve).once('close', () => reject(new Error('the server ended before it answered'))))
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_policy', arguments: {} } }) + '\n')
+    const told = JSON.parse(await line).result.structuredContent.warnings
+    child.stdin.end()
+    return { code: await closed, said, warnings: told }
+  }
+  for (const entry of [[MCP], [CLI, 'mcp']]) {
+    // A warning is in the answers an agent gets, and the person who wrote the file reads none of those. The server
+    // says each once as it starts, where that person or a client's log reads it, and nothing that a key holds.
+    assert.deepEqual(await serve(entry, noisy), { code: 0, said: warnings.map(warning => `clara-screen-mcp: ${warning}\n`).join(''), warnings }, entry.join(' '))
+    // A file that is read with no warning says nothing there.
+    assert.deepEqual(await serve(entry, POLICY), { code: 0, said: '', warnings: undefined }, entry.join(' '))
+    // What else a server was started with is told in the answers alone: such a warning can repeat what the
+    // environment held.
+    const other = await serve(entry, POLICY, { CLARA_SCREEN_OWN_WINDOWS: '99' })
+    assert.deepEqual([other.code, other.said, (other.warnings as string[]).map(warning => warning.split(':')[0])], [0, '', ['own windows']], entry.join(' '))
+  }
+})
+
 test('a default policy file that cannot be reached stops the command and the server: only a name that is not there is no file', async () => {
   const { chmodSync } = await import('node:fs')
   const { policyFile } = await import('../src/mcp.ts')

@@ -33,6 +33,9 @@
  * - a caller or a tier bound by a name that is empty, has a `*` or has a space at an end: it matched nobody.
  * - an app given a profile's name where its access goes: a caller written among the apps.
  *
+ * A warning names keys alone, each cut as a stop cuts it, and a file is read with twenty at most and a count of
+ * the rest: they ride every answer that lists them.
+ *
  * Every one of those stops goes through one function (`unreadable` in parsePolicyConfig), so whether such a file
  * stops or loads without the part and with a warning is decided in one place.
  *
@@ -114,6 +117,8 @@ const unreadKey = (path: (string | number)[]): boolean => {
 }
 /** The most keys of the place of a key that a message names: the file's own sections are four deep. */
 const PLACE_KEYS = 4
+/** The most warnings a file is read with: they ride every answer that lists them. The rest are counted. */
+const MAX_WARNINGS = 20
 /** A few names in a sentence: all of up to three, else the first three and how many more there are. */
 const some = (names: readonly string[]): string => names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ')
 /** What a value is, for a sentence that does not repeat it. A file holds the first six: the last is for what an embedder hands over. */
@@ -189,11 +194,11 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
       const effect = isObject(value.effects) ? value.effects[c] : undefined
       if (c === 'clipboard' && effect === undefined) continue // Pre-clipboard profiles deny implicitly.
       if (EFFECTS.includes(effect as Effect)) effects[c] = effect as Effect
-      else { effects[c] = 'deny'; warnings.push(`profile ${name}: ${c} has no valid effect, so it is denied`) }
+      else { effects[c] = 'deny'; warnings.push(`profile ${cut(name)}: ${c} has no valid effect, so it is denied`) }
     }
     // A restriction that is there and cannot be read is kept: "yes" was read as off, and nothing was said.
     const idle = value.idleOnlyForeground ?? false
-    if (typeof idle !== 'boolean') warnings.push(`profile ${name}: idleOnlyForeground is true or false, not ${JSON.stringify(idle)}; keeping the foreground for when the user is idle`)
+    if (typeof idle !== 'boolean') warnings.push(`profile ${cut(name)}: idleOnlyForeground is true or false; keeping the foreground for when the user is idle`)
     profiles[name] = {
       name, effects,
       ...(typeof value.description === 'string' ? { description: value.description } : {}),
@@ -225,21 +230,21 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     if (!BUNDLE_ACCESS.includes(value as BundleAccess) && known(value)) { unreadable(`app ${shown(bundle)} is given the name of a profile where drive, look, prompt or hidden goes: a caller is bound to a profile in callers`); continue }
     let access: BundleAccess = 'hidden'
     if (BUNDLE_ACCESS.includes(value as BundleAccess)) access = value as BundleAccess
-    else warnings.push(`app ${bundle} has unknown access ${String(value)}; hiding it`)
+    else warnings.push(`app ${cut(bundle)} has an access that is not drive, look, prompt or hidden; hiding it`)
     // Read, and unlikely to be the id that was meant: the rule then never applies, and nothing else would say so.
     const unlikely = unlikelyBundleId(bundle)
-    if (unlikely) warnings.push(`app ${bundle} ${unlikely}. The rule applies only to ${pattern.family ? 'apps whose id begins' : 'an app whose id is'} exactly so`)
+    if (unlikely) warnings.push(`app ${cut(bundle)} ${unlikely}. The rule applies only to ${pattern.family ? 'apps whose id begins' : 'an app whose id is'} exactly so`)
     // Kept as written, and said: the engine and the helper both ask the built-in list first.
-    if (access !== 'hidden' && insideHiddenDefaults(pattern)) warnings.push(`app ${bundle} stays hidden: it is on the built-in hidden list, which no rule opens`)
+    if (access !== 'hidden' && insideHiddenDefaults(pattern)) warnings.push(`app ${cut(bundle)} stays hidden: it is on the built-in hidden list, which no rule opens`)
     // A family that reaches past the list decides for the other apps it names. The ones on the list are named, so
     // that `com.apple.Passwords*: drive` is not taken to have opened Passwords.
     const under = access !== 'hidden' ? hiddenDefaultsUnder(pattern) : []
-    if (under.length) warnings.push(`app ${bundle} does not open ${some(under)}: ${under.length > 1 ? 'they are' : 'it is'} on the built-in hidden list, which no rule opens`)
+    if (under.length) warnings.push(`app ${cut(bundle)} does not open ${some(under)}: ${under.length > 1 ? 'they are' : 'it is'} on the built-in hidden list, which no rule opens`)
     const key = bundle.toLowerCase(), twin = spelled[section].get(key)
     if (twin !== undefined) {
       // Twice in one section. The last one read used to win, and a save sorts the keys, so the answer could change.
       bundles[twin] = stricter(bundles[twin]!, access)
-      warnings.push(`app ${bundle} is also written ${twin}; keeping the stricter of the two rules, ${bundles[twin]}`)
+      warnings.push(`app ${cut(bundle)} is also written ${cut(twin)}; keeping the stricter of the two rules, ${bundles[twin]}`)
       continue
     }
     const legacy = section === 'bundles' ? spelled.apps.get(key) : undefined
@@ -275,6 +280,8 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   if (file.systemChrome !== undefined && typeof file.systemChrome !== 'boolean') unreadable(`systemChrome in the policy file is true or false, not ${kind(file.systemChrome)}`)
   const systemChrome = file.systemChrome !== false
 
+  // Each warning names keys alone, so it is short. How many there are is the file's to choose.
+  if (warnings.length > MAX_WARNINGS) warnings.splice(MAX_WARNINGS, Infinity, `and ${warnings.length - MAX_WARNINGS} more`)
   return {
     config: {
       defaultProfile: file.defaultProfile === undefined ? DEFAULT_PROFILE : profileRef('defaultProfile', file.defaultProfile),

@@ -2022,6 +2022,10 @@ function writeLine(output: NodeJS.WritableStream, text: string): Promise<void> {
  */
 export async function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream = process.stdin, output: NodeJS.WritableStream = process.stdout,
                                  options: { sweepMs?: number } = {}): Promise<void> {
+  // What the policy file was read with, said once where a person or a client's log reads it. A warning is in the
+  // answers an agent gets (desktop_policy, desktop_health, an orient), and the person who wrote the file sees none
+  // of those. Each names keys of the file alone, and the reader keeps twenty at most.
+  for (const warning of runtime.warnings) if (warning.startsWith('policy: ')) process.stderr.write(`clara-screen-mcp: ${warning}\n`)
   const server = new McpServer(runtime)
   const tick = setInterval(() => { try { runtime.session.sweep() } catch { /* the next tick sweeps again */ } }, options.sweepMs ?? 1_000)
   tick.unref()
