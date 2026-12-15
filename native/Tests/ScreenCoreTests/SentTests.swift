@@ -21,16 +21,40 @@ enum FakeInput: Equatable {
   case paste
 }
 
+/// The list a thread keeps of what a fake Mac took in (FakeMac.inputs). It is an object, so that the thread keeps the
+/// one list and an input is added to it where it is. Kept in the thread's dictionary as a value, the list was read
+/// out whole, added to and stored again for every input, and a test that posts many events copied it each time.
+final class FakeInputs {
+  var list: [FakeInput] = []
+  /// The Mac whose inputs these are. A test makes its own Mac, and what another Mac took in is not its to answer
+  /// for: the list is emptied when another Mac comes to it (FakeMac.inputsOnThisThread).
+  weak var mac: FakeMac?
+}
+
 extension FakeMac {
   /// What this Mac took in since a test last cleared it, by kind. Kept by thread, as `inputSeen` is and for the same
-  /// reason. `sentChecked` holds what a refusal says was not sent to it (SentWords).
+  /// reason. `sentChecked` holds what a refusal says was not sent to it (SentWords). The list is this Mac's alone,
+  /// so it starts empty in every test that makes its own Mac, whether or not the test goes through `sentChecked`.
   var inputs: [FakeInput] {
-    get { Thread.current.threadDictionary[FakeMac.inputsKey] as? [FakeInput] ?? [] }
-    set { Thread.current.threadDictionary[FakeMac.inputsKey] = newValue }
+    get { inputsOnThisThread.list }
+    set { inputsOnThisThread.list = newValue }
   }
   private static let inputsKey = "FakeMac.inputs"
+  /// The thread's list, made this Mac's: one that another Mac left there is emptied first.
+  private var inputsOnThisThread: FakeInputs {
+    let thread = Thread.current.threadDictionary
+    let kept = thread[FakeMac.inputsKey] as? FakeInputs ?? FakeInputs()
+    if kept.mac !== self {
+      kept.list = []
+      kept.mac = self
+      thread[FakeMac.inputsKey] = kept
+    }
+    return kept
+  }
+  /// One input, added to the list where it is kept.
+  func noted(_ kind: FakeInput) { inputsOnThisThread.list.append(kind) }
   /// Input reached this Mac: the flag, and what kind it was.
-  func saw(_ kind: FakeInput) { inputs.append(kind); inputSeen = true }
+  func saw(_ kind: FakeInput) { noted(kind); inputSeen = true }
 }
 
 /// What a refusal says was not sent, held against what the fake Mac took in during the act. Each such phrase is a

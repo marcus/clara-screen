@@ -79,4 +79,22 @@ final class SentWordsTests: XCTestCase {
     // The flag of the fake alone is enough for the first promise, whatever kind the input was.
     XCTAssertFalse(SentWords.broken(by: ScreenError(.failed, "nothing was sent"), after: [], seen: true).isEmpty)
   }
+
+  /// The list that the table is held against is one Mac's alone. A test makes its own Mac, so the list starts empty
+  /// in every test, also in one that sends its acts without `sentChecked`: what the Mac of the test before it took
+  /// in on the same thread is not there.
+  func testAMacStartsWithNoneOfTheInputsOfTheMacBeforeIt() {
+    let first = FakeMac()
+    defer { first.inputSeen = false }
+    first.saw(.paste)
+    first.saw(.selection)
+    XCTAssertEqual(first.inputs, [.paste, .selection], "in the order they came")
+    let second = FakeMac()
+    XCTAssertEqual(second.inputs, [])
+    second.saw(.attribute)
+    XCTAssertEqual(second.inputs, [.attribute])
+    // And a test clears it, as sentChecked does before each act.
+    second.inputs = []
+    XCTAssertEqual(second.inputs, [])
+  }
 }

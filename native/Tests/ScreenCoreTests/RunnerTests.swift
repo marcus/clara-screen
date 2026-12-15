@@ -375,7 +375,7 @@ extension FakeMac {
     let before = inputSeen
     inputSeen = false
     let answered = input(r)
-    if inputSeen { inputs.append(kind) }
+    if inputSeen { noted(kind) }
     inputSeen = inputSeen || before
     return answered
   }
