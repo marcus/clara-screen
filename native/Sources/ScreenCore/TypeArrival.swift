@@ -420,6 +420,22 @@ extension Runner {
                        retryable: false, extra: ["reason": "focus_unknown"])
   }
 
+  /// Keys of which one makes text, sent with no target, and the look at what has the keyboard was not answered.
+  /// No key went. The same call can be sent again, since a busy app answers a moment later.
+  static func keysLookUnanswered(_ w: WindowInfo) -> ScreenError {
+    ScreenError(.failed, "\(w.app) did not say what has its keyboard focus, so whether a password field has it is not known and no key was sent; it may be busy, so send the call again, or name the element by its ref",
+                retryable: true, extra: ["reason": "focus_unknown"])
+  }
+
+  /// The same look in the middle of input: after a Tab or a Return of a text, or before a key that makes text and
+  /// follows other keys. What went before it stays, and nothing more is sent.
+  static func lookAfterAMoveUnanswered(_ w: WindowInfo, _ d: Delivery) -> ScreenError {
+    func some(_ n: Int, _ what: String) -> String { "\(n) \(what)\(n == 1 ? "" : "s")" }
+    let sent = d.typed > 0 ? some(d.typed, "character") : some(d.combosSent, "key combination")
+    return ScreenError(.failed, "\(w.app) did not say what has its keyboard focus after \(sent), so whether a password field has it is not known and the remaining keys were not sent; read the window before sending the rest",
+                       retryable: false, extra: ["reason": "focus_unknown"])
+  }
+
   /// Text that went out and does not show in the one-line field it was meant for. It may have happened somewhere,
   /// so nothing sends it again by another path, and the caller reads the window first. After a paste the reply
   /// names the one route that does not paste, for a field that takes keys and no paste. `selectedFirst`: what the
