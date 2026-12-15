@@ -149,7 +149,7 @@ const WEB_AREA = 'e9 AXWebArea "Board" menu @0,80 800×520 in Group "Board"'
  * Each one that stands for input says so as the real one does when it writes to the page (noteSent), which is what
  * an act or an intent answers as `sent`.
  */
-function fakePage(script: { locate?: (q: CdpQuery) => CdpLocated | undefined; visibleAfter?: number; stuck?: boolean; present?: boolean; bundle?: string; layout?: Partial<PageLayout> } = {}) {
+function fakePage(script: { locate?: (q: CdpQuery) => CdpLocated | undefined; visibleAfter?: number; stuck?: boolean; present?: boolean; bundle?: string; layout?: Partial<PageLayout>; keyboardStays?: boolean } = {}) {
   const log: string[] = []
   let wheels = 0
   const at = (x: number, y: number): CdpLocated => ({ x, y, frame: { x, y, width: 0, height: 0 } })
@@ -159,6 +159,9 @@ function fakePage(script: { locate?: (q: CdpQuery) => CdpLocated | undefined; vi
     drag: async (from: { x: number; y: number }, to: { x: number; y: number }) => { noteSent(); log.push(`drag ${from.x},${from.y}>${to.x},${to.y}`) },
     // The real one clicks the element it finds.
     focus: async (q: CdpQuery) => { const found = script.locate ? script.locate(q) : at(1, 1); if (found) noteSent(); log.push(`focus ${q.selector ?? q.name ?? q.text ?? (q.point ? `${q.point.x},${q.point.y}` : undefined)}${found ? '' : ' (none)'}`); return Boolean(found) },
+    // The click that takes the keyboard to a point the route has looked at, and whether what is there has it then
+    // (`keyboardStays`: it does not, as with a field that is disabled). With it what the field holds is selected.
+    focusAt: async (p: { x: number; y: number }) => { noteSent(); log.push(`focus ${p.x},${p.y}`); return !script.keyboardStays },
     insertText: async (text: string) => { noteSent(); log.push(`insert ${text}`) },
     type: async (text: string, options: { confirm?: boolean } = {}) => { noteSent(); log.push(`type ${text}${options.confirm ? ' and Return' : ''}`) },
     key: async (key: string) => { noteSent(); log.push(`key ${key}`) },
@@ -1422,7 +1425,8 @@ test('set_field sets the value through accessibility, else focuses and inserts i
   b.desktop.tree = 'e1 AXWindow "Inbox"'
   const viaPage = await b.router.setField(MAIL, { selector: '#subject', name: 'Subject' }, 'Hello', { submit: true })
   assert.deepEqual([viaPage.ok, viaPage.backendUsed, viaPage.triedBackends], [true, 'cdp', ['ax', 'cdp']])
-  assert.deepEqual(page.log, ['focus #subject', 'insert Hello', 'key Enter'])
+  // The page is asked where the field is and what it has there, and the click that takes the keyboard goes to that point.
+  assert.deepEqual(page.log, ['locate #subject', 'focus 100,50', 'insert Hello', 'key Enter'])
 
   const c = setup()
   c.desktop.only('event')
@@ -4273,13 +4277,14 @@ test('a read of a browser window without its page says why in its result, and is
  * entry for each and the last for every read after it: `button`, the page is in the tree and holds a `Send order`
  * button; `noPage`, the page is not in it and the helper says why. The toolbar's `Back` button is in every read.
  */
-function browserRig() {
-  const rig = sessionFor()
+function browserRig(options: Parameters<typeof sessionFor>[0] = {}) {
+  const rig = sessionFor(options)
   const toolbar = 'e2 AXButton "Back" press @6,46 34×34'
   type Read = { button?: true; noPage?: Record<string, unknown> }
   let script: Read[] = [{}], at = 0
   const now = (): Read => script[Math.min(at, script.length - 1)]!
-  rig.desktop.tree = () => now().button ? `${toolbar}\n  e9 AXButton "Send order" press @20,300 120×24` : toolbar
+  // A read of the page alone (`in: "web"`) leaves the toolbar out, as the helper does.
+  rig.desktop.tree = (_window, f) => [...(f.in === 'web' ? [] : [toolbar]), ...(now().button ? ['  e9 AXButton "Send order" press @20,300 120×24'] : [])].join('\n')
   const request = rig.desktop.request.bind(rig.desktop)
   rig.desktop.request = async (op, fields) => {
     const reply = await request(op, fields)
@@ -4384,6 +4389,127 @@ test('a word target cannot pick a toolbar match or claim absence without the pag
   }
   assert.deepEqual(desktop.acts(), [])
   await session.close()
+})
+
+test('an intent by words on a browser window read without its page asks the page over DevTools and the pointer model, and no route that reads the tree', async () => {
+  const PASSED = "the window's page was missing from the read, and this route finds a name in the accessibility tree"
+  // A browser window that another window covers, with its page attached over DevTools: the tree lists the toolbar
+  // and nothing of the page, and the page answers for itself.
+  const page = fakePage()
+  const { desktop, registry, session, toolbar, run } = browserRig({ page: page.cdp })
+  const router = new IntentRouter(registry, { scrollSettleMs: 0, focusSettleMs: 0 })
+  run([{ noPage: PAGE_HIDDEN_RAW }])
+  const went = async (intent: ReturnType<typeof router.click>) => { const r = await intent; return [r.ok, r.backendUsed, r.triedBackends, r.skipped.map(s => s.backend), r.error?.code, page.log.splice(0)] }
+  const click = ['locate Send order', 'click 100,50'], drag = ['locate Sailing 12', 'locate Quay 4', 'drag 100,50>100,50'], field = ['locate Deck', 'focus 100,50', 'insert Upper']
+  assert.deepEqual(await went(router.click(MAIL, 'Send order')), [true, 'cdp', ['cdp'], ['ax'], undefined, click])
+  assert.deepEqual(await went(router.drag(MAIL, 'Sailing 12', 'Quay 4')), [true, 'cdp', ['cdp'], [], undefined, drag])
+  assert.deepEqual(await went(router.setField(MAIL, 'Deck', 'Upper')), [true, 'cdp', ['cdp'], ['ax'], undefined, field])
+  // The toolbar has a button of this name, and the page may have a link of it: the page takes its own, and the
+  // button outside the page is not pressed for it.
+  const back = await router.click(MAIL, 'Back')
+  assert.deepEqual([back.ok, back.backendUsed, back.skipped, page.log.splice(0)], [true, 'cdp', [{ backend: 'ax', reason: PASSED }], ['locate Back', 'click 100,50']])
+  assert.deepEqual(desktop.of('ax_tree').map(f => [f.query, f.in]), [['Send order', undefined], ['Sailing 12', undefined], ['Quay 4', undefined], ['Deck', undefined], ['Back', undefined]], 'each name was read for once')
+
+  // Pinned to the page, where the names are looked up in the page alone: the same.
+  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, act_no_paste: true, ax_web_scope: true } }
+  desktop.calls = []
+  assert.deepEqual(await went(router.click(MAIL, 'Send order', { strategy: 'cdp' })), [true, 'cdp', ['cdp'], [], undefined, click])
+  assert.deepEqual(await went(router.drag(MAIL, 'Sailing 12', 'Quay 4', { strategy: 'cdp' })), [true, 'cdp', ['cdp'], [], undefined, drag])
+  assert.deepEqual(await went(router.setField(MAIL, 'Deck', 'Upper', { strategy: 'cdp' })), [true, 'cdp', ['cdp'], [], undefined, field])
+  assert.deepEqual(desktop.of('ax_tree').map(f => [f.query, f.in]), [['Send order', 'web'], ['Sailing 12', 'web'], ['Quay 4', 'web'], ['Deck', 'web']])
+  assert.deepEqual(desktop.acts(), [], 'the helper sent nothing for any of them')
+
+  // A gate that is asked before anything is read: the first route that reads the tree finds the page missing
+  // itself, which ends the intent no more than it does ahead of the routes.
+  const gated: string[] = []
+  const late = await router.click(MAIL, 'Send order', {}, { gate: async step => { gated.push(step) } })
+  assert.deepEqual([late.ok, late.backendUsed, late.triedBackends, late.attempts[0]!.code, gated, page.log.splice(0)], [true, 'cdp', ['ax', 'cdp'], 'not_found', ['ax', 'cdp'], click])
+
+  // Several of a name among the browser's own controls are several, page or no page, and every name of the intent
+  // is looked up: the drag ends there, and the page is not left to take one of the two.
+  desktop.tree = () => [toolbar, 'e3 AXButton "Reload" press @46,46 28×28', 'e4 AXButton "Reload" press @46,80 28×28'].join('\n')
+  const twins = await router.drag(MAIL, 'Sailing 12', 'Reload')
+  assert.deepEqual([twins.error?.code, twins.error?.detail?.reason, twins.error?.detail?.matches, twins.triedBackends, twins.skipped, page.log], ['not_found', 'target_ambiguous', 2, [], [], []])
+
+  // A pointer model reads no tree either. With no page attached it is shown the window, plain and when pinned.
+  const { model, vla } = pointerModel()
+  const shown = browserRig({ vla })
+  const byModel = new IntentRouter(shown.registry, { scrollSettleMs: 0, focusSettleMs: 0 })
+  shown.run([{ noPage: PAGE_HIDDEN_RAW }])
+  // An exact name is the tree's alone: no page and no pointer model takes one, so it ends where it was looked up,
+  // and the model is not even asked whether it is there.
+  const idle = model.attempts
+  const exact = await byModel.click(MAIL, { exactName: 'Send order' })
+  assert.deepEqual([exact.error?.code, exact.error?.detail?.reason, exact.triedBackends, exact.skipped, model.attempts - idle], ['not_found', 'page_hidden', [], [], 0])
+  const pointed = await byModel.click(MAIL, 'Send order')
+  assert.deepEqual([pointed.ok, pointed.backendUsed, pointed.triedBackends, pointed.skipped.map(s => s.backend), model.instructions, shown.desktop.acts()],
+    [true, 'vla', ['vla'], ['ax', 'cdp'], ['Click "Send order"'], ['click:event']])
+  const pinned = await byModel.click(MAIL, 'Send order', { strategy: 'vla' })
+  assert.deepEqual([pinned.ok, pinned.backendUsed, pinned.skipped, model.instructions.length], [true, 'vla', [], 2])
+  await session.close()
+  await shown.session.close()
+})
+
+test('what a read without its page left open of a name is the answer when no other route acted, and nobody is asked for a route that was passed over', async () => {
+  const PASSED = "the window's page was missing from the read, and this route finds a name in the accessibility tree"
+  // The page is attached and has no such element. What the tree could not say is the answer: with the one match
+  // it has outside the page, whose ref is the way to it.
+  const blank = fakePage({ locate: () => undefined })
+  const { desktop, registry, session, toolbar, run } = browserRig({ page: blank.cdp })
+  const router = new IntentRouter(registry, { scrollSettleMs: 0, focusSettleMs: 0 })
+  run([{ noPage: PAGE_HIDDEN_RAW }])
+  const asked: string[] = []
+  const ctx = { observe: async (step: string) => { asked.push(`read before ${step}`) }, gate: async (step: string) => { asked.push(step) } }
+  const none = await router.click(MAIL, 'Back', {}, ctx)
+  assert.deepEqual([none.ok, none.sent, none.error?.code, none.error?.retryable, none.error?.detail?.reason, none.error?.detail?.noPage, none.error?.detail?.matches, none.error?.detail?.candidates],
+    [false, false, 'not_found', false, 'page_hidden', PAGE_HIDDEN, 1, [toolbar]])
+  assert.match(none.error!.message, /^The window's page was missing from the read: the window is not showing \(covered by window 12\).* Use the ref if you meant the visible match\.$/)
+  assert.deepEqual(none.attempts.map(a => [a.backend, a.code, a.message]), [['cdp', 'not_found', '"Back" was not found']], 'the page was asked, and said what it found')
+  assert.deepEqual(none.skipped, [{ backend: 'ax', reason: PASSED }, { backend: 'vla', reason: 'no pointer model endpoint is configured' }, { backend: 'window_event', reason: PASSED }, { backend: 'foreground', reason: PASSED }])
+  assert.deepEqual(asked, ['read before ax', 'cdp'], 'no gate was asked for a route that reads the tree')
+  // Pinned to the page, the page's own answer is the answer.
+  const pinned = await router.click(MAIL, 'Send order', { strategy: 'cdp' })
+  assert.deepEqual([pinned.error?.code, pinned.error?.message, pinned.error?.detail, pinned.triedBackends], ['not_found', '"Send order" was not found', { reason: 'target_not_found' }, ['cdp']])
+  // The same for a field and for a drag, whose only route that reads the tree comes last.
+  const field = await router.setField(MAIL, 'Deck', 'Upper'), drag = await router.drag(MAIL, 'Sailing 12', 'Quay 4')
+  for (const r of [field, drag]) assert.deepEqual([r.error?.code, r.error?.detail?.reason, r.error?.detail?.matches, r.triedBackends, r.skipped.at(-1)], ['not_found', 'page_hidden', 0, ['cdp'], { backend: 'foreground', reason: PASSED }], r.verb)
+  // A route that found the page missing by its own read says so once, and the routes after it go by that.
+  asked.length = 0
+  const late = await router.click(MAIL, 'Send order', {}, { gate: ctx.gate })
+  assert.deepEqual([late.error?.detail?.reason, late.triedBackends, late.skipped.map(s => s.backend), asked], ['page_hidden', ['ax', 'cdp'], ['vla', 'window_event', 'foreground'], ['ax', 'cdp']])
+  assert.deepEqual(desktop.acts(), [], 'nothing was sent')
+
+  // With nothing attached that reads no tree, no route is asked at all, as before.
+  const bare = browserRig()
+  bare.run([{ noPage: PAGE_ASKED }])
+  asked.length = 0
+  const alone = await new IntentRouter(bare.registry, { scrollSettleMs: 0, focusSettleMs: 0 }).click(MAIL, 'Send order', {}, ctx)
+  assert.deepEqual([alone.ok, alone.error?.code, alone.error?.retryable, alone.error?.detail?.reason, alone.triedBackends, alone.skipped.map(s => s.backend), asked],
+    [false, 'not_found', true, 'page_asked', [], ['ax', 'cdp', 'vla', 'window_event', 'foreground'], ['read before ax']])
+  await session.close()
+  await bare.session.close()
+
+  // Through a session, under a policy that asks a person before every act: the page is asked for, and no route
+  // that was passed over is, least of all the one that takes the foreground.
+  const asks: string[] = []
+  const effects = { ...new PolicyEngine().profileFor(alice).profile.effects, 'act.background': 'prompt' as const, 'act.foreground': 'prompt' as const }
+  const careful = () => new PolicyEngine({ profiles: { careful: { name: 'careful', description: 'Asks before an act', effects } }, defaultProfile: 'careful' }, { approvals: { requestApproval: async r => { asks.push(r.actionClass); return { approved: true } } } })
+  const there = fakePage()
+  const a = browserRig({ page: there.cdp, policy: careful() })
+  a.run([{ noPage: PAGE_HIDDEN_RAW }])
+  const sent = await a.session.intent(alice, { window: MAIL, verb: 'click', target: 'Send order' })
+  assert.deepEqual([sent.ok, sent.backendUsed, sent.triedBackends, sent.sent, there.log, asks.splice(0)], [true, 'cdp', ['cdp'], true, ['locate Send order', 'click 100,50'], ['act.background']])
+  const under = await a.session.intent(alice, { window: MAIL, verb: 'set_field', target: 'Deck', text: 'Upper', strategy: 'cdp' })
+  assert.deepEqual([under.ok, under.backendUsed, there.log.slice(2)], [true, 'cdp', ['locate Deck', 'focus 100,50', 'insert Upper']])
+  await a.session.close()
+  asks.length = 0
+  const b = browserRig({ page: fakePage({ locate: () => undefined }).cdp, policy: careful() })
+  b.run([{ noPage: PAGE_HIDDEN_RAW }])
+  const unseen = await b.session.intent(alice, { window: MAIL, verb: 'click', target: 'Send order' })
+  assert.deepEqual([unseen.ok, unseen.sent, unseen.error?.code, unseen.error?.detail?.reason, unseen.error?.detail?.noPage, unseen.triedBackends, asks], [false, false, 'not_found', 'page_hidden', PAGE_HIDDEN, ['cdp'], ['act.background']])
+  assert.equal(b.desktop.of('lease_set').some(l => l.foreground), false, 'the foreground was not asked for')
+  assert.deepEqual(b.desktop.acts(), [])
+  await b.session.close()
 })
 
 test('an act by name on a browser window read without its page is refused with why the page is not there, and nothing is sent', async () => {
@@ -7876,6 +8002,187 @@ test('scroll_until makes the pictures of its window stale when it scrolled, and 
   assert.deepEqual([led[0], led[1], led[4]], [true, 'vla', 'stale_shot'])
 })
 
+test('an element that a page scrolled into view to find makes the pictures of its window stale, whatever came of the intent, and the answer says that it was brought into view', async () => {
+  const cover = { role: 'a', label: 'Island route' }
+  // What a page that shows a dialog answers a call it was not sent.
+  const kept = () => new ScreenRefusal('dialog_open', 'the page is showing a JavaScript alert', { retryable: false, detail: { reason: 'not_sent' } })
+  // What the page answers a search with, and what an intent on it came to: its answer, what the page was sent after
+  // the search, and what a click at a pixel of a look from before the intent gets then. `broken`: the page takes no click.
+  const on = async (found: Partial<CdpLocated> | ScreenRefusal, verb: 'click' | 'set_field' | 'drag', broken = false) => {
+    const page = fakePage({ locate: () => { if (found instanceof ScreenRefusal) throw found; return { x: 300, y: 120, frame: { x: 200, y: 100, width: 200, height: 40 }, ...found } } })
+    if (broken) page.cdp.click = async () => { throw kept() }
+    const s = sessionFor({ page: page.cdp })
+    s.desktop.tree = 'e1 AXWindow "Inbox"'
+    const picture = await s.session.look(alice, { window: MAIL })
+    const aim = { selector: '#save' }
+    const run = await s.session.intent(alice, verb === 'drag' ? { verb, window: MAIL, from: aim, to: { selector: '#done' }, strategy: 'cdp' }
+      : verb === 'set_field' ? { verb, window: MAIL, target: aim, text: 'rye', strategy: 'cdp' } : { verb, window: MAIL, target: aim, strategy: 'cdp' })
+    const after = await s.session.act(alice, { act: 'click', window: MAIL, target: { shot: picture.shot, x: 400, y: 300 }, method: 'event' }).then(() => 'sent', (e: unknown) => `${(e as ScreenRefusal).code} ${(e as ScreenRefusal).detail?.reason}`)
+    await s.session.close()
+    const said = run.error?.detail ?? run.detail
+    return [run.ok, run.error?.detail?.reason ?? run.error?.code ?? null, run.sent, said?.offscreen ?? false, said?.scrolledIntoView ?? null, page.log.filter(line => !line.startsWith('locate')), after]
+  }
+  const stale = 'stale_shot scrolled'
+  assert.deepEqual({
+    scrolled: await on({ scrolled: true }, 'click'),
+    inView: await on({}, 'click'),
+    covered: await on({ scrolled: true, under: { covered: true, cover, name: 'button "Save"' } }, 'click'),
+    parked: await on({ scrolled: true, under: { away: true, name: 'a "Skip to the timetable"' } }, 'click'),
+    notPressed: await on({ scrolled: true }, 'click', true),
+    field: await on({ scrolled: true }, 'set_field'),
+    fieldCovered: await on({ scrolled: true, under: { covered: true, secure: true, name: 'input "Passenger"' } }, 'set_field'),
+    fieldInView: await on({}, 'set_field'),
+    drag: await on({ scrolled: true }, 'drag'),
+    lost: await on(new ScreenRefusal('timeout', 'CDP Runtime.evaluate did not answer within 10 s', { retryable: true }), 'click'),
+    held: await on(kept(), 'click'),
+  }, {
+    // The page scrolled the button into view and the click went there: a pixel of the earlier look is another place now.
+    scrolled: [true, null, true, true, true, ['click 300,120'], stale],
+    // In view already: nothing moved, and the look still holds.
+    inView: [true, null, true, false, null, ['click 300,120'], 'sent'],
+    // The page had scrolled before it said what is over the button, or that the button stayed outside the part of
+    // the page that shows. Nothing was clicked, and the page has moved all the same.
+    covered: [false, 'covered', false, true, true, [], stale],
+    parked: [false, 'out_of_view', false, true, false, [], stale],
+    // So it has when the click that followed the scroll was not taken.
+    notPressed: [false, 'not_sent', false, false, null, [], stale],
+    // The click that takes the keyboard to a field scrolls the same way, and so does each end of a drag.
+    field: [true, null, true, true, true, ['focus 300,120', 'insert rye'], stale],
+    fieldCovered: [false, 'secure_field', false, true, true, [], stale],
+    fieldInView: [true, null, true, false, null, ['focus 300,120', 'insert rye'], 'sent'],
+    drag: [true, null, true, false, null, ['drag 300,120>300,120'], stale],
+    // A search whose reply was lost may have scrolled first. One that a dialog kept from the page did nothing there.
+    lost: [false, 'timeout', false, false, null, [], stale],
+    held: [false, 'not_sent', false, false, null, [], 'sent'],
+  })
+})
+
+test('a DevTools method sent to a page by its name makes the earlier pictures of its window stale by every way a pixel is aimed, and a method that only reads leaves them good', async () => {
+  // A look, the method, and then a click by a pixel of that look by each way a pixel is aimed: an act over DevTools,
+  // by window events and with no method named, and an intent by each of its strategies. What the six came to, each
+  // answer once, and how many clicks went to the page and to the helper for them. `shows`: what the page says of
+  // itself once the method has run.
+  const after = async (method: string, params: Record<string, unknown> = {}, shows?: Partial<PageLayout>) => {
+    const page = fakePage()
+    const s = sessionFor({ page: page.cdp })
+    s.desktop.tree = `${TREE}\n${WEB_AREA}`
+    const picture = await s.session.look(alice, { window: MAIL })
+    await s.session.cdp(alice, { window: MAIL, method, params })
+    if (shows) Object.assign(page.cdp, { layout: async () => ({ width: 800, height: 520, zoom: 1, scale: 1, visible: true, title: 'Board', ...shows }) })
+    const pixel = { shot: picture.shot, x: 600, y: 400 }
+    const said = (e: unknown) => { const r = e as { code?: string; retryable?: boolean; detail?: Record<string, unknown>; message?: string }; return `${r.code} ${r.detail?.reason} ${r.retryable}: ${String(r.message).replace(picture.shot, 'S')}` }
+    const came: string[] = []
+    for (const how of ['cdp', 'event', undefined] as const) came.push(await s.session.act(alice, { act: 'click', window: MAIL, target: pixel, ...(how ? { method: how } : {}) }).then(() => 'sent', said))
+    for (const strategy of ['cdp', 'event', undefined] as const) came.push(await s.session.intent(alice, { verb: 'click', window: MAIL, target: { shotPoint: pixel }, ...(strategy ? { strategy } : {}) }).then(run => run.ok ? 'sent' : said(run.error), said))
+    const went = [page.log.filter(line => line.startsWith('click')).length, s.desktop.of('act').length]
+    await s.session.close()
+    return [[...new Set(came)], went]
+  }
+  const stale = [['stale_shot cdp_method true: a DevTools method that you called on the page of window 11 after shot S may have moved or changed what it shows; look again'], [0, 0]]
+  assert.deepEqual({
+    wheel: await after('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 300, y: 200, deltaX: 0, deltaY: 600 }),
+    gesture: await after('Input.synthesizeScrollGesture', { x: 300, y: 200, yDistance: -600 }),
+    script: await after('Runtime.evaluate', { expression: 'scrollTo(0, 5000)' }),
+    // A script is taken to do anything, whatever it says: nothing is read out of it.
+    quietScript: await after('Runtime.evaluate', { expression: 'document.title' }),
+    intoView: await after('DOM.scrollIntoViewIfNeeded', { nodeId: 7 }),
+    navigation: await after('Page.navigate', { url: 'https://ferry.example/timetable' }),
+    reload: await after('Page.reload'),
+    back: await after('Page.navigateToHistoryEntry', { entryId: 3 }),
+    // The page is laid out anew, at another size or scale, or another tab shows in the window. An act over DevTools
+    // cannot place a point there, and says that window events can: the picture is refused before that, by any way.
+    device: await after('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 0, mobile: true }, { width: 390, height: 844 }),
+    scale: await after('Emulation.setPageScaleFactor', { pageScaleFactor: 2 }, { scale: 2 }),
+    tab: await after('Target.activateTarget', { targetId: 'another-tab' }, { visible: false }),
+    // A picture taken with the method itself is the one case this leaves out of the reads: it can lay the page out anew.
+    picture: await after('Page.captureScreenshot', { captureBeyondViewport: true }),
+    unknown: await after('Ferry.sail'),
+    // Methods that only read leave the picture as good as it was: three clicks go to the page and three to the helper.
+    layout: await after('Page.getLayoutMetrics'),
+    tree: await after('DOM.getDocument', { depth: -1 }),
+    names: await after('Accessibility.getFullAXTree'),
+  }, {
+    wheel: stale, gesture: stale, script: stale, quietScript: stale, intoView: stale, navigation: stale, reload: stale, back: stale,
+    device: stale, scale: stale, tab: stale, picture: stale, unknown: stale,
+    layout: [['sent'], [3, 3]], tree: [['sent'], [3, 3]], names: [['sent'], [3, 3]],
+  })
+
+  // The mark says whose method it was, and a look made after the method is good.
+  const page = fakePage()
+  const s = sessionFor({ page: page.cdp })
+  s.desktop.tree = `${TREE}\n${WEB_AREA}`
+  const before = await s.session.look(bob, { window: MAIL })
+  await s.session.cdp(alice, { window: MAIL, method: 'Page.reload' })
+  const click = (caller: Caller, shot: string) => s.session.act(caller, { act: 'click', window: MAIL, target: { shot, x: 600, y: 400 }, method: 'event' })
+  // The method's caller holds the window after it, as after an act: the other caller comes to it once it is let go.
+  await s.session.release(alice, MAIL)
+  await assert.rejects(click(bob, before.shot), (e: unknown) => refusal('stale_shot')(e) && (e as ScreenRefusal).detail?.reason === 'cdp_method'
+    && (e as Error).message === `a DevTools method that another caller called on the page of window 11 after shot ${before.shot} may have moved or changed what it shows; look again`)
+  await click(alice, (await s.session.look(alice, { window: MAIL })).shot)
+  // A method that was refused, or whose reply never came, may have run all the same: it marks as one that answered.
+  const again = await s.session.look(alice, { window: MAIL })
+  Object.assign(page.cdp, { send: async () => { throw new ScreenRefusal('timeout', 'CDP Page.navigate did not answer within 10 s', { retryable: true }) } })
+  await assert.rejects(s.session.cdp(alice, { window: MAIL, method: 'Page.navigate', params: { url: 'https://ferry.example/' } }), refusal('timeout'))
+  await assert.rejects(click(alice, again.shot), (e: unknown) => refusal('stale_shot')(e) && (e as ScreenRefusal).detail?.reason === 'cdp_method')
+  // One that policy refused was never sent, and marks nothing.
+  await s.session.close()
+  const strict = sessionFor({ page: fakePage().cdp, config: { callers: { 'agent-a': 'readonly' } } })
+  strict.desktop.tree = `${TREE}\n${WEB_AREA}`
+  const kept = await strict.session.look(alice, { window: MAIL })
+  await assert.rejects(strict.session.cdp(alice, { window: MAIL, method: 'Page.reload' }), (e: unknown) => e instanceof ScreenRefusal)
+  assert.equal(strict.session.shots.get(kept.shot).scrolled, undefined)
+  await strict.session.close()
+
+  // A page with no window of its own: its pictures are the page's own pixels, and are marked the same way.
+  const alone = async (method: string, params: Record<string, unknown> = {}) => {
+    const lone = fakePage()
+    const registry = new CapabilityRegistry({ surface: 'headless-cdp' })
+    const window = registry.attachCdp(lone.cdp)
+    const dir = await mkdtemp(join(tmpdir(), 'cs-shots-'))
+    try {
+      const session = new DesktopSession({ registry, shotDir: dir })
+      const look = await session.look(alice, { window })
+      await session.cdp(alice, { window, method, params })
+      const out = await session.act(alice, { act: 'click', window, target: { shot: look.shot, x: 300, y: 200 } }).then(() => 'sent', (e: unknown) => `${(e as ScreenRefusal).code} ${(e as ScreenRefusal).detail?.reason}`)
+      await session.close()
+      return [out, lone.log.filter(line => line.startsWith('click'))]
+    } finally { await rm(dir, { recursive: true, force: true }) }
+  }
+  assert.deepEqual([await alone('Runtime.evaluate', { expression: 'scrollTo(0, 5000)' }), await alone('Page.reload'), await alone('Page.getLayoutMetrics')],
+    [['stale_shot cdp_method', []], ['stale_shot cdp_method', []], ['sent', ['click 300,200']]])
+})
+
+test('a set_field whose click on the page is refused ends there: no later route types the text', async () => {
+  // A point of the page with a password box under it. Window events would click the same point and type.
+  const page = fakePage({ locate: q => ({ x: q.point!.x, y: q.point!.y, frame: { x: q.point!.x, y: q.point!.y, width: 0, height: 0 }, under: { secure: true } }) })
+  const { desktop, session } = sessionFor({ page: page.cdp })
+  desktop.tree = `${TREE}\n${WEB_AREA}`
+  const field = await session.intent(alice, { verb: 'set_field', window: MAIL, target: { point: { x: 300, y: 200 } }, text: 'rye', submit: true })
+  assert.deepEqual([field.ok, field.error?.code, field.error?.retryable, field.error?.detail?.reason, field.error?.detail?.point, field.sent, field.triedBackends, page.log, desktop.of('act').length],
+    [false, 'bad_point', false, 'secure_field', { x: 300, y: 120 }, false, ['cdp'], ['locate point'], 0])
+  assert.equal(field.error?.message, 'a password field is under that point; nothing was clicked. To act on the field, name it: an intent with a selector or its label, and strategy cdp')
+  await session.close()
+})
+
+test('a set_field over DevTools whose click did not give its field the keyboard types nothing and ends there: no later route types the text', async () => {
+  const went = async (target: { selector: string } | { point: { x: number; y: number } }, name?: string) => {
+    const page = fakePage({ keyboardStays: true, locate: () => ({ x: 300, y: 120, frame: { x: 200, y: 100, width: 200, height: 40 }, under: name ? { name } : {} }) })
+    const { desktop, session } = sessionFor({ page: page.cdp })
+    desktop.tree = `${TREE}\n${WEB_AREA}`
+    const field = await session.intent(alice, { verb: 'set_field', window: MAIL, target, text: 'rye', submit: true })
+    await session.close()
+    return { told: [field.ok, field.error?.code, field.error?.retryable, field.error?.detail, field.sent, field.triedBackends, page.log.filter(line => !line.startsWith('locate')), desktop.of('act').length], message: field.error?.message }
+  }
+  // The click went out, so input was sent, and that is all: no text, no Return, and no window event after it.
+  const kept = { point: { x: 300, y: 120 }, reason: 'focus_elsewhere', focusClick: true, pressesSent: 1, releasesSent: 1 }
+  const named = await went({ selector: '#port' }, 'input "Port"')
+  assert.deepEqual(named.told, [false, 'no_effect', false, kept, true, ['cdp'], ['focus 300,120'], 0])
+  assert.equal(named.message, 'the click on input "Port" went out and it did not take the keyboard, so nothing was selected and nothing was typed: the text would have gone to whatever has the keyboard. A field that is disabled takes none, and a page can keep the keyboard where it is. Read the page before sending anything else')
+  const pointed = await went({ point: { x: 300, y: 200 } })
+  assert.deepEqual(pointed.told, [false, 'no_effect', false, kept, true, ['cdp'], ['focus 300,120'], 0])
+  assert.match(pointed.message!, /^the click at that point went out and what is there did not take the keyboard, so nothing was selected and nothing was typed: /)
+})
+
 test('scroll_until goes on by the container it took from a picture: its own scroll steps end no route of it, and the picture is stale for the call after', async () => {
   // "Message 40" comes into view after four scroll steps. `refuse` decides each step before it is delivered.
   const run = async (o: { refuse?: (f: Record<string, any>, delivered: number) => void; page?: ReturnType<typeof fakePage> } = {}) => {
@@ -9496,7 +9803,7 @@ test('an intent with a point goes through the page to the same place, and a poin
   assert.deepEqual([drag.ok, drag.backendUsed, drag.detail], [true, 'cdp', { from: { x: 300, y: 120 }, to: { x: 500, y: 320 } }])
   const field = await session.intent(alice, { verb: 'set_field', window: MAIL, target: at, text: 'rye' })
   assert.deepEqual([field.ok, field.backendUsed], [true, 'cdp'])
-  assert.deepEqual(page.log, ['locate point', 'click 300,120 x2', 'locate point', 'locate point', 'drag 300,120>500,320', 'focus 300,120', 'insert rye'])
+  assert.deepEqual(page.log, ['locate point', 'click 300,120 x2', 'locate point', 'locate point', 'drag 300,120>500,320', 'locate point', 'focus 300,120', 'insert rye'])
   // The same point by window events is the window's own, untouched.
   await session.intent(alice, { verb: 'click', window: MAIL, target: at, strategy: 'event' })
   assert.deepEqual(desktop.of('act').at(-1)!.target, at)

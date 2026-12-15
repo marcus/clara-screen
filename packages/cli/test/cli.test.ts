@@ -7958,6 +7958,59 @@ test('a batch gives the generation of a window that opened to the helper\'s act 
   await rt.session.close()
 })
 
+test('a DevTools method the caller sent by its name makes its pictures of that window stale: over MCP, in a batch, and from one command to the next, and a method that only reads leaves them good', async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester' })
+  const sent: unknown[] = []
+  recordingPage(rt, sent, 11)
+  const server = new McpServer(rt)
+  const call = async (name: string, args: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!.result as { isError: boolean; structuredContent: any }
+  const look = async (): Promise<string> => (await call('desktop_look', { window: 11, image: false })).structuredContent.shot
+  const click = (shot: string) => ({ act: 'click', window: 11, target: `shot:${shot}:400,300`, method: 'event' })
+  const raw = (method: string, params: object = {}) => ({ window: 11, method, params })
+  // A method that only reads: the picture is as good as it was.
+  const first = await look()
+  assert.equal((await call('desktop_cdp', raw('Page.getLayoutMetrics'))).isError, false)
+  assert.equal((await call('desktop_act', click(first))).isError, false)
+  // A script: whatever it says, the picture is not taken to show the page as it is.
+  assert.equal((await call('desktop_cdp', raw('Runtime.evaluate', { expression: 'scrollTo(0, 5000)' }))).isError, false)
+  const refused = await call('desktop_act', click(first))
+  assert.equal(refused.isError, true, 'the click by the picture from before the script is refused')
+  const stale = refused.structuredContent.error
+  assert.deepEqual([stale.code, stale.retryable, stale.detail], ['stale_shot', true, { window: 11, reason: 'cdp_method' }])
+  assert.match(stale.message, /^a DevTools method that you called on the page of window 11 after shot shot_[\w-]+ may have moved or changed what it shows; look again$/)
+  // A batch that sends a method and then clicks by a picture from before it stops at the click.
+  const second = await look()
+  const batch = await call('desktop_batch', { steps: [{ tool: 'desktop_cdp', args: raw('Page.reload') }, { tool: 'desktop_act', args: click(second) }, { tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }] })
+  assert.deepEqual([batch.isError, batch.structuredContent.failedAt, batch.structuredContent.results.length, batch.structuredContent.results[1]?.error?.code, batch.structuredContent.results[1]?.error?.detail?.reason], [true, 1, 2, 'stale_shot', 'cdp_method'])
+  // The method, a look, the click is the order that works.
+  const third = await look()
+  assert.equal((await call('desktop_act', click(third))).isError, false)
+  assert.deepEqual((sent as [string, unknown][]).map(([method]) => method), ['Page.getLayoutMetrics', 'Runtime.evaluate', 'Page.reload'])
+  await rt.session.close()
+
+  // The command line: the look, the method and the click are three processes. The mark is in the shots file, and
+  // says there that it is of a method.
+  const file = join(mkdtempSync(join(scratch, 'method-')), 'shots.json')
+  const run = async (argv: string[], options: Record<string, string>) => {
+    const scripted = new ScriptedHelper()
+    const runtime = await createRuntime({ helper: scripted, policyPath: POLICY, caller: 'tester', shotsPath: file })
+    recordingPage(runtime, [], 11)
+    const { name, args } = toolCall(argv, options)
+    try { return { result: await callTool(runtime, name, args) as any, sent: scripted.of('act').length } } finally { await runtime.session.close() }
+  }
+  const seen = (await run(['look'], { window: '11' })).result.shot as string
+  const target = `shot:${seen}:400,300`
+  assert.equal((await run(['act', 'click'], { window: '11', target, method: 'event' })).sent, 1)
+  await run(['cdp'], { window: '11', method: 'Page.reload' })
+  await assert.rejects(run(['act', 'click'], { window: '11', target, method: 'event' }), (e: unknown) => refusedAs('stale_shot')(e) && /^a DevTools method that you called on the page of window 11/.test((e as Error).message))
+  const marked = (JSON.parse(readFileSync(file, 'utf8')) as { shots: { id: string; scrolled?: string; byMethod?: boolean }[] }).shots
+  assert.deepEqual(marked.map(s => [s.id, s.scrolled, s.byMethod]), [[seen, 'tester', true]])
+  // A look after the method is good in the next process too.
+  const again = (await run(['look'], { window: '11' })).result.shot as string
+  assert.equal((await run(['act', 'click'], { window: '11', target: `shot:${again}:400,300`, method: 'event' })).sent, 1)
+})
+
 test('the reported case is refused on every surface: a name beside a type is not an aim, and nothing is typed', async () => {
   const { helper, rt } = await runtime(noApps)
   const args = { act: 'type', window: 11, text: 'Mainland', name: 'Port' }
