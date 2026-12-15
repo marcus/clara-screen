@@ -290,6 +290,7 @@ Every refusal says whether anything was sent. The reasons are in `detail.reason`
 | --- | --- | --- | --- |
 | `url_scheme_refused` | `bad_request` | Nothing | Not an `http` or `https` address, or one with a user name or a password in it |
 | `url_host_refused` | `policy_denied` | Nothing | This Mac, a link-local address or a protected host. `detail.why` says which |
+| `url_host_undecided` | `unavailable`, `retryable: true` | Nothing | The host’s name could not be looked up, so nothing says whether it is one of those. Nothing was opened. Send the call again |
 | `browser_unsupported` | `unavailable` | Nothing | `app` is not a browser the helper can ask for a window. The message lists the ones that work |
 | `open_url_unsupported` | `unavailable` | Nothing | No helper, or one from before this call. The message says to update the app |
 | `no_automation` | `no_grant` | Nothing | macOS has not allowed Clara Screen to control that browser. A person allows it in System Settings |

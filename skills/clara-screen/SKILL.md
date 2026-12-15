@@ -175,6 +175,7 @@ Read a refusal before you try again:
 - `no_grant` with `no_automation`, or `timeout` with `automation_unanswered`: macOS has not allowed Clara Screen to control that browser, and only a person can. Say so. Send the call again once they have answered.
 - `inconclusive` with `open_url_unconfirmed`: a window may have opened, and it is not yours. Do not open the page again and close nothing: list the windows and tell the person.
 - `policy_denied` with `url_host_refused`, or `bad_request` with `url_scheme_refused`: that address is not opened for an agent. Do not look for another way to it.
+- `unavailable` with `url_host_undecided`: the name of the host could not be looked up, so nothing was opened. Send the same call again in a moment. If it goes on, name lookup on the Mac is down: say so.
 - `unavailable` with `window_cap`: close one of the windows `error.detail.windows` lists.
 
 ## Guide the optional visual pointer
