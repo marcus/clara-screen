@@ -426,6 +426,9 @@ final class Delivery {
   var restoration: String?
   /// The act came to a place where it pastes its text, and the request kept the pasteboard out of it (`paste: false`).
   var pasteWithheld = false
+  /// What the app named as its keyboard focus when keys of the caller's own went with no target, for the reply to
+  /// name (`acted`) as the reply to a `type` with no target does.
+  var keyboard: NodeInfo?
   var combosSent = 0
   var typed = 0   // characters whose key went down
   /// One look at the app's keyboard focus while text goes into a text field named by ref: what the app names, by
@@ -1287,6 +1290,8 @@ public final class Runner<P: Platform> {
         try sendEvents(a, w, element: element, globalPoint: globalPoint, start: start, foreground: true, d)
       }
     }
+    // Keys with no target went to whatever had the keyboard, and the sender looked at what that was.
+    if acted == nil, let keyboard = d.keyboard { acted = keyboard }
 
     timing.mark(.input)
     // A Settings window can accept the user's typing even during the settle delay.
@@ -3164,6 +3169,52 @@ public final class Runner<P: Platform> {
     throw Self.noTextFocus(w, info, keys: true)
   }
 
+  /// The one look at what has the keyboard before keys of the caller's own go with no target. They go to whatever
+  /// the app names as its keyboard focus, and that is what is returned, for the reply to name. Keys of which one
+  /// makes text are held by what the look finds: a password field, and the frame a browser draws around a page.
+  /// They are held by a look that found nothing out, too. An app that does not answer, or names an element that
+  /// does not say what it is, has not said that no password field has the keyboard. An app that answers that
+  /// nothing has it is sent the keys as before, with nothing to name. Keys that make no text are sent whatever the
+  /// look says, as before: a shortcut, Tab, Return, Escape, an arrow.
+  private func keyboardOfUntargetedKeys(_ a: ActRequest, _ w: WindowInfo, _ d: Delivery) throws -> NodeInfo? {
+    let text = a.keys.contains(where: Keys.isTextKey)
+    switch platform.focusReading(pid: w.pid) {
+    case .nothing: return nil
+    case .unread:
+      if text { throw Self.keysLookUnanswered(w) }
+      return nil
+    case .named(let focused):
+      guard let info = platform.info(focused) else {
+        if text { throw Self.keysLookUnanswered(w) }
+        return nil
+      }
+      if text, info.secure { throw secureFocus(d) }
+      if text, keyboardIsOnBrowserFrame(focused, info, in: w) { throw Self.noTextFocus(w, info, keys: true) }
+      return info
+    }
+  }
+
+  /// Whether the app said what has its keyboard focus, at a look in the middle of input: after a Tab or a Return
+  /// of a text, and before a key that makes text and follows other keys. False for an app that does not answer and
+  /// for one that names an element which does not say what it is. Such a look is taken once more after a moment
+  /// before it counts, since an app can be busy with the key before it. A password field that this look names
+  /// stops the input as the look before it does: the two are two reads, and the first may be the one that failed.
+  private func keyboardLookAnswered(_ w: WindowInfo, _ d: Delivery) throws -> Bool {
+    for again in [true, false] {
+      switch platform.focusReading(pid: w.pid) {
+      case .nothing: return true
+      case .named(let focused):
+        if let state = platform.state(focused) {
+          if state.secure { throw secureFocus(d) }
+          return true
+        }
+      case .unread: break
+      }
+      if again { platform.pause(0.05) }
+    }
+    return false
+  }
+
   /// Whether a typed text has a character in it. A text of Tabs and Returns alone is how one moves through a
   /// window, as bare keys are.
   static func carriesText(_ text: String?) -> Bool { (text ?? "").contains { !movesFocus($0) } }
@@ -4056,7 +4107,7 @@ public final class Runner<P: Platform> {
         if d.typed > typed { went() }
         d.typed = typed; d.combosSent = combos
       }
-      _ = try sendEvents(c, w, element: nil, globalPoint: nil, start: start, foreground: foreground, d)
+      _ = try sendEvents(c, w, element: nil, globalPoint: nil, start: start, foreground: foreground, d, looksDecide: false)
     }
     let hooks = AXOptionDriver<P>.Hooks(
       willSend: { try self.checkCancelled(start, a, foreground) },
@@ -4198,8 +4249,11 @@ public final class Runner<P: Platform> {
   }
 
   /// Returns, for keys, the menu item each combination pressed (nil for one sent as events).
+  /// `looksDecide` is false for the keys a `choose` sends for itself, which keep the looks they had: a look that
+  /// was not answered holds none of them, and they name nothing in the reply.
   @discardableResult
-  private func sendEvents(_ a: ActRequest, _ w: WindowInfo, element: P.Element?, globalPoint: CGPoint?, start: Date, foreground: Bool, _ d: Delivery) throws -> [String?] {
+  private func sendEvents(_ a: ActRequest, _ w: WindowInfo, element: P.Element?, globalPoint: CGPoint?, start: Date, foreground: Bool, _ d: Delivery,
+                          looksDecide: Bool = true) throws -> [String?] {
     var menuItems: [String?] = []
     // A cell commit or shortcut can open a sibling editor, close the target or switch apps. Never re-activate
     // mid-sequence. Keep the same foreground allowance for apps that cannot identify their key window.
@@ -4228,6 +4282,7 @@ public final class Runner<P: Platform> {
       // Typing into wherever the app's focus is, rather than a named field, never starts in a password field.
       if element == nil, platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
       var moved = false
+      let last = (a.text ?? "").count - 1
       for (i, ch) in (a.text ?? "").enumerated() {
         // Every few characters too: a dialog that opens midway takes the keyboard without a Tab or Return.
         if TypingWatch.looks(before: i, afterFocusMove: moved) {
@@ -4249,6 +4304,9 @@ public final class Runner<P: Platform> {
           platform.pause(0.03)
           if platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
         }
+        // A look that was not answered has not said that no password field has the keyboard, so the rest of the
+        // text does not follow it either. After the last character there is no rest, and nothing to hold.
+        if moved, looksDecide, i < last, try !keyboardLookAnswered(w, d) { throw Self.lookAfterAMoveUnanswered(w, d) }
       }
       // And once after the last key, so that a text shorter than the gap between two looks gets one too.
       if d.typed > 0, d.strayed == nil { d.strayed = d.look?() }
@@ -4258,12 +4316,17 @@ public final class Runner<P: Platform> {
       // Untargeted printable keys never go into a password field either.
       if element == nil, a.keys.contains(where: Keys.isTextKey), platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
       // Nor at the frame a browser draws around its page, where they reach nothing in the page.
-      if element == nil, a.keys.contains(where: Keys.isTextKey) { try refuseTextKeysOnBrowserFrame(w) }
+      if element == nil, !looksDecide, a.keys.contains(where: Keys.isTextKey) { try refuseTextKeysOnBrowserFrame(w) }
+      // Keys of the caller's own get one look at what has the keyboard: for the frame, for a look that was not
+      // answered, and for the reply.
+      if element == nil, looksDecide { d.keyboard = try keyboardOfUntargetedKeys(a, w, d) }
       for (i, combo) in a.keys.enumerated() {
         if i > 0 {
           platform.pause(0.03)
           try checkContinuation()
           if Keys.isTextKey(combo), platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
+          // As after a Tab in a text: a key that makes text does not follow a look that was not answered.
+          if looksDecide, Keys.isTextKey(combo), try !keyboardLookAnswered(w, d) { throw Self.lookAfterAMoveUnanswered(w, d) }
         }
         // Checked once per combination; once its first key is down, every key in it is released.
         try checkCancelled(start, a, foreground)

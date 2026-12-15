@@ -1647,6 +1647,195 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(mac.values["other"], "north")
   }
 
+  /// Keys of which one makes text go to whatever has the keyboard, and the look at that is what keeps them out of a
+  /// password field and off the frame around a page. A look that failed is not a look that found neither: no key
+  /// goes, and the same call can be sent again. Keys that make no text go whatever the look says, as before.
+  func testKeysThatMakeTextAreNotSentWithNoTargetWhileTheLookAtTheKeyboardFails() throws {
+    let shapes: [(what: String, fail: (FakeMac) -> Void)] = [
+      ("the app does not answer", { $0.focusUnread = true }),
+      ("what it names does not say what it is", { $0.nodes["pw"] = nil }),
+    ]
+    for shape in shapes {
+      for method in [InputMethod.auto, .event, .foreground] {
+        setUp()
+        try foregroundLease()
+        browser(focus: "pw")   // a password field of the page has the keyboard, and the keys would land in it
+        shape.fail(mac)
+        let what = "\(shape.what), \(method)"
+        let e = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("a,d,a"); $0.method = method } }
+        XCTAssertEqual(e?.code, .failed, what)
+        XCTAssertEqual(e?.retryable, true, "\(what): the same call looks again")
+        XCTAssertEqual(e?.extra["reason"] as? String, "focus_unknown", what)
+        XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, what)
+        XCTAssertEqual(e?.detail, "Target did not say what has its keyboard focus, so whether a password field has it is not known and no key was sent; it may be busy, so send the call again, or name the element by its ref", what)
+        XCTAssertNil(e?.extra["combos_sent"], what)
+        XCTAssertTrue(mac.posted.isEmpty, "\(what): no key went")
+        XCTAssertNil(mac.values["pw"], "\(what): nothing reached the password field")
+        // A key that makes no text goes as before, and the reply has nothing to name.
+        let moved = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("escape"); $0.method = method }
+        XCTAssertEqual(downs(53), 1, what)
+        XCTAssertNil(moved["acted"], what)
+      }
+    }
+    // The frame around a page is not found on a look that failed either, so the signs that would be lost there are
+    // held as well.
+    setUp()
+    browser(focus: "frame")
+    mac.focusUnread = true
+    let lost = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("shift+,,shift+.") } }
+    XCTAssertEqual(lost?.extra["reason"] as? String, "focus_unknown")
+    XCTAssertEqual(lost?.retryable, true)
+    XCTAssertTrue(mac.posted.isEmpty)
+    // An app that answers that nothing has its keyboard is sent the keys as before, with nothing to name.
+    setUp()
+    browser(focus: nil)
+    mac.onPost = nil
+    let silent = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("x") }
+    XCTAssertEqual(downs(7), 1)
+    XCTAssertNil(silent["acted"])
+    // A password field that the look does find stops the keys as before, and is not named.
+    setUp()
+    browser(focus: "pw")
+    let secure = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("x") } }
+    XCTAssertEqual(secure?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(secure?.retryable, false)
+    XCTAssertFalse(secure?.detail.contains("Passphrase") ?? true)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  /// The reply to keys with no target names what the app had as its keyboard focus, as the reply to a `type` with
+  /// no target does. A caller then sees that its arrow or its Return went to the frame around a page, and which
+  /// field its letters went to. A password field is told by its mark and never by its label.
+  func testKeysWithNoTargetNameWhatHadTheKeyboard() throws {
+    browser(focus: "frame")
+    for sequence in ["down", "return", "escape", "tab", "cmd+l"] {
+      mac.posted = []; mac.focused = "frame"
+      let r = try act(.keys, nil) { $0.keys = try! Keys.parseSequence(sequence) }
+      XCTAssertFalse(mac.posted.isEmpty, sequence)
+      XCTAssertEqual((r["acted"] as? JSON)?["role"] as? String, AXTree.shortRole("AXGroup"), sequence)
+      XCTAssertEqual((r["acted"] as? JSON)?["label"] as? String, "Ferry notes - Browser", sequence)
+    }
+    // Letters that go to a field of the page say which.
+    mac.posted = []; mac.focused = "other"; mac.values["other"] = ""
+    let typed = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("x") }
+    XCTAssertEqual((typed["acted"] as? JSON)?["role"] as? String, AXTree.shortRole("AXTextField"))
+    XCTAssertEqual((typed["acted"] as? JSON)?["label"] as? String, "Search")
+    XCTAssertEqual(mac.values["other"], "x")
+    // A key that makes no text goes into a password field as before. The reply marks it and leaves its label out.
+    mac.posted = []; mac.focused = "pw"
+    let inSecret = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("escape") }
+    XCTAssertEqual(downs(53), 1)
+    XCTAssertEqual(inSecret["acted"] as? NSDictionary, ["role": AXTree.shortRole("AXTextField"), "label": "", "secure": true] as NSDictionary)
+  }
+
+  /// A Tab or a Return in a text moves the keyboard on, perhaps into a password field, so the app is asked again
+  /// before the rest follows. A look that is not answered has not said that there is none: the rest is not typed,
+  /// the refusal counts what went, and it is not one to send again as it stands. The look is taken twice, a moment
+  /// apart, before it counts. After the last character there is no rest to hold.
+  func testTheRestOfATextIsNotTypedAfterATabWhileTheLookAtTheKeyboardFails() throws {
+    /// A Tab or a Return moves the keyboard into the password field, and from then on the app does not answer
+    /// `looks` times (nil: it never does). When it answers, it names `then`.
+    func page(busyFor looks: Int?, then: String = "other") {
+      setUp()
+      mac.values = ["field": ""]
+      mac.focused = "field"
+      mac.onPost = { [unowned self] e in
+        guard case .key(let k) = e, k.down else { return }
+        if k.keyCode == 48 || k.keyCode == 36 { self.mac.focused = "pw"; self.mac.focusUnread = true; return }
+        if let field = self.mac.focused, let s = k.unicode { self.mac.values[field, default: ""] += s }
+      }
+      // The look after the Tab comes after a pause of 0.03 s, and the second one after 0.05 s more.
+      if let looks {
+        var waited = 0
+        mac.onPause = { [unowned self] in
+          guard self.mac.focusUnread, self.mac.paused.last == 0.05 else { return }
+          waited += 1
+          if waited >= looks { self.mac.focusUnread = false; self.mac.focused = then }
+        }
+      }
+    }
+    for method in [InputMethod.auto, .event] {
+      page(busyFor: nil)
+      let e = error { try self.act(.type, self.ref("field")) { $0.text = "ada\tquiet words"; $0.method = method } }
+      XCTAssertEqual(e?.code, .failed, "\(method)")
+      XCTAssertEqual(e?.extra["reason"] as? String, "focus_unknown", "\(method)")
+      XCTAssertEqual(e?.retryable, false, "\(method)")
+      XCTAssertEqual(e?.extra["typed_chars"] as? Int, 4, "\(method): the name and the Tab")
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, true, "\(method)")
+      XCTAssertEqual(e?.detail, "Target did not say what has its keyboard focus after 4 characters, so whether a password field has it is not known and the remaining keys were not sent; read the window before sending the rest", "\(method)")
+      XCTAssertEqual(keysPosted, "ada", "\(method)")
+      XCTAssertNil(mac.values["pw"], "\(method): nothing reached the password field")
+    }
+    // With no target the same holds.
+    page(busyFor: nil)
+    let untargeted = error { try self.act(.type, nil) { $0.text = "ada\tquiet words"; $0.method = .event } }
+    XCTAssertEqual(untargeted?.extra["reason"] as? String, "focus_unknown")
+    XCTAssertEqual(untargeted?.extra["typed_chars"] as? Int, 4)
+    XCTAssertEqual(keysPosted, "ada")
+    // An app that answers at the second look, and names a field that is no password field, gets the rest.
+    page(busyFor: 1)
+    mac.values["other"] = ""
+    _ = try act(.type, ref("field")) { $0.text = "ada\tquiet words"; $0.method = .event }
+    XCTAssertEqual(keysPosted, "adaquiet words")
+    XCTAssertEqual(mac.values["other"], "quiet words")
+    // One that answers at the second look and names a password field gets none of it. The read just before, which
+    // asks only whether a password field has the keyboard, was the one that failed, and a failed read says no.
+    page(busyFor: 1, then: "pw")
+    let secret = error { try self.act(.type, self.ref("field")) { $0.text = "ada\tquiet words"; $0.method = .event } }
+    XCTAssertEqual(secret?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(secret?.retryable, false)
+    XCTAssertEqual(secret?.extra["typed_chars"] as? Int, 4)
+    XCTAssertFalse(secret?.detail.contains("Passphrase") ?? true)
+    XCTAssertEqual(keysPosted, "ada")
+    XCTAssertNil(mac.values["pw"], "nothing reached the password field")
+    // A Tab or a Return at the end of a text has no rest to hold: the text is sent whole, as before.
+    page(busyFor: nil)
+    _ = try act(.type, ref("field")) { $0.text = "ada\n"; $0.method = .event }
+    XCTAssertEqual(keysPosted, "ada")
+    XCTAssertEqual(mac.posted.filter { if case .key(let k) = $0 { return k.down && k.keyCode == 36 }; return false }.count, 1, "the Return went")
+  }
+
+  /// The same look before a key that makes text and follows other keys of one sequence.
+  func testAKeyThatMakesTextDoesNotFollowOtherKeysWhileTheLookAtTheKeyboardFails() throws {
+    mac.values = ["field": ""]
+    mac.focused = "field"
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down else { return }
+      if k.keyCode == 48 { self.mac.focused = "pw"; self.mac.focusUnread = true; return }
+      if let field = self.mac.focused, let s = k.unicode { self.mac.values[field, default: ""] += s }
+    }
+    let e = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("tab,x"); $0.method = .event } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "focus_unknown")
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["combos_sent"] as? Int, 1)
+    XCTAssertEqual(e?.extra["input_sent"] as? Bool, true)
+    XCTAssertEqual(e?.detail, "Target did not say what has its keyboard focus after 1 key combination, so whether a password field has it is not known and the remaining keys were not sent; read the window before sending the rest")
+    XCTAssertEqual(mac.posted.filter { if case .key(let k) = $0 { return k.down }; return false }.count, 1, "the Tab went, and nothing after it")
+    XCTAssertNil(mac.values["pw"])
+    // An app that answers at the second look and names the password field: the key does not follow there either.
+    setUp()
+    mac.focused = "field"
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down else { return }
+      if k.keyCode == 48 { self.mac.focused = "pw"; self.mac.focusUnread = true; return }
+      if let field = self.mac.focused, let s = k.unicode { self.mac.values[field, default: ""] += s }
+    }
+    mac.onPause = { [unowned self] in if self.mac.focusUnread, self.mac.paused.last == 0.05 { self.mac.focusUnread = false } }
+    let secret = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("tab,x"); $0.method = .event } }
+    XCTAssertEqual(secret?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(secret?.retryable, false)
+    XCTAssertEqual(secret?.extra["combos_sent"] as? Int, 1)
+    XCTAssertEqual(mac.posted.filter { if case .key(let k) = $0 { return k.down }; return false }.count, 1)
+    XCTAssertNil(mac.values["pw"])
+    // A key that makes no text follows whatever the look says, as before.
+    setUp()
+    mac.focused = "field"
+    mac.onPost = { [unowned self] e in if case .key(let k) = e, k.down, k.keyCode == 48 { self.mac.focusUnread = true } }
+    _ = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("tab,down"); $0.method = .event }
+    XCTAssertEqual(mac.posted.filter { if case .key(let k) = $0 { return k.down }; return false }.count, 2)
+  }
+
   func testTextWithNoTargetStillGoesToAFocusThatIsNotATextControlAndTheReplyNamesIt() throws {
     // Keys act on a row, a page and a canvas too, so those are typed at as before. What the app named is in the
     // reply. Only the one shape that was seen is refused: the others here are near it, and are not it.
