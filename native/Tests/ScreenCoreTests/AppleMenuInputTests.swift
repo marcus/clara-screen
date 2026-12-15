@@ -93,26 +93,75 @@ final class FrontShortcutTests: XCTestCase {
     XCTAssertFalse(cameForward, "\(mac.log)")
   }
 
-  /// A list that could not be read is not a Mac with no shortcuts. What the Mac could take is not sent, to be tried
-  /// again, and what makes text or moves in it goes.
+  /// A list that could not be read, or that gave nothing to go by, is not a Mac with no shortcuts. What the Mac
+  /// could take is not sent: to be tried again where the read failed, and not where the list was read and would say
+  /// the same again. The refusal names the way on either way. What makes text or moves in it goes.
   func testWithTheListUnreadWhatTheMacCouldTakeIsNotSentInFront() throws {
-    let unread: [[SystemShortcuts.Entry]?] = [nil, [], usualShortcuts + [SystemShortcuts.Entry(keyCode: nil, modifiers: nil, enabled: true)]]
-    for (n, list) in unread.enumerated() {
+    let lists: [(list: [SystemShortcuts.Entry]?, again: Bool)] = [
+      (nil, true), ([], false), ([SystemShortcuts.Entry(keyCode: nil, modifiers: nil, enabled: true)], false),
+    ]
+    for (n, c) in lists.enumerated() {
       for written in ["cmd+s", "ctrl+a", "opt+x", "f5", "x cmd+s"] {
-        setUp(); mac.shortcutList = list
+        setUp(); mac.shortcutList = c.list
         let e = refusal { try self.keys(written) }
         XCTAssertEqual(e?.code, .failed, "list \(n), \(written)")
         XCTAssertEqual(e?.extra["reason"] as? String, "shortcuts_unread", "list \(n), \(written)")
-        XCTAssertEqual(e?.retryable, true, "list \(n), \(written): nothing went, and the list may be read the next time")
+        XCTAssertEqual(e?.retryable, c.again, "list \(n), \(written): only a read that failed may go better the next time")
+        XCTAssertEqual(e?.detail.contains("Method event posts keys to the window itself"), true, "list \(n), \(written): \(e?.detail ?? "")")
         XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, "list \(n), \(written)")
         XCTAssertTrue(mac.posted.isEmpty, "list \(n), \(written)")
         XCTAssertFalse(cameForward, "list \(n), \(written)")
       }
-      setUp(); mac.shortcutList = list
+      setUp(); mac.shortcutList = c.list
       _ = try keys("x shift+a return tab left delete escape")
       XCTAssertEqual(keysDown.filter { $0 != Modifier.shift.keyCode }.count, 7, "list \(n): what makes text or moves in it goes")
       XCTAssertEqual(Set(mac.log.filter { $0.hasSuffix("event") }), ["fg-event"], "list \(n)")
     }
+  }
+
+  /// One entry that names no key does not hold back the keys an app takes itself: it is passed over, and the rest
+  /// of the list stands. And a key with no modifier goes in front whatever an entry says of it.
+  func testAnOddEntryDoesNotHoldBackAnAppsOwnKeys() throws {
+    let keyless = SystemShortcuts.Entry(keyCode: nil, modifiers: nil, enabled: true)
+    let bare = SystemShortcuts.Entry(keyCode: Int(code("a")), modifiers: 0, enabled: true)
+    for written in ["cmd+a", "cmd+c", "cmd+v", "cmd+s", "cmd+z"] {
+      setUp(); mac.shortcutList = usualShortcuts + [keyless, bare]
+      _ = try keys(written)
+      XCTAssertEqual(keysDown, [Modifier.cmd.keyCode, code(String(written.last!))], written)
+      XCTAssertEqual(Set(mac.log.filter { $0.hasSuffix("event") }), ["fg-event"], written)
+    }
+    setUp(); mac.shortcutList = usualShortcuts + [keyless, bare]
+    _ = try keys("a space up return")
+    XCTAssertEqual(keysDown, [code("a"), code("space"), code("up"), code("return")], "a key with no modifier goes whatever the list says")
+    setUp(); mac.shortcutList = usualShortcuts + [keyless, bare]
+    XCTAssertEqual(refusal { try self.keys("ctrl+f2") }?.extra["reason"] as? String, "system_shortcut", "the rest of the list stands")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  /// A key whose entry does not say its modifiers is not sent in front with any: the list was read and would say
+  /// the same again, so the refusal is not one to send again, and it names the way on. The key by itself goes.
+  func testAKeyWhoseEntryDoesNotSayItsModifiersIsNotSentInFrontWithAny() throws {
+    let unsaid = SystemShortcuts.Entry(keyCode: Int(code("k")), modifiers: nil, enabled: true)
+    for written in ["cmd+k", "ctrl+shift+k", "x cmd+k"] {
+      setUp(); mac.shortcutList = usualShortcuts + [unsaid]
+      let e = refusal { try self.keys(written) }
+      XCTAssertEqual(e?.code, .failed, written)
+      XCTAssertEqual(e?.extra["reason"] as? String, "shortcuts_unread", written)
+      XCTAssertEqual(e?.retryable, false, written)
+      XCTAssertEqual(e?.detail.hasPrefix("the Mac's list of its own shortcuts was read and does not say whether"), true, "\(written): \(e?.detail ?? "")")
+      XCTAssertEqual(e?.detail.contains("Method event posts keys to the window itself"), true, "\(written): \(e?.detail ?? "")")
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, written)
+      XCTAssertTrue(mac.posted.isEmpty, written)
+      XCTAssertFalse(cameForward, written)
+    }
+    setUp(); mac.shortcutList = usualShortcuts + [unsaid]
+    _ = try keys("k cmd+j")
+    XCTAssertEqual(keysDown, [code("k"), Modifier.cmd.keyCode, code("j")])
+    // From behind the key is posted to the window, where the Mac matches no shortcut: the way the refusal names.
+    setUp(); mac.shortcutList = usualShortcuts + [unsaid]
+    _ = try keys("cmd+k", .event)
+    XCTAssertEqual(keysDown.last, code("k"))
+    XCTAssertEqual(mac.shortcutReads, 0)
   }
 
   /// The list is read once for an act, before its first key in front, and looked up for the keys after it.
