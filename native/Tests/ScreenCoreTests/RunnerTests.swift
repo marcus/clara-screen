@@ -271,22 +271,30 @@ final class FakeMac: Platform {
   /// A menu bar that a test searches through a source of its own, such as one whose app leaves reads unanswered.
   var searchedMenu: ((Keys.Combo) -> MenuEquivalent)?
   var menuReads = 0, menuPresses = 0
+  /// What happens while the menu bar is read for a lookup, before the lookup answers: a slow bar gives the person
+  /// time to stop screen control or to type, and the app time to move its keyboard to another window.
+  var onMenuLookup: (() -> Void)?
   func menuEquivalent(pid: Int32, combo: Keys.Combo) -> MenuEquivalent {
     menuReads += 1
+    onMenuLookup?()
     if let hit = menu.first(where: { $0.0.matches(combo) }) { return .item(path: hit.1, disabled: false) }
     if let searchedMenu { return searchedMenu(combo) }
     return unpressedMenu.map { ShortcutInventory($0).match(root: "bar", combo: combo) } ?? .unlisted
   }
   var replacementMenuPath: String?
-  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String? {
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String, before press: () throws -> Void) throws -> String? {
     guard (replacementMenuPath ?? menu.first(where: { $0.0.matches(combo) })?.1) == path else { return nil }
-    return triggerMenuShortcut(pid: pid, combo: combo)
+    return try triggerMenuShortcut(pid: pid, combo: combo, before: press)
   }
   /// What a pressed menu item does besides being logged: a test can move the focus with it.
   var onMenuPress: ((String) -> Void)?
-  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String? {
+  /// What happens while a press searches the menu bar for its item, before the item is pressed.
+  var onMenuSearch: (() -> Void)?
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, before press: () throws -> Void) throws -> String? {
     menuPresses += 1
+    onMenuSearch?()
     guard let hit = menu.first(where: { $0.0.matches(combo) }) else { return nil }
+    try press()
     log.append("menu \(hit.1)")
     if hit.1.hasSuffix("Select All") { allSelected = true }
     onMenuPress?(hit.1)
@@ -313,11 +321,26 @@ final class FakeMac: Platform {
   var listed: [String: Set<String>] = [:]
   func listsAttribute(_ e: String, _ attribute: String) -> Bool { listed[e]?.contains(attribute) == true }
   var onPaste: ((String) -> String?)?
-  func pasteText(_ text: String, pid: Int32) -> String? {
+  /// What happens while a paste searches the menu bar for Edit > Paste, with its text on the pasteboard, and how
+  /// many pastes were held after that and put the pasteboard back with nothing pressed.
+  var onPasteSearch: (() -> Void)?
+  var pastesPutBack = 0
+  func pasteText(_ text: String, pid: Int32, before press: () throws -> Void) throws -> String? {
     log.append("paste \(text)")
+    onPasteSearch?()
+    // An app with no Paste to press (no `onPaste`) is not asked: there is nothing to hold.
+    if onPaste != nil {
+      do { try press() } catch { pastesPutBack += 1; throw error }
+    }
     let pressed = onPaste?(text)
     if pressed != nil { allSelected = false; wholeSelected = []; inputSeen = true }
     return pressed
+  }
+  /// What a paste says became of the pasteboard afterwards, pressed or held; a test that sets none hears nothing.
+  var pasteRestoration: String?
+  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void, before press: () throws -> Void) throws -> String? {
+    defer { if let pasteRestoration { restoration(pasteRestoration) } }
+    return try pasteText(text, pid: pid, before: press)
   }
   /// Whole-text replacement through AXSelectedTextRange and AXSelectedText; refused unless a test allows it.
   var selectionResult: AXOutcome = .unsupported("no selection write")

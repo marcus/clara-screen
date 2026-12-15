@@ -515,12 +515,16 @@ final class MacPlatform: Platform {
     return (names as? [String])?.contains(attribute) == true
   }
 
-  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String? {
-    AX.triggerMenuShortcut(pid: pid, combo: combo, matching: path)
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String, before press: () throws -> Void) throws -> String? {
+    try AX.triggerMenuShortcut(pid: pid, combo: combo, matching: path, before: press)
   }
-  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String? { AX.triggerMenuShortcut(pid: pid, combo: combo) }
-  func pasteText(_ text: String, pid: Int32) -> String? { AX.pasteText(text, pid: pid) }
-  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void) -> String? {
-    AX.pasteText(text, pid: pid, restoration: restoration)
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, before press: () throws -> Void) throws -> String? {
+    try AX.triggerMenuShortcut(pid: pid, combo: combo, before: press)
+  }
+  func pasteText(_ text: String, pid: Int32, before press: () throws -> Void) throws -> String? {
+    try AX.pasteText(text, pid: pid, before: press)
+  }
+  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void, before press: () throws -> Void) throws -> String? {
+    try AX.pasteText(text, pid: pid, restoration: restoration, before: press)
   }
 }
