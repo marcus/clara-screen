@@ -4084,13 +4084,14 @@ test('a read of a browser window without its page says why in its result, and is
  * entry for each and the last for every read after it: `button`, the page is in the tree and holds a `Send order`
  * button; `noPage`, the page is not in it and the helper says why. The toolbar's `Back` button is in every read.
  */
-function browserRig() {
-  const rig = sessionFor()
+function browserRig(options: Parameters<typeof sessionFor>[0] = {}) {
+  const rig = sessionFor(options)
   const toolbar = 'e2 AXButton "Back" press @6,46 34×34'
   type Read = { button?: true; noPage?: Record<string, unknown> }
   let script: Read[] = [{}], at = 0
   const now = (): Read => script[Math.min(at, script.length - 1)]!
-  rig.desktop.tree = () => now().button ? `${toolbar}\n  e9 AXButton "Send order" press @20,300 120×24` : toolbar
+  // A read of the page alone (`in: "web"`) leaves the toolbar out, as the helper does.
+  rig.desktop.tree = (_window, f) => [...(f.in === 'web' ? [] : [toolbar]), ...(now().button ? ['  e9 AXButton "Send order" press @20,300 120×24'] : [])].join('\n')
   const request = rig.desktop.request.bind(rig.desktop)
   rig.desktop.request = async (op, fields) => {
     const reply = await request(op, fields)
@@ -4195,6 +4196,127 @@ test('a word target cannot pick a toolbar match or claim absence without the pag
   }
   assert.deepEqual(desktop.acts(), [])
   await session.close()
+})
+
+test('an intent by words on a browser window read without its page asks the page over DevTools and the pointer model, and no route that reads the tree', async () => {
+  const PASSED = "the window's page was missing from the read, and this route finds a name in the accessibility tree"
+  // A browser window that another window covers, with its page attached over DevTools: the tree lists the toolbar
+  // and nothing of the page, and the page answers for itself.
+  const page = fakePage()
+  const { desktop, registry, session, toolbar, run } = browserRig({ page: page.cdp })
+  const router = new IntentRouter(registry, { scrollSettleMs: 0, focusSettleMs: 0 })
+  run([{ noPage: PAGE_HIDDEN_RAW }])
+  const went = async (intent: ReturnType<typeof router.click>) => { const r = await intent; return [r.ok, r.backendUsed, r.triedBackends, r.skipped.map(s => s.backend), r.error?.code, page.log.splice(0)] }
+  const click = ['locate Send order', 'click 100,50'], drag = ['locate Sailing 12', 'locate Quay 4', 'drag 100,50>100,50'], field = ['focus Deck', 'insert Upper']
+  assert.deepEqual(await went(router.click(MAIL, 'Send order')), [true, 'cdp', ['cdp'], ['ax'], undefined, click])
+  assert.deepEqual(await went(router.drag(MAIL, 'Sailing 12', 'Quay 4')), [true, 'cdp', ['cdp'], [], undefined, drag])
+  assert.deepEqual(await went(router.setField(MAIL, 'Deck', 'Upper')), [true, 'cdp', ['cdp'], ['ax'], undefined, field])
+  // The toolbar has a button of this name, and the page may have a link of it: the page takes its own, and the
+  // button outside the page is not pressed for it.
+  const back = await router.click(MAIL, 'Back')
+  assert.deepEqual([back.ok, back.backendUsed, back.skipped, page.log.splice(0)], [true, 'cdp', [{ backend: 'ax', reason: PASSED }], ['locate Back', 'click 100,50']])
+  assert.deepEqual(desktop.of('ax_tree').map(f => [f.query, f.in]), [['Send order', undefined], ['Sailing 12', undefined], ['Quay 4', undefined], ['Deck', undefined], ['Back', undefined]], 'each name was read for once')
+
+  // Pinned to the page, where the names are looked up in the page alone: the same.
+  desktop.hello = { ...desktop.hello, capabilities: { skylight_post: true, act_no_paste: true, ax_web_scope: true } }
+  desktop.calls = []
+  assert.deepEqual(await went(router.click(MAIL, 'Send order', { strategy: 'cdp' })), [true, 'cdp', ['cdp'], [], undefined, click])
+  assert.deepEqual(await went(router.drag(MAIL, 'Sailing 12', 'Quay 4', { strategy: 'cdp' })), [true, 'cdp', ['cdp'], [], undefined, drag])
+  assert.deepEqual(await went(router.setField(MAIL, 'Deck', 'Upper', { strategy: 'cdp' })), [true, 'cdp', ['cdp'], [], undefined, field])
+  assert.deepEqual(desktop.of('ax_tree').map(f => [f.query, f.in]), [['Send order', 'web'], ['Sailing 12', 'web'], ['Quay 4', 'web'], ['Deck', 'web']])
+  assert.deepEqual(desktop.acts(), [], 'the helper sent nothing for any of them')
+
+  // A gate that is asked before anything is read: the first route that reads the tree finds the page missing
+  // itself, which ends the intent no more than it does ahead of the routes.
+  const gated: string[] = []
+  const late = await router.click(MAIL, 'Send order', {}, { gate: async step => { gated.push(step) } })
+  assert.deepEqual([late.ok, late.backendUsed, late.triedBackends, late.attempts[0]!.code, gated, page.log.splice(0)], [true, 'cdp', ['ax', 'cdp'], 'not_found', ['ax', 'cdp'], click])
+
+  // Several of a name among the browser's own controls are several, page or no page, and every name of the intent
+  // is looked up: the drag ends there, and the page is not left to take one of the two.
+  desktop.tree = () => [toolbar, 'e3 AXButton "Reload" press @46,46 28×28', 'e4 AXButton "Reload" press @46,80 28×28'].join('\n')
+  const twins = await router.drag(MAIL, 'Sailing 12', 'Reload')
+  assert.deepEqual([twins.error?.code, twins.error?.detail?.reason, twins.error?.detail?.matches, twins.triedBackends, twins.skipped, page.log], ['not_found', 'target_ambiguous', 2, [], [], []])
+
+  // A pointer model reads no tree either. With no page attached it is shown the window, plain and when pinned.
+  const { model, vla } = pointerModel()
+  const shown = browserRig({ vla })
+  const byModel = new IntentRouter(shown.registry, { scrollSettleMs: 0, focusSettleMs: 0 })
+  shown.run([{ noPage: PAGE_HIDDEN_RAW }])
+  // An exact name is the tree's alone: no page and no pointer model takes one, so it ends where it was looked up,
+  // and the model is not even asked whether it is there.
+  const idle = model.attempts
+  const exact = await byModel.click(MAIL, { exactName: 'Send order' })
+  assert.deepEqual([exact.error?.code, exact.error?.detail?.reason, exact.triedBackends, exact.skipped, model.attempts - idle], ['not_found', 'page_hidden', [], [], 0])
+  const pointed = await byModel.click(MAIL, 'Send order')
+  assert.deepEqual([pointed.ok, pointed.backendUsed, pointed.triedBackends, pointed.skipped.map(s => s.backend), model.instructions, shown.desktop.acts()],
+    [true, 'vla', ['vla'], ['ax', 'cdp'], ['Click "Send order"'], ['click:event']])
+  const pinned = await byModel.click(MAIL, 'Send order', { strategy: 'vla' })
+  assert.deepEqual([pinned.ok, pinned.backendUsed, pinned.skipped, model.instructions.length], [true, 'vla', [], 2])
+  await session.close()
+  await shown.session.close()
+})
+
+test('what a read without its page left open of a name is the answer when no other route acted, and nobody is asked for a route that was passed over', async () => {
+  const PASSED = "the window's page was missing from the read, and this route finds a name in the accessibility tree"
+  // The page is attached and has no such element. What the tree could not say is the answer: with the one match
+  // it has outside the page, whose ref is the way to it.
+  const blank = fakePage({ locate: () => undefined })
+  const { desktop, registry, session, toolbar, run } = browserRig({ page: blank.cdp })
+  const router = new IntentRouter(registry, { scrollSettleMs: 0, focusSettleMs: 0 })
+  run([{ noPage: PAGE_HIDDEN_RAW }])
+  const asked: string[] = []
+  const ctx = { observe: async (step: string) => { asked.push(`read before ${step}`) }, gate: async (step: string) => { asked.push(step) } }
+  const none = await router.click(MAIL, 'Back', {}, ctx)
+  assert.deepEqual([none.ok, none.sent, none.error?.code, none.error?.retryable, none.error?.detail?.reason, none.error?.detail?.noPage, none.error?.detail?.matches, none.error?.detail?.candidates],
+    [false, false, 'not_found', false, 'page_hidden', PAGE_HIDDEN, 1, [toolbar]])
+  assert.match(none.error!.message, /^The window's page was missing from the read: the window is not showing \(covered by window 12\).* Use the ref if you meant the visible match\.$/)
+  assert.deepEqual(none.attempts.map(a => [a.backend, a.code, a.message]), [['cdp', 'not_found', '"Back" was not found']], 'the page was asked, and said what it found')
+  assert.deepEqual(none.skipped, [{ backend: 'ax', reason: PASSED }, { backend: 'vla', reason: 'no pointer model endpoint is configured' }, { backend: 'window_event', reason: PASSED }, { backend: 'foreground', reason: PASSED }])
+  assert.deepEqual(asked, ['read before ax', 'cdp'], 'no gate was asked for a route that reads the tree')
+  // Pinned to the page, the page's own answer is the answer.
+  const pinned = await router.click(MAIL, 'Send order', { strategy: 'cdp' })
+  assert.deepEqual([pinned.error?.code, pinned.error?.message, pinned.error?.detail, pinned.triedBackends], ['not_found', '"Send order" was not found', { reason: 'target_not_found' }, ['cdp']])
+  // The same for a field and for a drag, whose only route that reads the tree comes last.
+  const field = await router.setField(MAIL, 'Deck', 'Upper'), drag = await router.drag(MAIL, 'Sailing 12', 'Quay 4')
+  for (const r of [field, drag]) assert.deepEqual([r.error?.code, r.error?.detail?.reason, r.error?.detail?.matches, r.triedBackends, r.skipped.at(-1)], ['not_found', 'page_hidden', 0, ['cdp'], { backend: 'foreground', reason: PASSED }], r.verb)
+  // A route that found the page missing by its own read says so once, and the routes after it go by that.
+  asked.length = 0
+  const late = await router.click(MAIL, 'Send order', {}, { gate: ctx.gate })
+  assert.deepEqual([late.error?.detail?.reason, late.triedBackends, late.skipped.map(s => s.backend), asked], ['page_hidden', ['ax', 'cdp'], ['vla', 'window_event', 'foreground'], ['ax', 'cdp']])
+  assert.deepEqual(desktop.acts(), [], 'nothing was sent')
+
+  // With nothing attached that reads no tree, no route is asked at all, as before.
+  const bare = browserRig()
+  bare.run([{ noPage: PAGE_ASKED }])
+  asked.length = 0
+  const alone = await new IntentRouter(bare.registry, { scrollSettleMs: 0, focusSettleMs: 0 }).click(MAIL, 'Send order', {}, ctx)
+  assert.deepEqual([alone.ok, alone.error?.code, alone.error?.retryable, alone.error?.detail?.reason, alone.triedBackends, alone.skipped.map(s => s.backend), asked],
+    [false, 'not_found', true, 'page_asked', [], ['ax', 'cdp', 'vla', 'window_event', 'foreground'], ['read before ax']])
+  await session.close()
+  await bare.session.close()
+
+  // Through a session, under a policy that asks a person before every act: the page is asked for, and no route
+  // that was passed over is, least of all the one that takes the foreground.
+  const asks: string[] = []
+  const effects = { ...new PolicyEngine().profileFor(alice).profile.effects, 'act.background': 'prompt' as const, 'act.foreground': 'prompt' as const }
+  const careful = () => new PolicyEngine({ profiles: { careful: { name: 'careful', description: 'Asks before an act', effects } }, defaultProfile: 'careful' }, { approvals: { requestApproval: async r => { asks.push(r.actionClass); return { approved: true } } } })
+  const there = fakePage()
+  const a = browserRig({ page: there.cdp, policy: careful() })
+  a.run([{ noPage: PAGE_HIDDEN_RAW }])
+  const sent = await a.session.intent(alice, { window: MAIL, verb: 'click', target: 'Send order' })
+  assert.deepEqual([sent.ok, sent.backendUsed, sent.triedBackends, sent.sent, there.log, asks.splice(0)], [true, 'cdp', ['cdp'], true, ['locate Send order', 'click 100,50'], ['act.background']])
+  const under = await a.session.intent(alice, { window: MAIL, verb: 'set_field', target: 'Deck', text: 'Upper', strategy: 'cdp' })
+  assert.deepEqual([under.ok, under.backendUsed, there.log.slice(2)], [true, 'cdp', ['focus Deck', 'insert Upper']])
+  await a.session.close()
+  asks.length = 0
+  const b = browserRig({ page: fakePage({ locate: () => undefined }).cdp, policy: careful() })
+  b.run([{ noPage: PAGE_HIDDEN_RAW }])
+  const unseen = await b.session.intent(alice, { window: MAIL, verb: 'click', target: 'Send order' })
+  assert.deepEqual([unseen.ok, unseen.sent, unseen.error?.code, unseen.error?.detail?.reason, unseen.error?.detail?.noPage, unseen.triedBackends, asks], [false, false, 'not_found', 'page_hidden', PAGE_HIDDEN, ['cdp'], ['act.background']])
+  assert.equal(b.desktop.of('lease_set').some(l => l.foreground), false, 'the foreground was not asked for')
+  assert.deepEqual(b.desktop.acts(), [])
+  await b.session.close()
 })
 
 test('an act by name on a browser window read without its page is refused with why the page is not there, and nothing is sent', async () => {

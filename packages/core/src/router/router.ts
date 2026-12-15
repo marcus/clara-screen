@@ -75,7 +75,9 @@ export interface RouterOptions {
 type Outcome = { ok: true; detail?: Record<string, unknown>; titleAtConfirm?: string }
   | { ok: false; code: RouteErrorCode; message: string; terminal?: boolean; retryable?: boolean; detail?: Record<string, unknown>
     /** Nothing was sent anywhere: the target was never resolved, or the route refused before its first act. */
-    unsent?: true }
+    unsent?: true
+    /** The words were looked for in a read of a browser's window that had no page in it (Unresolved). It does not end the intent. */
+    pageless?: true }
 interface Route {
   step: RouteStep
   /** Why this route cannot apply, or nothing when it can. */
@@ -120,6 +122,10 @@ const characters = (text: string): number => [...GRAPHEMES.segment(text)].length
  * the text. A menu path is not a name in the window.
  */
 const aimsAt = (intent: Intent, step: RouteStep): boolean => intent.verb === 'scroll_until' ? step === 'window_event' || step === 'foreground' : intent.verb !== 'menu'
+/** Whether a route finds what a name stands for in the accessibility tree. A page over DevTools and a pointer model read no tree: each makes its own match of the words. */
+const readsTree = (step: RouteStep): boolean => step === 'ax' || step === 'window_event' || step === 'foreground'
+/** Why a route that reads the tree is passed over once a name was looked for in a read without the window's page, as `skipped` lists it. */
+const READ_WITHOUT_PAGE = "the window's page was missing from the read, and this route finds a name in the accessibility tree"
 /** How a name is looked up: in the menu bar, among some roles first, as the dropdown a choice is made in, in the web page alone. */
 type Lookup = { menubar?: boolean; prefer?: readonly string[]; dropdown?: boolean; in?: 'web' }
 /** An element a name stands for, by reading alone, with its line where the read has one. `offscreen`: it lies outside the visible part of the window. */
@@ -140,14 +146,24 @@ export const HINTED_VERBS: ReadonlySet<Intent['verb']> = new Set(['click', 'drag
  * pointer model to pick one. `detail.reason` says which way it is not one (`target_ambiguous`, `target_not_found`,
  * `target_unknown`, in the words a named act uses, or `out_of_view`), and `retryable` whether the same intent may
  * find it the next time: false where the same call would end the same way and the message names the way on.
+ *
+ * `pageless` is the one that does not end the intent: words, or a role, that were looked for in a read of a
+ * browser's window with no page in it, which lists none or one element that fits (AxBackend.only, `page_asked`,
+ * `page_hidden`). Such a read settles nothing about the name. It may be an element of the page, and the one found
+ * outside the page may share it with one there, so no route that reads the tree takes that one or says that there
+ * is none. A page attached over DevTools and a pointer model read no tree, and the page is what such a window still
+ * has: they are asked as ever (IntentRouter.routed). An exact name is the tree's alone and ends the intent there.
  */
 class Unresolved extends Error {
   readonly outcome: Extract<Outcome, { ok: false }>
-  constructor(message: string, detail: Record<string, unknown>, retryable?: boolean) {
+  constructor(message: string, detail: Record<string, unknown>, retryable?: boolean, pageless = false) {
     super(message)
-    this.outcome = { ok: false, code: 'not_found', message, terminal: true, ...(retryable === undefined ? {} : { retryable }), detail, unsent: true }
+    this.outcome = { ok: false, code: 'not_found', message, ...(pageless ? { pageless: true as const } : { terminal: true }), ...(retryable === undefined ? {} : { retryable }), detail, unsent: true }
   }
 }
+/** A route's failure as the error of an intent. */
+const errorOf = (outcome: Extract<Outcome, { ok: false }>): RouteError => (
+  { code: outcome.code, message: outcome.message, ...(outcome.retryable !== undefined ? { retryable: outcome.retryable } : {}), ...(outcome.detail ? { detail: outcome.detail } : {}) })
 
 /**
  * An intent in a few words for a person, such as `drag in PhotoCraft` or `menu File > Export in Numbers`: what the
@@ -485,6 +501,8 @@ export class IntentRouter {
     let error: RouteError | undefined
     let skipError: RouteError | undefined
     let looked = false
+    // What a name was answered with by a read of the window that had no page in it (Unresolved, `pageless`).
+    let pageless: RouteError | undefined
     // Ways of clicking that an earlier route's refusal lists as delivered. A route that would send the same thing
     // again is passed over, so an intent adds no activation to what the act already limited.
     const delivered = new Set<string>()
@@ -524,7 +542,16 @@ export class IntentRouter {
       if (!looked && aimsAt(intent, step)) {
         looked = true
         const unresolved = await this.settle(intent, step, ctx)
-        if (unresolved) { error = unresolved; break }
+        if (unresolved?.pageless) pageless = unresolved.error
+        else if (unresolved) { error = unresolved.error; break }
+      }
+      // A read without the window's page settles nothing about a name, so a route that would find the name in the
+      // tree is passed over, and nobody is asked for it: not a person, and not the foreground. Its answer is known,
+      // and is the intent's unless a route after it has another. The routes that read no tree are asked as ever.
+      if (pageless && readsTree(step) && aimsAt(intent, step)) {
+        skipped.push({ backend: step, reason: READ_WITHOUT_PAGE })
+        error = pageless
+        continue
       }
       const t0 = this.now()
       let outcome: Outcome
@@ -586,6 +613,8 @@ export class IntentRouter {
       attempts.push({ backend: step, ok: false, ms: this.now() - t0, code: outcome.code, message: outcome.message, ...(Object.keys(pasteboard).length ? { detail: pasteboard } : {}) })
       for (const sent of deliveredWays(outcome.detail)) delivered.add(sent)
       error = { code: outcome.code, message: outcome.message, ...(outcome.retryable !== undefined ? { retryable: outcome.retryable } : {}), ...(outcome.detail ? { detail: outcome.detail } : {}) }
+      // The route read the window itself and its page was not in the read: the same holds for the routes after it.
+      if (outcome.pageless) pageless = error
       away = neverWritten(outcome)
       const by = outcome.detail?.blockedBy
       if (!blocker && by && typeof by === 'object') blocker = blockerFromWindow(by, this.registry.surface, 'blocked_by')
@@ -800,7 +829,9 @@ export class IntentRouter {
    * whole label of one element in a fresh read, as on a named act. Words or a role are an element when the best
    * match has no other like it (AxBackend.only), looking among the roles in `prefer` first. Nothing back means
    * that nothing matched, which the next route may still find its own way. A name that fits several elements, or
-   * an exact name that is not one element, ends the intent with their lines (Unresolved).
+   * an exact name that is not one element, ends the intent with their lines (Unresolved). Words that a read of a
+   * browser's window without its page lists none or one of are not one element either. That does not end the
+   * intent: it keeps the routes that read the tree from acting on the name (Unresolved, `pageless`).
    *
    * A named target is looked for once past the visible part of the window unless what is in view settles it: an
    * element with the exact name, or for words a control of that very name (AxBackend.named, AxBackend.only). The
@@ -847,7 +878,8 @@ export class IntentRouter {
       if (!options.in || !(thrown instanceof ScreenRefusal) || thrown.detail?.reason !== 'in_unsupported') throw thrown
       found = await look({})
     }
-    if (found && !('ref' in found)) throw new Unresolved(found.message, found.detail, found.retryable)
+    // Words that a read without its page lists none or one of: no route that reads the tree goes by it, and the others do.
+    if (found && !('ref' in found)) throw new Unresolved(found.message, found.detail, found.retryable, !t.exactName && found.detail.noPage !== undefined)
     if (!found) return undefined
     if (options.dropdown) {
       // Validate the role before even scrolling. A ref given directly is checked by the helper.
@@ -865,6 +897,11 @@ export class IntentRouter {
    * or a pointer model, which make their own match of the words and never refuse one, and a route in the foreground
    * takes the foreground before it reads.
    *
+   * Words that a read of a browser's window without its page lists none or one of come back as `pageless`, and the
+   * intent goes on: the routes that read the tree are passed over, and a page attached over DevTools and a pointer
+   * model are asked (IntentRouter.routed). Every name is still looked up, so that one of them which is several
+   * elements ends the intent as it does in any window.
+   *
    * Only a name that is the whole aim is looked up: beside a point or a selector, the routes decide what it is for.
    * Nothing is looked up where there is no tree (a page of its own), where the caller may not read it ahead of
    * `step`, or where a gate has no `observe` to ask first. A read that fails says nothing about the name: the
@@ -876,7 +913,7 @@ export class IntentRouter {
    * two of a name in the page still are. A helper from before a read of the page alone is asked for the window, as
    * before (lookUp).
    */
-  private async settle(intent: Intent, step: RouteStep, ctx: RouteContext): Promise<RouteError | undefined> {
+  private async settle(intent: Intent, step: RouteStep, ctx: RouteContext): Promise<{ error: RouteError; pageless: boolean } | undefined> {
     this.settled.delete(ctx)
     if (!this.registry.ax || !this.helperWindow(intent.window) || (ctx.gate && !ctx.observe)) return undefined
     const all: [TargetInput | undefined, Lookup][] = intent.verb === 'click' ? [[intent.target, {}]]
@@ -890,13 +927,22 @@ export class IntentRouter {
     if (!aims.length) return undefined
     try { await ctx.observe?.(step) } catch { return undefined }
     const names = new Map<string, { found: Looked | undefined; at: number }>()
+    // The first name that a read without its page left open.
+    let open: Unresolved | undefined
     try {
-      for (const [t, options] of aims) names.set(lookupKey(intent.window, t, options), { found: await this.lookUp(intent.window, t, options), at: this.now() })
+      for (const [t, options] of aims) {
+        try {
+          names.set(lookupKey(intent.window, t, options), { found: await this.lookUp(intent.window, t, options), at: this.now() })
+        } catch (thrown) {
+          if (!(thrown instanceof Unresolved) || !thrown.outcome.pageless) throw thrown
+          open ??= thrown
+        }
+      }
     } catch (thrown) {
-      if (!(thrown instanceof Unresolved)) return undefined
-      const { code, message, retryable, detail } = thrown.outcome
-      return { code, message, ...(retryable === undefined ? {} : { retryable }), ...(detail ? { detail } : {}) }
+      return thrown instanceof Unresolved ? { error: errorOf(thrown.outcome), pageless: false } : undefined
     }
+    // No route takes an element from such a read, so nothing is kept of it.
+    if (open) return { error: errorOf(open.outcome), pageless: true }
     this.settled.set(ctx, names)
     return undefined
   }
