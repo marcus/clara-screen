@@ -54,6 +54,7 @@ The CLI and MCP read `~/.config/clara-screen/policy.json` on startup if present.
 - A built-in list hides password managers (1Password, Bitwarden, Dashlane, LastPass, Passwords and Keychain Access), YubiKey software, passkey and sign-in sheets and payment interfaces. `policy show` lists it as `builtinHidden`, apart from your own rules in `bundles`. No rule opens an app on this list. The helper hides these apps from every client, whatever rules the client states, so a rule such as `"com.apple.Passwords": "drive"` has no effect. `policy show` lists a warning for such a rule, and `policy check` answers `hidden_app`. A family that reaches past the list, such as `"com.apple.Passwords*": "drive"`, decides for the other apps it names and opens none on the list: `policy show` lists a warning that names the ones it does not open, the first three of them and a count of the rest when there are more.
 - Most other apps default to `drive`, including terminals, launchers and script editors, which run commands on your behalf. Consider `look` for the ones you use, such as `com.apple.Terminal`, `com.googlecode.iterm2`, `com.mitchellh.ghostty`, `dev.warp.*`, `net.kovidgoyal.kitty`, `org.alacritty`, `com.github.wez.wezterm`, `com.apple.ScriptEditor2`, `com.apple.Automator`, `com.raycast.macos` and `com.runningwithcrayons.Alfred*`. Apps without an identifier are look-only except recognized system surfaces such as the Dock. Set `systemChrome` to false to exclude those surfaces.
 - A caller binding wins over a trust-tier binding, then the default applies. `--profile` changes only the default. The CLI accepts `--caller` or `CLARA_SCREEN_CALLER`. A caller name is a label supplied by the client. Embedders should derive identities and trust tiers from a trusted host.
+- A caller and a trust tier are bound by their whole names, in their own case: `Docs-Reader` is not `docs-reader`, and no `*` stands for the rest of a name. The CLI and the MCP server give their caller no trust tier, so `trustTiers` binds nobody there: it is for an embedder that states one, and `policy show --trust-tier` previews it.
 - The helper reads rules the same way and keeps the same built-in list. A client states its rules with every request, and the helper judges that request by them and by the built-in list. It keeps no rules between requests, so one client’s rules never apply to another client, and a request that states none is held to the built-in list alone. Point every client at the policy file you want it to follow. One event still reaches every connected client: when an app comes forward after an action, the helper names that app unless the rules of the client that acted hide it.
 - A page attached over DevTools with no native window follows the rule of the app that serves it: the app whose process listens on the endpoint’s port on this Mac, once the browser confirms that process is its own. An endpoint is on this Mac by its address, however that is written: any loopback address, `0.0.0.0` or `::`, `localhost` and the names under it, an address of one of the Mac’s interfaces, or a name that resolves only to those.
 - When the browser cannot be identified (a remote endpoint, a port forward, a browser binary outside an app bundle), the page is held to the strictest rule the policy has for any Chromium-family browser, or for any app that listens on the port. An app that is hidden by default and listens there hides the page, whatever the policy file says of that app. Such a page is not said to be that app: `desktop_windows` lists it with `detail.heldAs`, the app whose rule holds it, and `detail.unidentified`, the reason, and a refusal carries both. No option tells the library which browser a page is in, because a caller could use it to choose its own rule.
@@ -99,7 +100,55 @@ A read that such a preview allows can still be refused for the window of a hidde
 
 A key the file or one of its profiles does not take, such as a misspelt `defaultProfile`, stops the CLI and the MCP server with `bad_config`. A misspelt rule has no stricter reading to fall to: left unread, it is the default instead of the rule that was meant. The error names the key and the one it plainly meant. A key that begins with `$` or `_`, such as `$schema`, `$comment` or `_comment`, is yours: the file and a profile in it may carry them, and they are passed over.
 
+A key written twice in one object stops them the same way, at any depth: a second `bundles`, an app written twice in one spelling, a caller, a profile, a class in `effects`. JSON keeps the last of two and says nothing, so the first was not read, and an app that it hid was open. The error names the key, the keys it stands under and the lines of the two, and nothing that either holds. A key of your own may be written as often as you like where it is passed over, which is in the file itself, in a profile and in its `effects`, with whatever stands under it. Anywhere else a key that begins with `$` or `_` is a key like any other: in `callers` it is a caller, and written twice it stops the file. In `profiles` such a key is looked at: one that holds no object is taken for a note, as the table below says.
+
 The MCP server does not start on an option it does not take, such as a misspelt `--profile`, or on an empty value for one, such as `--policy ""` from a shell variable that is not set. Either would serve under the default instead of the rules that were meant.
+
+With no file named, the default place is looked at, and there is no policy file only where a name on the way to it is not there: the home folder, `.config`, `clara-screen` or `policy.json`. A home that is no folder is no home, as with `HOME=/dev/null`, and there is no policy file either: no rules can stand under a file. The file is read first, so one that can be read is the policy, and the place is asked about only where it could not be. Anything else at that place stops the CLI and the MCP server with `bad_config`: a link that leads to nothing or in a circle, a folder that cannot be searched or is not a folder, a file that cannot be read. Read as no file, such a place ran the session under the default profile with nothing hidden. The error names the path as it was looked up and the reason, never what a link leads to, and says that it is the user’s to settle. An agent that meets it tells the user, and names no other file in its place. For the user there is a way on: a file named with `--policy` or `CLARA_SCREEN_POLICY` is the policy, and the default place is then not looked at. A named file that cannot be read stops in the same sentence, without those words.
+
+What the file would be read looser than it was written stops the CLI and the MCP server the same way. The table says what each place takes. The error names the key and what its place takes, and never what the key holds. To try a file, as after an update, run `policy show` on it with `--policy`: it prints the stop, or the rules as they were read with any warnings.
+
+No error repeats what a key holds, or an entry of a list. Text that is no JSON is named by the line and column where it goes wrong, when the parser says where. A protected host that cannot be read is named by its place in the list, as `entry 2 of protectedHosts`, and by what is wrong with it.
+
+A profile of your own goes in `profiles` under its name, with an effect for each class, and is bound like a built-in one.
+
+```json
+{
+  "version": 1,
+  "defaultProfile": "careful",
+  "callers": { "docs-reader": "readonly" },
+  "profiles": {
+    "careful": {
+      "description": "Reads, asks before a picture, and takes the front only while you are idle.",
+      "effects": {
+        "observe.metadata": "allow",
+        "observe.ax": "allow",
+        "observe.pixels": "prompt",
+        "act.background": "allow",
+        "act.foreground": "allow",
+        "act.sensitive": "deny",
+        "clipboard": "deny"
+      },
+      "idleOnlyForeground": true
+    }
+  }
+}
+```
+
+| Place | Takes | Anything else |
+| --- | --- | --- |
+| `effects` of a profile | The classes `observe.metadata`, `observe.ax`, `observe.pixels`, `act.background`, `act.foreground`, `act.sensitive` and `clipboard`, each with `allow`, `prompt` or `deny`, and keys of your own. | Another key stops the file: a key of the profile written a brace too late, such as `idleOnlyForeground`, or a class that is none, such as `clipboard.write`. A class with another word, or one left out, is denied, with a warning. `clipboard` left out is denied without one. |
+| `idleOnlyForeground` of a profile | `true` or `false`, beside `effects` and not in it. | Any other value but `null` is read as `true`, with a warning. `null` is read as left out. |
+| A name in `bundles`, `apps`, `callers`, `trustTiers` or `profiles` | A name that is not a key of the file itself: `version`, `defaultProfile`, `systemChrome`, `bundles`, `callers`, `trustTiers`, `profiles`, `protectedHosts`, `apps`. | Stops the file: such a name is a key of the file written a brace too late. Read as a name, `defaultProfile` inside `callers` would bind a caller that nobody is, and the default would stay as it was. |
+| A name in `profiles` | Up to 128 letters, digits, `.`, `_`, `:`, `/` and `-`, starting with a letter or digit, and none of `readonly`, `supervised`, `concurrent` and `unattended`. Under it an object. `name` in that object is left out or is the same name. | Stops the file. A built-in profile is not written again, stricter or looser: dropped, the built-in would be the one that applies. Give yours another name. A key that begins with `$` or `_` and holds no object is a note: it is passed over, with a warning. One that holds an object stops the file, as any name that cannot be read does. |
+| `defaultProfile`, and what a caller or a trust tier is bound to | The name of a built-in profile or of a profile in `profiles`, in the same case. | Stops the file, and the error lists the profiles there are. Read as `readonly`, such a reference would let a caller look where the profile that was meant may deny it. A note in `callers` or `trustTiers` is a caller or a tier bound to no profile, and stops the file. |
+| `systemChrome` | `true` or `false`, without quotes. | Stops the file: read loosely, `"false"` in quotes would leave it on. |
+| `version` | `1`, or left out. | Stops the file: a file written for another reader is not read by the rules of this one. |
+| A name in `callers` or `trustTiers` | The whole name of the caller or the tier, in its own case: not empty, no `*`, no space at either end. | Stops the file. A name is matched whole, so `"*"` would bind nobody: the profile for every caller is `defaultProfile`. |
+| What an app is given in `bundles` or `apps` | `drive`, `look`, `prompt` or `hidden`. | The name of a profile stops the file: that is a caller written among the apps, and a caller is bound in `callers`. Anything else hides the app, with a warning. |
+| A name in `bundles` or `apps` | The bundle ID of an app, or the start of one and a `*`, and none of the seven classes. | A class stops the file. Among the apps, `"act.sensitive": "prompt"` would be a rule for an app that nobody has, and would put no act to a person. A class is given `allow`, `prompt` or `deny` in the `effects` of a profile. |
+
+A warning names keys and never what a key holds, each key cut at 40 characters, and a file is read with 20 at most and a count of the rest. `policy show`, `desktop_health` and a `desktop_windows` call with `orient` list them, and the MCP server writes them once to its standard error as it starts, where a person or a client log reads them.
 
 ## Apps an agent starts
 

@@ -72,6 +72,9 @@ export class PolicyEngine {
     for (const [name, p] of Object.entries(config.profiles ?? {})) {
       if (Object.hasOwn(BUILTIN_PROFILES, name)) throw bad(`profile ${name} is built in and cannot be redefined`)
       if (p.name !== name) throw bad(`profile ${name} is named ${String(p.name)} inside`)
+      // A key of `effects` that is no class is never asked about below, so a restriction written there held nothing.
+      const stray = Object.keys(p.effects ?? {}).find(key => !(ACTION_CLASSES as readonly string[]).includes(key))
+      if (stray !== undefined) throw bad(`profile ${name} has an effect for ${stray.length > 40 ? `${stray.slice(0, 40)}...` : stray}, which is no class`)
       for (const c of ACTION_CLASSES) {
         const effect = p.effects?.[c]
         if (c === 'clipboard' && effect === undefined) continue
