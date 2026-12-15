@@ -1385,6 +1385,120 @@ test('a stop reaches input in flight on a page: text ends at its next character 
   await looking.close()
 })
 
+test('a lease that its caller gives back, or that ends in another way, ends input in flight on a page as a stop does, and what the page hears next is the next caller\'s alone', async () => {
+  const other = { id: 'agent-b', name: 'Agent B' }
+  const input = (heard: () => string[][]): string[] => heard().flat().filter(call => !/^(Runtime|Page)\./.test(call))
+  const cut = ['mouseMoved', 'mousePressed', 'mouseReleased', 'down n', 'up n', 'down o', 'up o', 'down r', 'up r']
+  // How the lease goes while the page takes the third character of a text, and what the call says of it: `released`
+  // for its caller's own release, by name or of everything, and `lease_ended` for any other end, with which it was.
+  const kinds = [
+    ['a release of the window', { reason: 'released' }, /^This caller gave back window -?\d+ while this call was using it, which ended the call there\./],
+    ['a release of everything', { reason: 'released' }, /^This caller gave back window -?\d+ while this call was using it/],
+    ['the end of its session', { reason: 'lease_ended', ended: 'caller_ended' }, /^This caller no longer holds window -?\d+: its lease ended while this call was using it/],
+    ['its term running out', { reason: 'lease_ended', ended: 'expired' }, /^This caller no longer holds window -?\d+: its lease ended while this call was using it/],
+  ] as const
+  for (const [how, why, words] of kinds) {
+    let keys = 0
+    const end = (): void => {
+      if (how === 'a release of the window') void session.release(agent, window)
+      else if (how === 'a release of everything') void session.end(agent, 'released')
+      else if (how === 'the end of its session') void session.end(agent)
+      // As the table ends a lease whose term ran out while another caller waited for the page.
+      else session.leases.end(window, 'expired')
+    }
+    // A page with no window of its own, which the helper never hears of, so nothing but this session ends input to
+    // it. Text is typed where a click put the focus, and the lease goes as the page takes the third character: its
+    // key comes up, and the fourth is not sent. With the click and three characters out the act is not one to send
+    // again, though a call whose lease went says of itself that it can be made again.
+    const { page, heard } = scriptedPage(call => { if (call.method === KEY && ++keys === 5) end(); return onePage(call) })
+    const registry = new CapabilityRegistry({ helper: new OneWindow() })
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry, userActive: () => false })
+    const error = await session.act(agent, { act: 'type', window, text: 'north pier', target: { point: { x: 60, y: 22 } } }).then(() => undefined, (thrown: unknown) => thrown)
+    assert.ok(error instanceof ScreenRefusal, `${how}: ${String(error)}`)
+    assert.deepEqual([error.code, error.retryable, error.detail], ['not_held', false, { ...why, method: KEY, typedChars: 3, pressesSent: 1, releasesSent: 1 }], how)
+    assert.equal(error.sent, true, how)
+    assert.match(error.message, words, how)
+    assert.doesNotMatch(error.message, /may have reached the page/, how)
+    assert.deepEqual([input(heard), session.leases.get(window)], [cut, undefined], how)
+    // The page is the next caller's now, and nothing of the text that was cut goes in between its input.
+    await session.act(other, { act: 'type', window, text: 'x' })
+    assert.deepEqual([input(heard), session.leases.get(window)?.caller.id], [[...cut, 'down x', 'up x'], other.id], how)
+    await session.close()
+  }
+
+  // A click that the release finds before its press: the pointer moved and nothing was pressed. Nothing went out, so
+  // the call says that it can be made again, and made again it takes the lease and clicks.
+  {
+    let once = true
+    const { page, heard } = scriptedPage(call => {
+      if (once && call.method === 'Input.dispatchMouseEvent' && call.params.type === 'mouseMoved') { once = false; void session.release(agent, window) }
+      return onePage(call)
+    })
+    const registry = new CapabilityRegistry({ helper: new OneWindow() })
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry, userActive: () => false })
+    const click = { act: 'click', window, target: { point: { x: 60, y: 22 } } } as const
+    const refused = await session.act(agent, click).then(() => undefined, (thrown: unknown) => thrown)
+    assert.ok(refused instanceof ScreenRefusal, String(refused))
+    assert.deepEqual([refused.code, refused.retryable, refused.detail?.reason, refused.sent, input(heard)], ['not_held', true, 'released', false, ['mouseMoved']])
+    await session.act(agent, click)
+    assert.deepEqual([input(heard), session.leases.get(window)?.caller.id], [['mouseMoved', 'mouseMoved', 'mousePressed', 'mouseReleased'], agent.id])
+    await session.close()
+  }
+
+  // An intent's route over DevTools that had clicked a field when the release came: the text is not put in, and the
+  // refusal says that the click went out, which makes the intent one not to send again whole.
+  {
+    const { page, heard } = scriptedPage(call => { if (call.method === 'Input.dispatchMouseEvent' && call.params.type === 'mouseReleased') void session.release(agent, window); return onePage(call) })
+    const registry = new CapabilityRegistry({ helper: new OneWindow() })
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry, userActive: () => false })
+    const set = await session.intent(agent, { verb: 'set_field', window, target: { selector: '#name' }, text: 'Bo Reed', strategy: 'cdp' })
+    assert.deepEqual([set.ok, set.error?.code, set.error?.retryable, set.error?.detail, set.triedBackends, input(heard)],
+      [false, 'not_held', false, { reason: 'released', pressesSent: 1, releasesSent: 1, typedChars: 0 }, ['cdp'], ['mouseMoved', 'mousePressed', 'mouseReleased']])
+    assert.equal(set.sent, true, 'the click went out')
+    await session.close()
+  }
+
+  // An intent whose route had only moved the pointer: nothing went out, and the intent can be made again, whether
+  // its caller gave everything back or the lease ended with its caller's session.
+  for (const [how, reason] of [['a release of everything', 'released'], ['the end of its session', 'lease_ended']] as const) {
+    let once = true
+    const { page, heard } = scriptedPage(call => {
+      if (once && call.method === 'Input.dispatchMouseEvent' && call.params.type === 'mouseMoved') { once = false; void (how === 'a release of everything' ? session.end(agent, 'released') : session.end(agent)) }
+      return onePage(call)
+    })
+    const registry = new CapabilityRegistry({ helper: new OneWindow() })
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry, userActive: () => false })
+    const routed = await session.intent(agent, { verb: 'click', window, target: { selector: '#book' }, strategy: 'cdp' })
+    assert.deepEqual([routed.ok, routed.error?.code, routed.error?.retryable, routed.error?.detail?.reason, routed.sent, routed.triedBackends, input(heard)],
+      [false, 'not_held', true, reason, false, ['cdp'], ['mouseMoved']], how)
+    const again = await session.intent(agent, { verb: 'click', window, target: { selector: '#book' }, strategy: 'cdp' })
+    assert.deepEqual([again.ok, input(heard)], [true, ['mouseMoved', 'mouseMoved', 'mousePressed', 'mouseReleased']], how)
+    await session.close()
+  }
+
+  // A DevTools method sent by its name is asked about before it is written, whatever the method: a lease that
+  // went while the call connected to the page keeps it from the page.
+  for (const [how, reason, ended] of [['a release of the window', 'released', undefined], ['the end of its session', 'lease_ended', 'caller_ended']] as const) {
+    const { page, heard } = scriptedPage(onePage)
+    const registry = new CapabilityRegistry({ helper: new OneWindow() })
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry, userActive: () => false })
+    const send = page.send.bind(page)
+    page.send = async (method, params, reply) => {
+      if (method === 'Page.navigate') void (how === 'a release of the window' ? session.release(agent, window) : session.end(agent))
+      return send(method, params, reply)
+    }
+    const refused = await session.cdp(agent, { window, method: 'Page.navigate', params: { url: 'https://ferry.example/' } }).then(() => undefined, (thrown: unknown) => thrown)
+    assert.ok(refused instanceof ScreenRefusal, `${how}: ${String(refused)}`)
+    assert.deepEqual([refused.code, refused.retryable, refused.detail?.reason, refused.detail?.ended, heard().flat().includes('Page.navigate')], ['not_held', true, reason, ended, false], how)
+    await session.close()
+  }
+})
+
 test('a stop that ends a drag on a page once its button is down says that the button went down and came up, and the drag is not one to send again', async () => {
   const drag = { act: 'drag', target: { point: { x: 10, y: 10 } }, to: { point: { x: 130, y: 10 } } } as const
   const run = async (how: 'Stop on the agent' | 'a cancel', when: (call: PageCall) => boolean) => {

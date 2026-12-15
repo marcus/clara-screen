@@ -11067,6 +11067,233 @@ test('a hold on the foreground that ends after its caller gave everything back s
   assert.deepEqual([ended, told], [{ released: 2, focusRestored: true }, [true]])
 })
 
+test('a call that waits in line for a window hears why its wait was taken back: its caller gave everything back, or its caller\'s session ended', async () => {
+  const { session, desktop } = sessionFor({ config: { defaultProfile: 'unattended' } })
+  const press = { act: 'press', window: MAIL, target: { ref: 'e3' } } as const
+  const said = (run: Promise<unknown>): Promise<unknown> => run.then(() => 'sent', (e: unknown) => e instanceof ScreenRefusal ? [e.code, e.retryable, e.sent, e.detail, e.message] : String(e))
+  await session.lease(bob, MAIL)
+  // Alice's press waits for the window that Bob holds, and she gives back everything she holds. The wait was hers
+  // to take back, so the call says that it can be made again: it would wait again.
+  const first = said(session.act(alice, press))
+  while (!session.leases.waiting(MAIL).length) await sleep(1)
+  assert.deepEqual(await session.end(alice, 'released'), { released: 0 })
+  assert.deepEqual(await first, ['not_held', true, false, { reason: 'released' }, `this caller gave back everything it holds while this call waited for window ${MAIL}, which ended the wait. Nothing was sent`])
+  // Her session ends while she waits: the call is told that, and that it can be made again, as after any wait.
+  const second = said(session.act(alice, press))
+  while (!session.leases.waiting(MAIL).length) await sleep(1)
+  await session.end(alice)
+  assert.deepEqual(await second, ['busy', true, false, { reason: 'caller_ended' }, `the caller ended while waiting for window ${MAIL}. Nothing was sent`])
+  assert.deepEqual([desktop.acts(), session.leases.waiting(MAIL), session.leases.holds(MAIL, bob.id)], [[], [], true], 'neither was sent, and the holder keeps its window')
+  // An act in front that has its window and waits for the foreground, which Bob holds: the wait is what ended, and
+  // the call says that, not that a window it was using was given back.
+  await session.lease(bob, 'foreground')
+  const third = said(session.act(alice, { act: 'focus', window: NOTES, method: 'foreground' }))
+  for (let i = 0; i < 2_000 && !session.leases.waiting('foreground').length; i++) await sleep(1)
+  assert.deepEqual([session.leases.waiting('foreground').map(c => c.id), session.leases.holds(NOTES, alice.id)], [['agent-a'], true], 'she has her window and waits for the foreground')
+  await session.end(alice, 'released')
+  assert.deepEqual(await third, ['not_held', true, false, { reason: 'released' }, 'this caller gave back everything it holds while this call waited for the foreground, which ended the wait. Nothing was sent'])
+  assert.deepEqual([desktop.acts(), session.leases.all().map(l => `${l.key}:${l.caller.id}`).sort()], [[], [`${MAIL}:agent-b`, 'foreground:agent-b'].sort()])
+  await session.close()
+})
+
+test('a lease that its caller gives back while the helper is told of it sends no act, and the call says that the caller\'s release ended it', async () => {
+  const { session, desktop } = sessionFor()
+  // The lease was granted here and is on its way to the helper when the caller says that it is done.
+  desktop.onLease = f => { if (f.window === MAIL) void session.end(alice, 'released'); return {} }
+  const error = await session.act(alice, { act: 'press', window: MAIL, target: { ref: 'e3' } }).then(() => undefined, (e: unknown) => e)
+  assert.ok(error instanceof ScreenRefusal, String(error))
+  assert.deepEqual([error.code, error.retryable, error.sent, error.detail], ['not_held', true, false, { reason: 'released' }])
+  // The helper took the lease after it had ended here, so it is told to forget it.
+  assert.deepEqual([desktop.acts(), desktop.of('lease_clear').length, session.leases.all()], [[], 1, []])
+  await session.close()
+})
+
+test('an act that the helper ended because its caller gave the lease back says so, and is not one to make again once input of it went out', async () => {
+  const { session, desktop } = sessionFor({ config: { defaultProfile: 'unattended' } })
+  // The helper's side: it ends input in flight under a lease it is told to forget, and says only that the lease is
+  // not there, with what it counted and whether any input had gone.
+  let release: (() => void) | undefined
+  let ended: ScreenRefusal | undefined
+  desktop.onAct = f => {
+    if (!release) return { method_used: f.method ?? 'auto' }
+    release()
+    release = undefined
+    throw ended!
+  }
+  const unleased = (options: { detail?: Record<string, unknown>; sent?: boolean } = {}): ScreenRefusal => new ScreenRefusal('not_leased', `window ${MAIL} is not leased to this caller`, options)
+  const said = (run: Promise<unknown>): Promise<unknown> => run.then(() => 'sent', (e: unknown) => e instanceof ScreenRefusal ? [e.code, e.retryable, e.sent, e.detail, e.message.split(',')[0]] : String(e))
+  const press = { act: 'press', window: MAIL, target: { ref: 'e3' } } as const
+  const window = `This caller gave back window ${MAIL} while this call was using it`
+
+  // A release by name, with nothing of the act out: the same call can be made again, and made again it takes the lease.
+  release = () => { void session.release(alice, MAIL) }
+  ended = unleased()
+  assert.deepEqual(await said(session.act(alice, press)), ['not_held', true, false, { reason: 'released' }, window])
+  assert.equal(await said(session.act(alice, press)), 'sent')
+  // A release of everything with three characters typed: the count stays, and the act is not one to make again.
+  release = () => { void session.end(alice, 'released') }
+  ended = unleased({ detail: { typedChars: 3 } })
+  assert.deepEqual(await said(session.act(alice, { act: 'type', window: MAIL, text: 'hello' })), ['not_held', false, true, { typedChars: 3, reason: 'released' }, window])
+  // A press that went, which the helper says with no count: not again either.
+  release = () => { void session.release(alice, MAIL) }
+  ended = unleased({ sent: true })
+  assert.deepEqual(await said(session.act(alice, press)), ['not_held', false, true, { reason: 'released' }, window])
+  // The foreground given back under an act in front.
+  release = () => { void session.release(alice, 'foreground') }
+  ended = new ScreenRefusal('not_leased', 'foreground input needs the foreground lease')
+  assert.deepEqual(await said(session.act(alice, { act: 'type', window: MAIL, text: 'hello', method: 'foreground' })), ['not_held', true, false, { reason: 'released' }, 'This caller gave back the foreground while this call was using it'])
+  // An intent says the same of its route, and tries no other route under a lease that is gone.
+  release = () => { void session.release(alice, MAIL) }
+  ended = unleased()
+  const routed = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([routed.ok, routed.error?.code, routed.error?.retryable, routed.error?.detail?.reason, routed.sent, routed.triedBackends], [false, 'not_held', true, 'released', false, ['ax']])
+  // And one whose press went is not one to make again.
+  release = () => { void session.release(alice, MAIL) }
+  ended = unleased({ sent: true })
+  const pressed = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([pressed.ok, pressed.error?.code, pressed.error?.retryable, pressed.error?.detail?.reason, pressed.sent, pressed.triedBackends], [false, 'not_held', false, 'released', true, ['ax']])
+  // Nor one whose refusal marks part of a press, where the helper said nothing else of what went.
+  release = () => { void session.release(alice, MAIL) }
+  ended = unleased({ detail: { partialDelivery: true } })
+  const partly = await session.intent(alice, { verb: 'click', window: MAIL, target: 'Save' })
+  assert.deepEqual([partly.ok, partly.error?.code, partly.error?.retryable, partly.error?.detail?.reason, partly.error?.detail?.partialDelivery], [false, 'not_held', false, 'released', true])
+
+  // A batch step. The batch holds the foreground and its window, and another call of the same caller gives the
+  // window back: the next step is told that, not that the batch lost a lease.
+  await session.withForegroundHold(alice, async beforeStep => {
+    await beforeStep()
+    await session.release(alice, MAIL)
+    await assert.rejects(beforeStep(), (e: unknown) => refusal('not_held')(e) && (e as ScreenRefusal).retryable === true && (e as ScreenRefusal).detail?.reason === 'released' && (e as ScreenRefusal).message.startsWith(window))
+  }, undefined, MAIL)
+
+  // A lease that ended under an act in the helper for another reason is passed on as the helper said it, as before:
+  // the caller's session ended.
+  release = () => { void session.end(alice) }
+  ended = unleased()
+  assert.deepEqual(await said(session.act(alice, press)), ['not_leased', undefined, false, undefined, `window ${MAIL} is not leased to this caller`])
+  await session.close()
+})
+
+test('a window that a batch step closed took its lease along, which is no release by its caller: a step after the foreground went is told what it was told before', async () => {
+  const { session } = managing({ config: { defaultProfile: 'unattended' } })
+  await session.withForegroundHold(alice, async beforeStep => {
+    await beforeStep()
+    assert.equal((await session.windowAction(alice, { window: MAIL, action: 'close' })).closed, true)
+    assert.equal(session.leases.get(MAIL), undefined)
+    await beforeStep()
+    // The foreground ends in a way that is no stop, no limit and no release.
+    session.leases.end('foreground', 'revoked')
+    await assert.rejects(beforeStep(), (e: unknown) => refusal('not_held')(e) && (e as ScreenRefusal).detail?.reason === undefined
+      && (e as ScreenRefusal).message === 'The batch lost its foreground or target window lease. Inspect the edit before continuing.')
+  }, undefined, MAIL)
+  await session.close()
+})
+
+test('a pointer model run on a page ends when its caller gives the lease back, or the lease ends in another way, as at a stop: the button that is down comes up, and no further step is taken', async () => {
+  const three = { window: MAIL, instructions: ['Click card 1', 'Click card 2', 'Click card 3'] }
+  /** A run of three clicks, one for each instruction, with the lease going as the page takes the first event of a kind. */
+  const run = async (how: 'a release of the window' | 'a release of everything' | 'the end of its session', at: string) => {
+    const page = fakePage()
+    const { session } = sessionFor({ page: page.cdp, vla: pointerModel().vla, config: { defaultProfile: 'unattended' } })
+    const endNow = (): void => { if (how === 'a release of the window') void session.release(alice, MAIL); else void (how === 'a release of everything' ? session.end(alice, 'released') : session.end(alice)) }
+    const mouse = page.cdp.mouse.bind(page.cdp)
+    let seen = 0
+    Object.assign(page.cdp, { mouse: async (type: string, x: number, y: number) => { await mouse(type, x, y); if (type === at && ++seen === 1) endNow() } })
+    const ended = await session.vla(alice, three).then(() => undefined, (e: unknown) => e)
+    await session.close()
+    assert.ok(ended instanceof ScreenRefusal, `${how}: ${String(ended)}`)
+    return { code: ended.code, retryable: ended.retryable, reason: ended.detail?.reason, ended: ended.detail?.ended, partialDelivery: ended.detail?.partialDelivery, releasedByCleanup: ended.detail?.releasedByCleanup, pointer: page.log.filter(l => l.startsWith('mouse')).map(l => l.split(' ')[0]) }
+  }
+  const down = ['mouseMoved', 'mouseMoved', 'mousePressed', 'mouseMoved', 'mouseReleased']
+  // With the button down: it is let go where it is, the refusal says that a press went out, and it is not one to
+  // make again. The second and third instructions press nothing.
+  assert.deepEqual(await run('a release of the window', 'mousePressed'), { code: 'not_held', retryable: false, reason: 'released', ended: undefined, partialDelivery: true, releasedByCleanup: true, pointer: down })
+  assert.deepEqual(await run('the end of its session', 'mousePressed'), { code: 'not_held', retryable: false, reason: 'lease_ended', ended: 'caller_ended', partialDelivery: true, releasedByCleanup: true, pointer: down })
+  // Before anything was pressed: nothing is, and the call can be made again.
+  assert.deepEqual(await run('a release of everything', 'mouseMoved'), { code: 'not_held', retryable: true, reason: 'released', ended: undefined, partialDelivery: undefined, releasedByCleanup: undefined, pointer: ['mouseMoved'] })
+  assert.deepEqual(await run('the end of its session', 'mouseMoved'), { code: 'not_held', retryable: true, reason: 'lease_ended', ended: 'caller_ended', partialDelivery: undefined, releasedByCleanup: undefined, pointer: ['mouseMoved'] })
+})
+
+test('a release says that the helper did not say what became of the front when its answer for the foreground is refused, late or lost, and nothing of the front for a window', async () => {
+  const unsaid = 'the helper did not say what became of the front when the foreground was given back, so it is not known whether the app that was in front before is in front again'
+  const answers: [string, () => ScreenRefusal][] = [
+    ['refused', () => new ScreenRefusal('unavailable', 'the lease could not be ended', { detail: { helper: true, helperCode: 'failed' } })],
+    ['late', () => new ScreenRefusal('timeout', 'the helper did not answer lease_clear within 2 s')],
+    ['lost', () => new ScreenRefusal('unavailable', 'the connection to the helper closed')],
+  ]
+  for (const [how, answer] of answers) {
+    const { session, desktop } = sessionFor()
+    const request = desktop.request.bind(desktop)
+    let all = false
+    const front = (lease: unknown): boolean => desktop.of('lease_set').some(l => l.lease === lease && l.foreground)
+    desktop.request = async (op, fields, timeoutMs) => {
+      if (op === 'lease_clear' && (all || front(fields?.lease))) { desktop.calls.push({ op, fields: fields ?? {} }); throw answer() }
+      return request(op, fields, timeoutMs)
+    }
+    // Everything, with the foreground one of the two: the count, and a front that was not seen to go back, with why.
+    await session.lease(alice, MAIL)
+    await session.lease(alice, 'foreground')
+    assert.deepEqual(await session.end(alice, 'released'), { released: 2, focusRestored: false }, how)
+    assert.deepEqual(session.handback(alice, false), { focusRestored: false, focusNote: unsaid }, how)
+    // The foreground by name.
+    await session.lease(alice, 'foreground')
+    assert.deepEqual([await session.release(alice, 'foreground'), session.handback(alice, false).focusNote], [false, unsaid], how)
+    // A window has no front to speak of: its release is answered as it was.
+    all = true
+    await session.lease(alice, MAIL)
+    assert.deepEqual([await session.release(alice, MAIL), await session.end(alice, 'released')], [undefined, { released: 0 }], how)
+    await session.close()
+  }
+  // The helper's own answer is passed on as it was, with its own reason and not this one.
+  const { session, desktop } = sessionFor()
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields, timeoutMs) => op === 'lease_clear' ? { focus_restored: false, focus_note: 'the app opened a window of its own' } : request(op, fields, timeoutMs)
+  await session.lease(alice, 'foreground')
+  assert.deepEqual([await session.end(alice, 'released'), session.handback(alice, false)], [{ released: 1, focusRestored: false }, { focusRestored: false, focusNote: 'the app opened a window of its own' }])
+  await session.close()
+})
+
+test('a caller that gave everything back waits two seconds at most for its cursor to come down, and a command that had not spoken to the helper asks it', async () => {
+  const { session, desktop } = sessionFor()
+  const waits: [string, number | undefined][] = []
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields, timeoutMs) => { if (op === 'windows' || op === 'cursor') waits.push([op, timeoutMs]); return request(op, fields, timeoutMs) }
+  await session.lease(alice, MAIL)
+  waits.length = 0
+  // The leases are given back by then: neither the list of windows nor the cursor keeps the answer for a request's
+  // whole time.
+  assert.deepEqual([await session.end(alice, 'released'), waits], [{ released: 1 }, [['windows', 2_000], ['cursor', 2_000]]])
+  await session.close()
+
+  // A command that is a process of its own has not spoken to the helper when its caller says that it is done. The
+  // helper is asked then, so the cursor that an earlier command left up comes down. Not for a session that ended:
+  // only a helper it spoke to can have anything of its caller's on screen.
+  const fresh = sessionFor()
+  let connected = false, reach = true, connects = 0
+  const state = fresh.desktop.state.bind(fresh.desktop)
+  Object.assign(fresh.desktop, { state: () => connected ? state() : { connected: false, socket: 'memory' }, connect: async () => { connects += 1; connected = reach; return reach } })
+  const downs = (): unknown[] => fresh.desktop.of('cursor').map(c => [c.agent, c.visible])
+  assert.deepEqual([await fresh.session.end(alice), connects, downs()], [{ released: 0 }, 0, []])
+  // A helper that cannot be reached leaves the answer as it is.
+  reach = false
+  assert.deepEqual([await fresh.session.end(alice, 'released'), connects, downs()], [{ released: 0 }, 1, []])
+  reach = true
+  assert.deepEqual([await fresh.session.end(alice, 'released'), connects, downs()], [{ released: 0 }, 2, [[alice.id, false]]])
+  await fresh.session.close()
+})
+
+test('a route that ended because its lease was given back, or ended, is the intent\'s answer: no other route is tried under it', async () => {
+  for (const reason of ['released', 'lease_ended']) {
+    // A scroll that looks for text, over DevTools: the page's route ends on the lease, and the events that would
+    // scroll on from there are not sent.
+    const gone = new ScreenRefusal('not_held', `This caller no longer holds window ${NOTES}`, { retryable: true, detail: { reason } })
+    const page = setup({ page: Object.assign(fakePage().cdp, { wheel: async () => { throw gone } }), window: NOTES })
+    page.desktop.tree = () => 'e1 AXWindow "Notes"'
+    const read = await page.router.scrollUntil(NOTES, undefined, 'Chapter 9')
+    assert.deepEqual([read.ok, read.error?.code, read.error?.retryable, read.error?.detail?.reason, read.triedBackends, page.desktop.acts()], [false, 'not_held', true, reason, ['ax', 'cdp'], []], reason)
+  }
+})
+
 test('launch polls restrict helper reads by bundle and still reject panels owned by other apps', async () => {
   const { session, desktop } = sessionFor({ launcher: { bundleOf: async () => 'com.apple.Mail', launch: async () => {} } })
   const panel = { bundle: 'com.apple.appkit.xpc.openAndSavePanelService', frame: desktop.windows[0]!.frame }

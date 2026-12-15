@@ -902,9 +902,10 @@ export class HelperClient {
     return helperHello(await this.port.request('hello', { version: HELPER_PROTOCOL_VERSION }, 5_000))
   }
 
-  async windows(options: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: { id: string; name: string; colour?: string } } = {}): Promise<(WindowInfo & { heldBy?: string })[]> {
+  /** `timeoutMs`: how long the list is waited for, where a caller has less time for it than a request has. */
+  async windows(options: { app?: string; ownerBundle?: string; onScreenOnly?: boolean; agent?: { id: string; name: string; colour?: string }; timeoutMs?: number } = {}): Promise<(WindowInfo & { heldBy?: string })[]> {
     const agent = options.agent ? { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' } : undefined
-    const reply = await this.request('windows', defined({ app: options.app, owner_bundle: options.ownerBundle, on_screen_only: options.onScreenOnly, agent }))
+    const reply = await this.request('windows', defined({ app: options.app, owner_bundle: options.ownerBundle, on_screen_only: options.onScreenOnly, agent }), options.timeoutMs)
     // A list of every window says of each whose it is: what was kept of a window that is no longer listed goes.
     if (!options.app && !options.ownerBundle && !options.onScreenOnly) this.openers.clear()
     return (Array.isArray(reply.windows) ? reply.windows : []).map(raw => this.windowTold(raw))

@@ -27,7 +27,7 @@ import { countingSent } from '../capabilities/sent.ts'
 import { BLOCKER_BUNDLE_IDS, blockerFromWindow, blockerMessage } from '../capabilities/types.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockedBy, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
-import { Leases, listedAs, shownName, type EndReason } from '../leases.ts'
+import { Leases, leaseLabel, listedAs, shownName, type EndReason } from '../leases.ts'
 import type { Lease, LeaseKey } from '../leases.ts'
 import { PolicyEngine, isActClass, refusalFor } from '../policy/index.ts'
 import { guardedHelper, pinAction } from './target-facts.ts'
@@ -1295,6 +1295,38 @@ function leftNothing(error: unknown): boolean {
 }
 
 /**
+ * What a call is told when its own caller gave back the lease it was using: with a release that named the window or
+ * the foreground, or with one that named nothing and gave back everything. Nothing more of the call is sent. It says
+ * of itself that it can be made again, which takes the lease again, and not once input of it went out
+ * (`notAgainOnceSent`).
+ */
+const givenBackUnderCall = (key: LeaseKey): ScreenRefusal => new ScreenRefusal('not_held',
+  `This caller gave back ${leaseLabel(key)} while this call was using it, which ended the call there. Look at what it left before sending more`,
+  { retryable: true, detail: { reason: 'released' } })
+/** The reasons of a refusal that this session makes when the lease a call was using was given back by its caller, or ended in another way. */
+const LEASE_GONE: ReadonlySet<unknown> = new Set(['released', 'lease_ended'])
+/**
+ * A call that ended because its lease was given back or is gone says of itself that it can be made again. Not once
+ * input of it went out, or may have: the same call would send that input a second time. Whether any did is known
+ * last by the session the call ran in (`ScreenRefusal.sent`), which is why this is asked there, of the refusal that
+ * `act` ends with.
+ */
+function notAgainOnceSent(refusal: ScreenRefusal): ScreenRefusal {
+  if (refusal.sent !== true || refusal.retryable !== true || !LEASE_GONE.has(refusal.detail?.reason)) return refusal
+  return new ScreenRefusal(refusal.code, refusal.message, { retryable: false, sent: true, ...(refusal.detail ? { detail: refusal.detail } : {}) })
+}
+/**
+ * How long the helper has to take a caller's cursor down once the caller gave everything back: for its list of
+ * windows, and again for the cursor. The leases are given back by then, and the release waits for no more than this.
+ */
+const CURSOR_DOWN_MS = 2_000
+/**
+ * What a release says of the front when the helper was told that the foreground lease ended and its answer was
+ * late, refused or lost. A lease that took nothing is answered with no word of the front, so this is not that.
+ */
+const FRONT_NOT_SAID = 'the helper did not say what became of the front when the foreground was given back, so it is not known whether the app that was in front before is in front again'
+
+/**
  * Whether a refusal says of itself that input went out, or may have: a count of what did, a click or a press that
  * went for the keyboard, a way of clicking that was delivered, part of a drag, or `delivery_unknown`. No answer says
  * `sent: false` beside one of these.
@@ -1349,6 +1381,10 @@ export class DesktopSession {
   private agentStops = new WeakSet<Lease>()
   /** What the helper said became of focus when it was told to forget a lease. */
   private handbacks = new WeakMap<Lease, Promise<boolean | undefined>>()
+  /** The foreground leases whose end the helper was told of and did not answer: what became of the front is not known. */
+  private unanswered = new WeakSet<Lease>()
+  /** The leases that their own caller gave back (`release`, and `end` as `released`), as against one that a call of this session returned unused or was done with. */
+  private givenBack = new WeakSet<Lease>()
   /** The foreground lease each `enterForeground` gave, by the function it returned. */
   private entered = new WeakMap<LeaveForeground, Lease>()
   private windowCache = new Map<number, { info: WindowInfo; at: number }>()
@@ -2095,7 +2131,7 @@ export class DesktopSession {
         // keeps this window focused is told, so its next step is not refused for a lease the batch gave up itself.
         const hold = this.foregroundHolds.get(caller.id)
         if (hold) (hold.closed ??= new Set()).add(window)
-        if (this.leases.get(window) === lease) await this.release(caller, window)
+        if (this.leases.get(window) === lease) await this.letGo(caller, window)
       } else this.leases.touch(window)
       this.record('screen.window', caller, { actionClass, bundle: info.bundle, effect, detail: { window, action, ok, closed, minimized } })
       return { window, ok, action, closed, minimized, effect, ...(opened ? { windows: opened } : {}) }
@@ -2320,7 +2356,7 @@ export class DesktopSession {
         // Navigation can outlast the foreground hold. Never replay the page to finish an interrupted activation.
         try {
           await this.launchStop(caller)
-          const ended = this.whyEnded(caller, [this.foregroundOf(leave)])
+          const ended = this.whyEnded(caller, [this.foregroundOf(leave)]) ?? this.givenBackUnder([this.foregroundOf(leave)])
           if (ended) throw ended
         } catch (error) {
           if (!(error instanceof ScreenRefusal)) throw error
@@ -2508,9 +2544,21 @@ export class DesktopSession {
     }
     return lease
   }
-  /** Gives a lease back. Resolves to what the helper said became of focus, for the foreground. */
+  /**
+   * Gives a lease back at its caller's word. A call of the same caller that is using the lease ends there, and says
+   * so (`givenBackUnder`). Resolves to what the helper said became of focus, for the foreground.
+   */
   release(caller: Caller, window: LeaseKey): Promise<boolean | undefined> {
+    return this.letGo(caller, window, true)
+  }
+  /**
+   * Gives back a lease that a call of this session has no more use for: the foreground that an act or a batch took
+   * for itself, the lease of a window that the call closed. Resolves as `release` does. No caller said that it is
+   * done with it, so no call is told that (`said`).
+   */
+  private letGo(caller: Caller, window: LeaseKey, said = false): Promise<boolean | undefined> {
     const released = this.leases.release(window, caller.id)
+    if (said) this.givenBack.add(released)
     return this.handbacks.get(released) ?? Promise.resolve(undefined)
   }
   /**
@@ -2622,6 +2670,29 @@ export class DesktopSession {
     return new ScreenRefusal(why.code, why.message, { ...(retryable !== undefined ? { retryable } : {}), detail: { ...error.detail, ...why.detail } })
   }
   /**
+   * The caller's own release, for a call of the same caller that was using one of these leases: it said that it is
+   * done with the window, the foreground or everything. The helper ends input in flight under a lease it is told to
+   * forget, and says only `not_leased`. Asked after `whyEnded`: a stop, a cancel and the limit are said first.
+   */
+  private givenBackUnder(leases: (Lease | undefined)[]): ScreenRefusal | undefined {
+    const back = leases.find(lease => lease && this.givenBack.has(lease))
+    return back ? givenBackUnderCall(back.key) : undefined
+  }
+  /**
+   * What ends input to a page under `lease`, asked before each piece of it is written (`untilStopped`): what
+   * `whyEnded` knows, the caller's own release, and after those any other end of the lease. Input to a page goes
+   * past the helper, which is what ends input in flight in a window when its lease ends, so nothing else ends it on
+   * a page. Once the lease is gone another caller may have the page, and what this call wrote next would go between
+   * that caller's input.
+   */
+  private pageInputEnded(caller: Caller, lease: Lease): ScreenRefusal | undefined {
+    const why = this.whyEnded(caller, [lease]) ?? this.givenBackUnder([lease])
+    if (why || this.leases.get(lease.key) === lease) return why
+    const ended = this.endings.get(lease)?.reason
+    return new ScreenRefusal('not_held', `This caller no longer holds ${leaseLabel(lease.key)}: its lease ended while this call was using it, which ended the call there. Look at what it left before sending more`,
+      { retryable: true, detail: { reason: 'lease_ended', ...(ended ? { ended } : {}) } })
+  }
+  /**
    * What a refusal of input is said as instead, by `explain` and for an intent, which answers with its refusal and
    * throws none: nothing for a refusal that is neither the helper's `not_leased`, this session's `not_held` nor the
    * helper's bare `stopped`, and nothing when no stop, cancel or foreground limit is known to have ended the input.
@@ -2629,7 +2700,11 @@ export class DesktopSession {
   private endedBy(caller: Caller, refused: { code: string; detail?: { reason?: unknown } | undefined }, leases: (Lease | undefined)[]): ScreenRefusal | undefined {
     const bare = refused.code === 'stopped' && refused.detail?.reason === undefined
     if (!bare && refused.code !== 'not_leased' && refused.code !== 'not_held') return undefined
-    const ended = this.whyEnded(caller, leases)
+    // Said already, by this session: in place of input to a page, with what went out before it (`sentPartWay`), or
+    // of a wait in line that its caller took back (`withdrawn`). It is not said a second time, as a lease that was
+    // in use and without those.
+    if (LEASE_GONE.has(refused.detail?.reason)) return undefined
+    const ended = this.whyEnded(caller, leases) ?? this.givenBackUnder(leases)
     // A refusal that is a stop already is explained by a stop only: the foreground limit is not what the helper said.
     return !bare ? ended : ended?.code === 'stopped' ? ended : this.registry.helper?.port.state().hello?.armed === false ? allStopped() : undefined
   }
@@ -2640,11 +2715,15 @@ export class DesktopSession {
     // when the helper has been told of each, to how many there were and, where the foreground was one of them, to
     // what the helper said became of focus.
     const ended = this.leases.endCaller(caller.id, reason)
+    // A call of the caller's own that is using one of them ends there, and says so (`givenBackUnder`).
+    if (reason === 'released') for (const lease of ended) this.givenBack.add(lease)
     const said = await Promise.all(ended.map(lease => this.handbacks.get(lease)))
     // After a window is given back the helper leaves the caller's cursor and its name on screen for a while, since
     // a caller often comes back to the window. One that gives back everything is done, so both are taken down at
     // once.
-    await this.cursorDown(caller)
+    // A command that is a process of its own has not spoken to the helper when its caller says that it is done,
+    // and the cursor an earlier command left up is that caller's too: the helper is asked for it.
+    await this.cursorDown(caller, reason === 'released')
     const front = ended.findIndex(lease => lease.key === 'foreground')
     const focusRestored = front < 0 ? undefined : said[front]
     return { released: ended.length, ...(focusRestored !== undefined ? { focusRestored } : {}) }
@@ -2654,16 +2733,20 @@ export class DesktopSession {
    * helper keeps one cursor for a caller's id, whichever client works under it. So it stays up while a window is
    * still held under that id: by another client that was given the same name, or by a call of this caller that took
    * a window meanwhile. A helper that cannot list its windows now, or does not know the request, leaves the cursor
-   * to go as it did, a little later. Never throws.
+   * to go as it did, a little later, and so does one that takes longer than `CURSOR_DOWN_MS` over either. Never
+   * throws.
+   *
+   * `connect`: the caller said that it is done, so a helper this session has not spoken to yet is asked too.
+   * Otherwise only a helper this session is connected to can have anything of the caller's on screen.
    */
-  private async cursorDown(caller: Caller): Promise<void> {
+  private async cursorDown(caller: Caller, connect = false): Promise<void> {
     const helper = this.registry.helper
-    // Only a helper this session is connected to can have anything of the caller's on screen.
-    if (!helper?.port.state().connected) return
+    if (!helper) return
     try {
+      if (!helper.port.state().connected && !(connect && await helper.port.connect?.())) return
       const listed = listedAs(caller)
-      if ((await helper.windows()).some(window => window.heldBy === listed)) return
-      await helper.request('cursor', { agent: caller.id, visible: false }, 2_000)
+      if ((await helper.windows({ timeoutMs: CURSOR_DOWN_MS })).some(window => window.heldBy === listed)) return
+      await helper.request('cursor', { agent: caller.id, visible: false }, CURSOR_DOWN_MS)
     } catch { /* it goes a little later */ }
   }
   /**
@@ -2783,7 +2866,14 @@ export class DesktopSession {
 
   private forgetHelperLease(lease: Lease): void {
     if (!this.announced.delete(lease.id) || !this.registry.helper) return
-    const pending = this.registry.helper.leaseClear(lease.id).catch(() => undefined)
+    // The helper says what became of the front as it ends a foreground lease, and nothing of it for one that took
+    // nothing. An answer that is late, refused or lost is neither. What became of the front is then not known, and
+    // it is said as a front that was not seen to go back, with that reason beside it (`handback`).
+    const pending: Promise<boolean | undefined> = this.registry.helper.leaseClear(lease.id).catch(() => {
+      if (lease.key !== 'foreground') return undefined
+      this.unanswered.add(lease)
+      return false
+    })
     this.handbacks.set(lease, pending)
     this.clearing.set(lease.key, { lease, result: pending })
     void pending.then(() => { if (this.clearing.get(lease.key)?.result === pending) this.clearing.delete(lease.key) })
@@ -2792,7 +2882,7 @@ export class DesktopSession {
   }
 
   private keepHandbackNote(lease: Lease): void {
-    const note = this.registry.helper?.handbackNote(lease.id)
+    const note = this.unanswered.has(lease) ? FRONT_NOT_SAID : this.registry.helper?.handbackNote(lease.id)
     if (note === undefined) this.handbackNotes.delete(lease.caller.id)
     else this.handbackNotes.set(lease.caller.id, note)
   }
@@ -2819,7 +2909,7 @@ export class DesktopSession {
     entered?.(lease)
     if (hold && !held) hold.owned = lease
     const leave: LeaveForeground = async () => {
-      if (!held && !hold && this.leases.get('foreground') === lease) return this.release(caller, 'foreground')
+      if (!held && !hold && this.leases.get('foreground') === lease) return this.letGo(caller, 'foreground')
       return undefined
     }
     this.entered.set(leave, lease)
@@ -2850,7 +2940,7 @@ export class DesktopSession {
         for (const lease of hold.closed?.has(focusWindow) ? [foreground] : [foreground, target]) {
           if (!lease || lease.caller.id !== caller.id || this.leases.get(lease.key) !== lease ||
               (this.announced.get(lease.id) ?? 0) <= this.now()) {
-            throw this.whyEnded(caller, [foreground, target]) ?? new ScreenRefusal('not_held', 'The batch lost its foreground or target window lease. Inspect the edit before continuing.')
+            throw this.whyEnded(caller, [foreground, target]) ?? this.givenBackUnder([foreground, target]) ?? new ScreenRefusal('not_held', 'The batch lost its foreground or target window lease. Inspect the edit before continuing.')
           }
           // The helper is told of the lease again, and may refuse: while everything is stopped in its own words, with
           // no reason. The step says the stop this client has heard of by then, as an act does.
@@ -2865,7 +2955,7 @@ export class DesktopSession {
         if (hold.owned) {
           // Given back here, or taken back already by a sweep or a stop: either way the helper said what became of
           // focus. One the caller released itself was reported then, and what it holds now is not this hold's.
-          const restored = this.leases.get('foreground') === hold.owned ? await this.release(caller, 'foreground')
+          const restored = this.leases.get('foreground') === hold.owned ? await this.letGo(caller, 'foreground')
             : this.endings.get(hold.owned)?.reason === 'released' ? undefined : await this.handbacks.get(hold.owned)
           if (restored !== undefined) onHandback?.(restored)
         }
@@ -3676,7 +3766,7 @@ export class DesktopSession {
         if (thrown instanceof ScreenRefusal) thrown.sent = said() || thrown.sent === true || namesInput(thrown)
         throw thrown
       }
-    })
+    }).catch((thrown: unknown) => { throw thrown instanceof ScreenRefusal ? notAgainOnceSent(thrown) : thrown })
   }
 
   private async acted(caller: Caller, request: SessionActRequest, batchShot?: { window?: number }): Promise<SessionActResult> {
@@ -3900,7 +3990,7 @@ export class DesktopSession {
       handed = true
       try {
         result = method === 'cdp' || (page && request.window < 0) || request.act === 'dialog'
-          ? await this.keepingFront(caller, info, () => untilStopped(() => this.whyEnded(caller, [lease]), () => this.actOnPage(caller, info, { ...rest, ...points }, answering)), (done, taken) => { Object.assign(done, taken) })
+          ? await this.keepingFront(caller, info, () => untilStopped(() => this.pageInputEnded(caller, lease), () => this.actOnPage(caller, info, { ...rest, ...points }, answering)), (done, taken) => { Object.assign(done, taken) })
           : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}), ...(request.act === 'type' || request.act === 'set_value' ? this.pasteRule(caller) : {}) })
       } catch (error) {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
@@ -4071,7 +4161,7 @@ export class DesktopSession {
       const p = await point(request.target, 'target')
       const click = await page.click(p.x, p.y)
       try { sent = { ...click, ...await send() } } catch (error) {
-        if (!(error instanceof ScreenRefusal) || (error.code !== 'dialog_open' && error.code !== 'stopped')) throw sentPartWay(error)
+        if (!(error instanceof ScreenRefusal) || (error.code !== 'dialog_open' && error.code !== 'stopped' && !LEASE_GONE.has(error.detail?.reason))) throw sentPartWay(error)
         // Text or keys that went out in part say how much themselves. `none` is for those that did not start.
         const counted = typeof error.detail?.typedChars === 'number' || typeof error.detail?.combosSent === 'number'
         throw sentPartWay(error, counted ? click : { ...click, ...none })
@@ -4129,7 +4219,7 @@ export class DesktopSession {
     // An answer to a dialog that is sent by its method name leaves the words a dialog act leaves: which answer, to what kind.
     const answer = request.method === 'Page.handleJavaScriptDialog' ? { answer: request.params?.accept === true ? 'accept' : 'dismiss', ...(page.dialog ? { dialog: page.dialog.type } : {}) } : {}
     // The result is the page's own, so what the watch on the front found is told beside it (`took`).
-    const result = await this.keepingFront(caller, info, () => untilStopped(() => this.whyEnded(caller, [lease]), () => page.send(request.method, request.params ?? {}), true).catch(error => {
+    const result = await this.keepingFront(caller, info, () => untilStopped(() => this.pageInputEnded(caller, lease), () => page.send(request.method, request.params ?? {}), true).catch(error => {
       if (!replyTaken(error) || !page.dialog) throw error
       this.raisedByAct.add(page.dialog)
       return undefined
@@ -4178,7 +4268,7 @@ export class DesktopSession {
       const { endRule, timeoutMs, warmup, trace, noProgress } = request
       // A page takes the model's steps past the helper, so a stop is asked about before each of them here.
       const onto = surface
-      const run = (): Promise<VlaRunResult[]> => untilStopped(() => this.whyEnded(caller, [lease]), () => vla.runSequence(onto, instructions, { endRule, timeoutMs, warmup, trace, noProgress }))
+      const run = (): Promise<VlaRunResult[]> => untilStopped(() => this.pageInputEnded(caller, lease), () => vla.runSequence(onto, instructions, { endRule, timeoutMs, warmup, trace, noProgress }))
       // On the page's own surface the model's steps go past the helper too: the last instruction says what the watch
       // on the front found.
       results = onto instanceof CdpVlaSurface ? await this.keepingFront(caller, info, run, (done, taken) => { Object.assign(done.at(-1) ?? {}, taken) }) : await run()
@@ -4374,7 +4464,7 @@ export class DesktopSession {
       }),
     }), { now: this.options.now }) : this.router
     const openBefore = this.registry.cdpFor(intent.window)?.dialog
-    const result = await untilStopped(() => this.whyEnded(caller, [lease]), () => router.run(routed, ctx))
+    const result = await untilStopped(() => this.pageInputEnded(caller, lease), () => router.run(routed, ctx))
     // A failed intent says nothing about its point and uses nothing up: the hint is for input that went through.
     const hint = result.ok ? this.pointHint(caller, current, [aims.target, aims.from, aims.to, aims.container]) : undefined
     if (hint) result.hint = hint
@@ -4421,6 +4511,9 @@ export class DesktopSession {
     const acted = heldActed(result.detail?.acted), failed = heldActed(result.error?.detail?.acted)
     if (result.detail && acted !== result.detail.acted) result.detail = { ...result.detail, acted }
     if (result.error?.detail && failed !== result.error.detail.acted) result.error = { ...result.error, detail: { ...result.error.detail, acted: failed } }
+    // An intent whose lease was given back or is gone is not one to make again once anything of it went out, as for an
+    // act (`notAgainOnceSent`).
+    if (result.error?.retryable === true && LEASE_GONE.has(result.error.detail?.reason) && (result.sent || wentOut(result.error.detail))) result.error = { ...result.error, retryable: false }
     return result
   }
 

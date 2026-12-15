@@ -352,13 +352,17 @@ function deliveredWays(detail: Record<string, unknown> | undefined): string[] {
   return tried.flatMap(t => t && typeof t === 'object' && t.delivered === true && typeof t.method === 'string' ? [t.method as string] : [])
 }
 
+/** Whether a refusal says that the lease its call ran under is gone: its caller gave it back (`released`), or it ended in another way (`lease_ended`). */
+const leaseGone = (thrown: ScreenRefusal): boolean => thrown.detail?.reason === 'released' || thrown.detail?.reason === 'lease_ended'
+
 /**
- * What a route over DevTools throws when a dialog on the page, or a stop, ended it after some of its input had gone
- * out. The call that was refused wrote nothing and says so, which is not true of the route: it is thrown as input
- * that stopped part-way, with what went out before it (sentPartWay). Any other failure is thrown as it came.
+ * What a route over DevTools throws when a dialog on the page, a stop or the end of its lease ended it after some of
+ * its input had gone out. The call that was refused wrote nothing and says so, which is not true of the route: it is
+ * thrown as input that stopped part-way, with what went out before it (sentPartWay). Any other failure is thrown as
+ * it came.
  */
 function afterInput(thrown: unknown, sent: Parameters<typeof sentPartWay>[1]): unknown {
-  return thrown instanceof ScreenRefusal && (thrown.code === 'dialog_open' || thrown.code === 'stopped') ? sentPartWay(thrown, sent) : thrown
+  return thrown instanceof ScreenRefusal && (thrown.code === 'dialog_open' || thrown.code === 'stopped' || leaseGone(thrown)) ? sentPartWay(thrown, sent) : thrown
 }
 
 export class IntentRouter {
@@ -637,6 +641,8 @@ export class IntentRouter {
         || (typeof thrown.detail?.typedChars === 'number' && thrown.detail.typedChars > 0)
         // A value that went into another field than the one named: the caller has to see that before more is sent.
         || thrown.detail?.reason === 'wrong_field'
+        // The lease this intent ran under was given back by its caller, or ended: no other route sends under it.
+        || leaseGone(thrown)
       return { ok: false, code: thrown.code, message: thrown.message, ...(terminal ? { terminal: true } : {}), ...(thrown.retryable !== undefined ? { retryable: thrown.retryable } : {}), ...(thrown.detail ? { detail: thrown.detail } : {}) }
     }
     return fail('failed', thrown instanceof Error ? thrown.message : String(thrown))
