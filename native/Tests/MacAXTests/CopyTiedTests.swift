@@ -163,6 +163,30 @@ final class CopyTiedTests: XCTestCase {
     }
   }
 
+  /// A key of theirs in the half second before the call is asked for first, before the board is saved. The save
+  /// reads everything on the board, and what is on it may be the copy they just made: it is not read at all. The
+  /// board here is empty, which a save looks at more than once (`whileEmpty`): it is not looked at once.
+  func testTheirCopyKeyIsAskedBeforeTheBoardIsSaved() {
+    withBoard { board in
+      board.clearContents()
+      let count = board.changeCount, key = now - 0.3
+      var looks = 0, sent = 0
+      let refused = failure(Clipboard(on: board, whileEmpty: { looks += 1 }, theirCopy: { key }).copy { sent += 1 })
+      XCTAssertEqual(refused?.code, .changed)
+      XCTAssertEqual(refused?.restoration, .unchanged)
+      XCTAssertEqual(looks, 0, "the board was not saved, so nothing on it was read")
+      XCTAssertEqual(sent, 0)
+      XCTAssertEqual(board.changeCount, count)
+    }
+    // With no key of theirs the same board is saved, and looked at more than once on the way.
+    withBoard { board in
+      board.clearContents()
+      var looks = 0
+      _ = Clipboard(on: board, whileEmpty: { looks += 1 }, theirCopy: { nil }).copy(timeoutMs: 0) {}
+      XCTAssertGreaterThan(looks, 0)
+    }
+  }
+
   /// The sender takes the look last, right before Copy goes out. A copy the person made on the act's way to its
   /// press has moved the board: nothing is sent, and their copy stays.
   func testTheLookRightBeforeCopyGoesOutSeesABoardThatMoved() {

@@ -288,9 +288,10 @@ final class MarkedBoardTests: XCTestCase {
   /// A staged text that a paste may still own is stood off from, as any marked board is. A second helper cannot
   /// see the first one's paste, so only the time in the mark says it: staged at the clock's time, and staged
   /// exactly a stage life before it, which is not yet more. So is an old one beside a concealed item, which is
-  /// somebody's secret first, and one whose mark holds no time.
+  /// somebody's secret first. And so is a mark with no data in it: a staging declares its types first and sets
+  /// their data after, so that is what a paste looks like in its first moment.
   func testAStagedTextThatAPasteMayStillOwnIsStoodOffFrom() {
-    func stoodOff(_ what: String, _ board: NSPasteboard, _ count: Int, holding text: String) {
+    func stoodOff(_ what: String, _ board: NSPasteboard, _ count: Int, holding text: String?) {
       var pressed = 0, sent = 0
       let paste = failure(clipboard(board).paste("abc@example.test") { pressed += 1; return "Edit > Paste" })
       XCTAssertEqual(paste?.code, .marked, what)
@@ -299,7 +300,7 @@ final class MarkedBoardTests: XCTestCase {
       XCTAssertEqual(pressed, 0, what)
       XCTAssertEqual(sent, 0, what)
       XCTAssertEqual(board.changeCount, count, what)
-      XCTAssertEqual(board.string(forType: .string), text, what)
+      if let text { XCTAssertEqual(board.string(forType: .string), text, what) }
     }
     let young: [(what: String, staged: TimeInterval)] = [("staged a moment ago", now), ("staged exactly a stage life ago", now - Clipboard.stageLife)]
     for text in young {
@@ -316,12 +317,37 @@ final class MarkedBoardTests: XCTestCase {
       board.setString(secret, forType: .string)
       stoodOff("beside a concealed item", board, count, holding: secret)
     }
+    // As a staging is in its first moment: the types are declared and the transient mark is set, and neither the
+    // time nor the text is there yet.
     withBoard { board in
       let count = board.declareTypes([.string, Clipboard.transientMark, Clipboard.stagedMark], owner: nil)
       board.setData(Data(), forType: Clipboard.transientMark)
+      stoodOff("a mark with no data in it yet", board, count, holding: nil)
+    }
+    // The same with the mark's data set and empty, which is no time and no data either.
+    withBoard { board in
+      let count = board.declareTypes([.string, Clipboard.transientMark, Clipboard.stagedMark], owner: nil)
+      board.setData(Data(), forType: Clipboard.transientMark)
+      board.setData(Data(), forType: Clipboard.stagedMark)
+      board.setString("staged a moment ago", forType: .string)
+      stoodOff("a mark whose data is empty", board, count, holding: "staged a moment ago")
+    }
+  }
+
+  /// A mark whose data is there and is no time was written by no staging, in flight or not. Such a text is taken as
+  /// left behind, so that it is not stood off from for as long as it stays.
+  func testAMarkWhoseDataIsNoTimeIsTakenAsLeftBehind() throws {
+    try withBoard { board in
+      board.declareTypes([.string, Clipboard.transientMark, Clipboard.stagedMark], owner: nil)
+      board.setData(Data(), forType: Clipboard.transientMark)
       board.setData(Data("no time".utf8), forType: Clipboard.stagedMark)
       board.setString("staged by something else", forType: .string)
-      stoodOff("a mark with no time in it", board, count, holding: "staged by something else")
+      var pressed = 0
+      let pasted = try clipboard(board).paste("abc@example.test") { pressed += 1; return "Edit > Paste" }.get()
+      XCTAssertEqual(pressed, 1)
+      XCTAssertEqual(pasted.path, "Edit > Paste")
+      XCTAssertEqual(pasted.restoration, .restored)
+      XCTAssertEqual(board.string(forType: .string), "staged by something else")
     }
   }
 

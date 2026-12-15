@@ -58,9 +58,14 @@ struct Clipboard {
   /// Whether the board holds a text this type staged that no paste owns any more: it carries the type's own mark,
   /// and the time in it is more than `stageLife` ago, or ahead of the clock, which no staging of a moment ago is.
   /// Its helper ended before it put the board back. Only the mark's own data is read, never what was staged.
+  ///
+  /// A staging declares its types first and sets their data after (`paste`), so for a moment its mark is on the
+  /// board with no data in it: that may be a paste in flight, and is not left behind. Data that is there and is no
+  /// time was written by no staging, in flight or not: such a text is left behind, or it would be stood off from
+  /// for as long as it stayed.
   private func leftBehind() -> Bool {
-    guard marked(Self.stagedMark), let data = board.data(forType: Self.stagedMark),
-          let staged = String(data: data, encoding: .utf8).flatMap({ TimeInterval($0) }) else { return false }
+    guard marked(Self.stagedMark), let data = board.data(forType: Self.stagedMark), !data.isEmpty else { return false }
+    guard let staged = String(data: data, encoding: .utf8).flatMap({ TimeInterval($0) }) else { return true }
     let age = uptime() - staged
     return age < 0 || age > Self.stageLife
   }
@@ -246,6 +251,8 @@ struct Clipboard {
   ///   sender then sends nothing and throws. The same look is taken here before the sender is called.
   /// - A copy or cut key of theirs between the save and the restore makes the change theirs: what is on the board
   ///   is not read, not returned and not replaced, whichever copy it is.
+  /// - A key of theirs in the half second before the call is asked for first, before the save: the save reads
+  ///   everything on the board, and what is on it may be the copy they just made.
   /// The answer is `changed` each time. A copy the person makes without such a key (a menu, a button, another
   /// tool) is not seen, and is still taken for the selection (docs/clipboard.md).
   func copy(includeTypes: Bool = false, timeoutMs: Int = 500,
@@ -254,6 +261,9 @@ struct Clipboard {
     defer { Self.gate.unlock() }
     guard canRead else { return .failure(Failure(.accessDenied)) }
     let began = ProcessInfo.processInfo.systemUptime
+    // Asked before the save, which reads everything on the board: after a key of theirs this near, what is on it
+    // may be the copy they just made. Nothing is read and nothing is sent.
+    guard !theyCopied(since: began) else { return .failure(Failure(.changed, .unchanged)) }
     let original: Int
     let saved: [NSPasteboardItem]
     switch save() {
