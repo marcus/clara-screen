@@ -260,8 +260,9 @@ export type AxUnresolvedReason = 'target_ambiguous' | 'target_not_found' | 'targ
  * their lines. Nothing was sent. `retryable`: the same lookup may answer the next time, which only a read that ran
  * out of time or came from a cache leaves open. Several and none stay so until the name or the window changes.
  * `offscreen`: nothing in view matched, and these are what a look past the visible part of the window found.
+ * `ref`: the one match of words or a role in a read that fell short (AxBackend.only), which an act on it reaches.
  */
-export interface AxUnresolved { message: string; retryable: boolean; detail: { reason: AxUnresolvedReason | NoPage['reason']; noPage?: NoPage; matches: number; truncated?: boolean; candidates?: string[]; offscreen?: true } }
+export interface AxUnresolved { message: string; retryable: boolean; detail: { reason: AxUnresolvedReason | NoPage['reason']; noPage?: NoPage; matches: number; truncated?: boolean; candidates?: string[]; ref?: string; offscreen?: true } }
 /**
  * The matches of a search, best first. `truncated`: the read that listed them was cut short or ran out of time, so
  * there may be more. `timedOut`: it ran out of time, which the next read may not.
@@ -681,12 +682,14 @@ export class AxBackend implements CapabilityBackend {
    * named `Zoom level` is what `Zoom` is written to, and the window's zoom button is not.
    *
    * A read that was cut at its byte budget, or ran out of time, lists some of what matches: the count of several
-   * alike says `or more`, and `truncated` is set. A second read that was cut short may have lost a match, so one
-   * match taken from it is not one element either: it comes back as a candidate, with `truncated` and the reason
-   * `target_unknown`, since the read fell short of saying whether it is the only one. The title bar's own button is
-   * no such match: it was found in view, and stands where the second read brought nothing as good. No match in a
-   * read that fell short is nothing all the same, unless the caller asked to be told (`unsure`): then it is
-   * unresolved, with reason `target_unknown`.
+   * alike says `or more`, and `truncated` is set. Such a read may have lost a match, in view as past it, so one
+   * match taken from it is not one element either: it comes back as a candidate, with `truncated`, its `ref` and
+   * the reason `target_unknown`, since the read fell short of saying whether it is the only one. A whole read is
+   * believed, and the second one lists the view too: its one best match is the element whatever the read in view
+   * was. The title bar's own button that the second read brought nothing as good as stands as the read in view
+   * gave it: the element where that read was whole, and where it fell short only if the second one is whole. No
+   * match in a read that fell short is nothing all the same, unless the caller asked to be told (`unsure`): then it
+   * is unresolved, with reason `target_unknown`.
    */
   async only(window: number, query: AxQuery, options: AxFindOptions & Pick<AxMatchOptions, 'prefer'> = {}): Promise<AxFound | AxUnresolved | undefined> {
     if (query.ref) return { ref: query.ref }
@@ -698,7 +701,8 @@ export class AxBackend implements CapabilityBackend {
     // A role alone names nothing more exactly than the element in view that has it.
     const settled = (nodes: readonly AxNode[]) => exact(nodes) && (!words || tier(nodes[0]!) === 0)
     const inView = await this.search(window, query, options)
-    let noPage = inView.noPage, alike = best(inView.found), truncated = inView.truncated, timedOut = inView.timedOut, cut = false
+    // `cut`: the read the answer is taken from fell short, so one match in it may be one of several.
+    let noPage = inView.noPage, alike = best(inView.found), truncated = inView.truncated, timedOut = inView.timedOut, cut = inView.truncated
     const titleBar = alike.length > 0 && alike.every(n => n.titleBar)
     if (options.offscreen && inView.past && (!settled(alike) || titleBar)) {
       const past = await inView.past()
@@ -707,9 +711,12 @@ export class AxBackend implements CapabilityBackend {
       const there = best(titleBar ? [...past.found, ...alike] : past.found)
       if (!alike.length || (exact(there) && (!exact(alike) || tier(there[0]!) === 0)) || (titleBar && written(there))) {
         // What a cut read brought may be one of several. Where its best is what matched in view already (the title
-        // bar's own button), it brought nothing, and that answer stands as the whole read in view gave it.
-        cut = past.truncated && there.some(n => !alike.some(seen => seen.ref === n.ref))
-        noPage = past.noPage; alike = there; truncated = past.truncated; timedOut = past.timedOut
+        // bar's own button), it brought nothing, and that answer stands as the read in view gave it: the element
+        // where that read was whole, and where it fell short only if this one, which lists the view too, is whole.
+        // Where both fell short, either may be whole the next time.
+        const stands = there.length > 0 && there.every(n => alike.some(seen => seen.ref === n.ref))
+        cut = stands ? cut && past.truncated : past.truncated
+        noPage = past.noPage; alike = there; truncated = past.truncated; timedOut = past.timedOut || (stands && cut && timedOut)
       }
     }
     const first = alike[0]
@@ -734,13 +741,16 @@ export class AxBackend implements CapabilityBackend {
     // Out of view is said of the one element found there, and of candidates when every one of them is there.
     if (alike.length === 1 && !cut) return { ref: first.ref, line: axLine(first), ...(first.offscreen ? { offscreen: true as const } : {}) }
     const count = `${alike.length}${truncated ? ' or more' : ''}`
-    // Several are several. One that a cut read brought is not known to be the only one: the read fell short of
-    // saying so, and only one that ran out of time may be whole the next time.
+    // Several are several. One that a read that fell short lists is not known to be the only one: the read did not
+    // get as far as saying so, and only one that ran out of time may be whole the next time. Nothing was sent to
+    // it. Its ref is the way on where it is the one meant, so the sentence and the detail name it.
     const several = alike.length > 1
+    const one = (what: string, narrower: string) => `One ${what} in a read that ${timedOut ? 'ran out of time' : 'was cut short'}, so it is not known to be the only one: aim at it by its ref (${first.ref}) if it is the one meant, or ${narrower}, or read that part of the window.`
     return {
-      message: words ? `${count} ${first.role} elements match ${JSON.stringify(words)}. Aim at one by its ref.` : `${count} elements have role ${first.role}. Aim at one by its ref, or add a name.`,
+      message: several ? (words ? `${count} ${first.role} elements match ${JSON.stringify(words)}. Aim at one by its ref.` : `${count} elements have role ${first.role}. Aim at one by its ref, or add a name.`)
+        : words ? one(`${first.role} matches ${JSON.stringify(words)}`, query.role ? 'narrow the name' : 'narrow the name, add a role') : one(`element has role ${first.role}`, 'add a name'),
       retryable: !several && timedOut,
-      detail: { reason: several ? 'target_ambiguous' : 'target_unknown', matches: alike.length, ...(truncated ? { truncated } : {}), candidates: alike.slice(0, AX_CANDIDATES).map(axLine), ...(alike.every(n => n.offscreen) ? { offscreen: true as const } : {}) },
+      detail: { reason: several ? 'target_ambiguous' : 'target_unknown', matches: alike.length, ...(truncated ? { truncated } : {}), candidates: alike.slice(0, AX_CANDIDATES).map(axLine), ...(several ? {} : { ref: first.ref }), ...(alike.every(n => n.offscreen) ? { offscreen: true as const } : {}) },
     }
   }
 

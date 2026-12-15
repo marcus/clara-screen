@@ -4622,7 +4622,8 @@ test("a name that only the title bar's button has in view is looked for past it,
   // A control of that very name down there is as good a match, and is the one meant. Where the read that found it
   // was cut it is a candidate, as any one match of a cut look is: another of the name may be in what it left out.
   assert.deepEqual(await rig([below], 5, false).ax.only(11, { name: 'Close' }, { offscreen: true }), {
-    message: '1 or more AXButton elements match "Close". Aim at one by its ref.', retryable: false, detail: { reason: 'target_unknown', matches: 1, truncated: true, candidates: [below], offscreen: true },
+    message: 'One AXButton matches "Close" in a read that was cut short, so it is not known to be the only one: aim at it by its ref (e9) if it is the one meant, or narrow the name, add a role, or read that part of the window.',
+    retryable: false, detail: { reason: 'target_unknown', matches: 1, truncated: true, candidates: [below], ref: 'e9', offscreen: true },
   })
   assert.deepEqual(await rig([fares.replace('Minimize fares', 'Minimize')], 5, true, minimize).ax.only(11, { name: 'minimize' }, { offscreen: true }), { ref: 'e8', line: fares.replace('Minimize fares', 'Minimize'), offscreen: true })
   // Where the name only partly fits the title bar's own label, what holds the words out of view does not take the
@@ -4955,6 +4956,106 @@ test('the backend reads an exact name fresh, and takes words or a role to an ele
     assert.equal(only.ref, (await menus.find(11, { name: 'View' }, options))!.ref, JSON.stringify(options))
   }
   assert.deepEqual([(await menus.only(11, { name: 'View' }, { menubar: true }) as { ref: string }).ref, (await menus.only(11, { name: 'View' }) as { ref: string }).ref], ['m1', 'm9'])
+})
+
+test('one match of words or a role in a read that fell short is a candidate with its ref, in view as past it, and a whole read is believed', async () => {
+  // `inView` is what the read of the visible part lists and `all` what a read past it lists, which is the view too.
+  // `view` and `past` are what the helper says of each read: cut at a limit, out of time, or nothing for a whole one.
+  const rig = (inView: string[], all: string[], view: Record<string, unknown>, past: Record<string, unknown> = {}, outside = all.length > inView.length ? 5 : 0) => {
+    const port = new MemoryHelper((op, f) => {
+      if (op !== 'ax_tree') return { method_used: 'ax' }
+      const lines = f.offscreen ? all : inView
+      return { text: lines.join('\n'), refs: lines.length, truncated: false, window: 11, ...(f.offscreen ? past : { ...(outside ? { offscreen: outside } : {}), ...view }) }
+    })
+    port.hello = { ...port.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+    return { port, ax: new AxBackend(new HelperClient(port)) }
+  }
+  const reads = (port: MemoryHelper) => port.of('ax_tree').map(t => t.offscreen ?? false)
+  const cutShort = { truncated: true }, outOfTime = { truncated: false, timed_out: true }
+  const del = 'e12 AXButton "Delete" press @700,90 60×22', volume = 'e9 AXSlider "Volume" value="4" @20,300 200×20'
+
+  // A walk that stopped at a limit after one Delete button: another may be in what it did not reach. Nothing is
+  // the element, and the answer has the one it found, by its line and by its ref. Only a read that ran out of time
+  // may be whole the next time.
+  for (const [flaw, fell, retryable] of [[cutShort, 'was cut short', false], [outOfTime, 'ran out of time', true], [{ truncated: true, timed_out: true }, 'ran out of time', true]] as const) {
+    const a = rig([del, volume], [del, volume], flaw)
+    assert.deepEqual(await a.ax.only(11, { name: 'Delete' }, { offscreen: true }), {
+      message: `One AXButton matches "Delete" in a read that ${fell}, so it is not known to be the only one: aim at it by its ref (e12) if it is the one meant, or narrow the name, add a role, or read that part of the window.`,
+      retryable, detail: { reason: 'target_unknown', matches: 1, truncated: true, candidates: [del], ref: 'e12' },
+    }, JSON.stringify(flaw))
+    assert.deepEqual([reads(a.port), a.port.of('act').length], [[false], 0], JSON.stringify(flaw))
+  }
+  // The way on is said for what was asked: beside a role there is none to add, and a role alone can take a name.
+  const b = rig([del, volume], [del, volume], cutShort)
+  assert.deepEqual(await b.ax.only(11, { name: 'delete', role: 'AXButton' }), {
+    message: 'One AXButton matches "delete" in a read that was cut short, so it is not known to be the only one: aim at it by its ref (e12) if it is the one meant, or narrow the name, or read that part of the window.',
+    retryable: false, detail: { reason: 'target_unknown', matches: 1, truncated: true, candidates: [del], ref: 'e12' },
+  })
+  assert.deepEqual(await b.ax.only(11, { role: 'AXSlider' }), {
+    message: 'One element has role AXSlider in a read that was cut short, so it is not known to be the only one: aim at it by its ref (e9) if it is the one meant, or add a name, or read that part of the window.',
+    retryable: false, detail: { reason: 'target_unknown', matches: 1, truncated: true, candidates: [volume], ref: 'e9' },
+  })
+  // The same lines in a whole read are believed, as before, and several in a read that fell short are several.
+  const whole = rig([del, volume], [del, volume], {})
+  assert.deepEqual([await whole.ax.only(11, { name: 'Delete' }), await whole.ax.only(11, { role: 'AXSlider' })], [{ ref: 'e12', line: del }, { ref: 'e9', line: volume }])
+  const twin = del.replace('e12', 'e13')
+  assert.deepEqual((await rig([del, twin], [del, twin], cutShort).ax.only(11, { name: 'Delete' }) as { detail: Record<string, unknown> }).detail, { reason: 'target_ambiguous', matches: 2, truncated: true, candidates: [del, twin] })
+
+  // A control of that very name in view settles where to look, and not whether its read was whole: nothing is
+  // read past the view, and it is a candidate.
+  const below = 'e40 AXButton "Delete" press offscreen @700,900 60×22'
+  const c = rig([del], [del, below], cutShort)
+  const settled = await c.ax.only(11, { name: 'Delete' }, { offscreen: true }) as { detail: Record<string, unknown> }
+  assert.deepEqual([settled.detail.reason, settled.detail.ref, 'offscreen' in settled.detail, reads(c.port)], ['target_unknown', 'e12', false, [false]])
+
+  // A whole read past the view lists the view too, so its one control of that very name is the element whatever
+  // the read in view was: what only holds the words there does not stand in for it, cut short or not.
+  const row = 'e7 AXButton "Delete row" press @700,120 60×22'
+  for (const view of [cutShort, outOfTime, {}]) {
+    const d = rig([row], [row, below], view)
+    assert.deepEqual([await d.ax.only(11, { name: 'Delete' }, { offscreen: true }), reads(d.port)], [{ ref: 'e40', line: below, offscreen: true }, [false, true]], JSON.stringify(view))
+  }
+  // Where the second read brings nothing better, the answer in view stands as the read in view gave it: one that
+  // fell short gave a candidate, and it is said of that read.
+  const other = 'e41 AXButton "Delete row 2" press offscreen @700,900 60×22'
+  for (const [view, past, fell, retryable] of [[cutShort, {}, 'was cut short', false], [cutShort, outOfTime, 'was cut short', false], [outOfTime, cutShort, 'ran out of time', true]] as const) {
+    const e = rig([row], [row, other], view, past)
+    assert.deepEqual(await e.ax.only(11, { name: 'Delete' }, { offscreen: true }), {
+      message: `One AXButton matches "Delete" in a read that ${fell}, so it is not known to be the only one: aim at it by its ref (e7) if it is the one meant, or narrow the name, add a role, or read that part of the window.`,
+      retryable, detail: { reason: 'target_unknown', matches: 1, truncated: true, candidates: [row], ref: 'e7' },
+    }, JSON.stringify({ view, past }))
+  }
+  assert.deepEqual(await rig([row], [row, other], {}, cutShort).ax.only(11, { name: 'Delete' }, { offscreen: true }), { ref: 'e7', line: row }, 'a whole read in view is believed, as before')
+
+  // The title bar's own button is looked for past the view, and stands where that read brings nothing as good. In
+  // a read in view that fell short it is one match like any other: the element only where the second read, which
+  // lists the view too, is whole.
+  const own = 'e3 AXButton "close" press titlebar @8,8 14×14'
+  const f = rig([own], [own], cutShort, {}, 5)
+  assert.deepEqual([await f.ax.only(11, { name: 'Close' }, { offscreen: true }), reads(f.port)], [{ ref: 'e3', line: own }, [false, true]])
+  // Where both fell short it is a candidate, and either read may be whole the next time. A second read that was
+  // cut before the title bar, which a tree lists last, lists nothing of the name.
+  for (const [view, past, fell, retryable] of [[cutShort, cutShort, 'was cut short', false], [outOfTime, cutShort, 'ran out of time', true], [cutShort, outOfTime, 'ran out of time', true]] as const) {
+    const g = rig([own], [], view, past, 5)
+    assert.deepEqual(await g.ax.only(11, { name: 'Close' }, { offscreen: true }), {
+      message: `One AXButton matches "Close" in a read that ${fell}, so it is not known to be the only one: aim at it by its ref (e3) if it is the one meant, or narrow the name, add a role, or read that part of the window.`,
+      retryable, detail: { reason: 'target_unknown', matches: 1, truncated: true, candidates: [own], ref: 'e3' },
+    }, JSON.stringify({ view, past }))
+    assert.deepEqual(reads(g.port), [false, true])
+  }
+  // What a read past the view that was cut short brings is a candidate as it was, in the same words, whatever the
+  // read in view was.
+  const closeBelow = 'e9 AXButton "Close" press offscreen @780,1650 80×24'
+  for (const view of [{}, cutShort]) {
+    assert.deepEqual((await rig([own], [closeBelow], view, cutShort, 5).ax.only(11, { name: 'Close' }, { offscreen: true }) as { detail: Record<string, unknown> }).detail,
+      { reason: 'target_unknown', matches: 1, truncated: true, candidates: [closeBelow], ref: 'e9', offscreen: true }, JSON.stringify(view))
+  }
+
+  // No match is said as it was, in the words of the read that looked last: nothing in a read in view that ran out
+  // of time and nothing in a look past it that was cut at a limit.
+  assert.deepEqual(await rig([], [], outOfTime, cutShort, 5).ax.only(11, { name: 'Delete' }, { offscreen: true, unsure: true }), {
+    message: 'No unique AX target: the read was cut short and may not list every match. Read the window and narrow by role or use a ref.', retryable: false, detail: { reason: 'target_unknown', matches: 0, truncated: true },
+  })
 })
 
 // Round 4: live foreground pointer

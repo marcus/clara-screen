@@ -3620,9 +3620,9 @@ test('one match in a read past the view that was cut short is not one element: i
     const a = far([], [button], cut)
     const one = await a.router.click(MAIL, 'Send order')
     assert.deepEqual([one.ok, one.error?.code, one.triedBackends], [false, 'not_found', []], JSON.stringify(cut))
-    assert.equal(one.error?.message, '1 or more AXButton elements match "Send order". Aim at one by its ref.')
+    assert.equal(one.error?.message, `One AXButton matches "Send order" in a read that ${'timed_out' in cut ? 'ran out of time' : 'was cut short'}, so it is not known to be the only one: aim at it by its ref (e40) if it is the one meant, or narrow the name, add a role, or read that part of the window.`)
     // The read fell short of saying whether it is the only one, and only one that ran out of time may say so the next time.
-    assert.deepEqual(one.error?.detail, { reason: 'target_unknown', matches: 1, truncated: true, candidates: [button.trim()], offscreen: true })
+    assert.deepEqual(one.error?.detail, { reason: 'target_unknown', matches: 1, truncated: true, candidates: [button.trim()], ref: 'e40', offscreen: true })
     assert.equal(one.error?.retryable, 'timed_out' in cut, JSON.stringify(cut))
     assert.equal(a.desktop.of('act').length, 0, 'nothing is scrolled and nothing is pressed')
     // Its ref is the way on.
@@ -3651,6 +3651,90 @@ test('one match in a read past the view that was cut short is not one element: i
   const e = far([], [button], {})
   const hit = await e.router.click(MAIL, 'Send order')
   assert.deepEqual([hit.ok, hit.detail?.ref, hit.detail?.offscreen, hit.detail?.scrolledIntoView], [true, 'e40', true, true])
+})
+
+test('one match in a read in view that was cut short or ran out of time is not one element either: an intent or an act by words ends with it as a candidate, and nothing is sent', async () => {
+  // An orders window whose read stops at a limit: the bytes, the element count, or the time.
+  const orders = ['e1 AXWindow "Orders"', '  e2 AXScrollArea "Routes" @0,80 800×500', '  e12 AXButton "Delete" press @700,90 60×22', '  e31 AXTextField "Berth" value="" @90,200 300×24',
+    '  e20 AXPopUpButton "Deck" value="Lower deck" press @90,240 160×24', '  e9 AXSlider "Volume" value="4" @20,300 200×20']
+  const line = (ref: string) => orders.find(l => l.trim().startsWith(`${ref} `))!.trim()
+  const fallsShort = (desktop: Desktop, flaw: Record<string, unknown>) => {
+    const request = desktop.request.bind(desktop)
+    desktop.request = async (op, fields = {}, timeoutMs) => {
+      const reply = await request(op, fields, timeoutMs)
+      return op === 'ax_tree' ? { ...reply, ...flaw } : reply
+    }
+    desktop.tree = orders.join('\n')
+    desktop.onAct = f => ({ method_used: f.method ?? 'auto', effect: 'changed' })
+  }
+  const short = (flaw: Record<string, unknown> = { truncated: true }) => { const rig = setup(); fallsShort(rig.desktop, flaw); return rig }
+  const said = (what: string, ref: string, fell = 'was cut short', narrower = 'narrow the name, add a role') =>
+    `One ${what} in a read that ${fell}, so it is not known to be the only one: aim at it by its ref (${ref}) if it is the one meant, or ${narrower}, or read that part of the window.`
+
+  // One Delete button in what the read listed. Another may lie in what it did not reach, where a whole read would
+  // have refused the two of them.
+  for (const [flaw, fell, retryable] of [[{ truncated: true }, 'was cut short', false], [{ truncated: true, timed_out: true }, 'ran out of time', true], [{ timed_out: true }, 'ran out of time', true]] as const) {
+    const a = short(flaw)
+    const one = await a.router.click(MAIL, 'Delete')
+    assert.deepEqual([one.ok, one.error?.code, one.triedBackends], [false, 'not_found', []], JSON.stringify(flaw))
+    assert.equal(one.error?.message, `One AXButton matches "Delete" in a read that ${fell}, so it is not known to be the only one: aim at it by its ref (e12) if it is the one meant, or narrow the name, add a role, or read that part of the window.`)
+    // The read fell short of saying whether it is the only one, and only one that ran out of time may say so the next time.
+    assert.deepEqual(one.error?.detail, { reason: 'target_unknown', matches: 1, truncated: true, candidates: [line('e12')], ref: 'e12' })
+    assert.equal(one.error?.retryable, retryable, JSON.stringify(flaw))
+    assert.equal(a.desktop.of('act').length, 0, 'nothing is pressed')
+    // Its ref is the way on.
+    assert.equal((await a.router.click(MAIL, { ref: 'e12' })).ok, true)
+    assert.deepEqual(a.desktop.of('act').map(x => [x.act, x.target.ref]), [['press', 'e12']])
+  }
+
+  // Every intent that takes a target by words looks it up the same way: a write, a choice, a drag from one name
+  // to another, a scroll sent to a named container, and a role alone.
+  const b = short()
+  const ends = async (run: ReturnType<typeof b.router.click>, message: string, ref: string) => {
+    const result = await run
+    assert.deepEqual([result.ok, result.error?.code, result.triedBackends, result.error?.message], [false, 'not_found', [], message])
+    assert.deepEqual(result.error?.detail, { reason: 'target_unknown', matches: 1, truncated: true, candidates: [line(ref)], ref })
+  }
+  await ends(b.router.setField(MAIL, 'Berth', '12'), said('AXTextField matches "Berth"', 'e31'), 'e31')
+  await ends(b.router.choose(MAIL, 'Deck', 'Upper deck'), said('AXPopUpButton matches "Deck"', 'e20'), 'e20')
+  await ends(b.router.drag(MAIL, 'Delete', 'Berth'), said('AXButton matches "Delete"', 'e12'), 'e12')
+  await ends(b.router.scrollUntil(MAIL, { name: 'Routes', role: 'AXScrollArea' }, 'Sailing 40', { strategy: 'event', maxSteps: 1 }), said('AXScrollArea matches "Routes"', 'e2', 'was cut short', 'narrow the name'), 'e2')
+  await ends(b.router.click(MAIL, { role: 'AXSlider' }), said('element has role AXSlider', 'e9', 'was cut short', 'add a name'), 'e9')
+  assert.equal(b.desktop.of('act').length, 0, 'nothing is written, chosen, dragged or scrolled')
+
+  // A whole read is believed, as before.
+  const whole = short({})
+  const hit = await whole.router.click(MAIL, 'Delete')
+  assert.deepEqual([hit.ok, hit.detail?.ref, whole.desktop.of('act').map(x => [x.act, x.target.ref])], [true, 'e12', [['press', 'e12']]])
+
+  // An act by words is refused the same way, as `stale_ref`, and the trail keeps the code and the reason and none
+  // of the sentence.
+  const allowed = sessionFor()
+  fallsShort(allowed.desktop, { truncated: true })
+  await assert.rejects(allowed.session.act(alice, { act: 'press', window: MAIL, target: { name: 'Delete' } }), (error: unknown) => {
+    assert.ok(error instanceof ScreenRefusal)
+    assert.deepEqual([error.code, error.retryable, error.message], ['stale_ref', false, said('AXButton matches "Delete"', 'e12')])
+    assert.deepEqual(error.detail, { window: MAIL, reason: 'target_unknown', matches: 1, truncated: true, candidates: [line('e12')], ref: 'e12' })
+    return true
+  })
+  const routed = await allowed.session.intent(alice, { verb: 'click', window: MAIL, target: 'Delete' })
+  assert.deepEqual([routed.ok, routed.error?.code, routed.error?.detail?.ref, routed.triedBackends], [false, 'not_found', 'e12', []])
+  assert.equal(allowed.desktop.of('act').length, 0)
+  assert.deepEqual(allowed.audit.filter(e => e.event === 'screen.act' || e.event === 'intent.result').map(e => [e.event, e.effect, e.reason]),
+    [['screen.act', 'refused', 'stale_ref: target_unknown'], ['intent.result', 'failed', 'not_found: target_unknown']])
+  await allowed.session.close()
+
+  // The ref and the sentence go where the lines of the candidates go, and nowhere else. A caller that policy does
+  // not let read the window's tree is refused before the name is looked up, with no line and no ref.
+  const effects = { ...new PolicyEngine().profileFor(alice).profile.effects, 'observe.ax': 'deny' as const }
+  const blind = sessionFor({ config: { profiles: { blind: { name: 'blind', description: 'No AX', effects } }, defaultProfile: 'blind' } })
+  fallsShort(blind.desktop, { truncated: true })
+  const unread = await blind.session.intent(alice, { verb: 'click', window: MAIL, target: 'Delete' })
+  assert.deepEqual([unread.ok, unread.error?.code, unread.error?.detail?.ref, unread.error?.detail?.candidates, /e12/.test(unread.error?.message ?? '')], [false, 'policy_denied', undefined, undefined, false])
+  await assert.rejects(blind.session.act(alice, { act: 'press', window: MAIL, target: { name: 'Delete' } }),
+    (error: unknown) => error instanceof ScreenRefusal && error.code === 'policy_denied' && error.detail?.ref === undefined && error.detail?.candidates === undefined && !/e12/.test(error.message))
+  assert.deepEqual([blind.desktop.of('ax_tree').length, blind.desktop.of('act').length], [0, 0])
+  await blind.session.close()
 })
 
 test('an element that stays out of view when asked to scroll there is not acted on by its name: the refusal has its line and its ref, and the ref still reaches it', async () => {

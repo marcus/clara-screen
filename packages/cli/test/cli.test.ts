@@ -4161,6 +4161,18 @@ test('an act takes the words of an intent target: one element by a name, a text 
     const unsure = await refusal(press({ name: 'Print' }))
     assert.deepEqual([unsure.code, unsure.retryable, unsure.detail], ['stale_ref', retryable, { window: 11, reason: 'target_unknown', matches: 0, truncated: true }], JSON.stringify(flaw))
   }
+  // One match in a read that fell short is not known to be the only one either: nothing is pressed, and the refusal
+  // has its line and its ref, by a name, by a text beside a role and by a role alone.
+  for (const [flaw, fell, retryable] of [[{ truncated: true }, 'was cut short', false], [{ timed_out: true }, 'ran out of time', true]] as const) {
+    helper.tree = f => ({ ...whole(f), ...flaw })
+    const one = await refusal(press({ name: 'save as' }))
+    assert.deepEqual([one.code, one.retryable, one.message], ['stale_ref', retryable, `One AXButton matches "save as" in a read that ${fell}, so it is not known to be the only one: aim at it by its ref (e6) if it is the one meant, or narrow the name, add a role, or read that part of the window.`], JSON.stringify(flaw))
+    assert.deepEqual(one.detail, { window: 11, reason: 'target_unknown', matches: 1, truncated: true, candidates: [saveAs], ref: 'e6' }, JSON.stringify(flaw))
+    const beside = await refusal(press({ text: 'as', role: 'AXButton' }))
+    assert.deepEqual([beside.message, beside.detail?.ref], [`One AXButton matches "as" in a read that ${fell}, so it is not known to be the only one: aim at it by its ref (e6) if it is the one meant, or narrow the name, or read that part of the window.`, 'e6'], JSON.stringify(flaw))
+    const alone = await refusal(press({ role: 'AXSlider' }))
+    assert.deepEqual([alone.message, alone.detail], [`One element has role AXSlider in a read that ${fell}, so it is not known to be the only one: aim at it by its ref (e9) if it is the one meant, or add a name, or read that part of the window.`, { window: 11, reason: 'target_unknown', matches: 1, truncated: true, candidates: [volume], ref: 'e9' }], JSON.stringify(flaw))
+  }
   helper.tree = whole
   assert.equal(helper.of('act').length, acts)
   // In a batch the step fails with the same error, and the steps after it are not run.
@@ -6869,7 +6881,7 @@ test('act on a named target that is not in view finds it past the visible part, 
   assert.deepEqual([taken.ok, taken.backendUsed, taken.detail?.ref, taken.detail?.offscreen, taken.detail?.scrolledIntoView], [true, 'ax', 'e9', true, true])
   assert.deepEqual(g.helper.of('ax_tree').map(t => t.offscreen ?? false), [false, true])
   assert.deepEqual(g.helper.of('act').map(x => [x.act, x.target.ref]), [['action', 'e9'], ['press', 'e9']])
-  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /A named target is looked for once past the visible part of the window unless a control of that very name is in view \(an exactName: unless an element in view has it\); a match from a look there that was cut short comes back as a candidate, and one that stays out of view when asked to scroll there is refused with its ref \(reason out_of_view\)\./)
+  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /A named target is looked for once past the visible part of the window unless a control of that very name is in view \(an exactName: unless an element in view has it\); one match from a read that fell short comes back as a candidate, and one that stays out of view when asked to scroll there is refused with its ref \(reason out_of_view\)\./)
   g.rt.session.close()
 })
 
