@@ -532,6 +532,18 @@ const PAGE_VALUE = `value => typeof value === 'string' ? value : typeof value ==
  * buttons share one. A target finds only a field that takes text by it (the `textfield` role), where it often
  * stands for a label that the page shows beside the field without linking the two: by the whole of it, after
  * every element that shows the words and after one that a number names, and before what only has the words in it.
+ *
+ * One thing the `name` attribute and the `value` of a checkbox or a radio button with no label still do. Words
+ * that find an element which takes no press itself (PAGE_PRESSED) are given on to such a control where the page
+ * ties the words to it and to nothing else: it is the one element of the page that has them as its `name`
+ * attribute or as what it holds, the whole of them. `<input type="checkbox" name="terms"> I agree to the terms`
+ * is found by `terms`, and a box in one table cell by the word in the next. The page shows the words, a press on
+ * what shows them would do nothing, and one control is called by them. Where two elements have them, as the boxes
+ * of a group share a `name`, nothing says which is meant and the element that shows the words stays. So it does
+ * where it takes a press: a button or a link that says the words goes first. Against an element that a label
+ * names by the whole of the words, as `alt` names a picture, the control is one more element of that rank: it is
+ * taken where it comes first in the document or stands inside that element. A `value` the page did not write
+ * (`on`) is not its word. With a `role` the control has to be of that role, as everything that is looked at.
  */
 const PAGE_LISTED = 'a,button,input,select,textarea,[role],[contenteditable=true],h1,h2,h3,label'
 /** Whether an element's `value` is one it never shows: that of a list item, a button, a select, a checkbox or a radio button. Evaluates to the function. */
@@ -540,6 +552,16 @@ const PAGE_UNSHOWN = `e => /^(li|button|select)$/i.test(e.tagName || '') || (/^i
 const PAGE_RANGE = `e => /^input$/i.test(e.tagName || '') && /^range$/i.test(e.type || '')`
 /** Whether an element's `value` is the words drawn on it: an input that is a button. Evaluates to the function. */
 const PAGE_WORDS = `e => /^input$/i.test(e.tagName || '') && /^(button|submit|reset)$/i.test(e.type || '')`
+/**
+ * Whether an element takes a press itself, as far as a page script can tell. It is, or is inside, a link with an
+ * address, a button, a control, a label, a summary, an editing host, an element the page made focusable or gave a
+ * click handler in its markup, or one with a role that is pressed, or the page shows a pointer over it. A listener
+ * that a script added shows in none of these. Evaluates to the function.
+ */
+const PAGE_PRESSED = `e => {
+  for (let p = e; p; p = p.parentElement) if (typeof p.matches === 'function' && p.matches('a[href],button,input,select,textarea,summary,label,[tabindex],[contenteditable],[onclick],[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],[role=tab],[role=menuitem],[role=option],[role=textbox],[role=combobox],[role=slider],[role=spinbutton]')) return true;
+  return getComputedStyle(e).cursor === 'pointer';
+}`
 /** Whether an element is a checkbox or a radio button that nothing labels: no `aria-label` and no `<label>`. Evaluates to the function. */
 const PAGE_BARE = `e => /^input$/i.test(e.tagName || '') && /^(checkbox|radio)$/i.test(e.type || '') && !e.getAttribute('aria-label') && !(e.labels && e.labels.length)`
 
@@ -742,9 +764,16 @@ const LOCATE = `(q => {
     const number = e => (typeof e.value === 'number' || range(e)) && named(e) ? norm(String(e.value)) : '';
     const fieldName = e => { const n = e.getAttribute('name'); return n && typeof e.matches === 'function' && e.matches(tags.textfield) ? norm(n) : ''; };
     const tests = [e => label(e).some(v => norm(v) === want), e => own(e) === want, e => norm(e.innerText) === want, e => number(e) === want, e => fieldName(e) === want, e => label(e).some(v => norm(v).includes(want)), e => own(e).includes(want), e => norm(e.innerText).includes(want)];
+    let rank = 0;
     for (const t of tests) {
       const hits = pool.filter(t);
       if (hits.length) { el = hits.reduce((a, b) => (a.contains(b) ? b : a)); break; }
+      rank += 1;
+    }
+    if (el && !(${PAGE_PRESSED})(el)) {
+      const has = e => norm(e.getAttribute('name')) === want || (!secret(e) && norm(valueText(e.value)) === want);
+      const held = pool.filter(has);
+      if (held.length === 1 && (${PAGE_BARE})(held[0]) && (norm(held[0].getAttribute('name')) === want || held[0].getAttribute('value') !== null) && (rank || el.contains(held[0]) || pool.indexOf(held[0]) < pool.indexOf(el))) el = held[0];
     }
   }
   if (!el) return null;

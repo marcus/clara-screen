@@ -2875,6 +2875,126 @@ test('a real page: a click by the word right after a checkbox or a radio button 
   } finally { await chrome.stop() }
 })
 
+test('words that an element with no press of its own shows are given on to the one checkbox or radio button with no label that the page calls by them, by its value or its name attribute: not where two elements have the words, not past a button, a link or a label that says them, and past an element that a label names by them only where the control comes first', async () => {
+  const button = (text: string) => holding('', 'button', {}, text)
+  const cabins = () => blockOf('p', 'Bike ', box({ value: 'Bike' }), ' Cabin ', box({ value: 'Cabin' }))
+  // The page shows the word where a press does nothing, and calls one control by it. None of these controls has a
+  // caption: the word is only a part of the text after the box, or stands before it, or in an element of its own.
+  const given: [what: string, parts: () => ReturnType<typeof element>[], words: string, found: string][] = [
+    ['a value that is one word of the text after the box', () => blockOf('p', box({ name: 'vehicle', value: 'Bike' }), ' I have a bike'), 'Bike', 'input 1'],
+    ['a name attribute that is one word of the text after the box', () => blockOf('div', box({ name: 'terms' }), ' I agree to the terms'), 'terms', 'input 1'],
+    ['a name attribute beside a form value of 1', () => blockOf('div', box({ name: 'remember', value: '1' }), ' Remember me'), 'remember', 'input 1'],
+    ['a word that stands before its box', cabins, 'Bike', 'input 1'],
+    ['the word before the second box', cabins, 'Cabin', 'input 2'],
+    ['a word in an element of its own after a radio button', () => blockOf('div', box({ value: 'Lower' }, 'radio'), element('span', {}, 'Lower')), 'Lower', 'input 1'],
+    ['a word in the next cell of a table', () => [...blockOf('td', box({ name: 'newsletter' })), element('td', {}, 'Newsletter')], 'Newsletter', 'input 1'],
+    ['a heading above a box that stands apart from it', () => [element('h2', {}, 'Newsletter'), element('p', {}, 'Sailings and fares, once a month'), box({ name: 'newsletter' })], 'Newsletter', 'input 2'],
+    ['a box before a picture whose alt text is the word', () => [box({ value: 'Kennel' }), element('img', { alt: 'Kennel' })], 'Kennel', 'input 0'],
+    ['a box inside an element whose title is the word', () => blockOf(['div', { title: 'Kennel' }], box({ value: 'Kennel' })), 'Kennel', 'input 1'],
+    ['a passphrase field that holds the word, which is not read', () => [element('span', {}, 'Harbour'), holding('harbour', 'input', { type: 'password' }), box({ value: 'harbour' })], 'Harbour', 'input 2'],
+  ]
+  for (const [what, parts, words, found] of given) {
+    // A read gives such a control no name, and with a role only elements of that role are looked at.
+    assert.deepEqual([await rowOf(answering(parts()), { name: words }), await rowOf(answering(parts()), { text: words }), await rowOf(answering(parts()), { name: words, role: 'checkbox' }), (await namesOf(answering(parts()), { role: 'input' })).join('')], [found, found, undefined, ''], what)
+  }
+  // Where the element that shows the words stays: two elements have them, or it takes a press, or a label equals
+  // them, or the control is not one the page calls so.
+  const labelled = (attrs: Record<string, string>) => Object.assign(box(attrs), { labels: [{ innerText: 'Berth' }] as never[] })
+  const stays: [what: string, parts: () => ReturnType<typeof element>[], words: string, found: string | undefined][] = [
+    ['two boxes of a group that share the name', () => blockOf('p', 'Extras: ', box({ name: 'extras', value: '1' }), ' Kayak ', box({ name: 'extras', value: '2' }), ' Tent'), 'Extras', 'p 0'],
+    ['a field and a box that both have the word', () => [element('span', {}, 'Trailer'), holding('', 'input', { name: 'trailer' }), box({ value: 'trailer' })], 'Trailer', 'span 0'],
+    ['a button whose form value is the word, and a box', () => [element('span', {}, 'Trailer'), holding('trailer', 'button', { value: 'trailer' }, 'Add'), box({ value: 'trailer' })], 'Trailer', 'span 0'],
+    ['a button that says the word', () => [...blockOf('div', box({ value: 'Pets' }), ' Animals on board'), button('Pets')], 'Pets', 'button 2'],
+    ['a link that says the word', () => [box({ name: 'zone' }, 'radio'), element('a', { href: '#zone' }, 'Zone')], 'Zone', 'a 1'],
+    ['a label element that says the word', () => [box({ value: 'Sauna' }), element('label', {}, 'Sauna')], 'Sauna', 'label 1'],
+    ['text inside a button', () => [box({ value: 'Sauna' }), ...blockOf('button', element('span', {}, 'Sauna'))], 'Sauna', 'span 2'],
+    ['text in an element the page gave a click handler', () => [box({ value: 'Sauna' }), element('div', { onclick: 'book()' }, 'Sauna')], 'Sauna', 'div 1'],
+    ['a picture whose alt text is the word, before the box', () => [element('img', { alt: 'Kennel' }), box({ value: 'Kennel' })], 'Kennel', 'img 0'],
+    ['on, which a form sends for a checkbox the page gave no value', () => [element('span', {}, 'On'), box()], 'On', 'span 0'],
+    ['a box with a label element', () => [element('span', {}, 'Cabin'), labelled({ value: 'Cabin' })], 'Cabin', 'span 0'],
+    ['a box with an aria-label', () => [element('span', {}, 'Cabin'), box({ value: 'Cabin', 'aria-label': 'Berth' })], 'Cabin', 'span 0'],
+    ['a word that nothing on the page shows', () => [box({ name: 'extra', value: 'Bike' })], 'extra', undefined],
+    ['a value that only has the words in it', () => [element('span', {}, 'Cab'), box({ value: 'Cabin' })], 'Cab', 'span 0'],
+    ['a value that is only a part of the words', () => [element('span', {}, 'Cabin class'), box({ value: 'Cabin' })], 'Cabin class', 'span 0'],
+    ['a name attribute that only has the words in it, on a box with a form value', () => [element('span', {}, 'News'), box({ name: 'newsletter', value: '1' })], 'News', 'span 0'],
+  ]
+  for (const [what, parts, words, found] of stays) assert.equal(await rowOf(answering(parts()), { name: words }), found, what)
+  // Everything that takes a press keeps the words: a control, a summary, an editing host, what the page made
+  // focusable, and each role that is pressed.
+  const pressed: [tag: string, attrs: Record<string, string>][] = [['summary', {}], ['select', {}], ['textarea', {}], ['div', { tabindex: '0' }], ['div', { contenteditable: 'true' }],
+    ...['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'option', 'textbox', 'combobox', 'slider', 'spinbutton'].map((role): [string, Record<string, string>] => ['div', { role }])]
+  for (const [tag, attrs] of pressed) assert.equal(await rowOf(answering([box({ value: 'Sauna' }), element(tag, attrs, 'Sauna')]), { name: 'Sauna' }), `${tag} 1`, JSON.stringify([tag, attrs]))
+  assert.equal(await rowOf(answering([box({ value: 'Sauna' }), holding('', 'input', { placeholder: 'Sauna' })]), { name: 'Sauna' }), 'input 1')
+})
+
+test('a real page: a click by a word that only plain text shows presses the one checkbox or radio button with no label that the page calls by it, and not where two share the word, a hidden input has it, a button or a link says it, a picture before the box is labelled with it or the text is shown as pressable', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0; font: 16px/24px sans-serif">
+      <p id="have" style="margin: 0"><input id="bike" type="checkbox" name="vehicle" value="Bike"> I have a bike</p>
+      <div id="agree"><input id="terms" type="checkbox" name="terms"> I agree to the terms</div>
+      <div id="stay"><input id="remember" type="checkbox" name="remember" value="1"> Remember me</div>
+      <p id="before" style="margin: 0">Cabin <input id="cabin" type="checkbox" value="Cabin"> Deck <input id="deck" type="checkbox" value="Deck"></p>
+      <table><tr><td><input id="letter" type="checkbox" name="newsletter"></td><td id="cell">Newsletter</td></tr></table>
+      <div id="berths"><input id="lower" type="radio" name="berth" value="Lower"><span id="low">Lower</span></div>
+      <p id="group" style="margin: 0">Extras: <input id="kayak" type="checkbox" name="extras" value="1"> Kayak <input id="tent" type="checkbox" name="extras" value="2"> Tent</p>
+      <div><input type="hidden" name="pier" value="Quay"> <span id="quay">Quay</span></div>
+      <div><input id="pets" type="checkbox" value="Pets"> Animals on board <button id="kennel" type="button">Pets</button></div>
+      <div><input id="quiet" type="radio" name="zone"> A seat away from the bar <a id="zone" href="#zone">Zone</a></div>
+      <div><img id="plan" alt="Car lane" width="24" height="24" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="> <input id="car" type="checkbox" value="Car lane"> One car</div>
+      <div><input id="van" type="checkbox" value="Van lane"> <img id="vans" alt="Van lane" width="24" height="24" src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw=="></div>
+      <div><span id="tap" style="cursor: pointer">Sauna</span> <input id="sauna" type="checkbox" value="Sauna"> An hour in the evening</div>
+      <div><span id="model">Trailer</span> <input id="tow" name="trailer"> <input id="hitch" type="checkbox" value="trailer"> With a hitch</div>
+      <script>
+        const clicks = []
+        window.__clicks = () => clicks.splice(0)
+        document.addEventListener('click', event => clicks.push(event.target.id || event.target.tagName.toLowerCase()))
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    const state = () => page.evaluate<string>('window.__clicks().join(" ") + " | " + Array.from(document.querySelectorAll("input"), e => e.checked ? e.id : "").filter(Boolean).join(" ")')
+    const click = async (target: { name?: string; role?: string }) => {
+      const result = await session.intent(agent, { verb: 'click', window, target, strategy: 'cdp' })
+      return [result.ok, result.sent, result.error?.detail?.reason, await state()]
+    }
+    // The page's word for the box is one word of the text after it, or its name attribute is: the box hears the
+    // click and is set, not the block the text stands in.
+    assert.deepEqual(await click({ name: 'Bike' }), [true, true, undefined, 'bike | bike'])
+    assert.deepEqual(await click({ name: 'terms' }), [true, true, undefined, 'terms | bike terms'])
+    assert.deepEqual(await click({ name: 'remember' }), [true, true, undefined, 'remember | bike terms remember'])
+    // The word stands before its box, in the next cell of a table, or in an element of its own after the box.
+    assert.deepEqual(await click({ name: 'Cabin' }), [true, true, undefined, 'cabin | bike terms remember cabin'])
+    assert.deepEqual(await click({ name: 'Deck' }), [true, true, undefined, 'deck | bike terms remember cabin deck'])
+    assert.deepEqual(await click({ name: 'Newsletter' }), [true, true, undefined, 'letter | bike terms remember cabin deck letter'])
+    assert.deepEqual(await click({ name: 'Lower' }), [true, true, undefined, 'lower | bike terms remember cabin deck letter lower'])
+    // A picture after the box is labelled with the word: the box comes first in the document, as the first of
+    // two that a label names is, and is the one pressed.
+    assert.deepEqual(await click({ name: 'Van lane' }), [true, true, undefined, 'van | bike terms remember cabin deck letter lower van'])
+    const set = 'bike terms remember cabin deck letter lower van'
+    // Two boxes share the name of their group: nothing says which is meant, and the block that shows the word
+    // hears the click. A hidden input is no element of the page that anything could press.
+    assert.deepEqual(await click({ name: 'Extras' }), [true, true, undefined, `group | ${set}`])
+    assert.deepEqual(await click({ name: 'Quay' }), [true, true, undefined, `quay | ${set}`])
+    // A button and a link that say the word go first, over a box whose form value or name attribute it is. So
+    // does a picture that is labelled with the word and stands before the box, and text that the page shows as
+    // pressable.
+    assert.deepEqual(await click({ name: 'Pets' }), [true, true, undefined, `kennel | ${set}`])
+    assert.deepEqual(await click({ name: 'Zone' }), [true, true, undefined, `zone | ${set}`])
+    assert.deepEqual(await click({ name: 'Car lane' }), [true, true, undefined, `plan | ${set}`])
+    assert.deepEqual(await click({ name: 'Sauna' }), [true, true, undefined, `tap | ${set}`])
+    // A field and a box both have the word: the text that shows it stays.
+    assert.deepEqual(await click({ name: 'Trailer' }), [true, true, undefined, `model | ${set}`])
+    // With a role only elements of that role are looked at, and a word that nothing shows finds nothing: no box is
+    // found by its form value or its name attribute alone, and nothing is sent.
+    assert.deepEqual(await click({ name: 'Bike', role: 'checkbox' }), [false, false, 'target_not_found', ` | ${set}`])
+    assert.deepEqual(await click({ name: 'vehicle' }), [false, false, 'target_not_found', ` | ${set}`])
+    // A read gives none of these boxes a name: the button and the link are the only names on the page.
+    const names = await namesOf(page, {})
+    assert.deepEqual([names.length, names.filter(Boolean)], [18, ['Pets', 'Zone']])
+  } finally { await chrome.stop() }
+})
+
 // A click over DevTools looks at its point first
 
 test('a click over DevTools asks the page what is at its point before the press: one that would land on something else, or on a password field, is not sent', async () => {
