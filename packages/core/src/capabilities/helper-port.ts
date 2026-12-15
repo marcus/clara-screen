@@ -698,6 +698,12 @@ export interface AxTreeOptions {
   fresh?: boolean
   maxBytes?: number
   maxDepth?: number
+  /**
+   * How long the helper may walk the tree, in milliseconds, where the six seconds a read has are too long to wait:
+   * at the end of that time it answers with what it has read, marked `timed_out`. A helper whose hello lacks
+   * `capabilities.ax_max_ms` does not read it and takes the time it takes: whoever cannot wait stops waiting.
+   */
+  maxMs?: number
   /** Calling agent identity, used by the helper to refresh active cursor liveness on reads. */
   agent?: { id: string; name: string; colour?: string }
 }
@@ -1125,7 +1131,7 @@ export class HelperClient {
     const reply = await this.request('ax_tree', defined({
       window: options.window, menubar: options.menubar, query: options.query, role: options.role, exact_name: options.exactName, ref: options.ref,
       skeleton: options.skeleton, full: options.full, excerpt: options.excerpt || undefined, offscreen: options.offscreen, in: options.in,
-      inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth, agent,
+      inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth, max_ms: options.maxMs, agent,
     }))
     // A menu bar can have unread hosts even when every row returned by the other hosts fit.
     const truncated = Boolean(reply.truncated) || Number(reply.status_hosts_skipped) > 0

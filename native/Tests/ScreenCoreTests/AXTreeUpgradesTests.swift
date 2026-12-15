@@ -426,6 +426,24 @@ final class AXTreeUpgradesTests: XCTestCase {
     XCTAssertEqual(res.text, "… walk stopped at the time budget; use query, role, ref, or skeleton\n")
   }
 
+  /// A caller that cannot wait the walk's six seconds says how long it can, counted from where its read began.
+  func testACallersLimitEndsTheWalkSoonerAndNeverLater() {
+    let began = Date(timeIntervalSince1970: 100)
+    let now = began.addingTimeInterval(0.2)   // what the read did before its walk
+    let own = now.addingTimeInterval(AXTree.walkSeconds)
+    XCTAssertEqual(AXTree.walkSeconds, 6)
+    XCTAssertEqual(AXTree.walkDeadline(began: began, now: now, maxMs: nil), own, "no limit: the walk's own six seconds")
+    XCTAssertEqual(AXTree.walkDeadline(began: began, now: now, maxMs: 450), began.addingTimeInterval(0.45), "counted from where the read began")
+    for long in [6_300, 60_000] { XCTAssertEqual(AXTree.walkDeadline(began: began, now: now, maxMs: long), own, "\(long): never later than the walk's own end") }
+    for none in [0, -5] { XCTAssertEqual(AXTree.walkDeadline(began: began, now: now, maxMs: none), began.addingTimeInterval(0.001), "\(none)") }
+    // A limit that ran out before the walk began: the walk reads nothing and says so.
+    let late = AXTree.walkDeadline(began: began, now: now, maxMs: 100)
+    XCTAssertLessThan(late, now)
+    let res = render(bigList(10), AXTree.Options(deadline: late, now: { now }))
+    XCTAssertTrue(res.timedOut)
+    XCTAssertEqual(res.refs, 0)
+  }
+
   func testDeadlineDuringTheCountMakesItAFloor() {
     let clock = StepClock()
     var o = AXTree.Options(deadline: Date(timeIntervalSince1970: 40.5), now: clock.now); o.capCollections = false
