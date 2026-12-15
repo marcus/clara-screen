@@ -2,9 +2,10 @@ import CoreGraphics
 import XCTest
 @testable import ScreenCore
 
-/// A screen that locks in the middle of an act. The lock is asked where the stop is asked, before everything an act
-/// sends, so what the act has not sent by then is not sent, and the refusal says what went before it. All strings
-/// are synthetic.
+/// A screen that locks in the middle of an act. The lock is asked where the stop is asked: before the keys, the
+/// pointer events, the pastes and the menu commands of an act, before its confirm, and by a `choose` before each
+/// thing it sends. What the act has not sent by then is not sent, and the refusal says what went before it. All
+/// strings are synthetic.
 final class LockHoldsTests: XCTestCase {
   var mac: FakeMac!
   var leases: LeaseTable!
@@ -183,8 +184,8 @@ final class LockHoldsTests: XCTestCase {
     XCTAssertEqual(mac.values["field"], "")
   }
 
-  /// A `type` pastes a text with a sign in it, once the keyboard is on its field. A screen that locks as the keyboard
-  /// is moved there gets no paste either.
+  /// A `type` pastes a text that holds an @ or a character outside ASCII, once the keyboard is on its field. A screen
+  /// that locks as the keyboard is moved there gets no paste either.
   func testALockThatComesBeforeThePasteOfATypedTextHoldsIt() {
     mac.values = ["field": "", "other": "Ada"]
     mac.focused = "other"
