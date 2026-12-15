@@ -48,6 +48,17 @@ export interface Rect {
   w: number;
   h: number;
 }
+
+/**
+ * How long a command waits for the browser's answer, in milliseconds. The commands a page is set up with are the
+ * first a browser is sent, and it answers them only once it has started, which can take far longer than any answer
+ * after that. They wait `first`. Every command after them waits `later`.
+ */
+export interface AnswerLimits {
+  first: number;
+  later: number;
+}
+export const ANSWER_LIMITS: AnswerLimits = { first: 60_000, later: 15_000 };
 type Button = 'left' | 'right';
 
 /** One headless Chrome page: a process, a profile folder of its own, and a DevTools socket. */
@@ -58,6 +69,8 @@ export class CdpPage {
   private proc: ChildProcess;
   private ws: WebSocket;
   private profile: string;
+  /** How long this page's commands wait for their answers. */
+  readonly limits: AnswerLimits;
   /** The viewport in CSS pixels, at one device pixel each. */
   view: View = { ...VIEW };
   /** Where the pointer is and which buttons are down, as the page last heard. */
@@ -66,10 +79,11 @@ export class CdpPage {
   leftDown = false;
   rightDown = false;
 
-  private constructor(proc: ChildProcess, ws: WebSocket, profile: string) {
+  private constructor(proc: ChildProcess, ws: WebSocket, profile: string, limits: AnswerLimits) {
     this.proc = proc;
     this.ws = ws;
     this.profile = profile;
+    this.limits = limits;
     ws.addEventListener('message', ev => this.onMessage(String(ev.data)));
     ws.addEventListener('close', () => {
       for (const p of this.pending.values()) p.reject(new Error('the DevTools socket closed'));
@@ -77,7 +91,8 @@ export class CdpPage {
     });
   }
 
-  static async launch(chromePath?: string): Promise<CdpPage> {
+  /** `limits` shortens or lengthens the waits for answers (ANSWER_LIMITS): a test of the waits gives its own. */
+  static async launch(chromePath?: string, limits: Partial<AnswerLimits> = {}): Promise<CdpPage> {
     const chrome = findChrome(chromePath);
     if (!chrome) throw new Error('no Chrome found; set CHROME_BIN or pass --chrome');
     const profile = mkdtempSync(join(tmpdir(), 'clara-eval-chrome-'));
@@ -125,9 +140,9 @@ export class CdpPage {
         ws.addEventListener('open', () => ok(), { once: true });
         ws.addEventListener('error', () => fail(new Error('could not open the DevTools socket')), { once: true });
       });
-      const page = new CdpPage(proc, ws, profile);
-      await page.send('Emulation.setDeviceMetricsOverride', { ...VIEW, deviceScaleFactor: 1, mobile: false });
-      await page.send('Page.enable');
+      const page = new CdpPage(proc, ws, profile, { ...ANSWER_LIMITS, ...limits });
+      await page.ask('Emulation.setDeviceMetricsOverride', { ...VIEW, deviceScaleFactor: 1, mobile: false }, true);
+      await page.ask('Page.enable', {}, true);
       return page;
     } catch (e) {
       proc.kill('SIGKILL');
@@ -148,12 +163,22 @@ export class CdpPage {
   }
 
   send(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    return this.ask(method, params, false);
+  }
+
+  /**
+   * One command and its answer. `first` is for the commands a page is set up with: they wait the longer time, and
+   * when it runs out the error says that the browser did not answer as it started, which is another failure than a
+   * page that stopped answering later.
+   */
+  private ask(method: string, params: Record<string, unknown>, first: boolean): Promise<Record<string, unknown>> {
     const id = ++this.nextId;
+    const limit = first ? this.limits.first : this.limits.later;
     return new Promise((ok, fail) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        fail(new Error(`CDP ${method} timed out`));
-      }, 15000);
+        fail(new Error(first ? `the browser gave no answer to ${method}, one of its first commands, in ${limit / 1000} s` : `CDP ${method} timed out`));
+      }, limit);
       this.pending.set(id, {
         resolve: v => (clearTimeout(timer), ok(v)),
         reject: e => (clearTimeout(timer), fail(new Error(`CDP ${method}: ${e.message}`))),
