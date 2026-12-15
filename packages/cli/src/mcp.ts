@@ -19,6 +19,8 @@ import {
 import { DIALOG_KINDS, InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, borrowRefused, validateExpectation, waitBudget, waitsOnPage } from '../../core/src/router/session.ts'
 import { modifierFlags, parseKeys } from '../../core/src/capabilities/cdp-keys.ts'
 import { chooses, optionText } from '../../core/src/router/target-facts.ts'
+import { MAX_BOUND_TEXT_BYTES, bindingForm, planBindings, refOfRead, standIn, unbound, unreadValue, valueOfRead, windowOfListing, windowOfOpen } from '../../core/src/router/bindings.ts'
+import type { BindingUse } from '../../core/src/router/bindings.ts'
 import { ELSEWHERE, HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
 import type { ExitDialog, ExitDialogs, Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
 import type { ActKind, ActionClass, AddressProbe, AfterShot, AppLauncher, AuditSink, BlockerInfo, Caller, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
@@ -222,6 +224,7 @@ const STEP = {
     waitMs: WAIT, expect: EXPECT,
     requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. A state verb goes by the state it read back: the one it names passes both (already: true, or visible: true after scroll_to), the other (checked: false after check) fails both. expectChanged: true is the same as true.', anyOf: REQUIRE_EFFECT },
     expectChanged: { description: 'Alias for requireEffect.', anyOf: REQUIRE_EFFECT },
+    as: { type: 'string', description: 'A name for this step, as "w". A later step may then write "$w.window" as its window (this step\'s window, the one an orient chose, or the one window a desktop_windows or desktop_open step listed), "$w.opened" as its window (the new window that stays after this act or intent, as "$new"), "$w.ref" as its target (the one match of this desktop_ax search, in the window it was read in) or "$w.value" as its text (the value of that match, read by its ref when that step runs). One that names nothing, or several, fails its step with candidates and sends nothing. The step\'s entry says what was bound: window, and bound.target or bound.text. Keys or text with no target are not taken in a bound window.' },
   },
 }
 
@@ -382,7 +385,7 @@ export function toolFailed(name: string, result: unknown): boolean {
 }
 
 export const MAX_BATCH_STEPS = 200
-export interface BatchStepResult { tool: string; window?: number; ok: boolean; ms: number; result?: unknown; error?: { code: string; message: string; retryable?: boolean; sent?: boolean; detail?: Record<string, unknown> } }
+export interface BatchStepResult { tool: string; window?: number; ok: boolean; ms: number; result?: unknown; error?: { code: string; message: string; retryable?: boolean; sent?: boolean; detail?: Record<string, unknown> }; bound?: { target?: string; text?: string } }
 export interface BatchResult {
   ok: boolean
   /** Steps that ran and succeeded. */
@@ -499,7 +502,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     const { waitMs, ...own } = input
     strictArgs(s.tool, isOpened(input.window) ? own : input, `steps[${i}]: `)
     if (s.tool === 'desktop_window') oneWindowChange(own, `steps[${i}]: `)
-    if (s.waitMs !== undefined && !isOpened(input.window)) throw bad(`steps[${i}]: waitMs on a step is the wait for window "$new" or "$opened", which this step does not ask for${Object.hasOwn(TOOLS.find(t => t.name === s.tool)?.inputSchema.properties ?? {}, 'waitMs') ? '. A wait for a match or a listing goes in args' : ''}`)
+    if (s.waitMs !== undefined && !isOpened(input.window) && !waitsForBound(steps, input.window)) throw bad(`steps[${i}]: waitMs on a step is the wait for window "$new" or "$opened", which this step does not ask for${Object.hasOwn(TOOLS.find(t => t.name === s.tool)?.inputSchema.properties ?? {}, 'waitMs') ? '. A wait for a match or a listing goes in args' : ''}`)
     const expectations = [input.expect, s.expect, i === lastAct ? args.expect : undefined].filter(v => v !== undefined)
     if (expectations.length) {
       if (!isMutation(s.tool) || expectations.length > 1) throw bad(`steps[${i}]: use one expect on an act or intent`)
@@ -517,6 +520,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     // Reject conflicting names before any input.
     return { tool: s.tool, args: s.tool === 'desktop_intent' ? intentArgs(input, `steps[${i}]: `) : input, requireEffect: wanted }
   })
+  // What the named steps of the batch are asked for by the steps after them: checked here, before any step runs.
+  const bound = boundSteps(runtime, steps, calls, args.holdForeground === true)
   if (args.holdForeground !== undefined && typeof args.holdForeground !== 'boolean') throw bad('holdForeground must be boolean')
   let focusWindow: number | undefined
   if (args.holdForeground) {
@@ -534,6 +539,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
     }
   }
   for (const [i, call] of calls.entries()) {
+    // What a step binds is not known yet either, and stands in by its type.
+    if (bound?.binds(i)) { await rehearse(runtime, call.tool, bound.rehearsed(i, call.tool, call.args), `steps[${i}]: `); continue }
     // A window that is not there yet stands in as any window, and its wait is the batch's unless a read waits for a match.
     const { waitMs, ...own } = call.args
     const args = !isOpened(call.args.window) ? call.args : { ...(call.tool === 'desktop_ax' && (own.exactName || own.query || own.role) ? call.args : own), window: 1 }
@@ -593,6 +600,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         await beforeStep()
         const input = { ...call.args }
         let resolved: number | undefined
+        // A bound window is a number from here on, as one that was written is: for the watch below and for the step.
+        if (bound) await bound.window(i, call.tool, input, focusWindow)
         if (anchors.has(i)) {
           resolveOpened = undefined
           resolveOpened = await runtime.session.watchOpened(runtime.caller, windowOf(input), {
@@ -616,6 +625,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           // given back.
           if (input.waitMs !== undefined) input.waitMs = Math.max(0, waitBudget(call.args.waitMs) - Math.max(0, Date.now() - t0 - (took.bindingMs ?? 0)))
         }
+        // A bound target and text, read in the window the step has by now. Then the watch for what a named act opens.
+        if (bound) await bound.rest(i, input, anchors.has(i) ? resolveOpened : undefined)
         called = true
         // Only the session knows whether a step got far enough for a picture.
         const result = await callTool(runtime, call.tool, input, cancelled, batchShot)
@@ -650,6 +661,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         if (!called && isMutation(call.tool) && error instanceof ScreenRefusal) error.sent ??= false
         entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }
       }
+      // The entry says what the step's bindings stood for, and a named step that succeeded is kept for those after it.
+      if (bound) entry = bound.done(i, entry)
       if (!entry.ok) entry = await blockerOnFailedStep(runtime, entry, call.args.window)
       if (!entry.ok && anchors.has(i)) resolveOpened = undefined
       // The hold has a limit. The step it ended is named, so the caller knows where to pick the work up.
@@ -693,6 +706,142 @@ const bad = (message: string): ScreenRefusal => new ScreenRefusal('bad_request',
 function ownAfterShot(entry: BatchStepResult): AfterShot | undefined {
   const from = isObject(entry.result) ? entry.result.afterShot : entry.error?.detail?.afterShot
   return isObject(from) ? from as AfterShot : undefined
+}
+
+/** A window written as the one a named step opened, in a batch that names steps: a step may say how long to wait for it, as for "$new". */
+const waitsForBound = (steps: readonly unknown[], window: unknown): boolean =>
+  bindingForm(window)?.field === 'opened' && steps.some(step => isObject(step) && step.as !== undefined)
+
+type OpenedWatch = Awaited<ReturnType<DesktopSession['watchOpened']>>
+/** The bindings of a batch while it runs. Each method is for one place in runBatch, and is given the step's index. */
+interface BoundSteps {
+  /** Whether the step binds anything. */
+  binds(i: number): boolean
+  /** The step's arguments as they are checked before step one. */
+  rehearsed(i: number, tool: string, args: Args): Args
+  /** Puts the number of a bound window into the step's arguments, and keeps it for the step's entry. */
+  window(i: number, tool: string, input: Args, focusWindow: number | undefined): Promise<void>
+  /** Puts a bound target and text into the step's arguments, then watches for the window a named act opens. */
+  rest(i: number, input: Args, watching: OpenedWatch | undefined): Promise<void>
+  /** The step's entry with what was bound, once the step is over. */
+  done(i: number, entry: BatchStepResult): BatchStepResult
+}
+
+/**
+ * What a batch that names steps keeps of them, and gives the steps after them (bindings.ts has the four fields and
+ * all that is refused before step one, which is refused here). Nothing for a batch that names no step.
+ *
+ * A bound value is put into the step's own arguments just before the step is called, and the call is the one a
+ * caller would make with that value written out: the tool checks it, policy is asked for it and it is recorded
+ * like any other. A binding that names nothing is refused before the call, so nothing was sent. Only a step that
+ * succeeded is kept: one that failed gives the steps after it nothing.
+ *
+ * `value` is read then too: the match of the named search is read by its ref, a desktop_ax call like one a caller
+ * makes, since a search says the element's own text only where its line was cut. A refused read refuses the step.
+ *
+ * `opened` is `$new` for a step by name. The watch for the new window is set just before the named act goes out,
+ * with the act's own window, lease and policy class, and only where a later step asks for it. A step that the
+ * batch watches for `$new` already shares that watch, so the two are one window.
+ */
+function boundSteps(runtime: Runtime, steps: readonly unknown[], calls: readonly { tool: string; args: Args }[], holdForeground: boolean): BoundSteps | undefined {
+  const plan = planBindings(calls.map((call, i) => ({ tool: call.tool, args: call.args, as: (steps[i] as { as?: unknown }).as })), holdForeground)
+  if (!plan) return undefined
+  // How long each step that asks for an opened window waits for it: the step's own waitMs, as for "$new".
+  const waits = new Map<number, number>()
+  for (const [i, uses] of plan.uses) {
+    if (uses.window?.field !== 'opened') continue
+    try { waits.set(i, waitBudget((steps[i] as { waitMs?: unknown }).waitMs)) } catch (error) {
+      throw error instanceof ScreenRefusal ? bad(`steps[${i}]: ${error.message}`) : error
+    }
+  }
+  const named = new Set(plan.names.values())
+  const kept = new Map<number, { window?: number; result: unknown }>()
+  const watches = new Map<number, OpenedWatch>()
+  const told = new Map<number, { window?: number; bound?: { target?: string; text?: string } }>()
+  const numbered = (window: unknown): number | undefined => { try { return windowOf({ window }) } catch { return undefined } }
+  /** The named step ran and did not succeed, which only a batch told to go on gets past. */
+  const failed = (use: BindingUse): ScreenRefusal =>
+    unbound(use, use.field === 'window' || use.field === 'opened' ? 'no_window' : 'stale_ref', 'failed', `names nothing: steps[${use.from}], which is named ${use.name}, did not succeed`)
+  return {
+    binds: i => plan.uses.has(i),
+    rehearsed(i, tool, args) {
+      const stood = standIn(args, plan.uses.get(i)!)
+      if (!isOpened(stood.window)) return stood
+      // A step in "$new" that binds its target or text: its window stands in as it does for any step there.
+      const { waitMs, ...own } = stood
+      return { ...(tool === 'desktop_ax' && (own.exactName || own.query || own.role) ? stood : own), window: 1 }
+    },
+    async window(i, tool, input, focusWindow) {
+      const use = plan.uses.get(i)?.window
+      if (!use) return
+      if (use.field === 'opened') {
+        const watch = watches.get(use.from)
+        if (!watch) throw failed(use)
+        const child = await watch(waits.get(i))
+        input.window = child.window
+        // As for "$new": the helper's act is held to the window as it was bound, and an act on a page takes no generation.
+        if (tool === 'desktop_act') {
+          if (input.generation !== undefined && input.generation !== child.generation) throw new ScreenRefusal('stale_generation', 'Unexpected window generation')
+          if (!(toPage(input) || input.act === 'dialog')) input.generation = child.generation
+        }
+      } else {
+        const source = kept.get(use.from), from = calls[use.from]!.tool
+        if (!source) throw failed(use)
+        const window = from === 'desktop_windows' ? windowOfListing(use, source.result) : from === 'desktop_open' ? windowOfOpen(use, source.result) : source.window
+        if (window === undefined) throw failed(use)
+        input.window = window
+      }
+      const window = input.window as number
+      told.set(i, { window })
+      // Under a held foreground, keys and text in the held window go there in front, as they do when its number is written.
+      if (focusWindow !== undefined && window === focusWindow && tool === 'desktop_act' && (input.act === 'keys' || input.act === 'type')) input.method ??= 'foreground'
+    },
+    async rest(i, input, watching) {
+      const uses = plan.uses.get(i), said: { target?: string; text?: string } = {}
+      if (uses?.target) {
+        const source = kept.get(uses.target.from)
+        if (!source) throw failed(uses.target)
+        const ref = refOfRead(uses.target, source.result)
+        // A ref means something in the window it was read in, and in no other.
+        if (source.window !== numbered(input.window)) {
+          throw unbound(uses.target, 'stale_ref', 'other_window', `was read in window ${source.window} (steps[${uses.target.from}]) and this step is in window ${String(input.window)}: a ref belongs to the window it was read in`)
+        }
+        said.target = input.target = `ref:${ref}`
+      }
+      if (uses?.text) {
+        const source = kept.get(uses.text.from)
+        if (!source) throw failed(uses.text)
+        const use = uses.text, ref = refOfRead(use, source.result)
+        // A search says of its match a line, and the element's own text only where that line was cut. So the value
+        // is read from the match by its ref, as a caller reads it: a read like any other for policy and the audit.
+        // A fresh one: the helper keeps a read for a few seconds, and a value is written as it is now.
+        const read = await callTool(runtime, 'desktop_ax', { window: source.window, ref, maxBytes: MAX_BOUND_TEXT_BYTES, fresh: true }).catch(error => {
+          throw error instanceof ScreenRefusal ? unreadValue(use, ref, error) : error
+        })
+        said.text = input.text = valueOfRead(use, ref, read)
+      }
+      if (said.target !== undefined || said.text !== undefined) told.set(i, { ...told.get(i), bound: said })
+      if (plan.openers.has(i)) {
+        watches.set(i, watching ?? await runtime.session.watchOpened(runtime.caller, windowOf(input), {
+          foreground: input.method === 'foreground' || input.strategy === 'foreground', sensitive: input.sensitive === true,
+        }))
+      }
+    },
+    done(i, entry) {
+      const said = told.get(i)
+      let out = entry
+      if (said) {
+        const { tool, window, ok, ms, ...rest } = entry
+        const at = window ?? said.window
+        out = { tool, ...(at !== undefined ? { window: at } : {}), ok, ms, ...(said.bound ? { bound: said.bound } : {}), ...rest }
+      }
+      if (named.has(i)) {
+        if (out.ok) kept.set(i, { window: out.window ?? numbered(calls[i]!.args.window), result: out.result })
+        else watches.delete(i)
+      }
+      return out
+    },
+  }
 }
 
 /**
