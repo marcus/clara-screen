@@ -96,6 +96,30 @@ export interface FrontWatch {
    */
   read(byAct?: boolean): Promise<FrontTaken | undefined>
 }
+/**
+ * Why the helper closed a menu that an act had opened, without being asked: screen control or the agent was stopped,
+ * the person's own input was seen while the menu was up, the lease it was opened under ended (given back, run out,
+ * or gone with a client that cancelled its call or died), or the screen locked.
+ */
+export const MENU_CLOSE_CAUSES = ['stopped', 'user_input', 'lease_ended', 'locked'] as const
+export type MenuCloseCause = typeof MENU_CLOSE_CAUSES[number]
+/** What the helper says of the menus a lease opened, once it was asked to close them (`HelperClient.menuRelease`). */
+export interface MenuReleased {
+  /** The helper had a menu of this lease on its record. */
+  known: boolean
+  /** One of them was read open. */
+  seen: boolean
+  /** All of them read closed now. */
+  closed: boolean
+  /** Why the helper had closed one itself, and for the person's input its kind (click, key, scroll, move). */
+  cause?: MenuCloseCause
+  kind?: string
+}
+/**
+ * How long the helper may take to close a menu. It gives a menu two seconds to come up, the cancel one, and looks
+ * at the menu between them.
+ */
+const MENU_RELEASE_MS = 10_000
 /** How long a request about a front watch may take. A read waits for a hand-back, which is given a second. */
 const FRONT_WATCH_MS = 5_000
 /**
@@ -1355,6 +1379,22 @@ export class HelperClient {
     if (reply.released === false) return false
     if (typeof reply.left === 'boolean' || typeof reply.right === 'boolean') return reply.left === true || reply.right === true
     return reply.released
+  }
+  /**
+   * Asks the helper to close the menus of the menu bar that acts under `lease` opened, and says what became of
+   * them. It is no act: the helper asks nothing of the lease, of a stop, of a lock or of the person's input for it,
+   * and no policy is asked here, since it only lets go. `known` is false when the helper has no such menu on its
+   * record. `cause` is why the helper had closed one itself before it was asked. Undefined for a helper whose
+   * hello does not say `menu_release`: there a menu is closed with an act, as before.
+   */
+  async menuRelease(lease: string): Promise<MenuReleased | undefined> {
+    if ((await this.hello()).capabilities?.menu_release !== true) return undefined
+    const reply = await this.request('menu_release', { lease }, MENU_RELEASE_MS)
+    const cause = MENU_CLOSE_CAUSES.find(known => known === reply.cause)
+    return {
+      known: reply.released === true, seen: reply.seen === true, closed: reply.closed === true,
+      ...(cause ? { cause } : {}), ...(cause && typeof reply.kind === 'string' ? { kind: reply.kind } : {}),
+    }
   }
   async streamStop(stream: string): Promise<void> { await this.request('stream_stop', { stream }) }
 }

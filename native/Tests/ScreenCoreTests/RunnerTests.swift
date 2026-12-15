@@ -58,8 +58,10 @@ final class FakeMac: Platform {
   /// Per-action results, over `axResult`.
   var performResults: [String: AXOutcome] = [:]
   var menuCancelCloses = true
+  /// How long each accessibility action was given to return, in seconds, by its line in the log.
+  var performLimits: [String: TimeInterval] = [:]
   func perform(_ e: String, action: String, timeout: TimeInterval) -> AXOutcome {
-    log.append("perform \(e) \(action)"); onPerform?(e)
+    log.append("perform \(e) \(action)"); performLimits["perform \(e) \(action)"] = timeout; onPerform?(e)
     let r = performResults[action] ?? axResult
     if r == .ok, action == "AXPress" { onPress?(e) }
     if r == .ok, action == "AXCancel", (openMenuElement == e && menuCancelCloses) || parents[e] == openMenuElement { openMenuElement = nil }

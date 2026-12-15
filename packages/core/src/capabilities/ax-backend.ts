@@ -5,7 +5,7 @@
 import { ScreenRefusal } from '../types.ts'
 import type { Frame } from '../types.ts'
 import type { ScreenErrorCode } from '../types.ts'
-import type { AxTreeOptions, AxTreeReply, HelperClient } from './helper-port.ts'
+import type { AxTreeOptions, AxTreeReply, HelperClient, MenuCloseCause, MenuReleased } from './helper-port.ts'
 import { withoutPage } from './helper-port.ts'
 import type { NoPage } from './helper-port.ts'
 import type { ActResult, BackendHealth, BlockedBy, CapabilityBackend, SurfaceTarget } from './types.ts'
@@ -479,6 +479,41 @@ function mayHaveRun(thrown: unknown): thrown is ScreenRefusal {
   if (detail?.reason === 'delivery_unknown') return true
   if (detail?.helper !== true || thrown.retryable === true || detail.reason !== undefined) return false
   return (thrown.code === 'timeout' || detail.helperCode === 'failed') && !/ is not supported here \(/.test(thrown.message)
+}
+
+/**
+ * What became of the menus a walk opened, once it set out to close them (AxBackend.closeMenu). `seen`: one was on
+ * screen. `closed`: they read closed now. `cause`: the helper had closed them itself, or tried to, and why.
+ * `refused`: the cancel was sent as an act, to a helper that does not close menus itself, and was refused with
+ * this code, so the menu is still up.
+ */
+interface MenuShut { seen: boolean; closed: boolean; cause?: MenuCloseCause; kind?: string; refused?: ScreenErrorCode }
+
+/**
+ * The code a menu path ends with once the helper has closed its menu for a cause of its own: the one the next
+ * press would have been refused with.
+ */
+const CLOSED_AS: Record<MenuCloseCause, ScreenErrorCode> = { stopped: 'stopped', user_input: 'user_active', lease_ended: 'not_leased', locked: 'locked' }
+/**
+ * The refusals of input that leave a menu up when the cancel that closes it is sent as an act: the helper's four,
+ * and a session's own for a lease that has gone (`not_held`), which the session then says the reason of.
+ */
+const LEFT_UP: ReadonlySet<ScreenErrorCode> = new Set<ScreenErrorCode>([...Object.values(CLOSED_AS), 'not_held'])
+
+/** What the helper closed a menu for, as the words of a refusal name it. */
+function closedWhen(cause: MenuCloseCause, kind?: string): string {
+  const words: Record<MenuCloseCause, string> = {
+    stopped: 'screen control was stopped', user_input: `the person's own input${kind ? ` (${kind})` : ''} was seen`,
+    lease_ended: 'the lease the menu was opened under ended', locked: 'the screen locked',
+  }
+  return words[cause]
+}
+
+/** What became of the menus a walk opened, as the last words of its refusal. */
+function became(shut: MenuShut | undefined): string {
+  if (shut?.cause) return `${shut.closed ? 'was closed by the helper when' : 'may still be open: the helper could not close it when'} ${closedWhen(shut.cause, shut.kind)}`
+  if (shut?.closed) return 'is closed again'
+  return shut?.refused ? `may still be open: the cancel that closes it was refused (${shut.refused})` : 'may still be open'
 }
 
 /** Where a menu path stopped before its command: a refusal that still lacks its last words on what was opened. */
@@ -965,6 +1000,8 @@ export class AxBackend implements CapabilityBackend {
     let checking = false
     // Set once the path's last item is pressed: the one press that is the command.
     let chosen = false
+    // What the helper said of the menus it had closed itself. It says so once, so it is not asked a second time.
+    let told: MenuShut | undefined
     try {
       for (;;) {
         // Filled as the path resolves: where the path stops, these are the items down to that one.
@@ -1017,8 +1054,14 @@ export class AxBackend implements CapabilityBackend {
           checking = false
           asked.set(held.menu, unopened ?? true)
           const shut = await this.closeMenu(window, bar, options.lease)
+          // The helper closed the menu itself, or tried to: a stop came, the person used the Mac, the lease ended or
+          // the screen locked. Nothing more is pressed, and the path ends as that cause (see the catch below).
+          if (shut.cause) { told = shut; throw new MenuStop(CLOSED_AS[shut.cause], `"${item}" was not pressed: ${closedWhen(shut.cause, shut.kind)} while its menu was open`, { path: [...path] }, false) }
           if (!shut.closed) {
-            throw new MenuStop('unavailable', `${reached ?? bar} was opened for the app to decide which of its items it enables, and the cancel that closes it was not confirmed, so "${item}" was not pressed`,
+            // A helper that does not close menus itself was sent the cancel as an act. Where it refused that as it
+            // refuses input (a stop, the person's input, the lease, a lock), the path ends with that code.
+            throw new MenuStop(shut.refused && LEFT_UP.has(shut.refused) ? shut.refused : 'unavailable',
+              `${reached ?? bar} was opened for the app to decide which of its items it enables, and the cancel that closes it was ${shut.refused ? `refused (${shut.refused})` : 'not confirmed'}, so "${item}" was not pressed`,
               { ...detail, reason: 'unclosed' }, false)
           }
           // A menu that was open to be listed went with the rest, and is opened again by the walk that needs it.
@@ -1047,12 +1090,27 @@ export class AxBackend implements CapabilityBackend {
         await this.settle()
       }
     } catch (thrown) {
-      const shut = bar === undefined ? undefined : await this.closeMenu(window, bar, options.lease)
+      // What the helper told of a menu it had closed is told once. One it could not close is asked for again.
+      const again = told?.closed || bar === undefined ? undefined : await this.closeMenu(window, bar, options.lease)
+      const shut: MenuShut | undefined = told && again ? { ...again, seen: again.seen || told.seen, cause: again.cause ?? told.cause, kind: again.kind ?? told.kind } : again ?? told
       // A press that was refused opened nothing. One that failed later can have: then its menu was on screen just now.
-      // Under a menu that was already open for the check, what was on screen says nothing of the one below it.
-      if (opening && shut?.seen && (!checking || opening === bar) && !opened.includes(opening)) opened.push(opening)
-      const aside = opened.length ? { opened: [...opened], closed: shut?.closed === true } : undefined
-      const after = aside ? `${opened.join(', ')} was opened to be read and ${aside.closed ? 'is closed again' : 'may still be open'}` : undefined
+      // Under a menu that was already open for the check, what was on screen says nothing of the one below it. The
+      // helper speaks of every menu the lease opened, so where it says that nothing of the press went out, what it
+      // saw on screen was a menu from before this press.
+      const unsent = thrown instanceof ScreenRefusal && thrown.sent === false
+      if (opening && shut?.seen && !unsent && (!checking || opening === bar) && !opened.includes(opening)) opened.push(opening)
+      if (shut?.cause && opened.length && !chosen && (thrown instanceof MenuStop || thrown instanceof ScreenRefusal)) {
+        // The helper closed what this walk had opened for a cause of its own. Whatever the walk met after that (a
+        // press that was refused, a menu that lists nothing any more) follows from it, so the path ends as that
+        // cause: with the code the next press would have been refused with, and with no reason of the walk's own.
+        // The person's input is held back by nothing, so it may have gone into the menu before the menu closed.
+        const read = shut.cause === 'user_input' ? ' That input may have gone into the menu: read the window before choosing the path again.' : ''
+        throw new ScreenRefusal(CLOSED_AS[shut.cause],
+          `"${path.join(' > ')}" was not pressed: ${closedWhen(shut.cause, shut.kind)} while ${opened.join(', ')} was open, and the helper ${shut.closed ? 'closed it' : 'could not close it, so it may still be open'}.${read}`,
+          { retryable: false, detail: { path: [...path], pressed: false, opened: [...opened], closed: shut.closed, closedBy: shut.cause } })
+      }
+      const aside = opened.length ? { opened: [...opened], closed: shut?.closed === true, ...(shut?.cause ? { closedBy: shut.cause } : shut?.refused ? { closeRefused: shut.refused } : {}) } : undefined
+      const after = aside ? `${opened.join(', ')} was opened to be read and ${became(shut)}` : undefined
       if (thrown instanceof MenuStop) throw thrown.refusal(after, aside)
       if ((chosen || opening) && mayHaveRun(thrown)) {
         // A press went out and was not confirmed. The path's last one is the command, and it may have run: it is not
@@ -1233,11 +1291,24 @@ export class AxBackend implements CapabilityBackend {
   }
 
   /**
-   * Closes what this walk opened: cancel on the menu under the menu bar item takes its submenus with it. `seen` says
-   * the menu was on screen, and `closed` that it reads closed now. A menu that does not say which it is gets the
-   * cancel as well, and counts as neither.
+   * Closes what this walk opened. The helper is asked to close the menus that acts under this lease opened
+   * (`menu_release`), which it does whatever it would refuse of an act: after a stop, after the person's own input,
+   * once the lease has ended and under a lock. That is no act, so no policy is asked for it either: it only lets go.
+   * Where the helper had closed the menu itself by then, it says why (`cause`).
+   *
+   * A helper that does not say `menu_release`, or has no menu of this lease on its record, gets the cancel as an
+   * act: cancel on the menu under the menu bar item takes its submenus with it. A menu that does not say whether it
+   * is open gets the cancel as well, and counts as neither. An act can be refused, and then the menu is still up:
+   * `refused` is the code it was refused with.
+   *
+   * `seen` says the menu was on screen, and `closed` that it reads closed now.
    */
-  private async closeMenu(window: number, bar: string, lease?: string): Promise<{ seen: boolean; closed: boolean }> {
+  private async closeMenu(window: number, bar: string, lease?: string): Promise<MenuShut> {
+    if (lease !== undefined) {
+      let released: MenuReleased | undefined
+      try { released = await this.helper.menuRelease(lease) } catch { /* then the cancel goes as an act, as for a helper that has no such request */ }
+      if (released?.known) return { seen: released.seen, closed: released.closed, ...(released.cause ? { cause: released.cause } : {}), ...(released.kind ? { kind: released.kind } : {}) }
+    }
     let seen = false
     try {
       const item = (await this.menuLevel(window)).items.find(i => i.label === bar)
@@ -1246,7 +1317,12 @@ export class AxBackend implements CapabilityBackend {
       const open = await this.menuOpen(window, menu.ref)
       if (open === false) return { seen, closed: true }
       seen = open === true
-      await this.action(window, menu.ref, 'cancel', lease)
+      try { await this.action(window, menu.ref, 'cancel', lease) }
+      catch (thrown) {
+        // A cancel that was refused went nowhere. One that was not confirmed may have gone, and counts as not closed.
+        const code = thrown instanceof ScreenRefusal ? thrown.code : undefined
+        return { seen, closed: false, ...(code !== undefined && !mayHaveRun(thrown) ? { refused: code } : {}) }
+      }
       await this.settle()
       return { seen, closed: await this.menuOpen(window, menu.ref) === false }
     } catch {

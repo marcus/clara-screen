@@ -153,7 +153,8 @@ public enum Target: Equatable {
 /// queued behind them, and connections are capped.
 public final class RequestGate {
   public enum Lane: Equatable { case priority, worker }
-  public static let priorityOps: Set<String> = ["stop", "arm", "hello", "stream_stop", "pointer_release"]
+  /// What only lets go is on that lane too: a button a live pointer holds, and a menu the helper opened.
+  public static let priorityOps: Set<String> = ["stop", "arm", "hello", "stream_stop", "pointer_release", "menu_release"]
   public static func lane(_ op: String) -> Lane { priorityOps.contains(op) ? .priority : .worker }
 
   public let maxConnections: Int, maxWorkers: Int, maxWaiting: Int

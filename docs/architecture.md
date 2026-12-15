@@ -229,6 +229,29 @@ An intent looks its names up before the first route that aims at them is asked f
 
 To leave the choice of element to a pointer model, give a `hint` and no target. `exactName` beside `hint` is refused on `click`, `drag` and `scroll_until`: the pointer model would aim by the hint, and the name would never be read.
 
+## A menu that an act opened
+
+While a menu of the menu bar is up, a key the person types can go into it. The act that opened it has answered by then, and what closes it is another act, which is input and can be refused. So the helper writes down each such menu before the press that opens it goes out, with the lease the press was sent under, and closes it itself:
+
+| When | `closedBy` |
+|---|---|
+| Screen control is stopped, or the agent that opened the menu is | `stopped` |
+| The person's own click, key or scroll is seen while the menu is on the record, or a move of their pointer while an agent holds the foreground | `user_input` |
+| The lease the menu was opened under ends, or the foreground lease its agent held then: given back, run out, or gone with a client that cancelled its call or died. A command of the CLI gives its lease back as it ends, and an act with `method: "foreground"` in a call of its own gives the foreground back | `lease_ended` |
+| The screen locks. An app that does not answer under the lock is asked again at the unlock | `locked` |
+
+What is written down is a press, a click or an action by ref on an item of the menu bar, a status item among them, or on an item of an open menu that has a menu under it. A context menu, the menu of a pop-up button and whatever a click at a point opens are not written down.
+
+Closing is the menu's own cancel action, never a key and never an event. It goes only to what reads as a menu under the item that was pressed, and only while that menu reads open or does not say, so it cannot press a button of a sheet or a dialog. A menu that is still up after its own cancel is closed through one of its items. The stop and the tap that sees the person's input wait for no app: they write the cause down, and the cancel goes from a worker, with one second for the app to answer. The helper's log has a line for each close, with the cause and what the menu read after, and never with a menu's name.
+
+A menu can close with nobody telling the helper: its app closes it, or a command in it is chosen. So the record is looked at again after each act of the agent that opened the menu, and when the person moves the pointer, which closes nothing. A menu that reads closed by then is off the record, and the same menu opened by the person later is theirs.
+
+Three things cannot be had. The key that makes the helper close the menu has gone into the menu already, since the tap listens and holds nothing back. A locked screen is not certain: the cancel is sent as the screen locks. A helper that has died has lost its record.
+
+A client that is done with a menu asks for the same close with the request `menu_release` and its lease. That is asked of no lease, no stop, no lock and no pause after the person's input, and no policy is asked for it, since it only lets go. The reply says `released` (the lease had a menu on the record), `seen` (one was read open), `closed` (all of them read closed now) and, where the helper had closed one already, `cause` with `kind` for the person's input. A helper that does this says `capabilities.menu_release`. A menu path closes what it opened that way, and with it any other menu its caller had opened by ref under the same lease. To a helper from before it the path sends the cancel as an act, as it did.
+
+A menu path that the helper cut short ends with the code its next press would have been refused with (`stopped`, `user_active`, `not_leased`, `locked`). It is not retryable and no other route is tried. `detail.closedBy` names the cause, `detail.opened` the menus the path had opened, and `detail.closed` says whether they read closed. After `user_input` the person's input may have gone into the menu: read the window before the path is chosen again. Through a session a stop and a cancelled call are said in the session's own words and with its own `retryable`, with the same detail. Where the cancel went as an act and was refused, `detail.closeRefused` has the code it was refused with and `detail.closed` is false: the menu may still be up.
+
 ## Interfaces
 
 | Task | CLI | MCP | Shared implementation |
