@@ -8737,6 +8737,8 @@ test('--after-shot on takes a picture after every act and intent, in a batch too
   const { helper, rt } = await runtime({ afterShot: true, auditPath })
   const without = await runtime()
   assert.deepEqual([rt.session.afterShots, without.rt.session.afterShots], [true, false])
+  // desktop_health says that the option is on, and has no word of it where it is off.
+  assert.deepEqual([(await callTool(rt, 'desktop_health') as { afterShot?: boolean }).afterShot, 'afterShot' in (await callTool(without.rt, 'desktop_health') as object)], [true, false])
   await without.rt.session.close()
   const said = await callTool(rt, 'desktop_act', pressIn(11).args) as Pictured
   const no = await callTool(rt, 'desktop_act', { ...pressIn(11).args, afterShot: false }) as Pictured
@@ -8785,4 +8787,16 @@ test('--after-shot on takes a picture after every act and intent, in a batch too
     assert.deepEqual((await callTool(unread.rt, 'desktop_health') as { warnings: string[] }).warnings, ['after shot: CLARA_SCREEN_AFTER_SHOT is "yes", not on or off, and was not used'])
     for (const made of [byVariable, byOption, unread]) await made.rt.session.close()
   } finally { delete process.env.CLARA_SCREEN_AFTER_SHOT }
+})
+
+test('the picture a batch asked for is on the trail by its own look line, with its file: a batch writes no line of its own', async () => {
+  const auditPath = join(scratch, 'batch-shot-audit.jsonl')
+  const { helper, rt } = await runtime({ auditPath })
+  // The batch reads after its last act, so the picture it asked for is one more than any step's, and no act's line has it.
+  const batch = await callTool(rt, 'desktop_batch', { afterShot: true, steps: [pressIn(11), { tool: 'desktop_ax', args: { window: 11 } }] }) as PicturedBatch
+  assert.deepEqual([actsAndPictures(helper), batch.afterShot], [['act 11', 'capture 11'], pictureOf(batch.afterShot?.shot)])
+  const lines = readFileSync(auditPath, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.deepEqual(lines.filter(l => l.event === 'screen.look').map(l => l.detail), [{ window: 11, shot: batch.afterShot?.shot, path: SHOT, after: true }])
+  assert.deepEqual(lines.filter(l => l.event === 'screen.act').map(l => ['shot' in l.detail, 'path' in l.detail, 'noShot' in l.detail]), [[false, false, false]])
+  await rt.session.close()
 })

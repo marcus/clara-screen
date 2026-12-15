@@ -12477,7 +12477,7 @@ test('afterShot takes a picture of the window once an act is done: it is on the 
   assert.deepEqual(done.afterShot, { shot, ...PICTURE })
   // To the trail the picture is a look, marked as the one taken after an act, and the act's line has it with its file.
   assert.deepEqual(audit.filter(e => e.event === 'screen.look' || e.event === 'screen.act').map(e => [e.event, e.effect, e.detail]), [
-    ['screen.look', 'ok', { window: MAIL, shot, after: true }],
+    ['screen.look', 'ok', { window: MAIL, shot, path: PICTURE.path, after: true }],
     ['screen.act', 'ok', { window: MAIL, act: 'press', methodUsed: 'ax', target: { ref: 'e3' }, acted: { role: 'button', label: 'Save' }, shot, path: PICTURE.path }],
   ])
   // The act answers what it answers without one.
@@ -12491,6 +12491,10 @@ test('afterShot takes a picture of the window once an act is done: it is on the 
   await assert.rejects(session.act(alice, { window: MAIL, act: 'press', target: { exactName: 'No such button' }, afterShot: true }), refusal('stale_ref'))
   await assert.rejects(session.act(alice, { window: NOTES, act: 'press', target: { ref: 'e3' }, afterShot: true }), refusal('look_only'))
   assert.deepEqual(actsAndPictures(desktop), ['act', 'capture', 'act'])
+  // Nor is its window the one a batch's own picture is taken of: that stays as the last act that was sent left it.
+  const batchWindow: { window?: number } = {}
+  await assert.rejects(session.act(alice, { window: MAIL, act: 'press', target: { exactName: 'No such button' } }, batchWindow), refusal('stale_ref'))
+  assert.deepEqual(batchWindow, {})
 
   // An act the helper refuses was sent, and may have changed the window: its picture is in the refusal's detail and on the line.
   desktop.onAct = () => { throw new ScreenRefusal('needs_foreground', 'the window is covered', { retryable: true, detail: { helper: true } }) }
@@ -12504,6 +12508,9 @@ test('afterShot takes a picture of the window once an act is done: it is on the 
   const bare = await session.act(alice, press).then(() => undefined, (e: unknown) => e)
   assert.ok(bare instanceof ScreenRefusal)
   assert.deepEqual(bare.detail, { helper: true })
+  // It was sent, so a batch that asked for a picture of its own takes it of this window.
+  await assert.rejects(session.act(alice, press, batchWindow), refusal('needs_foreground'))
+  assert.deepEqual(batchWindow, { window: MAIL })
 
   // A name found out of view is scrolled into view first, and that is input of the act already: an act that is
   // then refused before it is sent has moved the window, and has its picture.
@@ -12551,6 +12558,13 @@ test('afterShot takes a picture of the window once an act is done: it is on the 
   const denied = classified('deny')
   await assert.rejects(denied.session.act(alice, write), refusal('policy_denied'))
   assert.deepEqual(actsAndPictures(denied.desktop), [])
+  // The window a batch's own picture is taken of goes by the same rule: an act the classifier denied leaves it
+  // as it was, and one that was approved and then refused by the helper sets it.
+  const guardedWindow: { window?: number } = {}
+  await assert.rejects(denied.session.act(alice, write, guardedWindow), refusal('policy_denied'))
+  assert.deepEqual(guardedWindow, {})
+  await assert.rejects(allowed.session.act(alice, write, guardedWindow), refusal('needs_foreground'))
+  assert.deepEqual(guardedWindow, { window: MAIL })
 })
 
 test('the picture after an act that took the foreground is taken before the foreground is given back, and no picture waits for a lease', async () => {
@@ -12654,6 +12668,8 @@ test('afterShot on an intent takes the picture once the intent has ended, and it
 test('a session that takes a picture after every act takes it whatever a call says, and every act and intent line has its shot and file', async () => {
   const { desktop, session, audit } = sessionFor({ afterShot: true })
   assert.deepEqual([session.afterShots, sessionFor().session.afterShots], [true, false])
+  // Health says it, so that a caller and a person can tell that every act is pictured, and has no word of it otherwise.
+  assert.deepEqual([(await session.health()).afterShot, 'afterShot' in await sessionFor().session.health()], [true, false])
   desktop.onAct = f => ({ method_used: f.method ?? 'ax', effect: 'changed' })
   const press = { window: MAIL, act: 'press', target: { ref: 'e3' } } as const
   const unsaid = await session.act(alice, press)

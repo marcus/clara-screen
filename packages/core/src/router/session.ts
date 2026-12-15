@@ -34,6 +34,7 @@ import { guardedHelper, pinAction } from './target-facts.ts'
 import type { ActionClass, PolicyConfig, TargetFacts } from '../policy/index.ts'
 import { Shots, shotRegion, windowPoint, windowRegion } from '../shots.ts'
 import type { Shot } from '../shots.ts'
+import { PagePictures } from '../page-pictures.ts'
 import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { ApprovalHandler, AuditSink, Caller, Frame, PageDialog, Point, ShotPoint, ShotRegion, WindowInfo } from '../types.ts'
 import { actAudit, actRefusal, awayAudit, refusalAudit, shotAudit } from './act-audit.ts'
@@ -83,7 +84,11 @@ export interface SessionOptions {
    * last look and `settling: true`. Default 1,500. The window a batch binds to `"$new"` has its `waitMs` instead.
    */
   openSettleLimitMs?: number
-  /** Where page screenshots go. Helper shots go where the helper puts them. */
+  /**
+   * Where page screenshots go. Helper shots go where the helper puts them. A folder given here keeps the modes it
+   * has. Each picture in it is the person's alone (0600) and is removed once it is an hour old, as in the folder
+   * the session uses when it is given none (`page-pictures.ts`).
+   */
   shotDir?: string
   /**
    * A picture after every act and every intent, as if each had asked for one (`afterShot: true`), for a host that
@@ -753,7 +758,11 @@ export interface AppLauncher {
    */
   installed?(): Promise<string[]>
 }
-export interface SessionHealth { surface: SurfaceTarget; backends: HealthReport; blocker?: BlockerInfo; leases: { key: LeaseKey; caller: string; since: number }[]; profile: string }
+export interface SessionHealth {
+  surface: SurfaceTarget; backends: HealthReport; blocker?: BlockerInfo; leases: { key: LeaseKey; caller: string; since: number }[]; profile: string
+  /** There when the session takes a picture after every act and every intent, asked for or not (`SessionOptions.afterShot`). */
+  afterShot?: true
+}
 
 /**
  * The lock screen and the system's own password, Touch ID, privacy consent and Gatekeeper prompts: every window
@@ -1337,6 +1346,8 @@ export class DesktopSession {
   private unsubscribeLeases: () => void
   private clearing = new Map<LeaseKey, { lease: Lease; result: Promise<boolean | undefined> }>()
   private announced = new Map<string, number>()
+  /** The pictures of pages with no window of their own: whose they are, and how long they stay. */
+  private readonly pagePictures = new PagePictures(() => this.now())
   /** Callers the person stopped (Stop on an agent's pill). They get no input until the helper is re-armed. */
   private stoppedCallers = new Set<string>()
   /** What a watch on the front heard after its act had replied, by caller, until that caller's next reply tells it. */
@@ -2975,6 +2986,9 @@ export class DesktopSession {
       const dir = this.options.shotDir ?? join(tmpdir(), 'clara-screen-shots')
       const path = options.out ?? join(dir, `${id}.jpg`)
       if (!options.out) await mkdir(dir, { recursive: true })
+      // A place of this tool's own is the person's alone before the picture goes into it: the folder it chose, and
+      // the file under the picture's name. A place the caller named (`out`) is the caller's.
+      if (!options.out) await this.pagePictures.place(dir, path, this.options.shotDir === undefined)
       await writeFile(path, jpeg)
       const size = { width: Math.round(view.width * view.scale), height: Math.round(view.height * view.scale) }
       const frame = { x: 0, y: 0, width: view.width, height: view.height }
@@ -3008,7 +3022,9 @@ export class DesktopSession {
     if (after) shot.after = true
     this.shots.add(shot)
     this.foregroundHolds.get(caller.id)?.looks.add(id)
-    this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id, ...(after ? { after: true } : {}), ...(result.axWithheld ? { axWithheld: result.axWithheld } : {}) } })
+    // The line of a picture taken after an act says where its file is. The act's line says it too, and a batch
+    // that asked for a picture of its own writes no line: there this one is the only line that has it.
+    this.record('screen.look', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, shot: id, ...(after ? { path: result.path, after: true } : {}), ...(result.axWithheld ? { axWithheld: result.axWithheld } : {}) } })
     return result
   }
 
@@ -4434,6 +4450,7 @@ export class DesktopSession {
       surface: this.registry.surface, backends, ...(blocker ? { blocker } : {}),
       leases: this.leases.all().map(l => ({ key: l.key, caller: shownName(l.caller), since: l.since })),
       profile: this.policy.profileFor({ id: '', name: '' }).profile.name,
+      ...(this.afterShots ? { afterShot: true as const } : {}),
     }
   }
 
