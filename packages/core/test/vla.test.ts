@@ -27,6 +27,11 @@ interface MockOptions {
   chunkAfterMs?: number
   /** The acknowledgement of each frame goes this long after it, without holding up the frames behind it. */
   ackLagMs?: number
+  /**
+   * The connection drops at the first observation that reports a button held. The press has then gone before the
+   * server died, however fast the machine is: a death counted in observations may come before any row was played.
+   */
+  dieWhenHeld?: boolean
 }
 interface Mock {
   /** Sizes warmed so far. They outlive a connection, as they do in the real server. */
@@ -93,6 +98,7 @@ async function mockVlaServer(options: MockOptions = {}): Promise<Mock> {
       else if (m.type === 'obs') {
         obsCount += 1
         if (options.dieAfterObs && obsCount >= options.dieAfterObs) { socket.destroy(); return }
+        if (options.dieWhenHeld && (m.state[2] || m.state[3])) { socket.destroy(); return }
         if (options.delayMs) await new Promise(r => setTimeout(r, options.delayMs))
         if (m.request && options.chunkAfterMs !== undefined) {
           const rows = current.rows.length ? current.rows : [[m.state[0], m.state[1], 0, 0, 0] as VlaRow]
@@ -369,18 +375,6 @@ test('the status rule ends when the model says so, and an impossible step is a f
   } finally { await done.close(); await stuck.close() }
 })
 
-test('an instruction the model never finishes times out and leaves no button held', async () => {
-  const mock = await mockVlaServer({ script: () => ({ rows: [[0.3, 0.3, 0, 0, 0], [0.3, 0.3, 1, 0, 0], [0.31, 0.3, 1, 0, 0], [0.32, 0.3, 1, 0, 0], [0.33, 0.3, 1, 0, 0], [0.34, 0.3, 1, 0, 0], [0.35, 0.3, 1, 0, 0], [0.36, 0.3, 1, 0, 0]] }), delayMs: 15 })
-  try {
-    const surface = new FakeSurface()
-    const result = await new VlaBackend({ endpoints: [mock.url] }).run(surface, 'Hold forever', { timeoutMs: 60 })
-    assert.equal(result.outcome, 'timeout')
-    assert.equal(result.ok, false)
-    assert.equal(surface.mouse.left, false)
-    assert.match(surface.events.at(-1)!, /^up /)
-  } finally { await mock.close() }
-})
-
 test('a nested menu is several instructions over one connection, stopping at the first that fails', async () => {
   const mock = await mockVlaServer({ script: text => text.includes('Export') ? { rows: [[0.5, 0.5, 0, 0, 0]], status: 'impossible' } : CLICK(text) })
   try {
@@ -462,15 +456,21 @@ test('a dead endpoint is passed over for a live one', async () => {
 })
 
 test('a server that dies mid-instruction is vla_unavailable, the button comes up, and waiting agents are told at once', async () => {
-  const mock = await mockVlaServer({ script: DRAG, dieAfterObs: 3 })
+  // The model presses and never lets go, and the server dies at the observation that reports the press. So the button
+  // is down when the server dies, however fast the machine is, and nothing but the backend can let go of it. No limit
+  // of real time is set that could end the run before the press.
+  const mock = await mockVlaServer({ script: () => ({ rows: DRAG('').rows.slice(0, -1) }), dieWhenHeld: true })
   try {
-    const vla = new VlaBackend({ endpoints: [mock.url], cooldownMs: 60_000, recvTimeoutMs: 500 })
+    const vla = new VlaBackend({ endpoints: [mock.url], cooldownMs: 60_000 })
     const surface = new FakeSurface()
     const first = vla.run(surface, 'Drag the card')
     const second = vla.run(new FakeSurface(), 'Click "Save"')
     const outcomes = await Promise.allSettled([first, second])
     assert.ok(outcomes.every(o => o.status === 'rejected' && refusal('vla_unavailable')(o.reason)))
-    assert.equal(((outcomes[0] as PromiseRejectedResult).reason as ScreenRefusal).detail?.reason, 'failed_mid_run')
+    const detail = ((outcomes[0] as PromiseRejectedResult).reason as ScreenRefusal).detail
+    assert.deepEqual([detail?.reason, detail?.releasedByCleanup], ['failed_mid_run', true])
+    assert.equal(surface.events[0], 'down 80,60', 'the press went before the server died')
+    assert.match(surface.events.at(-1)!, /^up /)
     assert.equal(surface.mouse.left, false, 'the held button was released')
     assert.equal(vla.status().endpoints[0]!.circuit, 'open')
     assert.equal(vla.queued, 0)
@@ -1056,6 +1056,26 @@ test('a deadzone cannot hide a down on padding, and a fresh drag stays within th
   assert.equal(result.suppressedOutOfRoiPresses, 1)
   assert.equal(result.outcome, 'released:left')
   assert.equal(result.releasedByCleanup, undefined)
+})
+
+test('an instruction the model never finishes times out and leaves no button held', async () => {
+  // The clock is the test's own and moves only by the rest the backend takes after a frame, so the limit is sixty
+  // frames however fast the machine is. The press is the second row, played long before the limit, and the model
+  // never lets go: the release at the end is the backend's.
+  const held = (x: number): VlaRow => [x, 0.3, 1, 0, 0]
+  const { connect } = scriptedModel({ answer: (_obs, call) => ({ rows: call ? [held(0.36)] : [move(0.3, 0.3), held(0.3), held(0.31), held(0.32), held(0.33), held(0.34), held(0.35), held(0.36)] }) })
+  let now = 0
+  const vla = new VlaBackend({
+    endpoints: ['ws://scripted/ws'], connect, now: () => now,
+    sleep: async ms => { now += ms; await new Promise<void>(resolve => setImmediate(resolve)) },
+  })
+  const surface = new FakeSurface()
+  const result = await vla.run(surface, 'Hold forever', { timeoutMs: 60 })
+  assert.equal(result.outcome, 'timeout')
+  assert.equal(result.ok, false)
+  assert.deepEqual(surface.events.filter(e => !e.startsWith('move')), ['down 240,180', 'up 288,180'], 'one press, and one release after it')
+  assert.equal(surface.mouse.left, false)
+  assert.equal(result.releasedByCleanup, true)
 })
 
 test('an interrupted drag keeps the original refusal, identifies the last delivered move and releases', async () => {
