@@ -495,6 +495,10 @@ public final class Runner<P: Platform> {
     var actsUntil: Date?
     /// The connection that armed a front watch. Until it is read, the watch ends with it (`endWatches(client:)`).
     var client: String?
+    /// The foreground hold that the watch's act borrowed the front under (`borrowFocus`), where the act could
+    /// hand its front back under it as it ended: its caller's own. The watch goes on under it
+    /// (`handsBackUnderItsHold`). Nil for every other watch.
+    var hold: String?
 
     var token: String? {
       if case .front(_, _, let token, _) = source { return token }
@@ -857,6 +861,9 @@ public final class Runner<P: Platform> {
     // Check for a previous steal before taking this action's baseline.
     settleWatches(replacing: watchPid)
     if foreground {
+      // An act in front ends every watch: its window is in front on purpose. What a watch that went on under the
+      // hold still owed goes to the hold first.
+      holdTakesOverItsWatches()
       watchLock.withLock { foregroundActs += 1; watches = [:] }
     }
     defer { if foreground { watchLock.withLock { foregroundActs -= 1 } } }
@@ -872,7 +879,8 @@ public final class Runner<P: Platform> {
             let after = platform.focusedPid(), after != focusBefore, watchPid == nil || after == watchPid else { return }
       // Where the person's own input may explain the app in front, it stays there, and the reply or the refusal
       // says so with the reason. An act whose app is in front where another was never says that it took nothing:
-      // under its caller's own foreground hold no watch follows that could say it later.
+      // under a foreground hold no watch follows that could say it later, but for an act that borrowed the front
+      // under its caller's own (handsBackUnderItsHold).
       //
       // Their click in the app they were in, or Return or Enter just before, does not count here (`byAct`). An
       // act of the helper's own brings its app forward by what it sends, a focus write into a WebKit page every
@@ -908,7 +916,11 @@ public final class Runner<P: Platform> {
           if !foreground, focusReport.took { d.front = (focusReport.restored, focusLeft?.note) }
         }
         if let focusBefore, !focusReport.took || focusReport.restored {
-          watchFocus(.action(w, watchPid, lease), before: focusBefore, start: start)
+          // An act that borrowed the front under its caller's own hold handed its front back under that hold
+          // (restoreFocus). Its watch goes on under the hold by the same rule, asked here once: the hold is the
+          // act's own agent's through the act's own connection (canReturnFocus).
+          let own = borrowingUnder.flatMap { leases.canReturnFocus(for: lease, borrowingUnder: $0, now: now()) ? $0 : nil }
+          watchFocus(.action(w, watchPid, lease), before: focusBefore, start: start, hold: own)
         } else if focusLeft == nil, let focusBefore, let brought = platform.focusedPid(), brought != focusBefore {
           // Taken and not handed back: a foreground hold of this agent that begins now takes the hand-back over.
           // Not what was left in front for the person's own input: that is theirs to keep.
@@ -1732,6 +1744,8 @@ public final class Runner<P: Platform> {
   /// accessibility.
   private func bringForward(_ w: WindowInfo, keyboard: Bool, _ d: Delivery, agent: String, since start: Date) throws -> Bool {
     // An app that came forward by its own doing since the hold began is not where the person was (claimOwedFront).
+    // A watch that went on under the hold ends here, and what it owed is looked at with the rest.
+    holdTakesOverItsWatches()
     claimOwedFront(agent: agent)
     if isFront(w, keyboard: keyboard) { return false }
     let panel = w.bundle == Stacking.openSavePanelBundle
@@ -1826,11 +1840,14 @@ public final class Runner<P: Platform> {
     let owed = watchLock.withLock { owedHandbacks(of: l.agent.id) }
     // The table decides again, under its lock: the person may have taken a while to answer.
     let displaced = try leases.set(l, client: client, now: now(), connected: connected)
+    // Whether this is the hold that stood, told of again: it takes nothing over from a watch.
+    var stood = false
     foregroundLock.withLock {
       let approved = grant == .allowOnce || grant == .allowTimed
       if var h = foregroundHolds[l.id], grant == .renewed {
         if let why { h.reason = why }
         foregroundHolds[l.id] = h
+        stood = true
       } else {
         var h = ForegroundHold(agent: l.agent, reason: why, approved: approved, owed: owed)
         // A hold that gave way to this one hands nothing back: by the time it is ended this hold has the foreground
@@ -1844,7 +1861,9 @@ public final class Runner<P: Platform> {
     // The app may be in front already: looked at now, while the watch's time has not run out.
     claimOwedFront(agent: l.agent.id)
     // What comes forward under the foreground lease is on purpose (screen_open with foreground: true launches under it).
-    endWatches()
+    // Not at a word of a hold that stood: it took nothing over just now, and the watch of an act that borrowed
+    // the front under it goes on (handsBackUnderItsHold). Any other watch ends at its next look, as under any hold.
+    if !stood { endWatches() }
     return (displaced, grant)
   }
 
@@ -2246,11 +2265,13 @@ public final class Runner<P: Platform> {
   /// How many looks a watch of `seconds` has.
   private func looks(_ seconds: TimeInterval) -> Int { max(1, Int((seconds / lateFocusPoll).rounded())) }
 
-  private func watchFocus(_ source: FocusSource, before: Int32, start: Date, for seconds: TimeInterval? = nil, client: String? = nil) {
+  private func watchFocus(_ source: FocusSource, before: Int32, start: Date, for seconds: TimeInterval? = nil, client: String? = nil,
+                          hold: String? = nil) {
     let watch: FocusWatch = watchLock.withLock {
       watchSeq += 1
       var fw = FocusWatch(id: watchSeq, source: source, front: before, start: start, left: looks(seconds ?? lateFocusWatch))
       if fw.token != nil { fw.actsUntil = start.addingTimeInterval(frontActFor); fw.client = client }
+      fw.hold = hold
       watches[fw.id] = fw
       return fw
     }
@@ -2382,7 +2403,19 @@ public final class Runner<P: Platform> {
   /// without being able to hand back. Under `watchLock`.
   private func owedHandbacks(of agent: String) -> [Owed] {
     let t = now()
-    var owed = watches.values.filter { $0.source.agent.id == agent }.sorted { $0.start < $1.start }.map { fw -> Owed in
+    var owed = owedBy(watches.values.filter { $0.source.agent.id == agent }, at: t)
+    // What a look tried to hand back and could not was judged at that look. The app has been in front since: a
+    // click or a key of the person's after that did not open it, and only a switch of theirs leaves it.
+    if let u = unrestored[agent] {
+      owed.append(Owed(back: u.back, since: u.at, until: u.at.addingTimeInterval(unrestoredFor), window: nil, matches: { $0 == u.brought }))
+    }
+    return owed
+  }
+
+  /// What the watches `fws` owe at `t` to the hold that ends them, the earliest first: each a hand-back to the app
+  /// that was in front at its latest look, should its app be in front within the time the watch had left.
+  private func owedBy(_ fws: [FocusWatch], at t: Date) -> [Owed] {
+    fws.sorted { $0.start < $1.start }.map { fw -> Owed in
       var window: UInt32?
       if case .action(let w, _, _) = fw.source { window = w.id }
       // A front watch hands back for as long as its act runs by its client's word, and no longer than its looks.
@@ -2390,12 +2423,24 @@ public final class Runner<P: Platform> {
       return Owed(back: fw.front, since: fw.start, until: fw.actsUntil.map { min($0, looksEnd) } ?? looksEnd, window: window,
                   front: fw.token != nil, matches: { [platform] in fw.matches($0, platform: platform) })
     }
-    // What a look tried to hand back and could not was judged at that look. The app has been in front since: a
-    // click or a key of the person's after that did not open it, and only a switch of theirs leaves it.
-    if let u = unrestored[agent] {
-      owed.append(Owed(back: u.back, since: u.at, until: u.at.addingTimeInterval(unrestoredFor), window: nil, matches: { $0 == u.brought }))
+  }
+
+  /// A window is about to be asked forward on purpose under the foreground hold, by an act in front or a step of
+  /// the live pointer. The watches that went on under that hold (handsBackUnderItsHold) end: what comes forward
+  /// next is that act's own doing, and such a watch would put it behind again. What they still owed goes to the
+  /// hold, as with the watches that a hold ends as it begins (setForegroundLease): the hold looks at the front
+  /// as the window is asked forward (claimOwedFront) and as it ends, and hands back there.
+  private func holdTakesOverItsWatches() {
+    guard let hold = leases.foregroundLease?.id else { return }
+    let left = watchLock.withLock { () -> [Owed] in
+      let under = watches.values.filter { $0.hold == hold }
+      // Most often there is none: then nothing is changed, and the clock is not read.
+      guard !under.isEmpty else { return [] }
+      for fw in under { watches[fw.id] = nil }
+      return owedBy(under, at: now())
     }
-    return owed
+    guard !left.isEmpty else { return }
+    foregroundLock.withLock { if var h = foregroundHolds[hold] { h.owed += left; foregroundHolds[hold] = h } }
   }
 
   /// A foreground hold of `agent` that has not taken the front looks at it: when an app is in front that one of the
@@ -2446,7 +2491,7 @@ public final class Runner<P: Platform> {
     watchLock.withLock {
       guard let fw = watches[id] else { return true }
       if foregroundActs > 0 { watches[id] = nil; return true }
-      if noHandbacks {
+      if noHandbacks, !handsBackUnderItsHold(fw) {
         // Nothing is brought forward now. A front watch whose app is in front all the same says in its act's reply
         // that the front was taken and not given back. Not under a hold of its own agent, which has taken the
         // hand-back over (`claimOwedFront`).
@@ -2541,6 +2586,18 @@ public final class Runner<P: Platform> {
       onLateFocus(e)
       return !goesOn
     }
+  }
+
+  /// Whether a watch goes on although a foreground hold stands: the hold is the one its act borrowed the front
+  /// under, its caller's own (`FocusWatch.hold`), and the act handed its front back under it (`restoreFocus`).
+  /// What the act brings forward late is handed back the same way, and told by the `took_focus` event. Not under
+  /// a locked screen, and not once that hold has run out, has ended with another one standing, or is another
+  /// agent's by now: then the watch ends as any watch does under a hold, and nothing hands the front back later.
+  /// After a stop no hold stands, and nothing is brought forward (`noHandbacks`). The hold is asked for by
+  /// itself and not through the act's window lease, which its caller may have given back since.
+  private func handsBackUnderItsHold(_ fw: FocusWatch) -> Bool {
+    guard let hold = fw.hold, !platform.isLocked(), let front = leases.foregroundLease else { return false }
+    return front.id == hold && front.agent.id == fw.source.agent.id && front.expires > now()
   }
 
   /// Keeps what front watches found for the reads of their acts. Under `watchLock`. A watch that has been read
