@@ -6055,12 +6055,35 @@ test('a call that is refused before any of its input went out leaves no lease be
     ['a value that is written and not submitted', () => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'nothing was submitted: the window is not the key window', retryable: true })],
     ['a click that went for the keyboard', () => refusalFromHelper({ ok: false, error: 'needs_foreground', detail: 'another element kept the keyboard', retryable: true, reason: 'focus_elsewhere', focus_click: true })],
     ['a reason this does not know', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'something new', retryable: true, reason: 'a_reason_of_tomorrow' })],
+    // A refusal that says itself that input went is taken at its word, whatever the flag and the reason beside it
+    // say: a value written before its window stayed behind, and a list that was opened before its option was found
+    // disabled.
+    ['a value that was written before its window did not come forward', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'Mail (pid 1) did not come forward; the rest of this act was not sent, and what it sent before that stays', retryable: true, input_sent: true })],
+    ['a reason that would be refused again, from a helper that says input went', () => refusalFromHelper({ ok: false, error: 'failed', detail: 'option "Suite" is disabled', retryable: false, reason: 'disabled', input_sent: true })],
   ]
   for (const [what, refused] of something) {
     const made = sessionFor()
     made.desktop.onAct = () => { throw refused() }
     await assert.rejects(made.session.act(alice, press), (e: unknown) => e instanceof ScreenRefusal, what)
     assert.deepEqual([holds(made.session), made.desktop.of('lease_clear').length], [[`${MAIL}:agent-a`], 0], what)
+    await made.session.close()
+  }
+  // A window that does not come forward: the helper's refusal for it says whether input of the act had gone by
+  // then, and the lease follows that. A helper from before the field says the same sentence either way, so there
+  // the act decides: a value sent in front is written before its window is asked forward, and a click is not.
+  const stayedBehind = { ok: false, error: 'failed', detail: 'Mail (pid 1) did not come forward; nothing was sent', retryable: true } as const
+  const value = { act: 'set_value', window: MAIL, target: { ref: 'e5' }, text: 'Harbour', confirm: true, method: 'foreground' } as const
+  for (const [what, request, answer, sent, kept] of [
+    ['a click, and a helper that says nothing went', { ...press, act: 'click', method: 'foreground' }, { ...stayedBehind, input_sent: false }, false, false],
+    ['a value, and a helper that says nothing went', value, { ...stayedBehind, input_sent: false }, false, false],
+    ['a value, and a helper that says it went', value, { ...stayedBehind, detail: 'Mail (pid 1) did not come forward; the rest of this act was not sent, and what it sent before that stays', input_sent: true }, true, true],
+    ['a click, and a helper that does not say', { ...press, act: 'click', method: 'foreground' }, stayedBehind, false, false],
+    ['a value, and a helper that does not say', value, stayedBehind, true, true],
+  ] as [string, Parameters<DesktopSession['act']>[1], Record<string, unknown>, boolean, boolean][]) {
+    const made = sessionFor()
+    made.desktop.onAct = () => { throw refusalFromHelper(answer) }
+    const error = await made.session.act(alice, request).then(() => assert.fail(`${what}: not refused`), (e: unknown) => e as ScreenRefusal)
+    assert.deepEqual([error.sent, error.retryable, holds(made.session)], [sent, true, kept ? [`${MAIL}:agent-a`] : []], what)
     await made.session.close()
   }
   // What was scrolled into view for an act that was then refused is not as it was: the window stays with its caller.

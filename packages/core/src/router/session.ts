@@ -1280,10 +1280,14 @@ const REFUSED_AGAIN: ReadonlySet<unknown> = new Set(['disabled', 'not_settable',
  * not say it: a helper up to 0.2.2 says it after a value write the control ignored and after a Select All, and
  * `needs_foreground` comes to a `set_value` whose value is written by then. Only the helper's flag is read this
  * way: a page says `retryable: true` for a call it may ask again after input of the same act went out. Whatever
- * this does not know to have sent nothing is read as input that may have gone out.
+ * this does not know to have sent nothing is read as input that may have gone out, and a refusal that says so
+ * itself (`sent: true`) is never read as nothing.
  */
 function leftNothing(error: unknown): boolean {
   if (!(error instanceof ScreenRefusal)) return false
+  // A refusal that says input went is taken at its word, whatever its flag and its reason say beside it: a value
+  // written before the window was asked forward for its Return comes with `retryable: true` and no reason.
+  if (error.sent === true) return false
   // The one refusal of the host's own that is read here: the act was not sent, because the helper that is running
   // would have pasted its text and the caller's policy keeps the clipboard out (HelperClient.act).
   if (error.detail?.helper !== true) return error.detail?.reason === 'needs_clipboard'

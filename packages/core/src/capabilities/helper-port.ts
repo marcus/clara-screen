@@ -277,7 +277,9 @@ const WENT_ALL_THE_SAME: ReadonlySet<unknown> = new Set(['write_ignored', 'selec
  * helper, which does not say, is read by what that helper did say (docs/architecture.md, "Read a refusal"). A count
  * or a mark of input says that some went, and so does a way of clicking that it lists as delivered. After that the
  * flag, which it sets from whether the act had begun: `retryable: true` says that nothing went, but for a value that
- * was written before its confirming key was held back ("nothing was submitted") and the reasons above. No flag at
+ * was written before its confirming key was held back ("nothing was submitted") and the reasons above. Its refusal
+ * for a window that did not come forward is the same before any input and after a write: `heldBackAfterAWrite`
+ * reads that one with the act it answers, which this does not see. No flag at
  * all is a refusal from before the act was looked at. With `retryable: false` the act had begun, and that helper
  * does not say how far it got: a reason there is not read as "nothing went", since a dropdown that was opened first
  * and a control whose value was written first give the same reasons. So it is not known, which is true.
@@ -293,6 +295,29 @@ export function sentBefore(error: unknown): boolean {
   if (error.retryable === undefined) return false
   if (!error.retryable) return true
   return WENT_ALL_THE_SAME.has(detail.reason) || error.message.startsWith('nothing was submitted')
+}
+
+/**
+ * A helper from before `input_sent` has one refusal for a window that does not come forward, before any input and
+ * after a write alike: its own failure with `retryable: true`, no reason, no count, and a sentence that says nothing
+ * was sent. Two acts write before they need the front: a `set_value` sent with `method: "foreground"` writes its
+ * value by accessibility first, and a `type` with `confirm` has its text in before its Return. For those the
+ * refusal does not show that nothing went, so it is made to say what this side knows, in words after the helper's
+ * own: input may have gone (`sent: true`). A `set_value` may still go again, since it writes the same value. A
+ * `type` may not: its text would go in a second time.
+ */
+function heldBackAfterAWrite(error: unknown, request: Pick<ActRequest, 'act' | 'method' | 'confirm'>): unknown {
+  if (!(error instanceof ScreenRefusal) || error.sent !== undefined || error.detail?.helper !== true) return error
+  if (error.retryable !== true || error.detail.reason !== undefined || error.detail.helperCode !== 'failed') return error
+  const value = request.act === 'set_value'
+  if (request.method !== 'foreground' || !(value || (request.act === 'type' && request.confirm === true))) return error
+  // A count or a mark of input says it already, and the sentence beside one is the helper's to keep.
+  if (sentBefore(error)) return error
+  const may = value ? 'the value may be in the field by then, and the same call writes it again'
+    : 'the text may be in the field by then, so read the window before sending anything again'
+  return new ScreenRefusal(error.code, `${error.message}. The running Clara Screen helper is older than sent on its refusals and says this after a write as well: ${may}`, {
+    retryable: value, sent: true, detail: error.detail,
+  })
 }
 
 /** A helper `{ok: false}` line as the refusal a caller sees. The helper's own `failed` has no core code, so it arrives as `unavailable` with `detail.helperCode`. */
@@ -1194,7 +1219,8 @@ export class HelperClient {
     let reply: HelperReply
     try {
       reply = await this.request('act', defined({ ...rest, settle_ms: settleMs, borrow_focus: borrowFocus === true ? true : undefined }), timeoutMs ?? (keys ? REQUEST_MS + keys : undefined))
-    } catch (error) {
+    } catch (thrown) {
+      const error = heldBackAfterAWrite(thrown, rest)
       if (sentBefore(error)) noteSent()
       throw standsIn ? sentInPlaceOfAuto(error, String(rest.method), typesOver) : error
     }

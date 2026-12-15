@@ -2684,6 +2684,69 @@ test('a helper that does not say whether input went out is read by what it answe
   assert.equal(await went(), true)
 })
 
+test('a helper that does not say it has one refusal for a window that stays behind, before any input and after a write: for an act that writes first it is not read as nothing sent', async () => {
+  let fields: Record<string, unknown> = {}
+  const client = new HelperClient(new MemoryHelper(() => { throw refusalFromHelper({ ok: false, ...fields }) }))
+  // What the refusal says of itself, and whether the call it was part of counted input.
+  const refused = (request: Parameters<HelperClient['act']>[0], answer: Record<string, unknown>) => countingSent(async said => {
+    fields = answer
+    const error = await client.act(request).then(() => assert.fail('the act was not refused'), (e: unknown) => e as ScreenRefusal)
+    return { sent: error.sent, counted: said(), retryable: error.retryable, message: error.message }
+  })
+  const stayed = { error: 'failed', detail: 'Notes (pid 200) did not come forward; nothing was sent', retryable: true }
+  const asIs = { sent: undefined, counted: false, retryable: true, message: stayed.detail }
+  const field = { window: 11, lease: 'L1', target: { ref: 'e5' }, text: 'Pier 9' } as const
+  const older = 'The running Clara Screen helper is older than sent on its refusals and says this after a write as well'
+
+  // A value in front is written by accessibility before the window is asked forward, for its keys or for its Return.
+  // The same value again leaves the same field, so the call may still go again.
+  for (const confirm of [true, false]) {
+    assert.deepEqual(await refused({ ...field, act: 'set_value', method: 'foreground', ...(confirm ? { confirm } : {}) }, stayed), {
+      sent: true, counted: true, retryable: true,
+      message: `${stayed.detail}. ${older}: the value may be in the field by then, and the same call writes it again`,
+    }, `confirm ${confirm}`)
+  }
+  // Text with a confirm is in before the window is asked forward again for the Return. The same call would put it
+  // in a second time, so that one is not to be sent again.
+  assert.deepEqual(await refused({ ...field, act: 'type', method: 'foreground', confirm: true }, stayed), {
+    sent: true, counted: true, retryable: false,
+    message: `${stayed.detail}. ${older}: the text may be in the field by then, so read the window before sending anything again`,
+  })
+  // The other refusals of that kind are read the same way: another window of the app kept the keyboard.
+  const kept = { error: 'failed', detail: 'window 14 of Notes stayed the key window after raising window 11; nothing was sent', retryable: true }
+  assert.equal((await refused({ ...field, act: 'set_value', method: 'foreground', confirm: true }, kept)).sent, true)
+
+  // An act that writes nothing before its window is in front was refused before any input, as that helper says:
+  // a click, keys, text with no confirm, and a value that was not sent in front at all.
+  const press = { window: 11, lease: 'L1', act: 'click', target: { ref: 'e3' }, method: 'foreground' } as const
+  for (const [what, request] of [
+    ['a click in front', press],
+    ['keys in front', { window: 11, lease: 'L1', act: 'keys', keys: ['return'], method: 'foreground' }],
+    ['text with no confirm', { ...field, act: 'type', method: 'foreground' }],
+    ['a value behind', { ...field, act: 'set_value', confirm: true }],
+    ['a value by events', { ...field, act: 'set_value', confirm: true, method: 'event' }],
+  ] as [string, Parameters<HelperClient['act']>[0]][]) assert.deepEqual(await refused(request, stayed), asIs, what)
+
+  // Only that refusal is read this way: the helper's own failure, to be sent again, with no reason. One with a
+  // reason says what it is, one with no flag was refused before the act was looked at, and another code is another
+  // refusal. Each is read as it was.
+  const value = { ...field, act: 'set_value', method: 'foreground', confirm: true } as const
+  for (const [what, answer, counted] of [
+    ['a reason beside the flag', { error: 'failed', detail: 'the value was not written (the app did not answer); nothing was sent', retryable: true, reason: 'settable_unknown' }, false],
+    ['no flag', { error: 'stale_ref', detail: 'e5 was read 62 s ago' }, false],
+    ['the person in the window', { error: 'user_active', detail: 'The user is using this window', retryable: true }, false],
+    ['a value that is written and not submitted', { error: 'needs_foreground', detail: 'nothing was submitted: window 12 has the keyboard, not window 11', retryable: true }, true],
+  ] as [string, Record<string, unknown>, boolean][]) {
+    const read = await refused(value, answer)
+    assert.deepEqual([read.sent, read.counted, read.message.includes(older)], [undefined, counted, false], what)
+  }
+  // A helper that says it is taken at its word, and its sentence is its own.
+  const said = await refused(value, { ...stayed, input_sent: false })
+  assert.deepEqual(said, { sent: false, counted: false, retryable: true, message: stayed.detail })
+  const went = await refused(value, { error: 'failed', detail: 'Notes (pid 200) did not come forward; the rest of this act was not sent, and what it sent before that stays', retryable: true, input_sent: true })
+  assert.deepEqual([went.sent, went.counted, went.retryable, went.message.includes(older)], [true, true, true, false])
+})
+
 test('an act that was written and never answered counts as sent, however its answer was lost: one that was never written does not', async () => {
   const seen: any[] = []
   const helper = await socketHelper((message, socket) => {
