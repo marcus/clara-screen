@@ -557,7 +557,8 @@ public final class ChangeWatch: @unchecked Sendable {
   /// whose lease does not hold has no log, and the call is refused as `ChangeLog.wait` refuses it.
   public func answer(window: UInt32, pid: Int32, after: Int?, timeout: TimeInterval, client: String? = nil,
                      held: () -> Bool) throws -> ChangeLog.Reply {
-    if held() { watch(window: window, pid: pid, held: held) }
+    guard held() else { throw ChangeLog.notWatched(window) }
+    watch(window: window, pid: pid, held: held)
     return try log.wait(window: window, after: after, timeout: timeout, client: client)
   }
 

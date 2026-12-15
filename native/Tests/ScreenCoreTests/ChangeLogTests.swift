@@ -775,6 +775,10 @@ final class ChangeLogTests: XCTestCase {
     XCTAssertEqual(watch.observed, [5])
     // The next calls begin nothing more, and read what came since.
     watch.log.append(note(.value, element: 2), window: 10)
+    // The lease may already be gone while the callback that removes its log is still queued.
+    let ended = refusal { _ = try watch.answer(window: 10, pid: 5, after: first.seq, timeout: 0, client: "b") { false } }
+    XCTAssertEqual(ended?.code, .notLeased)
+    XCTAssertEqual(ended?.extra["reason"] as? String, "not_watched")
     let second = try watch.answer(window: 10, pid: 5, after: first.seq, timeout: 0, client: "a") { true }
     XCTAssertEqual(second.entries.map(\.kind), [.value])
     XCTAssertEqual(source.calls.count, 2)
