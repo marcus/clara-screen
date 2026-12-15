@@ -159,10 +159,16 @@ enum SetupDiagnostics {
     exit(1)
   }
 
+  /// The request that opens the app, made and not started: for setup, or as the copy that takes over once the
+  /// instance `pid` has quit. `open` hands its environment on to the app it opens, and this process may have
+  /// been started by any program that runs `clara-screen setup`. So `open` is given a named environment
+  /// (`ChildEnvironment`), and the app starts with that and nothing of whoever asked for it.
+  static func opener(after pid: pid_t? = nil, bundle: URL = SetupDiagnostics.bundle) -> Process {
+    ChildEnvironment.process("/usr/bin/open", pid.map { ["-n", bundle.path, "--args", "--resume-setup", String($0)] } ?? [bundle.path, "--args", "--show-setup"])
+  }
+
   static func openApp(after pid: pid_t? = nil) -> Bool {
-    let open = Process()
-    open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    open.arguments = pid.map { ["-n", bundle.path, "--args", "--resume-setup", String($0)] } ?? [bundle.path, "--args", "--show-setup"]
+    let open = opener(after: pid)
     do { try open.run() } catch { return false }
     // A replacement waits for this instance to exit before binding the socket.
     if pid != nil { return true }
@@ -170,10 +176,11 @@ enum SetupDiagnostics {
     return open.terminationStatus == 0
   }
 
+  /// What the app's own programs answer: the helper's preflight and the bundled command line tool. Each runs
+  /// in a named environment, so a variable this process was started with does not steer the runtime under the
+  /// tool or reach the tool at all.
   private static func probe(_ path: String, _ arguments: [String], input: Data = Data()) -> JSON? {
-    let process = Process(), stdin = Pipe(), stdout = Pipe()
-    process.executableURL = URL(fileURLWithPath: path)
-    process.arguments = arguments
+    let process = ChildEnvironment.process(path, arguments), stdin = Pipe(), stdout = Pipe()
     process.standardInput = stdin
     process.standardOutput = stdout
     process.standardError = FileHandle.nullDevice

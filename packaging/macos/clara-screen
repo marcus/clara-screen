@@ -4,7 +4,10 @@ set -euo pipefail
 self=$(/bin/realpath "$0")
 contents=${self%/Resources/bin/clara-screen}
 case "${1:-}" in
-  setup|doctor|launch-at-login) exec "$contents/MacOS/clara-screen" "$@" ;;
+  # The app's own program opens the app when it is not running, and an app keeps what it was started with. So
+  # it is started with an empty environment: it asks macOS who the person is, and nothing that whoever ran this
+  # command carries reaches the app.
+  setup|doctor|launch-at-login) exec -c "$contents/MacOS/clara-screen" "$@" ;;
   install-cli)
     case "$contents" in
       /Volumes/*|*/AppTranslocation/*)

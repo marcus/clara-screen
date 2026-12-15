@@ -4,7 +4,7 @@
  * server exposes (`call <tool>` reaches any of them directly). Exit status: 0 done, 1 refused or failed (the JSON
  * says why), 2 the command line itself was wrong.
  */
-import { BACKEND_IDS, ScreenRefusal, VlaBackend, strayKeys } from '../../core/src/index.ts'
+import { BACKEND_IDS, ScreenRefusal, VlaBackend, launchEnvironment, strayKeys } from '../../core/src/index.ts'
 import { existsSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
@@ -646,7 +646,10 @@ export async function main(argv: readonly string[], out: (line: string) => void 
       return 1
     }
     const args = command === 'launch-at-login' ? positional : flags.json ? ['setup', '--json'] : ['setup']
-    const result = spawnSync(native, args, { encoding: 'utf8', timeout: 25000 })
+    // The installed app's own program opens the app when it is not running, and an app keeps what it was started
+    // with. So it is given what an app the session starts is given: who the person is and how text is written,
+    // and nothing else of whoever runs this command.
+    const result = spawnSync(native, args, { encoding: 'utf8', timeout: 25000, env: launchEnvironment() })
     if (result.stdout) {
       try { print(JSON.parse(result.stdout)) } catch {
         print({ ok: false, error: 'Invalid JSON from the installed app.' })

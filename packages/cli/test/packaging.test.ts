@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { main } from '../src/cli.ts'
+import { launchEnvironment } from '../../core/src/index.ts'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../../../', import.meta.url))
@@ -110,6 +111,75 @@ test('source CLI prefers the system app, honors compact JSON and falls back to t
       assert.equal(output.pop(), JSON.stringify({ source: location, args: args.join(' ') }, null, 2))
     }
   }
+})
+
+/** A stand-in for a program of the app's: it says which variables it was started with, by name, on one line. */
+const NAMES = "/usr/bin/env | /usr/bin/sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p' | /usr/bin/sort | /usr/bin/tr '\\n' ' '"
+/** What a shell that runs such a stand-in adds by itself. */
+const SHELL_ADDS = ['_', 'PWD', 'SHLVL', 'OLDPWD']
+/** What a host might carry: a token, the helper's own switch, and a variable that steers a runtime. */
+const CARRIED = { FERRY_TIMETABLE_API_TOKEN: 'not-a-real-token', CLARA_SCREEN_NO_PROMPT: '1', NODE_OPTIONS: '--no-deprecation' }
+
+test('setup starts the installed app\'s program with who the person is, and with nothing else that whoever runs the command carries', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'screen-setup-env-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const locations = { system: join(home, 'system'), user: join(home, 'user') }
+  const helper = join(locations.system, 'Clara Screen.app/Contents/MacOS')
+  mkdirSync(helper, { recursive: true })
+  writeFileSync(join(helper, 'clara-screen'), `#!/bin/sh\nprintf '{"names":"%s"}\\n' "$(${NAMES})"\n`, { mode: 0o755 })
+  // The app's program opens the app when it is not running, and the app keeps what it was started with: these
+  // would reach every agent's helper.
+  const before = Object.fromEntries(Object.keys(CARRIED).map(name => [name, process.env[name]]))
+  Object.assign(process.env, CARRIED)
+  t.after(() => { for (const [name, value] of Object.entries(before)) { if (value === undefined) delete process.env[name]; else process.env[name] = value } })
+  const named = new Set([...Object.keys(launchEnvironment()), ...SHELL_ADDS])
+  for (const args of [['setup', '--json'], ['setup'], ['launch-at-login', 'status']]) {
+    const output: string[] = []
+    assert.equal(await main([...args, '--compact'], line => output.push(line), assert.fail, locations), 0)
+    const names = String(JSON.parse(output.pop()!).names).split(' ').filter(Boolean)
+    assert.deepEqual(names.filter(name => !named.has(name)), [], args.join(' '))
+    for (const name of Object.keys(CARRIED)) assert.equal(names.includes(name), false, `${args.join(' ')}: ${name}`)
+    for (const name of ['HOME', 'USER', 'PATH']) assert.ok(names.includes(name), `${args.join(' ')}: ${name}`)
+  }
+})
+
+test('the bundled launcher starts the app\'s program with an empty environment, and the command line tool with the one it was started in', { skip: process.platform !== 'darwin' }, t => {
+  const home = mkdtempSync(join(tmpdir(), 'screen-bundle-env-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const contents = join(home, 'Clara Screen.app/Contents')
+  for (const dir of ['Resources/bin', 'MacOS', 'Helpers']) mkdirSync(join(contents, dir), { recursive: true })
+  const executable = join(contents, 'Resources/bin/clara-screen')
+  copyFileSync(launcher, executable)
+  for (const path of ['MacOS/clara-screen', 'Helpers/clara-screen-node']) writeFileSync(join(contents, path), `#!/bin/sh\n${NAMES}\n`, { mode: 0o755 })
+  const carried = { HOME: home, PATH: '/usr/bin:/bin', ...CARRIED }
+  const run = (...args: string[]) => execFileSync(executable, args, { env: carried, encoding: 'utf8' }).split(' ').filter(Boolean)
+  // Setup, doctor and the login item go to the app's own program, which opens the app when it is not running.
+  for (const args of [['setup', '--json'], ['doctor'], ['launch-at-login', 'status']]) {
+    assert.deepEqual(run(...args).filter(name => !SHELL_ADDS.includes(name)), [], args.join(' '))
+  }
+  // Everything else is the command line tool, the caller's own program: it runs with what it was started with.
+  const tool = run('mcp', '--caller', 'ferry')
+  for (const name of Object.keys(carried)) assert.ok(tool.includes(name), name)
+})
+
+test('every process the helper starts is made in one place, which gives it a named environment', () => {
+  const sources = join(root, 'native/Sources')
+  // A process that is made any other way inherits what the helper was started with. `Process()` and the calls
+  // under it, by name, in the helper's two targets.
+  const starts = /\bProcess\s*\(\s*\)|\bProcess\.(?:init|run|launchedProcess)\b|\bNSTask\b|(?<![.\w])(?:posix_spawnp?|execv[pe]?|execl[pe]?|fork|vfork|popen|system)\s*\(/
+  const made: string[] = []
+  for (const target of ['ScreenCore', 'clara-screen']) {
+    for (const file of readdirSync(join(sources, target), { recursive: true }) as string[]) {
+      if (file.endsWith('.swift') && starts.test(read(join(sources, target, file)))) made.push(`${target}/${file}`)
+    }
+  }
+  assert.deepEqual(made, ['ScreenCore/ChildEnvironment.swift'])
+  // The one that is made there has its environment set before it is handed out, and the default is the named one.
+  const one = read(join(sources, 'ScreenCore/ChildEnvironment.swift'))
+  assert.match(one, /environment: \[String: String\] = named\(\)\) -> Process \{\n\s*let process = Process\(\)\n[\s\S]*?\n\s*process\.environment = environment\n\s*return process\n/)
+  assert.equal(one.split('Process()').length - 1, 1)
+  // Nothing in it reads the helper's own environment.
+  assert.doesNotMatch(one, /ProcessInfo|getenv|environ\b/)
 })
 
 test('install-cli refuses translocated copies before creating a link', { skip: process.platform !== 'darwin' }, t => {

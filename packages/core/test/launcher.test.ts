@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir, userInfo } from 'node:os'
 import { join, relative } from 'node:path'
 import { test } from 'node:test'
+import * as core from '../src/index.ts'
 import { macLauncher } from '../src/router/index.ts'
 import { commandRunner, createMacLauncher, launchEnvironment } from '../src/router/session.ts'
 import type { Ran, Run } from '../src/router/session.ts'
@@ -348,9 +349,32 @@ test('a launch starts the bundle its lookup found, by path, and looks the app up
   await assert.rejects(launcher.launch('Calculator', { activate: false }), refused({ code: 'unavailable', message: 'could not open Calculator: The application cannot be opened.', detail: { reason: 'launch_failed' } }))
 })
 
+test('an app is asked to quit by its bundle id, which is the script\'s one argument and never an option of osascript', async () => {
+  const calls: string[][] = []
+  let quits = true
+  const launcher = createMacLauncher(async (file, args) => {
+    calls.push([file, ...args])
+    return { ok: quits, stdout: '', stderr: quits ? '' : 'execution error: Application isn’t running. (-600)' }
+  })
+  // The script is the same for every app. The bundle id comes after `--`, alone and last, so one that begins with a
+  // dash is still the app and not an option: without `--`, `-lJavaScript` would choose the script's language.
+  const script = ['-e', 'on run argv', '-e', 'ignoring application responses', '-e', 'tell application id (item 1 of argv) to quit', '-e', 'end ignoring', '-e', 'end run']
+  for (const bundle of ['org.example.ferry-timetable', '-lJavaScript', '-e', '--', '-']) {
+    await launcher.quit!(bundle)
+    assert.deepEqual(calls.pop(), ['/usr/bin/osascript', ...script, '--', bundle], bundle)
+  }
+  // What osascript says of a quit it could not ask for comes back in its words.
+  quits = false
+  await assert.rejects(launcher.quit!('org.example.ferry-timetable'), refused({ code: 'unavailable', message: 'could not quit org.example.ferry-timetable: execution error: Application isn’t running. (-600)', detail: { reason: 'quit_failed' } }))
+})
+
 test('the launcher\'s commands are given who the person is and how text is written, and nothing else of the host\'s', () => {
   const person = userInfo()
   const who = { HOME: person.homedir, USER: person.username, LOGNAME: person.username, ...(person.shell ? { SHELL: person.shell } : {}) }
+  // The temporary folder macOS keeps for the person, as macOS itself says it here. Where there is no macOS to ask, none.
+  const temporary = process.platform === 'darwin' ? execFileSync('/usr/bin/getconf', ['DARWIN_USER_TEMP_DIR'], { encoding: 'utf8' }).trim() : undefined
+  if (process.platform === 'darwin') assert.ok(temporary?.startsWith('/'), 'macOS names the folder')
+  const own = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', ...who, ...(temporary ? { TMPDIR: temporary } : {}) }
   // A host as an agent's often is: its own path and home, a key, a proxy, the person's ssh agent, and variables that
   // change how whatever is started with them runs.
   const host = {
@@ -359,12 +383,45 @@ test('the launcher\'s commands are given who the person is and how text is writt
     FERRY_TIMETABLE_API_TOKEN: 'not-a-real-token', HTTPS_PROXY: 'http://proxy.example:8080', SSH_AUTH_SOCK: '/tmp/ferry-agent.sock',
     NODE_OPTIONS: '--require /tmp/ferry.js', ELECTRON_RUN_AS_NODE: '1', DYLD_INSERT_LIBRARIES: '/tmp/ferry.dylib',
   }
-  assert.deepEqual(launchEnvironment(host), { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', ...who, LANG: 'en_GB.UTF-8', LC_CTYPE: 'en_GB.UTF-8', __CF_USER_TEXT_ENCODING: '0x1F5:0x0:0x2' })
-  // The temporary folder macOS keeps for the person goes along, by either of its names. Any other is the host's own.
-  for (const folder of ['/var/folders/ab/cdefgh/T/', '/private/var/folders/ab/cdefgh/T/']) assert.equal(launchEnvironment({ TMPDIR: folder }).TMPDIR, folder)
-  for (const folder of ['/tmp/', '/private/tmp/ferry/', '/opt/var/folders/ab/cdefgh/T/', 'var/folders/ab/cdefgh/T/', '']) assert.equal(launchEnvironment({ TMPDIR: folder }).TMPDIR, undefined, folder)
+  assert.deepEqual(launchEnvironment(host), { ...own, LANG: 'en_GB.UTF-8', LC_CTYPE: 'en_GB.UTF-8', __CF_USER_TEXT_ENCODING: '0x1F5:0x0:0x2' })
+  // The temporary folder is asked of macOS and is never the host's word: not a folder of the host's own, not one
+  // that only begins like the person's and leaves it by `..`, not another account's, and no other that looks right.
+  for (const folder of ['/tmp/', '/private/tmp/ferry/', '/var/folders/../../tmp/ferry-scratch/', '/private/var/folders/ab/../../../tmp/ferry-scratch/',
+    '/var/folders/zz/another-account/T/', '/var/folders/ab/cdefgh/T/', '/private/var/folders/ab/cdefgh/T/', '/opt/var/folders/ab/cdefgh/T/', 'var/folders/ab/cdefgh/T/', '']) {
+    assert.equal(launchEnvironment({ TMPDIR: folder }).TMPDIR, temporary, folder)
+  }
+  // Of the host's variables only how text is written goes along, and only a value that is the name of a locale.
+  // `UTF-8` alone is one: macOS has it as a locale for the kind of characters, and a terminal may set it.
+  for (const name of ['C', 'POSIX', 'C.UTF-8', 'UTF-8', 'en', 'en_GB', 'en_GB.UTF-8', 'zh_Hant_TW.UTF-8', 'sr_RS.UTF-8@latin', 'de_DE.ISO8859-15']) {
+    assert.deepEqual(launchEnvironment({ LANG: name, LC_ALL: name, LC_MESSAGES: name }), { ...own, LANG: name, LC_ALL: name, LC_MESSAGES: name }, name)
+  }
+  for (const text of ['ferry-token-1234 is no locale', 'not-a-real-token', 'x'.repeat(40), 'en_GB.UTF-8\nFERRY_TIMETABLE_MODE=night', 'en_GB.UTF-8 ', ' en_GB.UTF-8', '/tmp/ferry-home', 'EN_gb', 'en_GB.', 'en_GB@', 'UTF-16', 'utf-8', 'UTF-8.en_GB', 'UTF-8@latin']) {
+    assert.deepEqual(launchEnvironment({ LANG: text, LC_ALL: text, LC_MESSAGES: text, LC_TIME: text, __CF_USER_TEXT_ENCODING: text }), own, JSON.stringify(text))
+  }
+  // The person's text encoding is three numbers, the first of them the user id.
+  for (const numbers of ['0x1F5:0x0:0x2', '0x1F5:0:0', '0x0:0x8000100:0x8000100']) assert.equal(launchEnvironment({ __CF_USER_TEXT_ENCODING: numbers }).__CF_USER_TEXT_ENCODING, numbers)
+  for (const text of ['0x1F5', '1F5:0:0', '0x1F5:0x0:0x2:0x3', '0x1F5:ferry:0', '0x1F5:0x0:0x2\n']) assert.deepEqual(launchEnvironment({ __CF_USER_TEXT_ENCODING: text }), own, JSON.stringify(text))
+  // A variable the list does not have stays behind, whatever it holds and however it is named.
+  assert.deepEqual(launchEnvironment({ LC_PAPER: 'en_GB.UTF-8', LC_IDENTIFICATION: 'en_GB.UTF-8', LANGUAGE: 'en_GB' }), own)
   // A host with no variables at all: the commands still know whose they are.
-  assert.deepEqual(launchEnvironment({}), { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', ...who })
+  assert.deepEqual(launchEnvironment({}), own)
+})
+
+test('a host that brings a launcher of its own can give its commands what the session\'s launcher gives its own', async () => {
+  // The session has no say in what a launcher a host hands it runs its commands with. So what a host needs to keep
+  // to the same rule is exported where it imports the session from: the environment, a way to run commands with
+  // it, and the launcher over a way to run commands.
+  assert.equal(core.launchEnvironment, launchEnvironment)
+  assert.equal(core.commandRunner, commandRunner)
+  assert.equal(core.createMacLauncher, createMacLauncher)
+  assert.equal(core.macLauncher, macLauncher)
+  assert.equal('FERRY_TIMETABLE_API_TOKEN' in core.launchEnvironment({ FERRY_TIMETABLE_API_TOKEN: 'not-a-real-token' }), false)
+  // The launcher over a host's own way to run commands, by the types a host has for it.
+  const ran: string[] = []
+  const run: core.Run = async (file): Promise<core.Ran> => { ran.push(file); return { ok: true, stdout: '{}', stderr: '' } }
+  const launcher: core.AppLauncher = core.createMacLauncher(run)
+  assert.equal(await launcher.bundleOf('Ferry Timetable'), undefined)
+  assert.deepEqual(ran, ['/usr/bin/osascript'])
 })
 
 test('a command the launcher runs sees none of what the host carries', mac, async t => {

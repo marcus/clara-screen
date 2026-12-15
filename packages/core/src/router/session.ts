@@ -7,7 +7,7 @@
  * Porcelain is `intent()`, `open()` and `quit()`. Plumbing is `windows`, `look`, `ax`, `act`, `vla`, `cdp` and `health`.
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir, userInfo } from 'node:os'
@@ -730,6 +730,14 @@ export interface QuitResult {
   /** The windows it still shows, a save sheet among them: what to act on when `quit` is false. */
   windows: WindowInfo[]; waitedMs: number; timedOut?: boolean
 }
+/**
+ * How `open` and `quit` find, start and stop apps (`SessionOptions.launcher`). The session's own is `macLauncher`,
+ * whose commands run with a short environment of their own and none of the host's (`launchEnvironment`). A
+ * launcher a host hands in is the host's own: the session has no say in what its commands are run with, and an
+ * app that `open` starts gets what `open` was run with. Give its commands `launchEnvironment()`, run them through
+ * `commandRunner()`, or build the launcher with `createMacLauncher(run)` over a `Run` that does. Otherwise the
+ * apps it starts carry everything the host carries.
+ */
 export interface AppLauncher {
   /**
    * The bundle id of an app, by its name, by the full path of its bundle or by the bundle id itself, without
@@ -738,7 +746,10 @@ export interface AppLauncher {
    * app bundle that has no bundle id.
    */
   bundleOf(app: string): Promise<string | undefined>
-  /** Starts it, or brings it forward when it runs already and `activate` is set. */
+  /**
+   * Starts it, or brings it forward when it runs already and `activate` is set. An app that is started is handed
+   * the environment of the command that started it, so that command is run with `launchEnvironment()`.
+   */
   launch(app: string, options: { activate: boolean }): Promise<void>
   /** Asks the app with this bundle id to quit, without waiting for it: it may stop to ask about unsaved changes. */
   quit?(bundle: string): Promise<void>
@@ -872,8 +883,38 @@ function heldActed<T>(acted: T): T {
 /** How a command went: whether it ended well, what it printed, and whether it was stopped for taking too long. */
 export interface Ran { ok: boolean; stdout: string; stderr: string; timedOut?: true }
 export type Run = (file: string, args: string[]) => Promise<Ran>
-/** How text is written, which says nothing of the host: kept for the launcher's commands and the apps they start. */
-const LOCALE = ['LANG', 'LC_ALL', 'LC_COLLATE', 'LC_CTYPE', 'LC_MESSAGES', 'LC_MONETARY', 'LC_NUMERIC', 'LC_TIME', '__CF_USER_TEXT_ENCODING']
+/** The system's own path: what launchd gives an app a person starts. */
+const SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
+/**
+ * How text is written. These are the one thing the launcher's commands and the apps they start are given from the
+ * host's variables, and only a value that is what its variable holds: the name of a locale, or the three numbers
+ * of the person's text encoding. Anything else in one of them is left out, so no other text of the host's rides
+ * along under a locale's name.
+ */
+const LOCALE = ['LANG', 'LC_ALL', 'LC_COLLATE', 'LC_CTYPE', 'LC_MESSAGES', 'LC_MONETARY', 'LC_NUMERIC', 'LC_TIME']
+/**
+ * A locale's name: `C` or `POSIX`, or a language with a script and a territory or without, then a codeset and a
+ * modifier or neither. Or `UTF-8` alone, which macOS has as a locale of its own for the kind of characters.
+ */
+const LOCALE_NAME = /^(?:UTF-8|(?:C|POSIX|[a-z]{2,3}(?:_[A-Za-z0-9]{2,8}){0,2})(?:\.[A-Za-z0-9-]{1,16})?(?:@[A-Za-z0-9]{1,16})?)$/
+/** The person's text encoding, as the login session gives it to every process: the user id and two numbers. */
+const TEXT_ENCODING = /^0x[0-9A-Fa-f]{1,8}(?::(?:0x)?[0-9A-Fa-f]{1,8}){1,2}$/
+/**
+ * The temporary folder macOS keeps for the person, asked of the system once and never read from the host's
+ * `TMPDIR`: a host can have any folder there, one of its own or another account's. Undefined where there is none
+ * to ask for or the question got no answer: the commands then run without one, and what they start asks macOS.
+ */
+let personTemporary: string | undefined | null = null
+function temporaryFolder(): string | undefined {
+  if (personTemporary !== null) return personTemporary
+  personTemporary = undefined
+  if (process.platform !== 'darwin') return undefined
+  try {
+    const said = execFileSync('/usr/bin/getconf', ['DARWIN_USER_TEMP_DIR'], { encoding: 'utf8', timeout: 2_000, env: { PATH: SYSTEM_PATH }, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+    if (said.startsWith('/') && !said.includes('\n')) personTemporary = said
+  } catch { /* no answer: no folder is named */ }
+  return personTemporary
+}
 /**
  * The environment the launcher's commands run in. A command that is run with no environment named gets the host's
  * whole one, and an app that `open` starts is handed the environment `open` was run with (its manual: "Opened
@@ -881,11 +922,16 @@ const LOCALE = ['LANG', 'LC_ALL', 'LC_COLLATE', 'LC_CTYPE', 'LC_MESSAGES', 'LC_M
  * path"). So an app that is started for an agent would carry what the host carries: its settings, the variables of
  * whatever started the host, any token or key among them, and variables that change how an app runs, such as
  * `NODE_OPTIONS`. The commands get what a person's own launch gives an app instead: who the person is and where
- * their home is, from the account record and not from the host's variables, the system's own path, the temporary
- * folder macOS keeps for the person, and how text is written. Nothing else of the host's goes with them.
+ * their home is, from the account record and not from the host's variables, the system's own path, and the
+ * temporary folder macOS keeps for the person, asked of macOS. From the host's variables come the names of the
+ * locales it runs in and nothing else (`LOCALE`).
+ *
+ * It is what the session's own launcher gives every command (`commandRunner`). A host that hands the session a
+ * launcher of its own (`SessionOptions.launcher`) runs its own commands, and gives them this, or its apps start
+ * with everything the host carries.
  */
 export function launchEnvironment(host: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const env: Record<string, string> = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' }
+  const env: Record<string, string> = { PATH: SYSTEM_PATH }
   try {
     const user = userInfo()
     env.HOME = user.homedir
@@ -893,12 +939,14 @@ export function launchEnvironment(host: NodeJS.ProcessEnv = process.env): Record
     env.LOGNAME = user.username
     if (user.shell) env.SHELL = user.shell
   } catch { /* no account record to read: the commands run without these */ }
-  // The folder macOS gives every process of the person's. Any other value is a folder of the host's own.
-  if (host.TMPDIR && /^(?:\/private)?\/var\/folders\//.test(host.TMPDIR)) env.TMPDIR = host.TMPDIR
+  const temporary = temporaryFolder()
+  if (temporary) env.TMPDIR = temporary
   for (const name of LOCALE) {
     const value = host[name]
-    if (value) env[name] = value
+    if (value && LOCALE_NAME.test(value)) env[name] = value
   }
+  const encoding = host.__CF_USER_TEXT_ENCODING
+  if (encoding && TEXT_ENCODING.test(encoding)) env.__CF_USER_TEXT_ENCODING = encoding
   return env
 }
 /**
@@ -1029,7 +1077,8 @@ export function createMacLauncher(exec: Run = commandRunner()): AppLauncher {
     },
     async quit(bundle) {
       // Not waiting for the app's answer: one that stops to ask about unsaved changes would hold this until it timed out.
-      const r = await exec('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'ignoring application responses', '-e', 'tell application id (item 1 of argv) to quit', '-e', 'end ignoring', '-e', 'end run', bundle])
+      // After `--` the bundle id is the script's one argument, never an option of osascript, as for the lookups.
+      const r = await exec('/usr/bin/osascript', ['-e', 'on run argv', '-e', 'ignoring application responses', '-e', 'tell application id (item 1 of argv) to quit', '-e', 'end ignoring', '-e', 'end run', '--', bundle])
       if (!r.ok) throw new ScreenRefusal('unavailable', `could not quit ${bundle}: ${r.stderr}`, { detail: { reason: 'quit_failed' } })
     },
     isRunning: bundle => appRuns(exec, bundle),

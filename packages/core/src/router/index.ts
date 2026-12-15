@@ -9,3 +9,8 @@ export type { AppLauncher, ClipboardRequest, ClipboardResult, AxElement, AxOptio
 export { DesktopSession, SENSITIVE_BUNDLES, TEXT_COLUMNS, macLauncher } from './session.ts'
 export type { AddressProbe, HostRefusal, WebAddress } from './web-address.ts'
 export { WEB_ADDRESS_MAX, machineAddresses, refuseHost, webAddress } from './web-address.ts'
+// The launcher and its parts, for a host that hands the session a launcher of its own: `launchEnvironment` is what
+// its commands are to be run with, `commandRunner` runs them so, and `createMacLauncher` is the launcher over a
+// way to run commands.
+export type { Ran, Run } from './session.ts'
+export { commandRunner, createMacLauncher, launchEnvironment } from './session.ts'
