@@ -31,7 +31,7 @@ import { Leases, listedAs, shownName, type EndReason } from '../leases.ts'
 import type { Lease, LeaseKey } from '../leases.ts'
 import { PolicyEngine, isActClass, refusalFor } from '../policy/index.ts'
 import { guardedHelper, pinAction } from './target-facts.ts'
-import type { ActionClass, PolicyConfig, TargetFacts } from '../policy/index.ts'
+import type { ActionClass, PolicyConfig, PolicyDecision, PolicyRequest, TargetFacts } from '../policy/index.ts'
 import { Shots, shotRegion, windowPoint, windowRegion } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { ScreenRefusal, auditCaller } from '../types.ts'
@@ -754,6 +754,26 @@ export interface AppLauncher {
   installed?(): Promise<string[]>
 }
 export interface SessionHealth { surface: SurfaceTarget; backends: HealthReport; blocker?: BlockerInfo; leases: { key: LeaseKey; caller: string; since: number }[]; profile: string }
+
+/** What a preview of a policy decision was made without (`DesktopSession.previewPolicy`). */
+export type PolicyLeftOut = 'app' | 'window' | 'userActivity' | 'target'
+/** A policy decision that nobody was asked about and no call was made for. */
+export interface PolicyPreview extends PolicyDecision {
+  /**
+   * What the decision was made without, so that it is not taken for the call's:
+   * - `app`: neither a window nor a bundle id was given. No app's rule was applied (hidden, look-only, ask first),
+   *   and no app was looked for on the sensitive list.
+   * - `window`: no window was given. Whether it shows a page held to another app's rule, or is one of the system's
+   *   own that has no app id, is not in the decision.
+   * - `userActivity`: a foreground act under a profile that gives the foreground only while the person is idle,
+   *   decided without what the session knows of the person and without the helper's own asking for the foreground:
+   *   on what the request said of the person, or, for a window, before the session has watched long enough to know.
+   * - `target`: the session decides each act on the element it goes to (a target policy), and only the act reads it.
+   *
+   * Absent when nothing was: the decision is then the one a call of that class on that window gets at this moment.
+   */
+  leftOut?: PolicyLeftOut[]
+}
 
 /**
  * The lock screen and the system's own password, Touch ID, privacy consent and Gatekeeper prompts: every window
@@ -1557,22 +1577,16 @@ export class DesktopSession {
     if (isActClass(actionClass)) this.refuseStopped(caller)
     // When the live helper owns foreground handoff prompting, let `lease_set` decide (auto-pass if idle, show the
     // non-activating pill if the user is active) rather than pre-blocking or sleeping idleMs before asking.
-    const foregroundHandoff = actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
+    const foregroundHandoff = this.handsOverForeground(actionClass)
     if (actionClass === 'act.foreground' && !foregroundHandoff && this.userActive() === undefined && this.watchingSince !== undefined && !this.options.userActive) {
       // Just connected: watch for input for the idle window instead of guessing either way.
       await sleep(Math.max(0, this.idleMs - (this.now() - this.watchingSince!)))
       // The person may have used that time to stop the caller.
       this.refuseStopped(caller)
     }
-    const userActive = this.userActive()
-    const request = {
-      caller, actionClass,
+    const request: PolicyRequest = {
+      ...this.policyRequest(caller, actionClass, info),
       ...(approvedEarlier ? { approvedEarlier } : {}),
-      ...(info?.bundle ? { bundle: info.bundle } : {}),
-      ...unidentified(info),
-      ...(info?.systemChrome ? { systemChrome: true } : {}),
-      ...(foregroundHandoff ? { foregroundHandoff: true } : {}),
-      ...(userActive !== undefined ? { userActive } : {}),
       ...(facts ? { facts } : targetDescription ? { targetDescription } : {}),
     }
     if (beforeAsking && this.policy.evaluate(request).effect === 'prompt') beforeAsking()
@@ -1591,9 +1605,67 @@ export class DesktopSession {
     throw blocker ? new ScreenRefusal(refusal.code, refusal.message, { ...(refusal.retryable !== undefined ? { retryable: refusal.retryable } : {}), detail: { ...refusal.detail, blocker } }) : refusal
   }
 
+  /** Whether the helper asks the person for the foreground itself, so that policy lets a foreground act through to it. */
+  private handsOverForeground(actionClass: ActionClass): boolean {
+    return actionClass === 'act.foreground' && Boolean(this.registry.helper) && this.options.promptForeground !== false && !this.options.userActive
+  }
+
+  /**
+   * What policy is asked about a call of this class on this window: the window's own facts (its app, a page held to
+   * another app's rule, one of the system's own windows) and what the session knows of the person. `authorize` asks
+   * this and a preview asks it too (`previewPolicy`), so the two cannot come apart.
+   */
+  private policyRequest(caller: Caller, actionClass: ActionClass, info?: WindowInfo): PolicyRequest {
+    const userActive = this.userActive()
+    return {
+      caller, actionClass,
+      ...(info?.bundle ? { bundle: info.bundle } : {}),
+      ...unidentified(info),
+      ...(info?.systemChrome ? { systemChrome: true } : {}),
+      ...(this.handsOverForeground(actionClass) ? { foregroundHandoff: true } : {}),
+      ...(userActive !== undefined ? { userActive } : {}),
+    }
+  }
+
   /** The class an act on this app is decided under, for a preview as for the act: `act.sensitive` on a sensitive app, whatever was asked. */
   actionClassFor(actionClass: ActionClass, bundle?: string): ActionClass {
     return isActClass(actionClass) && bundle !== undefined && this.sensitive.has(bundle.toLowerCase()) ? 'act.sensitive' : actionClass
+  }
+
+  /**
+   * What policy would decide for a call of this class, with nobody asked and nothing written to the trail.
+   *
+   * With `window` it is the decision the call gets at this moment. The window is read as a call reads it, so one
+   * that is not there, or that nothing may be asked of, is refused as the call is. Policy is then asked what
+   * `authorize` asks: with the window's app, a page held to another app's rule, one of the system's own windows,
+   * and what the session knows of the person. The window says which app it is and the session knows the person, so
+   * `bundle` and `userActive` are refused beside it. The clipboard is the person's and no app's: its class is
+   * decided with no app, as a clipboard call decides it, and a copy from a window is an act in it besides.
+   *
+   * Without a window it is decided on what the request says and on nothing of the session's: the class, the
+   * caller's profile, the rule of the app whose `bundle` is given, `userActive` as given. `leftOut` then says what
+   * that left out (see PolicyPreview).
+   */
+  async previewPolicy(caller: Caller, actionClass: ActionClass, at: { window?: number; bundle?: string; userActive?: boolean } = {}): Promise<PolicyPreview> {
+    const leftOut: PolicyLeftOut[] = []
+    let request: PolicyRequest
+    if (at.window !== undefined) {
+      if (at.bundle !== undefined || at.userActive !== undefined) {
+        throw new ScreenRefusal('bad_request', 'a preview for a window takes the app from the window and the person\'s activity from the session: leave out bundle and userActive, or leave out window')
+      }
+      const info = await this.windowInfo(at.window)
+      request = actionClass === 'clipboard' ? this.policyRequest(caller, actionClass) : this.policyRequest(caller, this.actionClassFor(actionClass, info.bundle), info)
+    } else {
+      request = { caller, actionClass: this.actionClassFor(actionClass, at.bundle), ...(at.bundle !== undefined ? { bundle: at.bundle } : {}), ...(at.userActive !== undefined ? { userActive: at.userActive } : {}) }
+      // A clipboard call is decided with no app and no window, so a preview of its class left neither out.
+      if (actionClass !== 'clipboard') leftOut.push(...(at.bundle === undefined ? ['app' as const] : []), 'window')
+    }
+    const decision = this.policy.evaluate(request)
+    // Whether the person is idle decides a foreground act under an idle-only profile, unless the helper asks them itself.
+    const idleOnly = request.actionClass === 'act.foreground' && this.policy.profileFor(caller).profile.idleOnlyForeground === true
+    if (idleOnly && !request.foregroundHandoff && (at.window === undefined || request.userActive === undefined)) leftOut.push('userActivity')
+    if (isActClass(request.actionClass) && this.policy.requiresFacts) leftOut.push('target')
+    return { ...decision, ...(leftOut.length ? { leftOut } : {}) }
   }
 
   private actClass(info: WindowInfo, foreground: boolean, sensitive = false): ActionClass {

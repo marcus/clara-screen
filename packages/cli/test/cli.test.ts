@@ -304,7 +304,8 @@ test('policy show, profiles and check print the engine\'s answers as JSON', asyn
   assert.equal((await run(...OFF, '--profile', 'readonly', 'policy', 'show')).json.profile.name, 'readonly')
 
   const idle = await run(...OFF, 'policy', 'check', '--class', 'act.foreground', '--bundle', 'com.apple.Mail', '--user-idle', '--compact')
-  assert.deepEqual(idle.json, { effect: 'allow', reason: 'the default profile (concurrent) allows act.foreground', profile: 'concurrent', matchedRule: 'profile:concurrent:act.foreground', requireApproval: false })
+  // Decided on what the command says and with no window: the reply names what that left out.
+  assert.deepEqual(idle.json, { effect: 'allow', reason: 'the default profile (concurrent) allows act.foreground', profile: 'concurrent', matchedRule: 'profile:concurrent:act.foreground', requireApproval: false, leftOut: ['window', 'userActivity'] })
   assert.equal(idle.out.includes('\n'), false, '--compact is one line')
   // One line is also what a reader that is not a terminal gets unasked. --pretty asks for the indented form.
   const check = [...OFF, 'policy', 'check', '--class', 'act.foreground', '--bundle', 'com.apple.Mail', '--user-idle']
@@ -340,6 +341,40 @@ test('policy show, profiles and check print the engine\'s answers as JSON', asyn
   assert.deepEqual([bad.code, bad.json.error.code], [1, 'bad_request'])
   const noProfile = await run(...OFF, '--profile', 'cowboy', 'policy', 'show')
   assert.deepEqual([noProfile.code, noProfile.json.error.code], [1, 'bad_config'])
+})
+
+test('a policy check for a window is decided as a call on that window is, and a check without one says what it left out', async () => {
+  const { helper, rt } = await runtime()
+  const check = async (args: object) => await callTool(rt, 'desktop_policy', { action: 'check', ...args }) as Record<string, unknown>
+  // Notes is look-only in the policy file. A check that names no app says allow for a read, and what it went without.
+  const bare = await check({ actionClass: 'observe.pixels' })
+  assert.deepEqual([bare.effect, bare.leftOut], ['allow', ['app', 'window']])
+  // For the window the answer is the call's: the act is refused there, and nothing was left out.
+  const notes = await check({ actionClass: 'act.background', window: 12 })
+  assert.deepEqual([notes.effect, notes.code, notes.matchedRule, 'leftOut' in notes], ['deny', 'look_only', 'bundle:com.apple.Notes:look', false])
+  await assert.rejects(callTool(rt, 'desktop_act', { act: 'press', window: 12, target: { ref: 'e3' } }), refusedAs('look_only'))
+  // The foreground: this server's helper asks the person itself, so policy lets the act through to it. Named by
+  // its app alone, the check goes by what it is told of the person, which is nothing here, and says so.
+  const front = await check({ actionClass: 'act.foreground', window: 11 })
+  assert.deepEqual([front.effect, front.matchedRule, 'leftOut' in front], ['allow', 'profile:concurrent:act.foreground', false])
+  const named = await check({ actionClass: 'act.foreground', bundle: 'com.apple.Mail' })
+  assert.deepEqual([named.effect, named.code, named.leftOut], ['deny', 'user_active', ['window', 'userActivity']])
+  // A window takes neither beside it, and one that is not there is refused as a call on it is.
+  await assert.rejects(check({ actionClass: 'act.background', window: 12, bundle: 'com.apple.Notes' }), /leave out bundle and userActive, or leave out window/)
+  await assert.rejects(check({ actionClass: 'act.foreground', window: 11, userActive: false }), refusedAs('bad_request'))
+  await assert.rejects(check({ actionClass: 'act.background', window: 99 }), refusedAs('no_window'))
+  await assert.rejects(check({ actionClass: 'act.background', window: 'front' }), refusedAs('bad_request'))
+  // Nothing was sent and nothing is held for a check.
+  assert.deepEqual([helper.of('act').length, helper.of('lease_set').length], [0, 0])
+  rt.session.close()
+
+  // From the command line the window goes to the tool as a number, and no word stands in for one.
+  assert.deepEqual(toolCall(['policy', 'check'], { class: 'act.background', window: '12' }), { name: 'desktop_policy', args: { action: 'check', actionClass: 'act.background', window: 12 } })
+  const worded = await run(...OFF, 'policy', 'check', '--class', 'act.background', '--window', 'foreground')
+  assert.deepEqual([worded.code, worded.out, worded.err.split('\n')[0]], [2, '', 'clara-screen: --window must be a number'])
+  // With no helper a window cannot be read, and the check says so as a call on it does.
+  const off = await run(...OFF, 'policy', 'check', '--class', 'act.background', '--window', '12')
+  assert.deepEqual([off.code, off.json.error.code], [1, 'unavailable'])
 })
 
 test('a policy file with an app rule that cannot be read answers no check, where it used to answer allow', async () => {

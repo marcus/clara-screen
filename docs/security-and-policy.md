@@ -77,6 +77,23 @@ node packages/cli/src/cli.ts --socket off --profile readonly policy check --clas
 
 The preview evaluates rules without requesting approval or acquiring a lease. It decides an action on one of those system prompts as sensitive, whichever input class you name, as the session would. Check warnings after edits. Restart long-running clients to reload configuration.
 
+Name a window to get the decision a call on it gets at that moment.
+
+```sh
+clara-screen policy check --class act.background --window 12
+```
+
+The window is read as a call reads it, so one that is not there, or that nothing may be asked of, is refused as the call is. The decision is then made with what a call brings: the window's app and its rule, a page held to another app's rule, one of the system's own windows that has no app id, and what the session knows of the person, which is whether they are idle, or that the helper asks them for the foreground itself. The window says which app it is and the session knows the person, so `--bundle`, `--user-active` and `--user-idle` are refused beside it. Nobody is asked, and nothing is written to the audit trail.
+
+Without a window the preview is decided on what the command says and on nothing of the session's. `leftOut` in the reply then names what the decision was made without, so that it is not taken for the call's:
+
+- `app`: no bundle id was given either. No app's rule was applied (hidden, look-only, ask first), and no action was decided as sensitive for one of the system's prompts.
+- `window`: whether the window shows a page held to another app's rule, or is one of the system's own that has no app id.
+- `userActivity`: a foreground action under a profile that gives the foreground only while the person is idle, decided on what the command said of the person. The session's own knowledge of them, and the helper's asking for the foreground, were not used. For a window it appears only while a session that has just connected does not know yet: a call waits to learn it, and a preview does not.
+- `target`: the session decides each action on the element it goes to (see [Target policy](target-policy.md)), and only the action reads that element.
+
+A read that such a preview allows can still be refused for the window of a hidden app, and a preview with no `leftOut` is the call's decision. The `clipboard` class is decided with no app, as a clipboard call decides it, so it leaves neither out. A copy from a window is an action in it besides: preview that under its own class. A stop, a window another caller holds and a ref that went stale are not policy, and no preview has them.
+
 A key the file or one of its profiles does not take, such as a misspelt `defaultProfile`, stops the CLI and the MCP server with `bad_config`. A misspelt rule has no stricter reading to fall to: left unread, it is the default instead of the rule that was meant. The error names the key and the one it plainly meant. A key that begins with `$` or `_`, such as `$schema`, `$comment` or `_comment`, is yours: the file and a profile in it may carry them, and they are passed over.
 
 The MCP server does not start on an option it does not take, such as a misspelt `--profile`, or on an empty value for one, such as `--policy ""` from a shell variable that is not set. Either would serve under the default instead of the rules that were meant.

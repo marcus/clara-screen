@@ -26,7 +26,9 @@ Commands
   launch-at-login [status|on|off]       check or change the installed menu app’s login setting
   health [--force]                      which backends work, blockers, leases, pointer model endpoints
   policy show|profiles|check            policy for this caller, or for another with --for <caller> [--trust-tier <tier>]
-                                        check takes --class, --bundle, --user-active|--user-idle
+                                        check takes --class, and --window N to decide as a call on that window is
+                                        decided now, or else --bundle and --user-active|--user-idle: leftOut in the
+                                        reply then names what the decision was made without
   clipboard read [--types] | write --text TEXT | copy --window N [--types]
   windows [--app Numbers] [--title-contains text] [--on-screen-only] [--wait-ms n] [--gone] [--lines] [--no-system-chrome]
           [--orient [--look]]
@@ -353,7 +355,7 @@ const WORDS: Readonly<Record<string, string>> = {
 /** The options each command reads, beside those. install-skill checks its own. */
 export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: ['structured-content'],
-  health: ['force'], policy: ['class', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
+  health: ['force'], policy: ['class', 'window', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
   windows: ['app', 'title-contains', 'on-screen-only', 'wait-ms', 'gone', 'lines', 'no-system-chrome', 'orient', 'look'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
   open: ['app', 'url', 'no-reuse', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
@@ -537,7 +539,8 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
     case 'policy': {
       const action = sub ?? 'show'
       const userActive = flags['user-active'] ? true : flags['user-idle'] ? false : undefined
-      return { name: 'desktop_policy', args: defined({ action, actionClass: text(flags, 'class'), bundle: text(flags, 'bundle'), userActive, caller: text(flags, 'for'), trustTier: text(flags, 'trust-tier') }) }
+      // A window that is not a number is refused here: `foreground` names a lease, and no window to decide for.
+      return { name: 'desktop_policy', args: defined({ action, actionClass: text(flags, 'class'), window: number(flags, 'window'), bundle: text(flags, 'bundle'), userActive, caller: text(flags, 'for'), trustTier: text(flags, 'trust-tier') }) }
     }
     case 'look': {
       const crop = text(flags, 'crop')
