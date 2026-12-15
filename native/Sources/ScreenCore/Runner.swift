@@ -223,6 +223,13 @@ public protocol Platform: AnyObject {
   /// Includes disabled equivalents. Only a combination that no menu lists can use window events directly: a menu
   /// bar that was not read to the end may list it.
   func menuEquivalent(pid: Int32, combo: Keys.Combo) -> MenuEquivalent
+  /// The first item of the menu bar of the app that `item` belongs to, the bar that app names as its menu bar: the
+  /// Apple menu, whatever it is titled. Not an item of the bar its status items hang from. The app is the one the
+  /// element itself belongs to, whichever window it was reached through. `item` is nil for an app that names no
+  /// menu bar and for one that did not answer, and `answered` tells the two apart: an app too busy to say may have
+  /// a menu bar all the same. It has no default, so that no platform leaves the Apple menu to its title alone
+  /// unasked.
+  func firstMenuBarItem(appOf item: Element) -> (item: Element?, answered: Bool)
   /// Copies `text` to the pasteboard, presses Edit > Paste, and restores the prior pasteboard. Never called for secure fields.
   func pasteText(_ text: String, pid: Int32) -> String?
   func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void) -> String?
@@ -4432,13 +4439,13 @@ public final class Runner<P: Platform> {
   /// way down. Read off the element's own ancestors, so it is the path that is there, whatever names led to the
   /// element. `describe` gives it to a classifier as `menuPath`, and `checkMenuBarItem` refuses by it, so the two
   /// cannot name different menus. `step` runs before each read.
-  func menuItemsAbove(_ e: P.Element, step: () throws -> Void = {}) throws -> [NodeInfo] {
-    var above: [NodeInfo] = [], current = e
+  func menuItemsAbove(_ e: P.Element, step: () throws -> Void = {}) throws -> [(element: P.Element, info: NodeInfo)] {
+    var above: [(element: P.Element, info: NodeInfo)] = [], current = e
     for _ in 0..<15 {
       try step()
       guard let parent = platform.parent(current) else { break }
       guard let item = platform.info(parent) else { throw ScreenError(.staleRef, "the menu above the target could not be read; look again") }
-      if item.role == "AXMenuItem" || item.role == "AXMenuBarItem" { above.insert(item, at: 0) }
+      if item.role == "AXMenuItem" || item.role == "AXMenuBarItem" { above.insert((element: parent, info: item), at: 0) }
       else if item.role != "AXMenu" { break }
       current = parent
     }
@@ -4450,22 +4457,48 @@ public final class Runner<P: Platform> {
   /// window's own. Only an act on a ref comes here: a click by point or a key is not looked up in the menu bar.
   ///  - The Apple menu is the Mac's, not the app's. Restart, Shut Down and Sleep carry no shortcut for the session
   ///    shortcut check to catch, so the menu and everything in it is refused by where it sits, whatever the method.
+  ///    It is known by its title and by its place (isAppleMenu below).
   ///  - A command acts on the app's key window, which can be another document than this one, so Close, Save or
   ///    Export would land there. The key window is checked as it is for keys and for a shortcut's menu item, unless
   ///    the act itself brings the window forward. What acts on no window is let through: opening a menu from the
   ///    bar, opening a submenu, and cancelling.
   private func checkMenuBarItem(_ e: P.Element, _ info: NodeInfo, _ a: ActRequest, _ w: WindowInfo, foreground: Bool) throws {
     guard info.role == "AXMenuItem" || info.role == "AXMenuBarItem" else { return }
-    guard let top = try menuItemsAbove(e).first ?? (info.role == "AXMenuBarItem" ? info : nil), top.role == "AXMenuBarItem" else { return }
-    if AXTree.isAppleMenu(top) {
-      throw ScreenError(.badRequest, "the Apple menu is the Mac's, not \(w.app)'s (Restart, Shut Down, Log Out); nothing in it is pressed by ref",
-                        retryable: false, extra: ["reason": "apple_menu"])
+    var outermost = try menuItemsAbove(e).first
+    if outermost == nil, info.role == "AXMenuBarItem" { outermost = (element: e, info: info) }
+    guard let top = outermost, top.info.role == "AXMenuBarItem" else { return }
+    if try isAppleMenu(top.element, top.info) {
+      // Refused by where it stands, the refusal says which item was taken for it: an app whose bar starts with a
+      // menu of its own has that menu refused, and its caller is told why.
+      let title = top.info.label.isEmpty ? "" : " (\"\(AXTree.clean(top.info.label, 40))\")"
+      let said = AXTree.isAppleMenu(top.info)
+        ? "the Apple menu is the Mac's, not \(w.app)'s (Restart, Shut Down, Log Out); nothing in it is pressed by ref"
+        : "the first item of \(w.app)'s menu bar\(title) is the Apple menu, whatever it is titled: it is the Mac's (Restart, Shut Down, Log Out), and nothing in it is pressed by ref"
+      throw ScreenError(.badRequest, said, retryable: false, extra: ["reason": "apple_menu"])
     }
     // A status item's menu is reached through the menu bar's own window, which is nobody's key window.
     guard !w.systemChrome, info.role == "AXMenuItem", !foreground, [.press, .click, .action].contains(a.op) else { return }
     if a.op == .action, a.action.flatMap({ AXTree.resolveAction($0, in: info.actions) }) == "AXCancel" { return }
     if platform.children(e).contains(where: { platform.info($0)?.role == "AXMenu" }) { return }
     try checkKeyWindowForMenu(w)
+  }
+
+  /// Whether a menu bar item is the Apple menu: by its title, or by standing first in its app's menu bar, where
+  /// macOS puts the Apple menu whatever it is titled. The bar asked for is the one that the item's own app names
+  /// as its menu bar, whichever window the item was reached through. So a status item, which hangs from another
+  /// bar, is never the first of it, and neither is the first menu of a bar drawn inside a window.
+  ///  - An app that names no menu bar, or an empty one, leaves the title to go by, as before the place was asked.
+  ///  - An app that did not answer may have a menu bar all the same, so the item cannot be told from the Apple
+  ///    menu. The act is refused with nothing sent, and the same call may be taken the next time.
+  private func isAppleMenu(_ item: P.Element, _ info: NodeInfo) throws -> Bool {
+    if AXTree.isAppleMenu(info) { return true }
+    let first = platform.firstMenuBarItem(appOf: item)
+    if let found = first.item { return found == item }
+    guard first.answered else {
+      throw ScreenError(.failed, "the app did not answer which item stands first in its menu bar, so the Apple menu could not be told from the app's own menus and nothing was pressed; the app may be busy, so send the call again",
+                        extra: ["reason": "menu_unknown"])
+    }
+    return false
   }
 
   private func inWindow(_ p: CGPoint, _ w: WindowInfo) -> Bool {

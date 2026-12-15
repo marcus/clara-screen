@@ -12,7 +12,8 @@ private func command(_ label: String, _ keys: MenuShortcut? = nil, opens submenu
 
 /// The menu bar of a made-up app for ferry timetables. Every read is logged. A read the app answers costs `cost` on
 /// the clock. One it does not answer costs the two seconds a read is given and counts as unanswered, as it does in
-/// the helper's own sources.
+/// the helper's own sources. The bar starts with the Apple menu, as every app's does: a search passes it by, so its
+/// three elements are in none of the counts below.
 private final class TimetableMenus: AXSource {
   static let start = Date(timeIntervalSince1970: 3_000_000)
   var clock = TimetableMenus.start
@@ -21,6 +22,8 @@ private final class TimetableMenus: AXSource {
   var silentItems: Set<String> = []
   var silentInfo: Set<String> = []
   var disabled: Set<String> = []
+  /// Titles other than the ones below, by element: a Mac that titles its Apple menu otherwise, a menu named anew.
+  var titles: [String: String] = [:]
   private(set) var asked: [String] = []
   private(set) var unanswered = 0
   /// The elements that were asked for their items, in the order they were asked.
@@ -29,7 +32,10 @@ private final class TimetableMenus: AXSource {
   // As List is listed twice with one equivalent: in a submenu of File, and at the first level of View.
   // Duplicate and Car Deck share one at the first level of two menus.
   let nodes: [String: (NodeInfo, [String])] = [
-    "bar": (NodeInfo(role: "AXMenuBar"), ["app", "file", "edit", "view"]),
+    "bar": (NodeInfo(role: "AXMenuBar"), ["apple", "app", "file", "edit", "view"]),
+    "apple": barItem("Apple", "appleMenu"),
+    "appleMenu": menuOf("sleep"),
+    "sleep": command("Sleep", MenuShortcut(char: "K", modifiers: 2)),
     "app": barItem("Timetable", "appMenu"),
     "appMenu": menuOf("about", "services", "quit"),
     "about": command("About Timetable"),
@@ -66,6 +72,7 @@ private final class TimetableMenus: AXSource {
     clock += cost
     var node = nodes[e]!.0
     if disabled.contains(e) { node.enabled = false }
+    if let title = titles[e] { node.label = title }
     return node
   }
   func children(_ e: String) -> [String] {
@@ -141,8 +148,8 @@ final class MenuSearchTests: XCTestCase {
     XCTAssertEqual(hung.clock.timeIntervalSince(TimetableMenus.start), 6)
   }
 
-  /// The same bar, read at no cost, is read to the end: 28 elements, each asked for its attributes and for its
-  /// items, and the bar for its items. Only then does a search say that no menu lists the keys.
+  /// The same bar, read at no cost, is read to the end: 28 elements past the Apple menu, each asked for its
+  /// attributes and for its items, and the bar for its items. Only then does a search say that no menu lists the keys.
   func testABarThatIsReadToTheEndListsNoSuchCommand() {
     let whole = TimetableMenus()
     XCTAssertEqual(search(whole, "cmd+j"), .unlisted)
@@ -189,9 +196,39 @@ final class MenuSearchTests: XCTestCase {
     XCTAssertEqual(search(TimetableMenus(), "cmd+g", maxNodes: 16), .unread(.large))
     XCTAssertNil(MenuShortcuts.find(root: "bar", source: TimetableMenus(), combo: combo("cmd+g"), maxNodes: 16))
     XCTAssertEqual(search(TimetableMenus(), "cmd+a", maxNodes: 16), .found(element: "all", path: "Edit > Select All"))
-    // 28 elements are under the bar: a limit of 28 reads it to the end.
+    // 28 elements are under the bar past the Apple menu: a limit of 28 reads it to the end.
     XCTAssertEqual(search(TimetableMenus(), "cmd+j", maxNodes: 28), .unlisted)
     XCTAssertEqual(search(TimetableMenus(), "cmd+g", maxNodes: 28), .found(element: "next", path: "Edit > Find > Find Next"))
+  }
+
+  /// The first item of a menu bar is the Apple menu, whatever it is titled: a search passes it by before anything
+  /// is asked of it. Sleep's keys stand only there, so they are in no menu for a search, and the rest of the bar is
+  /// read to the end as it is without them.
+  func testTheFirstItemOfTheBarIsPassedByUnreadWhateverItsTitle() {
+    let inFirst = ["apple", "appleMenu", "sleep"]
+    for title in ["Apple", "Orchard", ""] {
+      let src = TimetableMenus(); src.titles["apple"] = title
+      XCTAssertEqual(search(src, "cmd+opt+k"), .unlisted, title)
+      XCTAssertEqual(src.asked.filter { read in inFirst.contains { read.hasSuffix(" " + $0) } }, [], "\(title): nothing was asked of the first item or of what is under it")
+      XCTAssertEqual(src.asked.count, 57, title)
+      // The lookup that takes disabled commands in is the same search.
+      let lookup = TimetableMenus(); lookup.titles["apple"] = title
+      XCTAssertEqual(ShortcutInventory(lookup).match(root: "bar", combo: combo("cmd+opt+k")), .unlisted, title)
+      XCTAssertNil(MenuShortcuts.find(root: "bar", source: lookup, combo: combo("cmd+opt+k")), title)
+    }
+    // The same keys on a command of another menu are found there.
+    let elsewhere = TimetableMenus(); elsewhere.titles["apple"] = "Orchard"
+    XCTAssertEqual(search(elsewhere, "cmd+t"), .found(element: "chart", path: "View > Tide Chart"))
+    // The second item is the app's own menu, whatever it is titled, and is searched like every other.
+    for title in ["Timetable", "Orchard", ""] {
+      let src = TimetableMenus(); src.titles["apple"] = "Orchard"; src.titles["app"] = title
+      XCTAssertEqual(search(src, "cmd+q"), .found(element: "quit", path: title.isEmpty ? "Quit Timetable" : "\(title) > Quit Timetable"), title)
+    }
+    // A menu titled "Apple" that does not stand first is passed by as it was: the title is read, its items are not.
+    let named = TimetableMenus(); named.titles["apple"] = "Orchard"; named.titles["view"] = "Apple"
+    XCTAssertEqual(search(named, "cmd+t"), .unlisted)
+    XCTAssertTrue(named.asked.contains("info view"))
+    XCTAssertFalse(named.itemsAsked.contains("view"))
   }
 
   /// The lookup that takes disabled commands in hands on what its source's app left unanswered, so that its

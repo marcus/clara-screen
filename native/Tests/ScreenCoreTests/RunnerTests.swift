@@ -277,6 +277,18 @@ final class FakeMac: Platform {
     if let searchedMenu { return searchedMenu(combo) }
     return unpressedMenu.map { ShortcutInventory($0).match(root: "bar", combo: combo) } ?? .unlisted
   }
+  /// The first item of an app's menu bar: of the element "bar", when a test has built a menu bar under that name.
+  /// Its items come in the order of their names, as `children` gives them. `noMenuBar` is an app that names no menu
+  /// bar, `silentBar` one that did not answer when it was asked, and `firstItemAsked` lists the elements whose app
+  /// was asked.
+  var noMenuBar = false
+  var silentBar = false
+  var firstItemAsked: [String] = []
+  func firstMenuBarItem(appOf item: String) -> (item: String?, answered: Bool) {
+    firstItemAsked.append(item)
+    if silentBar { return (nil, false) }
+    return (!noMenuBar && nodes["bar"]?.role == "AXMenuBar" ? children("bar").first : nil, true)
+  }
   var replacementMenuPath: String?
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String? {
     guard (replacementMenuPath ?? menu.first(where: { $0.0.matches(combo) })?.1) == path else { return nil }
@@ -2009,7 +2021,8 @@ final class SafetyTests: XCTestCase {
   /// the refusal is not retryable, and it says that the click went and what is known of it.
   func testNeedsForegroundSentNothingAndNamesMethodForeground() throws {
     let menus = FakeAX(nodes: [
-      "bar": (NodeInfo(role: "AXMenuBar"), ["undo", "redo"]),
+      "bar": (NodeInfo(role: "AXMenuBar"), ["apple", "undo", "redo"]),
+      "apple": (NodeInfo(role: "AXMenuBarItem", label: "Apple"), []),
       "undo": (NodeInfo(role: "AXMenuItem", label: "Undo", enabled: false, shortcut: MenuShortcut(char: "Z")), []),
       "redo": (NodeInfo(role: "AXMenuItem", label: "Redo", shortcut: MenuShortcut(char: "Y")), []),
     ])
@@ -2872,6 +2885,155 @@ final class AuditActionTests: XCTestCase {
     let e = error { try self.act(.press, self.ref("clear")) }
     XCTAssertEqual(e?.code, .staleRef)
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform clear") })
+  }
+
+  /// The Apple menu is the first item of the app's menu bar, whatever it is titled: on a Mac that titles it
+  /// otherwise, nothing in the bar is titled "Apple", and the menu is refused by where it stands.
+  func testTheFirstItemOfTheMenuBarIsRefusedByRefWhateverItsTitle() throws {
+    menuBar()
+    mac.nodes["apple"]!.label = "Orchard"
+    mac.nodes["appleMenu"]!.label = "Orchard"
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    let presses: [(String, ActOp, InputMethod)] = [
+      ("restart", .press, .auto), ("restart", .click, .ax), ("restart", .action, .auto), ("restart", .click, .foreground),
+      ("clear", .press, .auto), ("apple", .press, .auto),
+    ]
+    for (element, op, method) in presses {
+      let e = error { try self.act(op, self.ref(element)) { $0.action = "press"; $0.method = method } }
+      XCTAssertEqual(e?.code, .badRequest, "\(element) \(op.rawValue) \(method.rawValue)")
+      XCTAssertEqual(e?.extra["reason"] as? String, "apple_menu", element)
+      XCTAssertEqual(e?.retryable, false)
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, element)
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasSuffix("event") || $0.hasPrefix("activate") }, mac.log.joined(separator: ", "))
+    // The refusal says which item was taken for the Apple menu, and why.
+    XCTAssertEqual(error { try self.act(.press, self.ref("restart")) }?.detail,
+                   "the first item of Target's menu bar (\"Orchard\") is the Apple menu, whatever it is titled: it is the Mac's (Restart, Shut Down, Log Out), and nothing in it is pressed by ref")
+    // Closing it is always allowed, as it is for one titled "Apple".
+    _ = try verb("appleMenu", "cancel")
+    XCTAssertTrue(mac.log.contains("perform appleMenu AXCancel"))
+  }
+
+  /// Only the first item is taken for the Apple menu by where it stands. The second is the app's own menu, whatever
+  /// it is titled, and so is what is under it.
+  func testTheSecondItemOfTheMenuBarIsTheAppsOwnWhateverItsTitle() throws {
+    menuBar()
+    mac.nodes["apple"]!.label = "Orchard"
+    for title in ["File", "Orchard", ""] {
+      mac.nodes["file"]!.label = title
+      mac.log = []
+      _ = try act(.press, ref("file"))
+      _ = try act(.press, ref("close"))
+      XCTAssertTrue(mac.log.contains("perform file AXPress"), title)
+      XCTAssertTrue(mac.log.contains("perform close AXPress"), title)
+    }
+    // A menu titled "Apple" that does not stand first is refused as it was: the title still counts.
+    mac.nodes["file"]!.label = "Apple"
+    mac.log = []
+    XCTAssertEqual(error { try self.act(.press, self.ref("close")) }?.extra["reason"] as? String, "apple_menu")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") })
+    mac.nodes["file"]!.label = "File"
+
+    // For what is no item of a menu bar no app is asked: a button, and an item of a context menu.
+    let asked = mac.firstItemAsked
+    _ = try act(.press, ref("ok"))
+    _ = try act(.press, ref("paste"))
+    XCTAssertEqual(mac.firstItemAsked, asked)
+  }
+
+  /// Where the app names no menu bar, no item stands first in it, and the title is all there is to go by, as it was
+  /// before the place was asked: an item titled "Apple" is refused all the same, and the others are the app's own.
+  func testAnAppThatNamesNoMenuBarLeavesTheTitleToGoBy() throws {
+    menuBar()
+    mac.noMenuBar = true
+    for element in ["restart", "clear", "apple"] {
+      XCTAssertEqual(error { try self.act(.press, self.ref(element)) }?.extra["reason"] as? String, "apple_menu", element)
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") })
+    _ = try act(.press, ref("close"))
+    XCTAssertTrue(mac.log.contains("perform close AXPress"))
+  }
+
+  /// An app that did not answer which item stands first in its menu bar may have a menu bar all the same. It is not
+  /// taken for an app that names none: an item that is not titled "Apple" cannot be told from the Apple menu then,
+  /// so the act is refused with nothing sent, and the same call is taken once the app answers.
+  func testAMenuBarThatDidNotAnswerIsNotTakenForNoMenuBar() throws {
+    menuBar()
+    mac.nodes["apple"]!.label = "Orchard"
+    mac.silentBar = true
+    let presses: [(String, ActOp, InputMethod)] = [
+      ("restart", .press, .auto), ("apple", .press, .auto), ("close", .press, .auto), ("close", .click, .ax), ("close", .action, .auto),
+      ("file", .press, .auto),
+    ]
+    for (element, op, method) in presses {
+      let e = error { try self.act(op, self.ref(element)) { $0.action = "press"; $0.method = method } }
+      XCTAssertEqual(e?.code, .failed, "\(element) \(op.rawValue) \(method.rawValue)")
+      XCTAssertEqual(e?.extra["reason"] as? String, "menu_unknown", element)
+      XCTAssertEqual(e?.retryable, true, "nothing left the helper: \(element)")
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, element)
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform") || $0.hasSuffix("event") || $0.hasPrefix("activate") }, mac.log.joined(separator: ", "))
+    XCTAssertEqual(error { try self.act(.press, self.ref("close")) }?.detail,
+                   "the app did not answer which item stands first in its menu bar, so the Apple menu could not be told from the app's own menus and nothing was pressed; the app may be busy, so send the call again")
+    // An item that its title names as the Apple menu is refused as that, and the app is not asked for it.
+    mac.nodes["apple"]!.label = "Apple"
+    let asked = mac.firstItemAsked
+    XCTAssertEqual(error { try self.act(.press, self.ref("restart")) }?.extra["reason"] as? String, "apple_menu")
+    XCTAssertEqual(mac.firstItemAsked, asked)
+    // Closing a menu is no press in it, and is allowed.
+    _ = try verb("fileMenu", "cancel")
+    XCTAssertTrue(mac.log.contains("perform fileMenu AXCancel"))
+    // Once the app answers, the same call is taken.
+    mac.silentBar = false
+    _ = try act(.press, ref("close"))
+    XCTAssertTrue(mac.log.contains("perform close AXPress"))
+  }
+
+  /// A menu bar that a page draws inside a window is not the app's. Its first menu is the page's own, and so is
+  /// what is under it: the bar that is asked for its first item is the one the app names as its menu bar.
+  func testTheFirstMenuOfABarDrawnInsideAWindowIsNotTheAppleMenu() throws {
+    menuBar()
+    mac.nodes["pagebar"] = NodeInfo(role: "AXMenuBar", frame: f)
+    mac.nodes["routes"] = NodeInfo(role: "AXMenuBarItem", label: "Routes", actions: ["AXPress", "AXCancel"], frame: f)
+    mac.nodes["routesMenu"] = NodeInfo(role: "AXMenu", label: "Routes", actions: ["AXCancel"], frame: f)
+    mac.nodes["islay"] = NodeInfo(role: "AXMenuItem", label: "Islay", actions: ["AXPress", "AXCancel"], frame: f)
+    mac.parents["routes"] = "pagebar"
+    mac.parents["routesMenu"] = "routes"
+    mac.parents["islay"] = "routesMenu"
+    XCTAssertEqual(mac.children("pagebar").first, "routes", "it stands first in the page's bar")
+    for element in ["routes", "islay"] {
+      _ = try act(.press, ref(element))
+      XCTAssertTrue(mac.log.contains("perform \(element) AXPress"), element)
+    }
+    XCTAssertEqual(mac.firstItemAsked, ["routes", "routes"], "the app was asked, and its menu bar starts with another item")
+  }
+
+  /// A status item is not in the bar an app's menus are in: it hangs from the bar of the app's status items, and is
+  /// reached through the menu bar's own window. The first of that bar is not the Apple menu, and neither is what its
+  /// menu holds. The app that is asked for its menu bar is the status item's own, not the one of the window it was
+  /// reached through.
+  func testAStatusItemThatStandsFirstInItsOwnBarIsNotTheAppleMenu() throws {
+    menuBar()
+    mac.windows[30] = WindowInfo(id: 30, pid: 439, bundle: "", app: "Window Server", title: "Menubar",
+                                 frame: CGRect(x: 0, y: 0, width: 3008, height: 30), systemChrome: true)
+    try leases.set(Lease(id: "M", agent: Agent(name: "clara", colour: "#0a0"), window: 30, expires: t0.addingTimeInterval(60)))
+    mac.nodes["extras"] = NodeInfo(role: "AXMenuBar")
+    mac.nodes["sailings"] = NodeInfo(role: "AXMenuBarItem", subrole: "AXMenuExtra", label: "Sailings", actions: ["AXPress"],
+                                     frame: CGRect(x: 2800, y: 0, width: 22, height: 30))
+    mac.nodes["sailingsMenu"] = NodeInfo(role: "AXMenu", actions: ["AXCancel"], frame: CGRect(x: 2700, y: 30, width: 200, height: 60))
+    mac.nodes["next"] = NodeInfo(role: "AXMenuItem", label: "Next Sailing", actions: ["AXPress"], frame: CGRect(x: 2700, y: 34, width: 200, height: 22))
+    mac.parents["sailings"] = "extras"
+    mac.parents["sailingsMenu"] = "sailings"
+    mac.parents["next"] = "sailingsMenu"
+    mac.owners = ["sailings": 200, "sailingsMenu": 200, "next": 200]
+    XCTAssertEqual(mac.children("extras").first, "sailings", "it stands first in its own bar")
+    runner.refs.observe(30, size: mac.windows[30]!.frame.size)
+    for element in ["sailings", "next"] {
+      var a = ActRequest(op: .press, window: 30); a.lease = "M"; a.target = .ref(runner.refs.ref(for: element, window: 30))
+      _ = try sentChecked(runner, mac, a)
+      XCTAssertTrue(mac.log.contains("perform \(element) AXPress"), element)
+    }
+    XCTAssertEqual(mac.firstItemAsked, ["sailings", "sailings"], "the status item's app was asked, and its menu bar starts with another item")
   }
 
   func testUntargetedPrintableKeysStopInPasswordFieldWhileEscapeWorks() throws {

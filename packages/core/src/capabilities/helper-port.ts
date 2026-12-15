@@ -738,6 +738,12 @@ export interface AxTreeReply {
    */
   blockedBy?: BlockedBy
   /**
+   * On a read of the menu bar: the ref of the item the helper kept shut as the Apple menu, by its title or by
+   * standing first in the bar, where macOS puts the Apple menu whatever it is titled. A helper from before the
+   * place was asked names none, and the title "Apple" is then all there is to know the menu by.
+   */
+  appleMenu?: string
+  /**
    * On a whole-window read of a Chromium or Electron app's window: the read has no page in it, and why. The text
    * ends with a line that says the same, where the line fits in `maxBytes`. The read is whole all the same
    * (`truncated` is about what a limit left out), so a name on the page that it does not find is not shown to be
@@ -1130,6 +1136,7 @@ export class HelperClient {
     // A menu bar can have unread hosts even when every row returned by the other hosts fit.
     const truncated = Boolean(reply.truncated) || Number(reply.status_hosts_skipped) > 0
     const blockedBy = options.menubar ? blockedByOf(reply.blocked_by) : undefined
+    const appleMenu = options.menubar && typeof reply.apple_menu === 'string' && reply.apple_menu ? reply.apple_menu : undefined
     const noPage = noPageOf(reply.no_page)
     return {
       text: String(reply.text ?? ''), refs: Number(reply.refs ?? 0), truncated, window: Number(reply.window ?? options.window),
@@ -1138,6 +1145,7 @@ export class HelperClient {
       ...(typeof reply.clipped === 'number' ? { clipped: reply.clipped } : {}),
       ...(typeof reply.offscreen === 'number' && reply.offscreen > 0 ? { offscreen: reply.offscreen } : {}),
       ...(blockedBy ? { blockedBy } : {}),
+      ...(appleMenu ? { appleMenu } : {}),
       ...(noPage ? { noPage } : {}),
       raw: reply,
     }

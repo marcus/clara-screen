@@ -316,7 +316,8 @@ final class MenuRoutingTests: XCTestCase {
 
   func testDisabledShortcutNamesItsPathWithoutSendingKeys() throws {
     mac.unpressedMenu = FakeAX(nodes: [
-      "bar": (NodeInfo(role: "AXMenuBar"), ["edit"]),
+      "bar": (NodeInfo(role: "AXMenuBar"), ["apple", "edit"]),
+      "apple": (NodeInfo(role: "AXMenuBarItem", label: "Apple"), []),
       "edit": (NodeInfo(role: "AXMenuBarItem", label: "Edit"), ["undo", "style"]),
       "undo": (NodeInfo(role: "AXMenuItem", label: "Undo", enabled: false, shortcut: MenuShortcut(char: "Z")), []),
       "style": (NodeInfo(role: "AXMenuItem", label: "Style", enabled: false), ["bold"]),
@@ -340,7 +341,8 @@ final class MenuRoutingTests: XCTestCase {
 
   func testMultiComboStopsAtDisabledCommandWithoutReplayingPrefix() throws {
     mac.unpressedMenu = FakeAX(nodes: [
-      "bar": (NodeInfo(role: "AXMenuBar"), ["undo"]),
+      "bar": (NodeInfo(role: "AXMenuBar"), ["apple", "undo"]),
+      "apple": (NodeInfo(role: "AXMenuBarItem", label: "Apple"), []),
       "undo": (NodeInfo(role: "AXMenuItem", label: "Undo", enabled: false, shortcut: MenuShortcut(char: "Z")), []),
     ])
     XCTAssertThrowsError(try keys("cmd+z tab")) { error in

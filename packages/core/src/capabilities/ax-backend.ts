@@ -378,7 +378,12 @@ const MENU_LISTED_CHARS = 600
  */
 const OWNERS_LIST = /^(window|history|bookmarks)$|\brecent(ly)?\b/
 const isMenuItem = (node: AxNode): boolean => MENU_ITEM_ROLES.has(normaliseRole(node.role))
-/** The Apple menu, by the rule the helper keeps it shut with in a read of the menu bar. */
+/**
+ * The Apple menu, by its title. A line of the helper's listing says no more of an item than its role and title,
+ * and the helper knows the menu by one thing more: it stands first in the app's menu bar, whatever it is titled.
+ * So a read of the bar names the item the helper kept shut (`AxTreeReply.appleMenu`), and a menu path holds that
+ * item to be the Apple menu as well (AxBackend.menuPath).
+ */
 const isAppleMenu = (node: AxNode): boolean => normaliseRole(node.role) === 'menubaritem' && node.label === 'Apple'
 /**
  * A menu title as it is compared. Case and runs of space do not matter, and three dots at the end are an ellipsis,
@@ -1093,16 +1098,28 @@ export class AxBackend implements CapabilityBackend {
   private async menuPath(window: number, path: readonly string[], front: boolean, items: AxNode[] = []): Promise<{ items: AxNode[]; unlisted?: true }> {
     let level = await this.menuLevel(window)
     const dialog = level.dialog
+    // The Apple menu is the item titled so and the item the helper kept shut in this read of the bar: the first of
+    // the bar, whatever it is titled. The path does not read under it, so it is known before the first name is looked
+    // up. A helper from before the place was asked names no item, and the title is then all there is.
+    const keptShut = level.apple
+    const isApple = (node: AxNode): boolean => isAppleMenu(node) || (keptShut !== undefined && node.ref === keptShut)
+    const appleMenus = level.items.filter(isApple)
     // The application menu stands right after the Apple menu. The one menu in it that fills only when it opens is
     // Services, in any language: other apps' commands, which a path neither opens nor walks.
-    const application = level.items[0] && isAppleMenu(level.items[0]) ? level.items[1] : undefined
+    const application = level.items[0] && isApple(level.items[0]) ? level.items[1] : undefined
     const services = (base: Record<string, unknown>): MenuStop => new MenuStop('bad_request',
       `"${titles(items)}" is the Services menu: it holds other apps' commands and fills only when it opens, so a menu path does not go into it; press one of its items by ref if you mean to`, { reason: 'services', ...base }, false)
     for (const [index, name] of path.entries()) {
       const where = items.length ? titles(items) : 'the menu bar'
       const base = { path: [...path], index, found: items.map(i => i.label) }
-      if (index === 0 && withoutEllipsis(menuTitle(name)) === 'apple' && level.items.some(isAppleMenu)) {
-        throw new MenuStop('bad_request', 'the Apple menu is the Mac\'s, not this app\'s (Restart, Shut Down, Log Out), and a menu path does not go into it', { reason: 'apple_menu', ...base }, false)
+      const named = index === 0 ? matchMenuItems(appleMenus, name)[0] : undefined
+      if (index === 0 && appleMenus.length && (named || withoutEllipsis(menuTitle(name)) === 'apple')) {
+        // Refused by where it stands, the refusal says which item was taken for it: an app whose bar starts with a
+        // menu of its own has that menu refused, and its caller is told why.
+        const said = named && !isAppleMenu(named)
+          ? `the first item of the menu bar ("${named.label}") is the Apple menu, whatever it is titled: it is the Mac's (Restart, Shut Down, Log Out), and a menu path does not go into it`
+          : 'the Apple menu is the Mac\'s, not this app\'s (Restart, Shut Down, Log Out), and a menu path does not go into it'
+        throw new MenuStop('bad_request', said, { reason: 'apple_menu', ...base }, false)
       }
       if (level.slow) {
         throw new MenuStop('timeout', `${where} was not read in time, so "${name}" was not looked up; the app is slow to answer, so try again`, { reason: 'slow', ...base }, true)
@@ -1110,7 +1127,7 @@ export class AxBackend implements CapabilityBackend {
       if (level.truncated) {
         throw new MenuStop('bad_request', `${where} has more items than one read lists, so "${name}" cannot be told from a namesake; find it with a menu bar read and a query, and press it by ref`, { reason: 'truncated', ...base }, false)
       }
-      const pool = index === 0 ? level.items.filter(i => !isAppleMenu(i)) : level.items
+      const pool = index === 0 ? level.items.filter(i => !isApple(i)) : level.items
       const matches = matchMenuItems(pool, name)
       if (!matches.length) {
         const held = await this.holds(window, items, pool), under = items.at(-1)?.ref
@@ -1164,12 +1181,14 @@ export class AxBackend implements CapabilityBackend {
    * The menu bar's own items, or with `parent` the items of the menu under it. Read fresh: menus follow their app's
    * state. `slow` says the helper's time for one read ran out, so what is here is only what it got to.
    */
-  private async menuLevel(window: number, parent?: AxNode): Promise<{ items: AxNode[]; menu?: AxNode; truncated: boolean; slow: boolean; dialog?: BlockedBy }> {
+  private async menuLevel(window: number, parent?: AxNode): Promise<{ items: AxNode[]; menu?: AxNode; truncated: boolean; slow: boolean; dialog?: BlockedBy; apple?: string }> {
     const reply = await this.helper.axTree({ window, menubar: true, ...(parent ? { ref: parent.ref, maxDepth: 2 } : { maxDepth: 1 }), fresh: true, maxBytes: MENU_BYTES })
     const nodes = parseAxText(reply.text)
     const read = { truncated: reply.truncated, slow: reply.raw.timed_out === true }
-    // The read of the bar itself names the dialog of the app that holds its commands back (see underDialog).
-    return parent ? { ...menuChildren(nodes), ...read } : { items: nodes.filter(n => n.depth === 0), ...read, ...(reply.blockedBy ? { dialog: reply.blockedBy } : {}) }
+    // The read of the bar itself names the dialog of the app that holds its commands back (see underDialog), and
+    // the item the helper kept shut as the Apple menu (see menuPath).
+    if (parent) return { ...menuChildren(nodes), ...read }
+    return { items: nodes.filter(n => n.depth === 0), ...read, ...(reply.blockedBy ? { dialog: reply.blockedBy } : {}), ...(reply.appleMenu ? { apple: reply.appleMenu } : {}) }
   }
 
   /**

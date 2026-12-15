@@ -369,6 +369,7 @@ class PlatformStub: Platform {
   func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String) {}
   func pause(_ seconds: Double) {}
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String? { nil }
+  func firstMenuBarItem(appOf item: String) -> (item: String?, answered: Bool) { (nil, true) }
   func pasteText(_ text: String, pid: Int32) -> String? { nil }
   func elementWindowID(_ e: String) -> UInt32? { nil }
 }
