@@ -605,9 +605,14 @@ enum AX {
   /// Presses the menu item a key combination is the equivalent of; its path, or nil when no item was pressed: none
   /// matches, the menu bar was not read to the end (MenuShortcuts.search), or the item certainly refused the press.
   /// Only where the caller knows that no menu lists the combination can the keys go as events instead.
-  static func triggerMenuShortcut(pid: pid_t, combo: Keys.Combo, matching path: String? = nil) -> String? {
+  ///
+  /// The item that is pressed is the one this search found. `press` is asked between the two: the search of a slow
+  /// menu bar takes seconds, and what the act asks before it sends anything is asked of the moment of the press.
+  /// What it throws is thrown on, and nothing was pressed.
+  static func triggerMenuShortcut(pid: pid_t, combo: Keys.Combo, matching path: String? = nil, before press: () throws -> Void) throws -> String? {
     guard let bar = menuBar(pid: pid), let hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: combo) else { return nil }
     if let path, path != hit.path { return nil }
+    try press()
     let outcome = perform(hit.element.e, kAXPressAction, timeout: 2)
     if outcome.isDenied { return nil }
     switch outcome {
@@ -630,7 +635,11 @@ enum AX {
 
   /// Copies `text` to the general pasteboard, presses the app's Edit > Paste menu item, waits briefly for the app to
   /// read it, and restores the prior pasteboard contents if nothing else changed them. Never called for secure fields.
-  static func pasteText(_ text: String, pid: pid_t, restoration: (String) -> Void = { _ in }) -> String? {
+  ///
+  /// `press` is asked with the text staged and the item found, right before the item is pressed: the menu bar is
+  /// searched up to three times on the way there, and the text is staged behind whatever holds the pasteboard. What
+  /// it throws is thrown on once the pasteboard is put back (heldPaste), and nothing was pasted.
+  static func pasteText(_ text: String, pid: pid_t, restoration: (String) -> Void = { _ in }, before press: () throws -> Void) throws -> String? {
     guard let cmdV = (try? Keys.parseSequence("cmd+v"))?.first else { return nil }
     let pb = NSPasteboard.general
     // Reading the pasteboard to restore it must never show the user a privacy prompt: without Always Allow the paste
@@ -645,11 +654,12 @@ enum AX {
       guard Clipboard.onBoardIfFree({ pb.types?.contains(.string) == true }) == false,
             MenuShortcuts.find(root: El(e: bar), source: AnyMenuAX(), combo: cmdV) != nil else { return nil }
     }
-    return pasteText(text, on: pb, restoration: restoration) {
+    return try heldPaste(text, on: pb, restoration: restoration) {
       if hit == nil {
         hit = MenuShortcuts.find(root: El(e: bar), source: MenuAX(), combo: cmdV)
       }
       guard let target = hit else { return nil }
+      try press()
       let outcome = perform(target.element.e, kAXPressAction, timeout: 2)
       if outcome.isDenied { return nil }
       switch outcome {
@@ -657,6 +667,19 @@ enum AX {
       case .unsupported: return nil
       }
     }
+  }
+
+  /// A paste whose press can be held: `pressPaste` runs with the text staged, and what it throws is kept until the
+  /// pasteboard is put back, as it is after a press that found nothing to press, and thrown on then. So a refusal
+  /// between the staging and the press leaves the pasteboard as it was, and `restoration` says so.
+  static func heldPaste(_ text: String, on pb: NSPasteboard, restoration: (String) -> Void = { _ in },
+                        press pressPaste: () throws -> String?) throws -> String? {
+    var held: Error?
+    let path = pasteText(text, on: pb, restoration: restoration) {
+      do { return try pressPaste() } catch { held = error; return nil }
+    }
+    if let held { throw held }
+    return path
   }
 
   /// Give the application time to read the temporary text after a delivered or uncertain press.
