@@ -226,6 +226,7 @@ final class Helper {
     case "window_manage": return try windowManage(r)
     case "browser_info": return try browserInfo(r)
     case "open_url": return try openURL(r)
+    case "launch_guard": return try launchGuard(r)
     case "stop": stop(reason: "request"); return ["armed": false]
     case "arm": arm(); return ["armed": true]
     default: throw ScreenError(.badRequest, "unknown op \"\(r.op)\"")
@@ -250,6 +251,8 @@ final class Helper {
                              // can log what a page says of its root for each key typed into a password field, so a
                              // client asks for changes only of a helper that says both.
                              "changes_quiet": true,
+                             // `launch_guard` is answered: core asks it before it starts an app that is not to come forward.
+                             "launch_guard": true,
                              // An act request's `paste: false` is read: such an act never puts text on the pasteboard.
                              "act_no_paste": true,
                              // An act request's `borrow_focus` is read: a click may send its control's key behind other apps.
@@ -293,6 +296,30 @@ final class Helper {
       reply["launched"] = app.isFinishedLaunching
     }
     return reply
+  }
+
+  /// Asked by core right before it starts an app for an agent that is not to come forward: the refusal of a start
+  /// that may not go ahead now (LaunchGuard), or nothing. Core starts apps itself, through Launch Services, so
+  /// nothing is started here and nothing is sent to the app. `page`: the app is a browser that is started to show
+  /// a page, so what holds the window back that it is asked for next holds the start back as well. `app` is the
+  /// name the refusal says, as the caller gave it.
+  func launchGuard(_ r: Request) throws -> JSON {
+    let agent = try r.require(Agent.parse(r.raw["agent"]), "agent")
+    let bundle = try r.require(r.string("bundle"), "bundle")
+    let page = try r.flag("page", default: false)
+    if hiddenApps.contains(bundle) { throw ScreenError(.hiddenApp, "\(Agent.shown(bundle, limit: 80)) is hidden from agents") }
+    let named = Agent.shown(r.string("app") ?? "", limit: 80)
+    // For a page the process is the one a page is opened in, as `browser_info` told core of it.
+    let running = page ? Browsers.running(bundle: bundle) != nil
+                       : NSRunningApplication.runningApplications(withBundleIdentifier: bundle).contains { !$0.isTerminated }
+    // The foreground lease is asked about as the launch watch asks (Runner.watchLaunch): while the table has
+    // one, that watch is not armed, and nothing would see the app come forward.
+    if let refusal = LaunchGuard.refusal(app: named.isEmpty ? Agent.shown(bundle, limit: 80) : named, agent: agent.id, running: running,
+                                         page: page, family: page ? BrowserFamily.of(bundle: bundle) : nil,
+                                         holder: leases.foregroundLease?.agent, userActive: MacBrowserDesk(leases: leases).userActive()) {
+      throw refusal
+    }
+    return [:]
   }
 
   /// Opens a web address for an agent in a window of its own (BrowserOpener), or sends a window it has to the

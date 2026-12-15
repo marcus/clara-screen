@@ -949,6 +949,22 @@ export class HelperClient {
   }
 
   /**
+   * Asked right before an app is started for a caller without being brought forward: the helper refuses when the
+   * start may not go ahead now, and nothing is to be started then. It refuses while an agent holds the foreground
+   * (`not_leased` with `detail.reason: "foreground_held"` and the holder), since nothing watches for an app that
+   * comes forward under a hold, and for a `page` in a Chromium-family browser while the person is using the Mac
+   * (`user_active`), since the window that browser is asked for next would be refused. An app that runs already
+   * is not started, and is not refused. The helper starts nothing and sends the app nothing.
+   *
+   * A helper whose hello does not say `capabilities.launch_guard`, as one up to 0.5.0 does not, is not asked: the
+   * start goes ahead as it did.
+   */
+  async launchGuard(bundle: string, caller: Caller, options: { app: string; page?: boolean }): Promise<void> {
+    if (this.port.state().hello?.capabilities?.launch_guard !== true) return
+    await this.request('launch_guard', { bundle, app: options.app, agent: { id: caller.id, name: caller.name }, ...(options.page ? { page: true } : {}) })
+  }
+
+  /**
    * Opens a web address in a browser window of the caller's own, or sends a window it has there to the address.
    * The helper settles macOS's permission to control the browser before it sends the browser anything, tells the
    * new window from the browser's others for certain or refuses (`open_url_unconfirmed`), and records the window as
