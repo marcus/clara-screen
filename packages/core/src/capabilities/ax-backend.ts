@@ -33,12 +33,16 @@ export interface AxMatchOptions {
    * bestAxNodes looks among these roles first.
    */
   prefer?: readonly string[]
+  /** `false` leaves the title bar's own buttons out: for a caller that looks for a text in the window, which they never are. */
+  titleBar?: false
 }
 export interface AxFindOptions {
   menubar?: boolean
   fresh?: boolean
   /** When nothing in view matches, look once past the visible part of the window. */
   offscreen?: boolean
+  /** `false` leaves the title bar's own buttons out of the search, so that one of them in view is no match and no reason not to look past the view. */
+  titleBar?: false
   /** `web`: look only inside the window's web page, and not among the browser's own controls. */
   in?: 'web'
   /**
@@ -177,14 +181,16 @@ export function countCutTexts(text: string): number {
  *
  * The title bar's own buttons give way to a match that is as good as they are by 1 to 3, and to nothing less. Every
  * titled window has them, so a `Close` button in the window would never be the only one: beside it the title bar's
- * is no match. A label that only holds the word, or a text of that name where the button is a control, is less
- * than the button of that very name and does not set it aside: `Close` beside `Close Tab` is the window's own.
+ * is no match. A label that only holds the word is less than the button of that very name and does not set it
+ * aside: `Close` beside `Close Tab` is the window's own. A text, a heading or a cell of that very name is less by
+ * the order too, and stays in the list after the button: bestAxNodes makes the two a tie.
  *
- * That is so for the button's whole label. Letters inside it are no name for it: `Min` is in `minimize`, `OS` in
- * `close` and `Screen` in `full screen`. A title bar button that only holds the words gives way to whatever else
- * matches, a text, a cell or a row too, and is the match only where nothing else is. And where a value is being
- * written or an option chosen (`prefer`), it gives way to a match of a role that takes one, also to one that only
- * holds the words: `Zoom` is then the field `Zoom level`, since the window's zoom button takes no value.
+ * A title bar button is matched by its whole label and by nothing less. Letters inside it are no name for it: `Min`
+ * is in `minimize`, `OS` in `close` and `Screen` in `full screen`, and a press on one of these buttons cannot be
+ * taken back. One that only holds the words is no match, whatever else matches or does not (titleBarHolders lists
+ * them for an answer that names them). And where a value is being written or an option chosen (`prefer`), the
+ * button gives way to a match of a role that takes one, also to one that only holds the words: `Zoom` is then the
+ * field `Zoom level`, since the window's zoom button takes no value. With `titleBar: false` they are left out.
  */
 export function matchAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchOptions = {}): AxNode[] {
   return rankAxNodes(nodes, query, options).map(r => r.node)
@@ -205,13 +211,19 @@ export const axLine = (node: AxNode): string => `${node.ref} ${node.role} "${nod
  *
  * Scroll areas asked for by role alone are the panes of a window, and the one meant is the biggest, when one is:
  * the content, not the sidebar beside it. The helper lists a split view's panes by size for the same reason.
+ *
+ * The title bar's own button wins no tie. Where it is the best match, what else is in the list has the name whole
+ * (matchAxNodes leaves out what only holds the word beside an exact match), and every such element that is not
+ * behind the surface the button is in stands beside it, whatever its role: a text, a heading or a cell named
+ * `Close` and the window's close button are two, since the press that closes a window cannot be taken back.
  */
 export function bestAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchOptions = {}): AxNode[] {
   const ranked = rankAxNodes(nodes, query, options)
   const best = (options.prefer ? ranked.find(r => options.prefer!.includes(normaliseRole(r.node.role))) : undefined) ?? ranked[0]
   if (!best) return []
   const role = normaliseRole(best.node.role), seen = new Set<string>()
-  const alike = ranked.filter(r => normaliseRole(r.node.role) === role && r.surface === best.surface)
+  const tied = (r: (typeof ranked)[number]): boolean => best.node.titleBar === true && !r.node.titleBar && r.surface >= best.surface
+  const alike = ranked.filter(r => (normaliseRole(r.node.role) === role && r.surface === best.surface) || tied(r))
   // A read can list one element twice (a dialog under `open surfaces:` and again in the tree).
   const found = alike.filter(r => !seen.has(r.node.ref) && seen.add(r.node.ref)).map(r => r.node)
   if (found.length > 1 && role === 'scrollarea' && !fold(query.name ?? query.text ?? '')) {
@@ -261,13 +273,16 @@ export type AxUnresolvedReason = 'target_ambiguous' | 'target_not_found' | 'targ
  * out of time or came from a cache leaves open. Several and none stay so until the name or the window changes.
  * `offscreen`: nothing in view matched, and these are what a look past the visible part of the window found.
  * `ref`: the one match of words or a role in a read that fell short (AxBackend.only), which an act on it reaches.
+ * With `matches` 0 and `candidates`: no element has the words, and these are the title bar's own buttons that only
+ * hold them, which are no match (AxBackend.only).
  */
 export interface AxUnresolved { message: string; retryable: boolean; detail: { reason: AxUnresolvedReason | NoPage['reason']; noPage?: NoPage; matches: number; truncated?: boolean; candidates?: string[]; ref?: string; offscreen?: true } }
 /**
  * The matches of a search, best first. `truncated`: the read that listed them was cut short or ran out of time, so
- * there may be more. `timedOut`: it ran out of time, which the next read may not.
+ * there may be more. `timedOut`: it ran out of time, which the next read may not. `held`: the title bar's own
+ * buttons that hold the words, which only hold them where nothing was found (titleBarHolders).
  */
-interface AxSearch { noPage?: NoPage; found: AxNode[]; truncated: boolean; timedOut: boolean }
+interface AxSearch { noPage?: NoPage; found: AxNode[]; held: AxNode[]; truncated: boolean; timedOut: boolean }
 /** A read by exact name, as the helper answered it. */
 export interface AxNamedRead { window: number; text: string; refs: number; truncated: boolean; uniqueRef?: string; generation?: number; cached?: boolean; timedOut?: boolean; offscreen?: number; noPage?: NoPage }
 
@@ -332,7 +347,7 @@ function isExactAxMatch(node: AxNode, query: AxQuery): boolean {
 function rankAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchOptions) {
   const want = fold(query.name ?? query.text ?? '')
   const role = query.role ? normaliseRole(query.role) : undefined
-  const pool = nodes.filter(n => !role || normaliseRole(n.role) === role)
+  const pool = nodes.filter(n => (!role || normaliseRole(n.role) === role) && !(options.titleBar === false && n.titleBar))
   const rank = (node: AxNode, index: number, exact: boolean) => {
     const t = tier(node), surface = options.surfaces === false || !node.surface ? 0 : SURFACE_RANK[node.surface]
     return { node, index, exact, tier: t, top: t === 0 ? surface : 0, surface }
@@ -341,19 +356,31 @@ function rankAxNodes(nodes: readonly AxNode[], query: AxQuery, options: AxMatchO
   // How good a match is, apart from where the tree lists it.
   const standing = (a: Ranked, b: Ranked): number => b.top - a.top || a.tier - b.tier || Number(b.exact) - Number(a.exact) || b.surface - a.surface
   const order = (a: Ranked, b: Ranked): number => standing(a, b) || a.index - b.index
-  // What matched in the window itself, and the title bar's own buttons where nothing there sets them aside. A match
-  // as good as the button does. Any match does where the button only holds the words, which are then letters inside
-  // its label and no name for it. And for a write, a match of a role the write means does: the button is not one.
+  // What matched in the window itself, and the title bar's own buttons where nothing there sets them aside. A title
+  // bar button is matched by its whole label alone: one that only holds the words has letters of them inside its
+  // label and no name in them. A match as good as the button sets it aside. And for a write, a match of a role the
+  // write means does: the button is not one.
   const inWindow = (matched: Ranked[]): Ranked[] => {
     const inside = matched.filter(r => !r.node.titleBar)
     const written = inside.some(r => options.prefer?.includes(normaliseRole(r.node.role)))
-    return matched.filter(r => !r.node.titleBar || !(written || inside.some(other => !r.exact || standing(other, r) <= 0)))
+    return matched.filter(r => !r.node.titleBar || (r.exact && !written && !inside.some(other => standing(other, r) <= 0)))
   }
   if (!want) return role ? inWindow(pool.map((n, i) => rank(n, i, true))).sort(order) : []
   const ranked = inWindow(pool.flatMap((n, i) => has(n, s => s === want) ? [rank(n, i, true)] : has(n, s => s.includes(want)) ? [rank(n, i, false)] : [])).sort(order)
   const best = ranked.find(r => r.exact)
   if (!best) return ranked
   return ranked.filter(r => r.exact || r.top > best.top || (r.top === best.top && r.tier < best.tier))
+}
+
+/**
+ * The title bar's own buttons, of the role a query names, whose label holds its words. Where the query has no match
+ * they only hold them: one with the words as its whole label would be the match, or have given way to one
+ * (rankAxNodes). The answer then names them, since the letters are in a button the caller may have meant, and its
+ * whole label or its ref reaches it.
+ */
+function titleBarHolders(nodes: readonly AxNode[], query: AxQuery): AxNode[] {
+  const want = fold(query.name ?? query.text ?? ''), role = query.role ? normaliseRole(query.role) : undefined
+  return nodes.filter(n => n.titleBar === true && (!role || normaliseRole(n.role) === role) && has(n, s => s.includes(want)))
 }
 
 export interface MenuOptions {
@@ -610,7 +637,7 @@ export class AxBackend implements CapabilityBackend {
    */
   private async search(window: number, query: AxQuery, options: AxFindOptions & Pick<AxMatchOptions, 'prefer'>): Promise<AxSearch & { past?: () => Promise<AxSearch> }> {
     const words = query.name ?? query.text
-    if (!words && !query.role) return { found: [], truncated: false, timedOut: false }
+    if (!words && !query.role) return { found: [], held: [], truncated: false, timedOut: false }
     const read = (offscreen: boolean) => this.helper.axTree({
       window, ...(words ? { query: words } : {}), ...(query.role ? { role: query.role } : {}),
       ...(options.menubar ? { menubar: true } : {}), ...(options.fresh ? { fresh: true } : {}), ...(offscreen ? { offscreen: true } : {}),
@@ -618,8 +645,11 @@ export class AxBackend implements CapabilityBackend {
     })
     // What a write prefers is told to the order here too: it leaves out what only holds the words beside an exact
     // match, and the title bar's button must not be that exact match where a field holds them.
-    const how: AxMatchOptions = { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}) }
-    const match = (reply: AxTreeReply): AxSearch => ({ ...(reply.noPage ? { noPage: reply.noPage } : {}), found: matchAxNodes(parseAxText(reply.text), query, how), truncated: reply.truncated || reply.raw.timed_out === true, timedOut: reply.raw.timed_out === true })
+    const how: AxMatchOptions = { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}), ...(options.titleBar === false ? { titleBar: false as const } : {}) }
+    const match = (reply: AxTreeReply): AxSearch => {
+      const nodes = parseAxText(reply.text)
+      return { ...(reply.noPage ? { noPage: reply.noPage } : {}), found: matchAxNodes(nodes, query, how), held: titleBarHolders(nodes, query), truncated: reply.truncated || reply.raw.timed_out === true, timedOut: reply.raw.timed_out === true }
+    }
     const reply = await read(false)
     return { ...match(reply), ...(reply.offscreen ? { past: async () => match(await read(true)) } : {}) }
   }
@@ -628,7 +658,9 @@ export class AxBackend implements CapabilityBackend {
    * Elements matching a query, best match first (see matchAxNodes). Empty when nothing matches. The search is of what
    * is in view. With `offscreen`, a search that finds nothing there and left elements outside the visible part of the
    * window looks once more, past it: those matches are marked `offscreen`. For a caller that will act on what it
-   * finds, never for one asking what is on screen.
+   * finds, never for one asking what is on screen. With `titleBar: false` the title bar's own buttons are no
+   * matches, in view or past it: a scroll that looks for a text is not at its end because the window has a close
+   * button.
    */
   async findAll(window: number, query: AxQuery, options: AxFindOptions = {}): Promise<AxNode[]> {
     if (query.ref) return [{ ref: query.ref, role: query.role ?? '', label: query.name ?? '', depth: 0, rest: '' }]
@@ -671,52 +703,54 @@ export class AxBackend implements CapabilityBackend {
    * Otherwise the answer in view stands as it was: what merely holds the words out of view never joins it or takes
    * its place, and neither does a text, a row or an image of that name.
    *
-   * The title bar's own buttons are in view in every window, and they give way to a match that is as good as they
-   * are (see matchAxNodes). So when they are all that matched in view, the name is looked for past it too, exact
-   * or not: a `Close` button further down the window is what `Close` means, and not the window's own. What is found
-   * there is ranked together with them, since a read that was cut may not list them, and takes their place by the
-   * rule above, where it has that very name. A link below the fold that only holds the word does not, and neither
-   * does a text of that name beside the button of that very name. Where the button itself only holds the words, a
-   * text or a heading of that name there is what they mean. And for a write (`prefer`), a match there of a role the
-   * write means takes the button's place whether it has the name whole or only holds it: a field below the fold
-   * named `Zoom level` is what `Zoom` is written to, and the window's zoom button is not.
+   * The title bar's own buttons are in view in every window. One answers to its whole label alone, and gives way
+   * to a match that is as good as it is (see matchAxNodes). So where one is the match in view, or one of several,
+   * the name is looked for past the view too: a `Close` button further down the window is what `Close` means, and
+   * not the window's own. What is found there is ranked together with what matched in view, since a read that was
+   * cut may not list it, and the answer is taken from that look, by the order that holds in view. A control of
+   * that very name there takes the button's place, and so does one in a sheet or a dialog on top that holds the
+   * words. A text, a heading or a cell of that very name stands beside it as a tie (see bestAxNodes). A link that
+   * only holds the word changes nothing. And for a write (`prefer`), a match there of a role the write means takes
+   * the button's place whether it has the name whole or only holds it: a field below the fold named `Zoom level`
+   * is what `Zoom` is written to, and the window's zoom button is not.
    *
    * A read that was cut at its byte budget, or ran out of time, lists some of what matches: the count of several
    * alike says `or more`, and `truncated` is set. Such a read may have lost a match, in view as past it, so one
    * match taken from it is not one element either: it comes back as a candidate, with `truncated`, its `ref` and
    * the reason `target_unknown`, since the read fell short of saying whether it is the only one. A whole read is
-   * believed, and the second one lists the view too: its one best match is the element whatever the read in view
-   * was. The title bar's own button that the second read brought nothing as good as stands as the read in view
-   * gave it: the element where that read was whole, and where it fell short only if the second one is whole. No
-   * match in a read that fell short is nothing all the same, unless the caller asked to be told (`unsure`): then it
-   * is unresolved, with reason `target_unknown`.
+   * believed, and the second one lists the view too: where its answer is taken it decides, whatever the read in
+   * view was. So the title bar's own button is the element only after a whole look past the view, where one was
+   * made. A look that fell short has not shown that the window holds no button of that name, and the title bar's
+   * button comes back as the candidate. No match in a read that fell short is nothing all the same, unless the
+   * caller asked to be told (`unsure`): then it is unresolved, with reason `target_unknown`.
+   *
+   * No match in a whole read where a title bar button only holds the words is none, with that button named: it is
+   * unresolved with reason `target_not_found`, `matches` 0 and the button's line in `candidates`. A caller with
+   * other ways to the name goes on to them, and one with none says so with the line.
    */
   async only(window: number, query: AxQuery, options: AxFindOptions & Pick<AxMatchOptions, 'prefer'> = {}): Promise<AxFound | AxUnresolved | undefined> {
     if (query.ref) return { ref: query.ref }
     const words = query.name ?? query.text
     const best = (nodes: readonly AxNode[]) => bestAxNodes(nodes, query, { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}) })
     const exact = (nodes: readonly AxNode[]) => nodes.length > 0 && isExactAxMatch(nodes[0]!, query)
-    // What a write means among what was found: a match of a role in `prefer`, which a title bar button never is.
-    const written = (nodes: readonly AxNode[]) => nodes.length > 0 && options.prefer?.includes(normaliseRole(nodes[0]!.role)) === true
     // A role alone names nothing more exactly than the element in view that has it.
     const settled = (nodes: readonly AxNode[]) => exact(nodes) && (!words || tier(nodes[0]!) === 0)
     const inView = await this.search(window, query, options)
-    // `cut`: the read the answer is taken from fell short, so one match in it may be one of several.
-    let noPage = inView.noPage, alike = best(inView.found), truncated = inView.truncated, timedOut = inView.timedOut, cut = inView.truncated
-    const titleBar = alike.length > 0 && alike.every(n => n.titleBar)
+    // `truncated`: the read the answer is taken from fell short, so one match in it may be one of several.
+    let noPage = inView.noPage, alike = best(inView.found), held = inView.held, truncated = inView.truncated, timedOut = inView.timedOut
+    // A title bar button among the matches in view: alone, or tied with an element of its whole name.
+    const titleBar = alike.some(n => n.titleBar)
     if (options.offscreen && inView.past && (!settled(alike) || titleBar)) {
       const past = await inView.past()
-      // A read past the view lists the title bar last, and one that was cut may not have got as far. Its buttons
-      // that matched in view are ranked with what was found there, whether or not that read lists them.
+      // A read past the view lists the title bar last, and one that was cut may not have got as far. What matched
+      // in view beside a title bar button is ranked with what was found there, whether or not that read lists it.
       const there = best(titleBar ? [...past.found, ...alike] : past.found)
-      if (!alike.length || (exact(there) && (!exact(alike) || tier(there[0]!) === 0)) || (titleBar && written(there))) {
-        // What a cut read brought may be one of several. Where its best is what matched in view already (the title
-        // bar's own button), it brought nothing, and that answer stands as the read in view gave it: the element
-        // where that read was whole, and where it fell short only if this one, which lists the view too, is whole.
-        // Where both fell short, either may be whole the next time.
-        const stands = there.length > 0 && there.every(n => alike.some(seen => seen.ref === n.ref))
-        cut = stands ? cut && past.truncated : past.truncated
-        noPage = past.noPage; alike = there; truncated = past.truncated; timedOut = past.timedOut || (stands && cut && timedOut)
+      if (!alike.length || titleBar || (exact(there) && (!exact(alike) || tier(there[0]!) === 0))) {
+        // The look past the view lists the view too, so where its answer is taken it decides: whole, it is believed
+        // whatever the read in view was, and one that fell short may have lost a match. For a title bar button in
+        // view it is always taken: a look that fell short has not shown that nothing else in the window has the
+        // name, and only one that ran out of time may be whole the next time.
+        noPage = past.noPage; alike = there; held = past.held; truncated = past.truncated; timedOut = past.timedOut
       }
     }
     const first = alike[0]
@@ -729,6 +763,18 @@ export class AxBackend implements CapabilityBackend {
       }
     }
     if (!first) {
+      // None in a whole read, where a title bar button holds the words: the button is no match (matchAxNodes), and
+      // the answer names it, since the letters are in a button the caller may have meant. Only a whole read says so.
+      const button = truncated ? undefined : held[0]
+      if (button) {
+        const which = held.length === 1 ? `The title bar's own button ${JSON.stringify(button.label)} (${button.ref}) only holds those letters, and it answers to its whole label: aim at it by that label or by its ref`
+          : `${held.length} of the title bar's own buttons only hold those letters, and each answers to its whole label: aim at one by its label or by its ref`
+        return {
+          message: `No element matches ${JSON.stringify(words)}${query.role ? ` with role ${query.role}` : ''}. ${which} if it is the one meant.`,
+          retryable: false,
+          detail: { reason: 'target_not_found', matches: 0, candidates: held.slice(0, AX_CANDIDATES).map(axLine) },
+        }
+      }
       // No match in a whole read is none. In one that fell short it is not known, and a caller that asked is told
       // so, in the words an exact name gets (exactAxTarget). Only a read that ran out of time may be whole the next time.
       if (!truncated || !options.unsure) return undefined
@@ -739,15 +785,18 @@ export class AxBackend implements CapabilityBackend {
       }
     }
     // Out of view is said of the one element found there, and of candidates when every one of them is there.
-    if (alike.length === 1 && !cut) return { ref: first.ref, line: axLine(first), ...(first.offscreen ? { offscreen: true as const } : {}) }
+    if (alike.length === 1 && !truncated) return { ref: first.ref, line: axLine(first), ...(first.offscreen ? { offscreen: true as const } : {}) }
     const count = `${alike.length}${truncated ? ' or more' : ''}`
     // Several are several. One that a read that fell short lists is not known to be the only one: the read did not
     // get as far as saying so, and only one that ran out of time may be whole the next time. Nothing was sent to
     // it. Its ref is the way on where it is the one meant, so the sentence and the detail name it.
     const several = alike.length > 1
+    // The title bar's own button beside an element of its whole name: a tie, and the button wins none (bestAxNodes).
+    const tie = alike.some(n => n.titleBar) && alike.some(n => !n.titleBar)
     const one = (what: string, narrower: string) => `One ${what} in a read that ${timedOut ? 'ran out of time' : 'was cut short'}, so it is not known to be the only one: aim at it by its ref (${first.ref}) if it is the one meant, or ${narrower}, or read that part of the window.`
     return {
-      message: several ? (words ? `${count} ${first.role} elements match ${JSON.stringify(words)}. Aim at one by its ref.` : `${count} elements have role ${first.role}. Aim at one by its ref, or add a name.`)
+      message: tie ? `${count} elements have the whole name ${JSON.stringify(words)}, the title bar's own button among them, and that button wins no tie. Aim at one by its ref, or add a role.`
+        : several ? (words ? `${count} ${first.role} elements match ${JSON.stringify(words)}. Aim at one by its ref.` : `${count} elements have role ${first.role}. Aim at one by its ref, or add a name.`)
         : words ? one(`${first.role} matches ${JSON.stringify(words)}`, query.role ? 'narrow the name' : 'narrow the name, add a role') : one(`element has role ${first.role}`, 'add a name'),
       retryable: !several && timedOut,
       detail: { reason: several ? 'target_ambiguous' : 'target_unknown', matches: alike.length, ...(truncated ? { truncated } : {}), candidates: alike.slice(0, AX_CANDIDATES).map(axLine), ...(several ? {} : { ref: first.ref }), ...(alike.every(n => n.offscreen) ? { offscreen: true as const } : {}) },

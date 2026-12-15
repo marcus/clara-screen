@@ -366,6 +366,8 @@ export class IntentRouter {
   private options: RouterOptions
   /** What the names of an intent stand for, as looked up ahead of its routes (settle), by the context it runs in. */
   private settled = new WeakMap<RouteContext, Map<string, { found: Looked | undefined; at: number }>>()
+  /** The lines of the title bar's buttons that only hold a name no element has (lookUp), for the refusal that ends the intent. */
+  private holders = new WeakMap<RouteContext, string[]>()
   constructor(registry: CapabilityRegistry, options: RouterOptions = {}) { this.registry = registry; this.options = options }
 
   private now(): number { return this.options.now?.() ?? Date.now() }
@@ -478,6 +480,7 @@ export class IntentRouter {
     }
 
     const routes = this.routes(intent, ctx)
+    this.holders.delete(ctx)
     // A submit the caller gave no expect for is looked at here (see submitSeen).
     const submit = intent.verb === 'set_field' && intent.submit === true && !ctx.verify ? intent : undefined
     let unseen: ScreenRefusal | undefined
@@ -600,6 +603,10 @@ export class IntentRouter {
     error ??= strategy === 'auto'
       ? { code: 'no_route', message: `nothing could attempt this ${intent.verb}: ${skipped.map(s => `${s.backend} (${s.reason})`).join('; ') || 'no backend is registered'}` }
       : skipError ?? { code: 'no_route', message: `no ${strategy} backend is registered` }
+    // No route found the name, and a title bar button holds its letters: the refusal lists that button's line, where
+    // it lists none of its own.
+    const holders = this.holders.get(ctx)
+    if (holders && error.code === 'not_found' && !error.detail?.candidates) error = { ...error, detail: { ...error.detail, candidates: holders } }
     return finish({ ok: false, error, ...(blocker ? { blocker } : {}) })
   }
 
@@ -821,7 +828,7 @@ export class IntentRouter {
     const ax = this.registry.ax
     if (!ax || !(t.exactName || words(t) || t.role)) return undefined
     const ahead = this.settled.get(ctx)?.get(lookupKey(window, t, options))
-    const found = ahead && this.now() - ahead.at <= SETTLED_MS ? ahead.found : await this.lookUp(window, t, options)
+    const found = ahead && this.now() - ahead.at <= SETTLED_MS ? ahead.found : await this.lookUp(window, t, options, ctx)
     if (!found) return undefined
     if (!found.offscreen) return { ref: found.ref }
     const shown = ctx.guarded ? undefined : await revealAndTrack(() => ax.reveal(window, found.ref, ctx.lease), ctx.scrolled)
@@ -834,7 +841,7 @@ export class IntentRouter {
   }
 
   /** The reading half of axRef: the one element a named target stands for, and whether it is out of view. Nothing is sent. */
-  private async lookUp(window: number, t: TargetSpec, options: Lookup): Promise<Looked | undefined> {
+  private async lookUp(window: number, t: TargetSpec, options: Lookup, ctx: RouteContext): Promise<Looked | undefined> {
     const ax = this.registry.ax!
     const look = (scope: { in?: 'web' }) => t.exactName
       ? ax.named(window, t.exactName, t.role, { offscreen: true, ...scope })
@@ -846,6 +853,12 @@ export class IntentRouter {
       // A helper from before a read of the page alone refuses one. The window is then all there is to go by, as it was.
       if (!options.in || !(thrown instanceof ScreenRefusal) || thrown.detail?.reason !== 'in_unsupported') throw thrown
       found = await look({})
+    }
+    // No element has the words, and a title bar button only holds them (AxBackend.only): none for the tree, as for
+    // any name it does not hold, and the routes go on. The button's line goes with the refusal that ends the intent.
+    if (found && !('ref' in found) && !t.exactName && found.detail.reason === 'target_not_found') {
+      if (found.detail.candidates) this.holders.set(ctx, found.detail.candidates)
+      return undefined
     }
     if (found && !('ref' in found)) throw new Unresolved(found.message, found.detail, found.retryable)
     if (!found) return undefined
@@ -891,7 +904,7 @@ export class IntentRouter {
     try { await ctx.observe?.(step) } catch { return undefined }
     const names = new Map<string, { found: Looked | undefined; at: number }>()
     try {
-      for (const [t, options] of aims) names.set(lookupKey(intent.window, t, options), { found: await this.lookUp(intent.window, t, options), at: this.now() })
+      for (const [t, options] of aims) names.set(lookupKey(intent.window, t, options), { found: await this.lookUp(intent.window, t, options, ctx), at: this.now() })
     } catch (thrown) {
       if (!(thrown instanceof Unresolved)) return undefined
       const { code, message, retryable, detail } = thrown.outcome
@@ -1648,7 +1661,9 @@ export class IntentRouter {
     const sent = async <T>(scroll: Promise<T>): Promise<T> => {
       try { return await scroll } catch (error) { if (deliveryUnknown(error)) ctx.scrolled?.(); throw error }
     }
-    const visibleInAx = async (): Promise<boolean> => (await r.ax!.findAll(window, { text: targetText }, { fresh: true })).length > 0
+    // The title bar's own buttons are never the text: `Close` is in view in every window, and the scroll would end
+    // before its first step.
+    const visibleInAx = async (): Promise<boolean> => (await r.ax!.findAll(window, { text: targetText }, { fresh: true, titleBar: false })).length > 0
     const centre = async (): Promise<Point | undefined> => {
       const frame = ctx.frame ?? (await r.helper!.windows()).find(w => w.window === window)?.frame
       return frame ? { x: Math.round(frame.width / 2), y: Math.round(frame.height / 2) } : undefined
@@ -1731,7 +1746,7 @@ export class IntentRouter {
         // The element is in the tree, in view or past it: ask its scroll area to show it. Otherwise, or when it then
         // is still outside the window, the next route scrolls step by step.
         run: async () => {
-          const node = await r.ax!.find(window, { text: targetText }, { offscreen: true })
+          const node = await r.ax!.find(window, { text: targetText }, { offscreen: true, titleBar: false })
           if (!node) return notFound(`"${targetText}" in the accessibility tree`)
           const shown = await sent(r.ax!.scrollTo(window, node.ref, ctx.lease))
           if (!shown.blockedBy) ctx.scrolled?.()

@@ -4546,10 +4546,13 @@ test("the title bar's own buttons give way to a match as good as they are, and t
   assert.deepEqual(best([tab, own].join('\n'), { name: 'Close' }), ['e9'])
   assert.deepEqual(best([tab, tab.replace('e1', 'e2'), own].join('\n'), { name: 'Close' }), ['e9'])
   assert.deepEqual(matchAxNodes(parseAxText([tab, own].join('\n')), { name: 'Close' }).map(n => n.ref), ['e9'], 'the label that only holds the word is left out, as beside any exact one')
-  // So is a sentence that holds the word, a text of that very name, which is no control, and two buttons that hold it.
+  // So is a sentence that holds the word, and two buttons that hold it.
   const minimize = 'e9 AXButton "minimize" press titlebar @28,8 14×14', zoom = 'e9 AXButton "zoom" press titlebar @48,8 14×14', full = 'e9 AXButton "full screen" press titlebar @68,8 14×14'
   assert.deepEqual(best(['e1 AXStaticText "We minimize delays on the harbour line" in WebArea "Notices"', minimize].join('\n'), { name: 'minimize' }), ['e9'])
-  assert.deepEqual(best(['e1 AXHeading "Zoom"', 'e2 AXStaticText "Zoom"', zoom].join('\n'), { name: 'Zoom' }), ['e9'])
+  // A heading and a text of that very name are no controls, and less than the button by the order. They stand beside
+  // it all the same: the title bar's button wins no tie, and the three are three. A role tells them apart.
+  const named = ['e1 AXHeading "Zoom"', 'e2 AXStaticText "Zoom"', zoom].join('\n')
+  assert.deepEqual([best(named, { name: 'Zoom' }), best(named, { name: 'Zoom', role: 'AXButton' }), best(named, { name: 'zoom', role: 'AXHeading' })], [['e9', 'e1', 'e2'], ['e9'], ['e1']])
   assert.deepEqual(best(['e1 AXButton "Zoom in" press in Toolbar', 'e2 AXButton "Zoom out" press in Toolbar', zoom].join('\n'), { name: 'zoom' }), ['e9'])
   assert.deepEqual(best(['e1 AXButton "Leave full screen view" press in Toolbar', full].join('\n'), { name: 'full screen' }), ['e9'])
   // Nor do letters inside another word, a row, a value that holds the word, a link or a checkbox.
@@ -4567,6 +4570,11 @@ test("the title bar's own buttons give way to a match as good as they are, and t
   // holds the word before the title bar's own, and a dialog's own title bar before a Close button behind the dialog.
   assert.deepEqual(best(['e1 AXButton "Close without saving" press in Sheet', own].join('\n'), { name: 'Close' }), ['e1'])
   assert.deepEqual(best(['e1 AXButton "Close" press', `${own} in Dialog "About"`].join('\n'), { name: 'Close' }), ['e9'])
+  // A tie is with what is in the same surface as the button, or on top of it: a text of that name behind a dialog
+  // is behind the dialog's title bar too, and one inside the dialog stands beside it.
+  assert.deepEqual(best(['e1 AXStaticText "Close"', `${own} in Dialog "About"`].join('\n'), { name: 'Close' }), ['e9'])
+  assert.deepEqual(best(['e1 AXStaticText "Close" in Dialog "About"', `${own} in Dialog "About"`].join('\n'), { name: 'Close' }), ['e9', 'e1'])
+  assert.deepEqual(best(['e1 AXStaticText "Close" in Sheet', own].join('\n'), { name: 'Close' }), ['e9', 'e1'], 'a text of that name in a sheet over the window')
   // A helper from before the mark writes no `titlebar`, and nothing else is taken for one. Its `close` is then a
   // button like any other: beside a Close button of the window's own the two are two, and beside a label that only
   // holds the word the one of that very name is taken.
@@ -4604,21 +4612,31 @@ test("a name that only the title bar's button has in view is looked for past it,
   assert.deepEqual(await a.ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e9', line: below, offscreen: true })
   assert.deepEqual(reads(a.port), [false, true])
   // One there that only holds the word is less than the button of that very name in view, and does not stand in for
-  // it: not where the read past the view got as far as the title bar, and not where it was cut before it.
+  // it. After a whole look the title bar's own button is the element. A look that was cut before the title bar,
+  // which a tree lists last, has not shown that the window holds no button of that name: the title bar's is then a
+  // candidate with its ref, and it is not pressed.
   const tab = 'e7 AXButton "Close Tab" press offscreen @20,900 80×24'
-  for (const whole of [true, false]) {
-    assert.deepEqual(await rig([tab], 5, whole).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e3', line: own }, whole ? 'a whole read' : 'a read that was cut')
-  }
-  // The same for a link there that holds the word, for a text of that very name, which is no control, and for the
-  // window's minimize button and a link at the foot of a page.
+  const candidate = (line: string, name: string) => ({
+    message: `One AXButton matches ${JSON.stringify(name)} in a read that was cut short, so it is not known to be the only one: aim at it by its ref (${line.split(' ')[0]}) if it is the one meant, or narrow the name, add a role, or read that part of the window.`,
+    retryable: false, detail: { reason: 'target_unknown', matches: 1, truncated: true, candidates: [line], ref: line.split(' ')[0] },
+  })
+  assert.deepEqual(await rig([tab]).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e3', line: own })
+  assert.deepEqual(await rig([tab], 5, false).ax.only(11, { name: 'Close' }, { offscreen: true }), candidate(own, 'Close'))
+  // The same for a link there that holds the word, and for the window's minimize button and a link at the foot of a
+  // page.
   const account = 'e7 AXLink "Close account" press offscreen @20,1650 120×20', caption = 'e7 AXStaticText "Close" offscreen @20,900 80×18'
   const minimize = 'e4 AXButton "minimize" press titlebar @28,8 14×14', fares = 'e8 AXLink "Minimize fares" press offscreen @20,3100 120×18 in WebArea "Fares"'
   for (const whole of [true, false]) {
     const said = whole ? 'a whole read' : 'a read that was cut'
-    assert.deepEqual(await rig([account], 5, whole).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e3', line: own }, said)
-    assert.deepEqual(await rig([caption], 5, whole).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e3', line: own }, said)
-    assert.deepEqual(await rig([fares], 5, whole, minimize).ax.only(11, { name: 'minimize' }, { offscreen: true }), { ref: 'e4', line: minimize }, said)
+    assert.deepEqual(await rig([account], 5, whole).ax.only(11, { name: 'Close' }, { offscreen: true }), whole ? { ref: 'e3', line: own } : candidate(own, 'Close'), said)
+    assert.deepEqual(await rig([fares], 5, whole, minimize).ax.only(11, { name: 'minimize' }, { offscreen: true }), whole ? { ref: 'e4', line: minimize } : candidate(minimize, 'minimize'), said)
   }
+  // A text of that very name there is no control, and the title bar's button wins no tie with it: the two are two,
+  // and after a look that was cut two or more. Neither is pressed, and a role says which is meant.
+  const tie = (count: string) => `${count} elements have the whole name "Close", the title bar's own button among them, and that button wins no tie. Aim at one by its ref, or add a role.`
+  assert.deepEqual(await rig([caption]).ax.only(11, { name: 'Close' }, { offscreen: true }), { message: tie('2'), retryable: false, detail: { reason: 'target_ambiguous', matches: 2, candidates: [own, caption] } })
+  assert.deepEqual(await rig([caption], 5, false).ax.only(11, { name: 'Close' }, { offscreen: true }), { message: tie('2 or more'), retryable: false, detail: { reason: 'target_ambiguous', matches: 2, truncated: true, candidates: [own, caption] } })
+  assert.deepEqual(await rig([caption]).ax.only(11, { name: 'Close', role: 'AXButton' }, { offscreen: true }), { ref: 'e3', line: own })
   // A control of that very name down there is as good a match, and is the one meant. Where the read that found it
   // was cut it is a candidate, as any one match of a cut look is: another of the name may be in what it left out.
   assert.deepEqual(await rig([below], 5, false).ax.only(11, { name: 'Close' }, { offscreen: true }), {
@@ -4626,10 +4644,14 @@ test("a name that only the title bar's button has in view is looked for past it,
     retryable: false, detail: { reason: 'target_unknown', matches: 1, truncated: true, candidates: [below], ref: 'e9', offscreen: true },
   })
   assert.deepEqual(await rig([fares.replace('Minimize fares', 'Minimize')], 5, true, minimize).ax.only(11, { name: 'minimize' }, { offscreen: true }), { ref: 'e8', line: fares.replace('Minimize fares', 'Minimize'), offscreen: true })
-  // Where the name only partly fits the title bar's own label, what holds the words out of view does not take the
-  // place of what holds them in view, as for any other element. One of that very name there does.
+  // A control in a sheet over the window that holds the word comes before the title bar's own button in view, and
+  // so it does where the look finds it: the answer is the look's, by the same order.
+  const sheet = 'e7 AXButton "Close without saving" press offscreen @20,900 160×24 in Sheet'
+  assert.deepEqual(await rig([sheet]).ax.only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e7', line: sheet, offscreen: true })
+  // A name that is only a part of the title bar's own label is no name for the button, so nothing in view has it:
+  // what holds the words out of view is found there, as for any name. So is one of that very name there.
   const full = 'e5 AXButton "full screen" press titlebar @68,8 14×14', report = 'e7 AXButton "Full report" press offscreen @20,900 80×24'
-  assert.deepEqual(await rig([report], 5, true, full).ax.only(11, { name: 'full' }, { offscreen: true }), { ref: 'e5', line: full })
+  assert.deepEqual(await rig([report], 5, true, full).ax.only(11, { name: 'full' }, { offscreen: true }), { ref: 'e7', line: report, offscreen: true })
   assert.deepEqual(await rig([report.replace('Full report', 'Full')], 5, true, full).ax.only(11, { name: 'full' }, { offscreen: true }), { ref: 'e7', line: report.replace('Full report', 'Full'), offscreen: true })
   // Two of them out of view are two, and the title bar's is not pressed in their place.
   const twin = below.replace('e9', 'e10')
@@ -4645,12 +4667,25 @@ test("a name that only the title bar's button has in view is looked for past it,
   assert.deepEqual([await c.ax.only(11, { name: 'Close' }, { offscreen: true }), reads(c.port)], [{ ref: 'e3', line: own }, [false]])
   const d = rig([below])
   assert.deepEqual([await d.ax.only(11, { name: 'Close' }), reads(d.port)], [{ ref: 'e3', line: own }, [false]])
-  // A read past the view that was cut before the title bar lists nothing of that name. What is in view stands.
+  // A read past the view that was cut before the title bar lists nothing of that name, and has not shown that the
+  // window holds no Close button of its own: the title bar's is a candidate, and it is not pressed.
   const e = rig([], 5, false)
-  assert.deepEqual([await e.ax.only(11, { name: 'Close' }, { offscreen: true }), reads(e.port)], [{ ref: 'e3', line: own }, [false, true]])
+  assert.deepEqual([await e.ax.only(11, { name: 'Close' }, { offscreen: true }), reads(e.port)], [candidate(own, 'Close'), [false, true]])
+  // The letters of a part of its label, where nothing else in the window holds them: no element has them, and the
+  // answer names the button they are in. In a look that fell short that is not known: nothing, and for a caller
+  // that asked to be told, not known, in the words any name gets there.
+  const none = rig([], 5, true, full)
+  assert.deepEqual([await none.ax.only(11, { name: 'Screen' }, { offscreen: true }), reads(none.port)], [{
+    message: `No element matches "Screen". The title bar's own button "full screen" (e5) only holds those letters, and it answers to its whole label: aim at it by that label or by its ref if it is the one meant.`,
+    retryable: false, detail: { reason: 'target_not_found', matches: 0, candidates: [full] },
+  }, [false, true]])
+  assert.equal(await rig([], 5, false, full).ax.only(11, { name: 'Screen' }, { offscreen: true }), undefined)
+  assert.deepEqual(await rig([], 5, false, full).ax.only(11, { name: 'Screen' }, { offscreen: true, unsure: true }), {
+    message: 'No unique AX target: the read was cut short and may not list every match. Read the window and narrow by role or use a ref.', retryable: false, detail: { reason: 'target_unknown', matches: 0, truncated: true },
+  })
 })
 
-test("letters inside a title bar button's label are no name for it: it gives way to whatever else matches", async () => {
+test("letters inside a title bar button's label are no name for it, and its whole label wins no tie with an element of that name", async () => {
   const close = 'e7 AXButton "close" press titlebar @8,8 14×14', minimize = 'e8 AXButton "minimize" press titlebar @28,8 14×14', zoom = 'e9 AXButton "zoom" press titlebar @48,8 14×14'
   const full = 'e6 AXButton "full screen" press titlebar @68,8 14×14', bar = [close, minimize, zoom].join('\n')
   // A fares table with a column for the lowest fare and one for the highest. `Min` is in `minimize`, and a button
@@ -4666,20 +4701,21 @@ test("letters inside a title bar button's label are no name for it: it gives way
   assert.deepEqual(best(`e1 AXRow "Departures screen"\ne2 AXRow "Arrivals screen"\n${full}`, { name: 'Screen' }), ['e1', 'e2'])
   // The order itself lists no title bar button among such matches.
   assert.deepEqual(matchAxNodes(parseAxText(`e1 AXStaticText "Min"\n${bar}`), { name: 'Min' }).map(n => n.ref), ['e1'])
-  // Where nothing else holds the letters the button is still the match: a part of a label fits it as it fits any label.
-  assert.deepEqual(best(`e1 AXStaticText "Sailings today"\n${bar}`, { name: 'Min' }), ['e8'])
-  // The whole label is the button's name, and there nothing changes: it is the window's own button beside a text of
-  // that name, beside a row or a cell of that name, which are structure as a text is, and beside what holds the word.
-  assert.deepEqual(best(`e1 AXStaticText "Minimize"\n${bar}`, { name: 'Minimize' }), ['e8'])
-  assert.deepEqual([best(`e1 AXRow "Zoom"\n${bar}`, { name: 'Zoom' }), best(`e1 AXCell "Close"\n${bar}`, { name: 'Close' })], [['e9'], ['e7']])
+  // Where nothing else holds the letters there is no match at all: a part of its label presses no title bar button.
+  assert.deepEqual([best(`e1 AXStaticText "Sailings today"\n${bar}`, { name: 'Min' }), best(`e1 AXStaticText "Sailings today"\n${bar}`, { name: 'OS' })], [[], []])
+  assert.deepEqual(matchAxNodes(parseAxText(`e1 AXStaticText "Sailings today"\n${bar}`), { name: 'Min' }), [])
+  // The whole label is the button's name. Beside what only holds the word it is the window's own button, as it
+  // was. Beside a text, a row or a cell of that very name it wins no tie: the two are two, the button first.
+  assert.deepEqual(best(`e1 AXStaticText "Minimize"\n${bar}`, { name: 'Minimize' }), ['e8', 'e1'])
+  assert.deepEqual([best(`e1 AXRow "Zoom"\n${bar}`, { name: 'Zoom' }), best(`e1 AXCell "Close"\n${bar}`, { name: 'Close' })], [['e9', 'e1'], ['e7', 'e1']])
   assert.deepEqual(best(`e1 AXStaticText "Zoom level"\n${bar}`, { name: 'Zoom' }), ['e9'])
-  // The cell is reached by its role, as by its ref or its exact name.
-  assert.deepEqual(best(`e1 AXCell "Close"\n${bar}`, { name: 'Close', role: 'AXCell' }), ['e1'])
+  // Each is reached by its role, as by its ref or its exact name.
+  assert.deepEqual([best(`e1 AXCell "Close"\n${bar}`, { name: 'Close', role: 'AXCell' }), best(`e1 AXCell "Close"\n${bar}`, { name: 'Close', role: 'AXButton' })], [['e1'], ['e7']])
   // Only the helper's mark makes a title bar button. Without it a button that holds the letters is matched as any is.
   assert.deepEqual(best(`e1 AXStaticText "Min"\n${bar}`.replaceAll(' titlebar', ''), { name: 'Min' }), ['e8'])
 
-  // Below the fold it is the same as for any element in view that only holds the words: an element of that very
-  // name there is what they mean, a heading too, and one that only holds them stays where it is.
+  // Below the fold it is the same as for any name that nothing in view has: an element of that very name there is
+  // what the letters mean, a heading too, and so is the one element there that holds them.
   const rig = (view: string[], past: string[]) => {
     const lines = (f: Record<string, unknown>) => f.offscreen ? [...past, ...view] : view
     const port = new MemoryHelper((op, f) => op !== 'ax_tree' ? { method_used: 'ax' } : { text: lines(f).join('\n'), refs: lines(f).length, truncated: false, window: 11, ...(f.offscreen ? {} : { offscreen: past.length }) })
@@ -4688,7 +4724,32 @@ test("letters inside a title bar button's label are no name for it: it gives way
   }
   const heading = 'e1 AXHeading "Full" offscreen @20,1650 200×24', notice = 'e1 AXStaticText "Full on Sundays" offscreen @20,1650 200×18'
   assert.deepEqual(await rig([full], [heading]).only(11, { name: 'full' }, { offscreen: true }), { ref: 'e1', line: heading, offscreen: true })
-  assert.deepEqual(await rig([full], [notice]).only(11, { name: 'full' }, { offscreen: true }), { ref: 'e6', line: full })
+  assert.deepEqual(await rig([full], [notice]).only(11, { name: 'full' }, { offscreen: true }), { ref: 'e1', line: notice, offscreen: true })
+  // A tie in view is looked for past the view as the button alone is: a control of that very name there is what the
+  // name means, and with none there the two stay two.
+  const label = 'e1 AXStaticText "Close" @40,80 60×18', button = 'e9 AXButton "Close" press offscreen @780,1650 80×24'
+  assert.deepEqual(await rig([label, close], [button]).only(11, { name: 'Close' }, { offscreen: true }), { ref: 'e9', line: button, offscreen: true })
+  const two = await rig([label, close], ['e2 AXStaticText "Sailings today" offscreen @40,900 160×18']).only(11, { name: 'Close' }, { offscreen: true })
+  assert.deepEqual(two && 'detail' in two ? [two.detail.reason, two.detail.matches, two.detail.candidates] : two, ['target_ambiguous', 2, [close, label]])
+  // The letters of a part of a label in a whole read with nothing out of view: none, with the button named. Two
+  // buttons that hold them are both listed, and by a role the title bar has no part in, nothing is.
+  const lone = await rig(['e1 AXStaticText "Deck plan" @40,80 60×18', close, minimize, zoom], []).only(11, { name: 'o' }, { offscreen: true })
+  assert.deepEqual(lone, {
+    message: `No element matches "o". 2 of the title bar's own buttons only hold those letters, and each answers to its whole label: aim at one by its label or by its ref if it is the one meant.`,
+    retryable: false, detail: { reason: 'target_not_found', matches: 0, candidates: [close, zoom] },
+  })
+  const roled = await rig([close, minimize, zoom], []).only(11, { name: 'Min', role: 'AXButton' })
+  assert.deepEqual(roled && 'detail' in roled ? [roled.message.split('.')[0], roled.detail.candidates] : roled, ['No element matches "Min" with role AXButton', [minimize]])
+  assert.equal(await rig([close, minimize, zoom], []).only(11, { name: 'Min', role: 'AXCell' }), undefined)
+  // More of them than a refusal lists, as with several dialogs open over a window: the lines stop at the cap, and
+  // the count does not.
+  const many = Array.from({ length: AX_CANDIDATES + 1 }, (_, i) => `e${20 + i} AXButton "close" press titlebar @8,8 14×14 in Dialog "Notice ${i + 1}"`)
+  const capped = await rig(many, []).only(11, { name: 'os' })
+  assert.deepEqual(capped && 'detail' in capped ? [capped.message.split('.')[1], capped.detail.candidates] : capped,
+    [` ${AX_CANDIDATES + 1} of the title bar's own buttons only hold those letters, and each answers to its whole label: aim at one by its label or by its ref if it is the one meant`, many.slice(0, AX_CANDIDATES)])
+  // By a role alone they are buttons like any other: three are three, in the words for a role.
+  const three = await rig([close, minimize, zoom], []).only(11, { role: 'AXButton' })
+  assert.deepEqual(three && 'detail' in three ? [three.message, three.detail.reason] : three, ['3 elements have role AXButton. Aim at one by its ref, or add a name.', 'target_ambiguous'])
 })
 
 test("a write by a name the title bar has is aimed at a field or a dropdown that holds the name, and not at the window's own button", async () => {
@@ -5027,15 +5088,17 @@ test('one match of words or a role in a read that fell short is a candidate with
   }
   assert.deepEqual(await rig([row], [row, other], {}, cutShort).ax.only(11, { name: 'Delete' }, { offscreen: true }), { ref: 'e7', line: row }, 'a whole read in view is believed, as before')
 
-  // The title bar's own button is looked for past the view, and stands where that read brings nothing as good. In
-  // a read in view that fell short it is one match like any other: the element only where the second read, which
-  // lists the view too, is whole.
+  // The title bar's own button is looked for past the view, and that look decides, since it lists the view too.
+  // Whole, the button is the element, also where the read in view fell short.
   const own = 'e3 AXButton "close" press titlebar @8,8 14×14'
-  const f = rig([own], [own], cutShort, {}, 5)
-  assert.deepEqual([await f.ax.only(11, { name: 'Close' }, { offscreen: true }), reads(f.port)], [{ ref: 'e3', line: own }, [false, true]])
-  // Where both fell short it is a candidate, and either read may be whole the next time. A second read that was
-  // cut before the title bar, which a tree lists last, lists nothing of the name.
-  for (const [view, past, fell, retryable] of [[cutShort, cutShort, 'was cut short', false], [outOfTime, cutShort, 'ran out of time', true], [cutShort, outOfTime, 'ran out of time', true]] as const) {
+  for (const view of [cutShort, outOfTime, {}]) {
+    const f = rig([own], [own], view, {}, 5)
+    assert.deepEqual([await f.ax.only(11, { name: 'Close' }, { offscreen: true }), reads(f.port)], [{ ref: 'e3', line: own }, [false, true]], JSON.stringify(view))
+  }
+  // Where the look fell short the button is a candidate, whatever the read in view was, and in the words of the
+  // look: only a look that ran out of time may be whole the next time. A look that was cut before the title bar,
+  // which a tree lists last, lists nothing of the name.
+  for (const [view, past, fell, retryable] of [[{}, cutShort, 'was cut short', false], [{}, outOfTime, 'ran out of time', true], [cutShort, cutShort, 'was cut short', false], [outOfTime, cutShort, 'was cut short', false], [cutShort, outOfTime, 'ran out of time', true]] as const) {
     const g = rig([own], [], view, past, 5)
     assert.deepEqual(await g.ax.only(11, { name: 'Close' }, { offscreen: true }), {
       message: `One AXButton matches "Close" in a read that ${fell}, so it is not known to be the only one: aim at it by its ref (e3) if it is the one meant, or narrow the name, add a role, or read that part of the window.`,
@@ -5056,6 +5119,21 @@ test('one match of words or a role in a read that fell short is a candidate with
   assert.deepEqual(await rig([], [], outOfTime, cutShort, 5).ax.only(11, { name: 'Delete' }, { offscreen: true, unsure: true }), {
     message: 'No unique AX target: the read was cut short and may not list every match. Read the window and narrow by role or use a ref.', retryable: false, detail: { reason: 'target_unknown', matches: 0, truncated: true },
   })
+  // The same where the letters are only in a title bar button. A read that fell short after listing it has not shown
+  // that nothing else has them: nothing, or not known for a caller that asked, and no line. A whole look names the
+  // button, also where the read in view was cut before the title bar or ran out of time.
+  const full = 'e5 AXButton "full screen" press titlebar @68,8 14×14'
+  const named = {
+    message: `No element matches "Screen". The title bar's own button "full screen" (e5) only holds those letters, and it answers to its whole label: aim at it by that label or by its ref if it is the one meant.`,
+    retryable: false, detail: { reason: 'target_not_found', matches: 0, candidates: [full] },
+  }
+  assert.equal(await rig([full], [full], {}, cutShort, 5).ax.only(11, { name: 'Screen' }, { offscreen: true }), undefined)
+  assert.equal(await rig([full], [full], cutShort).ax.only(11, { name: 'Screen' }, { offscreen: true }), undefined, 'a read in view that was cut, with nothing out of view')
+  assert.deepEqual(await rig([full], [full], {}, outOfTime, 5).ax.only(11, { name: 'Screen' }, { offscreen: true, unsure: true }), {
+    message: 'No unique AX target: the read ran out of time and may not list every match. Read the window and narrow by role or use a ref.', retryable: true, detail: { reason: 'target_unknown', matches: 0, truncated: true },
+  })
+  assert.deepEqual(await rig([], [full], cutShort, {}, 5).ax.only(11, { name: 'Screen' }, { offscreen: true }), named)
+  assert.deepEqual(await rig([full], [full], outOfTime, {}, 5).ax.only(11, { name: 'Screen' }, { offscreen: true }), named)
 })
 
 // Round 4: live foreground pointer

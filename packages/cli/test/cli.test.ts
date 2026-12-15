@@ -4211,8 +4211,39 @@ test('an act takes the words of an intent target: one element by a name, a text 
     'An act also takes the words of a name, as T does: --target text:back, or \'{"name":"back"}\'',
     'One element is acted on. Several, or none, are stale_ref\nwith detail.reason target_ambiguous or target_not_found.',
     'A name by any of these takes "in":"web"',
-    'full screen buttons (a read marks their lines titlebar)',
+    'full screen buttons (a read marks their lines titlebar)\nanswer to their whole label only.',
+    'They win no tie with another element of that whole name: both are listed, nothing is sent.',
+    'scroll_until never takes one for its text.',
   ]) assert.ok(help.includes(words), words)
+})
+
+test("a title bar button answers to its whole label alone on an act by words, and wins no tie", async () => {
+  const helper = new ScriptedHelper()
+  const rt = await createRuntime({ helper, policyPath: POLICY })
+  const notice = 'e1 AXStaticText "Sailings today" @40,80 160×18', heading = 'e2 AXHeading "Close" @40,120 60×18'
+  const close = 'e3 AXButton "close" press titlebar @8,8 14×14', minimize = 'e4 AXButton "minimize" press titlebar @28,8 14×14'
+  let lines = [notice, close, minimize]
+  // Like the helper: a query keeps the lines that hold it.
+  helper.tree = f => {
+    const kept = lines.filter(l => !f.query || l.toLowerCase().includes(String(f.query).toLowerCase()))
+    return { text: kept.join('\n'), refs: kept.length, truncated: false, cached: false, window: 11, generation: 7 }
+  }
+  const press = (target: unknown) => callTool(rt, 'desktop_act', { act: 'press', window: 11, target }) as Promise<any>
+  const pressed = () => helper.of('act').map(f => f.target.ref)
+  // `Min` is in `minimize` and in nothing else: no element has it. The refusal names the button and lists its line.
+  const part = await refusal(press({ name: 'Min' }))
+  assert.deepEqual([part.code, part.retryable, part.message], ['stale_ref', false, `No element matches "Min". The title bar's own button "minimize" (e4) only holds those letters, and it answers to its whole label: aim at it by that label or by its ref if it is the one meant.`])
+  assert.deepEqual(part.detail, { window: 11, reason: 'target_not_found', matches: 0, candidates: [minimize] })
+  // Its whole label, in any case, presses it.
+  assert.deepEqual((await press({ name: 'Minimize' })).found, { ref: 'e4', line: minimize })
+  // Beside a heading of that whole name the close button wins no tie, and a role says which is meant.
+  lines = [heading, close, minimize]
+  const tie = await refusal(press({ text: 'Close' }))
+  assert.deepEqual([tie.code, tie.message], ['stale_ref', `2 elements have the whole name "Close", the title bar's own button among them, and that button wins no tie. Aim at one by its ref, or add a role.`])
+  assert.deepEqual(tie.detail, { window: 11, reason: 'target_ambiguous', matches: 2, candidates: [close, heading] })
+  assert.deepEqual((await press({ name: 'close', role: 'AXButton' })).found, { ref: 'e3', line: close })
+  assert.deepEqual(pressed(), ['e4', 'e3'])
+  rt.session.close()
 })
 
 test('a name is looked for in the web page alone where the caller says so, on an act by either kind of name, and a helper that cannot do that is not asked', async () => {

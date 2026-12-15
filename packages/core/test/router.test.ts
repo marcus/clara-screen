@@ -669,13 +669,118 @@ test("letters inside a title bar label press what has them in the window, and ne
   boards.desktop.tree = [...rows, 'e6 AXButton "full screen" press titlebar @68,8 14×14'].join('\n')
   const two = await boards.router.click(MAIL, 'Screen')
   assert.deepEqual([two.ok, two.error?.code, two.error?.message, two.error?.detail?.candidates, sent(boards.desktop)], [false, 'not_found', '2 AXRow elements match "Screen". Aim at one by its ref.', rows, []])
-  // Where nothing else in the window holds the letters, the button is still what they fit, as a part of any label is.
-  boards.desktop.tree = ['e1 AXStaticText "Sailings today"', 'e6 AXButton "full screen" press titlebar @68,8 14×14'].join('\n')
-  assert.deepEqual([(await boards.router.click(MAIL, 'Screen')).detail?.ref, sent(boards.desktop)], ['e6', [['press', 'e6']]])
+  // Where nothing else in the window holds the letters, no element has them: every route is asked, as for any name
+  // the tree does not hold, nothing is pressed, and the refusal lists the button the letters are in.
+  const fullScreen = 'e6 AXButton "full screen" press titlebar @68,8 14×14'
+  boards.desktop.tree = ['e1 AXStaticText "Sailings today"', fullScreen].join('\n')
+  const none = await boards.router.click(MAIL, 'Screen')
+  assert.deepEqual([none.ok, none.error?.code, none.error?.message, none.error?.detail], [false, 'not_found', '"Screen" was not found', { reason: 'target_not_found', candidates: [fullScreen] }])
+  assert.deepEqual([none.attempts.map(a => [a.backend, a.code]), sent(boards.desktop)], [[['ax', 'not_found'], ['window_event', 'not_found'], ['foreground', 'not_found']], []])
+  // A write by such letters ends the same way. A name the title bar does not hold either has no line to list.
+  const written = await boards.router.setField(MAIL, 'Screen', '4')
+  assert.deepEqual([written.ok, written.error?.code, written.error?.detail, sent(boards.desktop)], [false, 'not_found', { reason: 'target_not_found', candidates: [fullScreen] }, []])
+  // The line is that intent's own: the next one in the same context, by a name the title bar has no part of, lists none.
+  const shared = {}
+  assert.deepEqual((await boards.router.click(MAIL, 'Screen', {}, shared)).error?.detail, { reason: 'target_not_found', candidates: [fullScreen] })
+  assert.deepEqual((await boards.router.click(MAIL, 'Archive', {}, shared)).error?.detail, { reason: 'target_not_found' })
+  // A refusal that is not about the name has no such line: a person who says no to a route was not asked about a button.
+  const denied = await boards.router.click(MAIL, 'Screen', {}, { observe: async () => {}, gate: async () => { throw new ScreenRefusal('approval_denied', 'No.') } })
+  assert.deepEqual([denied.error?.code, denied.error?.detail?.candidates, denied.triedBackends], ['approval_denied', undefined, ['ax']])
+  // What a refusal lists of its own stays: a drag from such letters to a name that is two ends on the two.
+  const closers = ['e3 AXButton "close" press titlebar @8,8 14×14', 'e1 AXCell "Close" @200,80 60×18']
+  boards.desktop.tree = [closers[1], closers[0], fullScreen].join('\n')
+  const drag = await boards.router.drag(MAIL, 'Screen', 'Close')
+  assert.deepEqual([drag.error?.code, drag.error?.detail?.reason, drag.error?.detail?.candidates, sent(boards.desktop)], ['not_found', 'target_ambiguous', closers, []])
+  // By its whole label the button is pressed, as it was.
+  assert.deepEqual([(await boards.router.click(MAIL, 'Full Screen')).detail?.ref, sent(boards.desktop)], ['e6', [['press', 'e6']]])
   // The whole label is the button's name, as it was, beside a text that holds it.
   fares.desktop.calls = []
   fares.desktop.tree = ['e1 AXStaticText "Minimize delays" @40,80 160×18', ...titleBar].join('\n')
   assert.deepEqual([(await fares.router.click(MAIL, 'Minimize')).detail?.ref, sent(fares.desktop)], ['e4', [['press', 'e4']]])
+})
+
+test("the title bar's own button wins no tie, and is not pressed after a look past the view that fell short", async () => {
+  const titleBar = ['e3 AXButton "close" press titlebar @8,8 14×14', 'e4 AXButton "minimize" press titlebar @28,8 14×14', 'e5 AXButton "zoom" press titlebar @48,8 14×14']
+  const sent = (desktop: Desktop) => desktop.of('act').map(f => [f.act, f.target.ref])
+  const tied = `2 elements have the whole name "Close", the title bar's own button among them, and that button wins no tie. Aim at one by its ref, or add a role.`
+  // A table of share prices with a column headed Close. The cell is no control, and it has the name as whole as the
+  // title bar's button has it: the two are two, the intent ends before any route, and the window stays open.
+  const prices = setup()
+  const cell = 'e1 AXCell "Close" @200,80 60×18'
+  prices.desktop.tree = [cell, ...titleBar].join('\n')
+  const tie = await prices.router.click(MAIL, 'Close')
+  assert.deepEqual([tie.ok, tie.error?.code, tie.triedBackends, tie.error?.message], [false, 'not_found', [], tied])
+  assert.deepEqual([tie.error?.detail, sent(prices.desktop)], [{ reason: 'target_ambiguous', matches: 2, candidates: [titleBar[0], cell] }, []])
+  // A role says which of the two is meant.
+  assert.deepEqual([(await prices.router.click(MAIL, { name: 'Close', role: 'AXCell' })).detail?.ref, (await prices.router.click(MAIL, { name: 'Close', role: 'AXButton' })).detail?.ref], ['e1', 'e3'])
+  assert.deepEqual(sent(prices.desktop), [['press', 'e1'], ['press', 'e3']])
+
+  // A long window whose read past the view stops at a limit. That look has not shown that the window holds no Close
+  // button of its own, so the title bar's is a candidate with its ref, and it is not pressed.
+  const long = setup()
+  long.desktop.tree = titleBar.join('\n')
+  long.desktop.outside = 5
+  long.desktop.hello = { ...long.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+  const request = long.desktop.request.bind(long.desktop)
+  let flaw: Record<string, unknown> = { truncated: true }
+  long.desktop.request = async (op, fields = {}, timeoutMs) => {
+    const reply = await request(op, fields, timeoutMs)
+    return op === 'ax_tree' && fields.offscreen ? { ...reply, ...flaw } : reply
+  }
+  const short = await long.router.click(MAIL, 'Close')
+  assert.deepEqual([short.ok, short.error?.code, short.triedBackends, short.error?.retryable], [false, 'not_found', [], false])
+  assert.deepEqual([short.error?.detail, sent(long.desktop)], [{ reason: 'target_unknown', matches: 1, truncated: true, candidates: [titleBar[0]], ref: 'e3' }, []])
+  // Only a look that ran out of time may be whole the next time. After a whole one the button is pressed.
+  flaw = { timed_out: true }
+  const late = await long.router.click(MAIL, 'Close')
+  assert.deepEqual([late.error?.retryable, late.error?.detail?.reason, sent(long.desktop)], [true, 'target_unknown', []])
+  flaw = {}
+  assert.deepEqual([(await long.router.click(MAIL, 'Close')).detail?.ref, sent(long.desktop)], ['e3', [['press', 'e3']]])
+
+  // An act by words is refused the same ways, as `stale_ref`: the tie, and the letters of a part of a label, which
+  // no element has. The trail keeps the code and the reason.
+  const acts = sessionFor()
+  acts.desktop.tree = [cell, ...titleBar].join('\n')
+  await assert.rejects(acts.session.act(alice, { act: 'press', window: MAIL, target: { name: 'Close' } }), (error: unknown) => {
+    assert.ok(error instanceof ScreenRefusal)
+    assert.deepEqual([error.code, error.retryable, error.message, error.detail], ['stale_ref', false, tied, { window: MAIL, reason: 'target_ambiguous', matches: 2, candidates: [titleBar[0], cell] }])
+    return true
+  })
+  await assert.rejects(acts.session.act(alice, { act: 'press', window: MAIL, target: { name: 'Min' } }), (error: unknown) => {
+    assert.ok(error instanceof ScreenRefusal)
+    assert.deepEqual([error.code, error.retryable, error.detail], ['stale_ref', false, { window: MAIL, reason: 'target_not_found', matches: 0, candidates: [titleBar[1]] }])
+    assert.equal(error.message, `No element matches "Min". The title bar's own button "minimize" (e4) only holds those letters, and it answers to its whole label: aim at it by that label or by its ref if it is the one meant.`)
+    return true
+  })
+  assert.equal(acts.desktop.of('act').length, 0)
+  assert.deepEqual(acts.audit.filter(e => e.event === 'screen.act').map(e => [e.effect, e.reason]), [['refused', 'stale_ref: target_ambiguous'], ['refused', 'stale_ref: target_not_found']])
+  await acts.session.close()
+})
+
+test('a title bar button is never the text a scroll looks for: the scroll goes on to the text in the window, or says that it is not there', async () => {
+  const titleBar = ['  e3 AXButton "close" press titlebar @8,8 14×14', '  e4 AXButton "minimize" press titlebar @28,8 14×14', '  e5 AXButton "zoom" press titlebar @48,8 14×14']
+  // A long page with a Close button of its own at the foot. Nothing in view has the letters but the title bar's own
+  // button, which is no text of the window: the tree is asked past the view, and the button there is brought in.
+  const page = setup()
+  const below = '  e40 AXButton "Close" press offscreen @20,2000 80×24'
+  page.desktop.tree = (_window, f) => ['e1 AXWindow "Inbox"', '  e8 AXStaticText "Sailings today"', ...(f.offscreen ? [below] : []), ...titleBar].join('\n')
+  page.desktop.outside = 12
+  page.desktop.hello = { ...page.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+  page.desktop.onAct = f => ({ method_used: f.method, ...(f.name === 'scroll_to' ? { visible: true } : {}) })
+  const found = await page.router.scrollUntil(MAIL, undefined, 'Close')
+  assert.deepEqual([found.ok, found.backendUsed, found.detail?.found, found.detail?.ref, found.detail?.offscreen], [true, 'ax', true, 'e40', true])
+  assert.deepEqual(page.desktop.of('act').map(x => [x.act, x.name, x.target.ref]), [['action', 'scroll_to', 'e40']])
+
+  // A window where only the title bar has the letters: the text is not there, and the scroll says so when it has
+  // reached the end. It does not answer that the text was found before its first step, by the whole label of one
+  // of those buttons or by a part of one.
+  for (const text of ['Close', 'zoom', 'Mini']) {
+    const none = setup()
+    none.desktop.tree = ['e1 AXWindow "Inbox"', '  e8 AXStaticText "Sailings today"', ...titleBar].join('\n')
+    const missed = await none.router.scrollUntil(MAIL, undefined, text)
+    assert.deepEqual([missed.ok, missed.error?.code, missed.error?.detail?.reason, missed.triedBackends], [false, 'not_found', 'end_reached', ['ax', 'window_event']], text)
+    assert.deepEqual(none.desktop.of('act').map(x => [x.act, x.method]), [['scroll', 'event'], ['scroll', 'event']], text)
+  }
 })
 
 test("set_field and choose by a name the title bar has go to the field and the pop-up that hold it, in view and below the fold", async () => {
