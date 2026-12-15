@@ -588,4 +588,47 @@ final class ChoosePageListTests: XCTestCase {
       XCTAssertEqual(mac.values["combo"], "Suite")
     }
   }
+
+  // MARK: a value that went in was typed
+
+  func testAValueThatThePageRewritesWasTypedAndItsListIsRead() throws {
+    // The page writes what is typed into its field in capitals. The value was written and the page heard it: the
+    // field reads otherwise than before the write, though not as the text. So the text was typed. The list that
+    // came up for it is read and the option is pressed, and no key follows the value.
+    comboPage(["Inside cabin", "Suite"], completesTo: "SUITE")
+    let r = try choose("combo", "Suite")
+    XCTAssertEqual(r["chosen"] as? String, "Suite")
+    XCTAssertEqual(r["list"] as? String, "position")
+    XCTAssertEqual(r["filtered"] as? Bool, true)
+    XCTAssertEqual(r["delivery"] as? String, "ax_press")
+    XCTAssertEqual(performed("menu.1"), 1)
+    XCTAssertEqual(mac.values["combo"], "Suite")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("set ") }, ["set combo Suite"])
+    XCTAssertTrue(mac.posted.isEmpty, "no key and no click")
+
+    // Where the page lists nothing for it, the refusal says that the text went in, and what the field shows of it.
+    setUp()
+    comboPage(["Inside cabin", "Suite"], listAfter: nil, completesTo: "HAMMOCK")
+    let e = refused("combo", "Hammock")
+    XCTAssertEqual(e?.extra["reason"] as? String, "nothing_listed")
+    XCTAssertEqual(e?.extra["value_after"] as? String, "HAMMOCK")
+    XCTAssertTrue(e?.detail.hasPrefix("no option matches \"Hammock\": the text went into the field, which shows \"HAMMOCK\", and the comboBox listed nothing for it.") == true,
+                  e?.detail ?? "")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testAValueThatLeftTheFieldAsItWasIsNotCalledNothingTyped() {
+    // The field holds other text, and the value written to it changes nothing the field shows: its page typed it
+    // nowhere. Keys go into an empty field only, so none follow. The value was written all the same, and the
+    // refusal says that, and not that nothing was typed.
+    comboPage(["Inside cabin", "Suite"], holds: "Standard")
+    mac.writesLandIn = { _ in nil }
+    let e = refused("combo", "Suite")
+    XCTAssertEqual(e?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("set ") }, ["set combo Suite"])
+    XCTAssertEqual(e?.detail, "the text was written to the field as a value, which the field did not show, and the field is not empty, so no keys were typed after it. "
+                     + "Empty the field first (set_field with no text), then choose again. Nothing was chosen.")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.values["combo"], "Standard")
+  }
 }
