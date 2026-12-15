@@ -22,10 +22,12 @@
 // that whoever runs the opener can watch for the browser and give the front back.
 //
 // An agent that holds the foreground works in front, with input that goes to whatever has the keyboard, and while
-// the foreground is held nothing watches for an app that comes forward by itself. So without `activate` the
-// Chromium family is asked for no window while any agent holds the foreground, the caller itself too: a caller
-// that holds it asks for the front on purpose, with `activate`. And with `activate` no browser is asked for
-// anything while another agent holds the foreground.
+// the foreground is held nothing watches for an app that comes forward by itself. So an agent that holds the
+// foreground counts as the person does: without `activate` the Chromium family is asked for no window while any
+// agent holds it, and the Safari family is asked for none while that browser is the app in front, where a new
+// window comes up in front of the one that has the keyboard. The caller's own hold counts too: a caller that
+// holds the foreground asks for the front on purpose, with `activate`. And with `activate` no browser is asked
+// for anything while another agent holds the foreground.
 //
 // Putting a window in front of the browser's others goes through the system's own ordering. By a note in the same
 // source that ordering makes the window the key one and lays it over the windows of every app, whether or not the
@@ -214,15 +216,22 @@ public final class BrowserOpener {
   }
   /// Nothing was sent: an agent holds the foreground, and the browser would come in front of what it is doing
   /// there. `own`: the agent that asked is the one that holds it, so the same call is refused again while it does.
-  /// `forward`: the call asked for the browser to come forward. The holder's name is data from its client.
-  static func foregroundHeld(_ t: Target, by holder: Agent, own: Bool, forward: Bool) -> ScreenError {
+  /// `forward`: the call asked for the browser to come forward. `inFront`: the browser is the app in front, so a
+  /// new window comes up in front of the one that has the keyboard. The holder's name is data from its client.
+  static func foregroundHeld(_ t: Target, by holder: Agent, own: Bool, forward: Bool, inFront: Bool = false) -> ScreenError {
     let who = own ? "This caller holds the foreground" : "\"\(holder.shownName)\" holds the foreground"
     let free = "try again once the foreground is released"
-    let why = forward
-      ? "so \(t.name) is not brought forward. Nothing was sent: \(free)"
-      : "and \(t.name) comes in front of every app for a moment when it makes a window, which would take the keyboard there. Nothing was sent: "
+    let why: String
+    if forward {
+      why = ", so \(t.name) is not brought forward. Nothing was sent: \(free)"
+    } else if inFront {
+      why = " and \(t.name) is the app in front, so a new window would come up in front of the window that has the keyboard. Nothing was sent: "
+        + (own ? "open the page with activate to have the new window in front on purpose, or \(free)" : free)
+    } else {
+      why = ", and \(t.name) comes in front of every app for a moment when it makes a window, which would take the keyboard there. Nothing was sent: "
         + (own ? "open the page with activate to bring \(t.name) forward on purpose, or \(free)" : free)
-    return ScreenError(.notLeased, "\(who), \(why)", retryable: !own,
+    }
+    return ScreenError(.notLeased, who + why, retryable: !own,
                        extra: ["reason": "foreground_held", "app": t.name, "held_by": Agent.shown(holder.id), "held_by_name": holder.shownName])
   }
   /// A stop or a locked screen came after a window was made for the agent and before its page was sent: the
@@ -370,15 +379,18 @@ public final class BrowserOpener {
   /// The refusal of a browser that would come in front of an agent that holds the foreground, or nil. That agent
   /// works in front, and its input goes to whatever has the keyboard: a browser that comes forward takes the rest
   /// of what it types. Nothing would hand the front back either, since the focus watch stands down while the
-  /// foreground is held. So without `activate` the Chromium family is asked for no window (`window`) under any
-  /// hold, the caller's own too: that caller asks for the front on purpose, with `activate`. With `activate`
-  /// nothing is asked of a browser while another agent holds the foreground: a window that is made comes forward,
-  /// and a window that is put in front is laid over every app.
+  /// foreground is held. So without `activate` a hold counts as the person does (`inTheWay`): the Chromium family
+  /// is asked for no window (`window`) under any hold, and either family is asked for none while it is the app in
+  /// front, where a new window comes up in front of the one that has the keyboard. The caller's own hold counts
+  /// too: that caller asks for the front on purpose, with `activate`. With `activate` nothing is asked of a
+  /// browser while another agent holds the foreground: a window that is made comes forward, and a window that is
+  /// put in front is laid over every app.
   private func underHold(_ r: Request, _ t: Target, _ foreground: () -> Agent?, window: Bool) -> ScreenError? {
     guard let holder = foreground() else { return nil }
     let own = holder.id == r.agent
     if r.activate { return own ? nil : Self.foregroundHeld(t, by: holder, own: false, forward: true) }
-    return window && t.family == .chromium ? Self.foregroundHeld(t, by: holder, own: own, forward: false) : nil
+    let inFront = desk.frontPid() == t.pid
+    return window && (inFront || t.family == .chromium) ? Self.foregroundHeld(t, by: holder, own: own, forward: false, inFront: inFront) : nil
   }
 
   /// The agent's newest window in this process that it can still use, sent to the page. Nil: it has none, and a new one is opened.

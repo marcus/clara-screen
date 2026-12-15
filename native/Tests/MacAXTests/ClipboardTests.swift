@@ -6,7 +6,7 @@ import XCTest
 
 final class ClipboardTests: XCTestCase {
   private func withBoard(_ body: (NSPasteboard) throws -> Void) rethrows {
-    let board = NSPasteboard.withUniqueName()
+    let board = NSPasteboard.ofThisProcess()
     defer { board.releaseGlobally() }
     board.clearContents()
     try body(board)

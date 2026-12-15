@@ -236,4 +236,19 @@ extension Request {
     let crop = raw["crop"] == nil ? nil : try FrameCrop.parse(raw["crop"])
     return (after, point, min(10000, max(0, timeout)) / 1000, crop)
   }
+
+  /// The fields of `changes`. after_seq is exclusive, and left out it means from now. A zero timeout, the default,
+  /// answers at once; a longer one holds for `ChangeLog.maxHold` at most.
+  public func changesOptions() throws -> (window: UInt32, after: Int?, timeout: TimeInterval) {
+    let window = try require(windowID("window"), "window")
+    var after: Int?
+    if raw["after_seq"] != nil {
+      guard let n = int("after_seq"), Double(n) == double("after_seq"), n >= 0 else {
+        throw ScreenError(.badRequest, "after_seq must be a nonnegative integer: the seq of an earlier reply. Leave it out to start from now")
+      }
+      after = n
+    }
+    let timeout = try streamNumber("timeout_ms", default: 0)
+    return (window, after, min(ChangeLog.maxHold, max(0, timeout / 1000)))
+  }
 }

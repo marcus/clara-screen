@@ -264,6 +264,28 @@ extension Runner {
                        retryable: true, extra: ["reason": "no_select_all"])
   }
 
+  /// The refusal for a field that does not hold the text when it is to be submitted (`confirm`): nothing was
+  /// submitted. Its reason is what a caller may do next, from what went before it. Keys or a paste went and do not
+  /// show: the text may be somewhere, so it is `delivery_unknown`, and nothing sends it again. Nothing but an
+  /// accessibility write went and the field reads as it did before: `write_ignored`, and another way may put the
+  /// text there. A field that changed and holds something else names no reason, as before: the write arrived in
+  /// some form, or shows late, and the window is read first. A press for the page's focus or a click for the
+  /// keyboard that went on the way is named too. The first words are the ones an older host reads.
+  static func notSubmitted(_ info: NodeInfo, before: String?, now: String?, wanted: String, keysWent: Bool, pressed: Bool, clicked: Bool) -> ScreenError {
+    var extra: JSON = [:]
+    var known = ""
+    if keysWent {
+      extra["reason"] = "delivery_unknown"
+      known = ": keys or a paste were sent for it and do not show, so read the window before sending anything more"
+    } else if ValueVerdict.judge(before: before, after: now, wanted: wanted, role: info.role, subrole: info.subrole) == .ignored {
+      extra["reason"] = "write_ignored"
+      known = ": \(called(info)) reads as it did before the write, and nothing else was sent"
+    }
+    if pressed { extra["focus_press"] = true }
+    if clicked { extra["focus_click"] = true }
+    return ScreenError(.failed, "the field did not accept the text; nothing was submitted\(known)", retryable: extra["reason"] == nil ? nil : false, extra: extra)
+  }
+
   /// The refusal for a write that would reach a password field: the app names one as its focus, and a web page
   /// sends a written value to the field with the focus. Nothing was written. The same call would be stopped again,
   /// with the window in front too, so it is not one to send again, and it names the click that moves the focus.

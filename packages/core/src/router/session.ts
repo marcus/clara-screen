@@ -305,6 +305,24 @@ export const PAGE_SETTLE_ERROR = 'an act on a page over DevTools (method cdp, or
  * gets when it is left out: a client that writes every key out sends them, and they ask a page for nothing.
  */
 export const waitsOnPage = (settleMs: number | undefined): boolean => settleMs !== undefined && settleMs !== 0 && settleMs !== 200
+/** borrowFocus lets the helper write keyboard focus into an app behind others. A page over DevTools gets no such write, so taken there it would be dropped. */
+export const PAGE_BORROW_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) writes no keyboard focus through accessibility, so it takes no borrowFocus'
+/** What borrowFocus allows is the way of a click on an element that takes the keyboard. Anywhere else there is no such way, so taken there it would allow nothing. */
+export const BORROW_ELEMENT_ERROR = 'borrowFocus goes with a click or press on an element, under method auto or ax: it allows keyboard focus and a key behind other apps. A click at a point or by method event is a pointer event alone, and method foreground brings the app forward itself'
+/** What an act is told where its click left the control's key out because the app is behind others: the word that allows that key. */
+export const BORROW_HINT = 'borrowFocus: true on the same call allows the key that tried lists as not_in_front, and the app may come forward for it'
+/**
+ * Why an act that says `borrowFocus: true` cannot take it, or undefined where it can. Said before the window, the
+ * policy or a person is asked for anything: the helper refuses the same calls, and by then a lease is taken and,
+ * for `method: "foreground"`, the foreground asked for.
+ */
+export function borrowRefused(request: { act: string; window: number; method?: string | undefined; target?: unknown }): string | undefined {
+  if (request.method === 'cdp' || request.window < 0 || request.act === 'dialog') return PAGE_BORROW_ERROR
+  const aim = request.target
+  const element = isObject(aim) && ('ref' in aim || 'exactName' in aim)
+  if ((request.act !== 'click' && request.act !== 'press') || request.method === 'event' || request.method === 'foreground' || !element) return BORROW_ELEMENT_ERROR
+  return undefined
+}
 /** generation holds an act to the read of the window its target came from. Nothing holds an act on a page to one, so taken there it would be dropped, and the check with it. */
 export const PAGE_GENERATION_ERROR = 'an act on a page over DevTools (method cdp, or a headless page) is not held to a read of the window, so it takes no generation'
 
@@ -986,6 +1004,15 @@ const calls = new AsyncLocalStorage<Call>()
 /** What a call is told once its client has cancelled it. No other call is. */
 const cancelledCall = (): ScreenRefusal => new ScreenRefusal('stopped', 'The client cancelled this call. It sends no more input', { retryable: true, detail: { reason: 'cancelled' } })
 /**
+ * Whether a refusal's detail counts or marks input of its call that went out before the call ended, by the marks
+ * `leftNothing` reads: characters, key combinations, the click or press that put the keyboard in a field, part of a
+ * pointer gesture, or a way of clicking that was delivered. A call that says so is not one to make again whole.
+ */
+const wentOut = (detail: Record<string, unknown> | undefined): boolean => !!detail && (
+  [detail.typedChars, detail.combosSent].some(count => typeof count === 'number' && count > 0) ||
+  detail.partialDelivery === true || detail.focusClick === true || detail.focusPress === true ||
+  (Array.isArray(detail.tried) && detail.tried.some(way => way?.delivered === true)))
+/**
  * Whether a stop refuses what a class stands for: whatever changes something, and the clipboard, which is the
  * person's to read as well. Reads of windows go on for a caller that is stopped.
  */
@@ -1185,7 +1212,7 @@ function heldByAnotherClient(error: unknown): ScreenRefusal | undefined {
  * "Read a refusal", kind 1). `key_window` is one where it comes from the foreground: a panel whose sibling kept the
  * keyboard. Behind, it comes with `needs_foreground`, which is not read here at all.
  */
-const MAY_BE_SENT_AGAIN: ReadonlySet<unknown> = new Set([undefined, 'settable_unknown', 'state_unknown', 'focus_unknown', 'key_window'])
+const MAY_BE_SENT_AGAIN: ReadonlySet<unknown> = new Set([undefined, 'settable_unknown', 'state_unknown', 'focus_unknown', 'menu_unknown', 'key_window'])
 /** Its reasons for one it refused with nothing sent and would refuse again (kind 3). `selection_unconfirmed` is of that kind and is not here: a Select All may have gone before it. Nor is `blocked`, which comes with `needs_foreground`. */
 const REFUSED_AGAIN: ReadonlySet<unknown> = new Set(['disabled', 'not_settable', 'unsupported_action', 'secure_field', 'covered', 'focus_refused'])
 /**
@@ -2480,10 +2507,15 @@ export class DesktopSession {
     const ended = leases.flatMap(lease => { const end = lease && this.endings.get(lease); return lease && end ? [{ lease, ...end }] : [] })
     const stopped = ended.find(end => end.reason === 'stopped')
     if (stopped) {
-      // The caller is not stopped now, or `stopOf` had said so. A stop on its agent that ended a lease is over then,
-      // and so is a stop of everything once the helper says it is armed: the lease stays ended, by the stop it was.
+      // The caller is not stopped now, or `stopOf` had said so. While the helper says that everything is stopped,
+      // that is what the caller is told, whichever stop ended the lease: a stop on its agent may have been armed
+      // away and the stop key pressed since, and nothing can be taken again before the person re-arms.
+      const armed = this.registry.helper?.port.state().hello?.armed
+      if (armed === false) return allStopped()
+      // A stop on its agent that ended a lease is over then, and so is a stop of everything once the helper says it
+      // is armed: the lease stays ended, by the stop it was.
       const onAgent = this.agentStops.has(stopped.lease)
-      return onAgent || this.registry.helper?.port.state().hello?.armed === true ? stopIsOver(caller, onAgent) : allStopped()
+      return onAgent || armed === true ? stopIsOver(caller, onAgent) : allStopped()
     }
     const limit = ended.find(end => end.lease.key === 'foreground' && end.reason === 'expired')
     if (!limit) return undefined
@@ -2501,7 +2533,10 @@ export class DesktopSession {
     if (!(error instanceof ScreenRefusal)) return error
     const why = this.endedBy(caller, error, leases)
     if (!why) return error
-    return new ScreenRefusal(why.code, why.message, { ...(why.retryable !== undefined ? { retryable: why.retryable } : {}), detail: { ...error.detail, ...why.detail } })
+    // A call that its client cancelled says of itself that it can be made again. Not once the refusal counts input
+    // of it that went out: the same call would send that input a second time.
+    const retryable = why.retryable === true && wentOut(error.detail) ? false : why.retryable
+    return new ScreenRefusal(why.code, why.message, { ...(retryable !== undefined ? { retryable } : {}), detail: { ...error.detail, ...why.detail } })
   }
   /**
    * What a refusal of input is said as instead, by `explain` and for an intent, which answers with its refusal and
@@ -2516,7 +2551,38 @@ export class DesktopSession {
     return !bare ? ended : ended?.code === 'stopped' ? ended : this.registry.helper?.port.state().hello?.armed === false ? allStopped() : undefined
   }
   /** Gives back everything a caller holds: its session ended. */
-  end(caller: Caller): void { this.leases.endCaller(caller.id) }
+  async end(caller: Caller, reason: Extract<EndReason, 'caller_ended' | 'released'> = 'caller_ended'): Promise<{ released: number; focusRestored?: boolean }> {
+    // Or the caller said that it is done, with a release that names no window: `reason` is then `released`, as for
+    // a release that names one. What the caller waits for is withdrawn, and the leases end at once. This resolves
+    // when the helper has been told of each, to how many there were and, where the foreground was one of them, to
+    // what the helper said became of focus.
+    const ended = this.leases.endCaller(caller.id, reason)
+    const said = await Promise.all(ended.map(lease => this.handbacks.get(lease)))
+    // After a window is given back the helper leaves the caller's cursor and its name on screen for a while, since
+    // a caller often comes back to the window. One that gives back everything is done, so both are taken down at
+    // once.
+    await this.cursorDown(caller)
+    const front = ended.findIndex(lease => lease.key === 'foreground')
+    const focusRestored = front < 0 ? undefined : said[front]
+    return { released: ended.length, ...(focusRestored !== undefined ? { focusRestored } : {}) }
+  }
+  /**
+   * Takes a caller's cursor and its name off the screen now, where the helper would leave them a while longer. The
+   * helper keeps one cursor for a caller's id, whichever client works under it. So it stays up while a window is
+   * still held under that id: by another client that was given the same name, or by a call of this caller that took
+   * a window meanwhile. A helper that cannot list its windows now, or does not know the request, leaves the cursor
+   * to go as it did, a little later. Never throws.
+   */
+  private async cursorDown(caller: Caller): Promise<void> {
+    const helper = this.registry.helper
+    // Only a helper this session is connected to can have anything of the caller's on screen.
+    if (!helper?.port.state().connected) return
+    try {
+      const listed = listedAs(caller)
+      if ((await helper.windows()).some(window => window.heldBy === listed)) return
+      await helper.request('cursor', { agent: caller.id, visible: false }, 2_000)
+    } catch { /* it goes a little later */ }
+  }
   /**
    * A lease in use is not idle, and a window's term starts again while nobody waits for it. So a sweep on a tick
    * never ends a lease under the input it was taken for. The foreground keeps its cap.
@@ -2703,7 +2769,9 @@ export class DesktopSession {
               (this.announced.get(lease.id) ?? 0) <= this.now()) {
             throw this.whyEnded(caller, [foreground, target]) ?? new ScreenRefusal('not_held', 'The batch lost its foreground or target window lease. Inspect the edit before continuing.')
           }
-          await this.announce(lease)
+          // The helper is told of the lease again, and may refuse: while everything is stopped in its own words, with
+          // no reason. The step says the stop this client has heard of by then, as an act does.
+          try { await this.announce(lease) } catch (error) { throw this.explain(caller, error, foreground, target) }
           this.leases.touch(lease.key)
         }
       }, focus.tookFocus ?? null)
@@ -2725,6 +2793,22 @@ export class DesktopSession {
   /** What the OS has put in the way right now, if anything. Never throws. */
   private async blockerNow(window?: number): Promise<BlockerInfo | undefined> {
     try { return await this.registry.detectBlocker(await this.unhidden(window)) } catch { return undefined }
+  }
+
+  /**
+   * A refused click whose `tried` says that focus plus the control's key was left out because the app is behind
+   * others (`ax_focus_key`, `not_in_front`), with the word that allows that key added to its sentence. Only an act
+   * takes `borrowFocus`, so it is said here and not by the helper, whose sentences an intent reads too. Not said
+   * where the running helper would not read it.
+   */
+  private async borrowHinted(request: SessionActRequest, error: unknown): Promise<unknown> {
+    if (!(error instanceof ScreenRefusal) || request.borrowFocus === true) return error
+    const tried: unknown = error.detail?.tried
+    if (!Array.isArray(tried) || !tried.some(way => isObject(way) && way.method === 'ax_focus_key' && way.result === 'not_in_front')) return error
+    try {
+      if ((await this.registry.helper?.hello())?.capabilities?.borrow_focus !== true) return error
+    } catch { return error }
+    return new ScreenRefusal(error.code, `${error.message.replace(/[\s.]*$/, '')}. ${BORROW_HINT}`, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), ...(error.sent !== undefined ? { sent: error.sent } : {}), detail: error.detail })
   }
 
   /** A refusal with the blocker on the desktop named in its detail, so a failed act says what a person must clear. */
@@ -3481,10 +3565,15 @@ export class DesktopSession {
     if (request.generation !== undefined && (request.method === 'cdp' || request.window < 0 || request.act === 'dialog')) {
       throw new ScreenRefusal('bad_request', PAGE_GENERATION_ERROR)
     }
+    if (request.borrowFocus === true) {
+      const why = borrowRefused(request)
+      if (why) throw new ScreenRefusal('bad_request', why)
+    }
     const info = await this.windowInfo(request.window)
     // Whether the helper may paste is the policy's to say (pasteRule). A request that states it is not read.
     const { sensitive, targetDescription, method, target, to, path, expect, afterShot, paste: _stated, ...rest } = request as SessionActRequest & { paste?: unknown }
-    const foreground = method === 'foreground'
+    // Writing keyboard focus can raise the app even when the delivery method stays AX.
+    const foreground = method === 'foreground' || request.borrowFocus === true
     // A picture afterwards: this act asked for one, or the session takes one after every act. Only of an act that
     // was let through to the helper or the page (`handed`, below): one refused before that (its arguments, the
     // rules, a person, a window another caller holds) has changed nothing to take a picture of. Under a target
@@ -3516,6 +3605,9 @@ export class DesktopSession {
       if (method === 'cdp' || info.window < 0 || request.act === 'dialog') this.unsupportedTarget()
       await this.authorize(caller, 'observe.ax', info)
     } else {
+      if (request.borrowFocus === true && actionClass === 'act.sensitive') {
+        await this.authorize(caller, 'act.foreground', info, describe)
+      }
       // A picture that went stale, or a point that is a pixel of one, is refused before a person is asked to approve the click.
       await this.authorize(caller, actionClass, info, describe, undefined, undefined, () => {
         try {
@@ -3683,7 +3775,7 @@ export class DesktopSession {
       this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...awayAudit(away()), ...focusAudit(result), ...pasteboardOf(result), ...shotAudit(result.afterShot) } })
       return result
     } catch (thrown) {
-      const error = this.explain(caller, thrown, lease, this.foregroundOf(leave))
+      const error = await this.borrowHinted(request, this.explain(caller, thrown, lease, this.foregroundOf(leave)))
       // An act that was let through and refused, or whose reply was lost, may have changed the window, and one the
       // helper refused shows what it was refused in: its picture is in the refusal's detail.
       const eligible = guarded ? approvedAct : handed
@@ -4100,6 +4192,8 @@ export class DesktopSession {
     if (result.error && why) result.error = { ...why.toJSON(), detail: { ...result.error.detail, ...why.detail } }
     // No route was started, so nothing was sent: the lease this intent took for itself is given back.
     if (!routeRan) await this.giveBack(caller, lease)
+    // As for an act (`explain`): an intent that its client cancelled is not one to make again once a route's input went out.
+    if (result.error?.retryable === true && result.error.detail?.reason === 'cancelled' && wentOut(result.error.detail)) result.error = { ...result.error, retryable: false }
     // An intent writes no `screen.act` line, so its picture is on this one. A look a person approved for one of its routes covers it.
     if (guarded ? approvedAct : routeRan) {
       if (batchShot) batchShot.window = intent.window

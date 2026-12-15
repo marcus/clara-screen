@@ -209,12 +209,14 @@ public protocol Platform: AnyObject {
   func listsAttribute(_ e: Element, _ attribute: String) -> Bool
 
   /// Presses the app's enabled menu item whose key equivalent `combo` is, through accessibility, and returns its path
-  /// ("Edit > Select All"); nil when no menu item has it (a Chromium shortcut, a key no menu lists).
+  /// ("Edit > Select All"); nil when no menu item has it (a Chromium shortcut, a key no menu lists), and when the
+  /// menu bar was not read to the end (MenuShortcuts.search).
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String?
   /// A guarded command must match the actual enabled menu item at dispatch.
   func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String?
-  /// Includes disabled equivalents. A miss can use window events directly.
-  func menuEquivalent(pid: Int32, combo: Keys.Combo) -> (path: String, disabled: Bool)?
+  /// Includes disabled equivalents. Only a combination that no menu lists can use window events directly: a menu
+  /// bar that was not read to the end may list it.
+  func menuEquivalent(pid: Int32, combo: Keys.Combo) -> MenuEquivalent
   /// Copies `text` to the pasteboard, presses Edit > Paste, and restores the prior pasteboard. Never called for secure fields.
   func pasteText(_ text: String, pid: Int32) -> String?
   func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void) -> String?
@@ -267,6 +269,9 @@ final class ShortcutInventory<S: AXSource>: AXSource {
   let source: S
   var disabled = Set<S.Element>()
   init(_ source: S) { self.source = source }
+  /// The reads the source's app left unanswered are the search's to know of: a menu that was not read may list
+  /// the combination.
+  var unanswered: Int { source.unanswered }
   func info(_ e: S.Element) -> NodeInfo {
     var node = source.info(e)
     if !node.enabled { disabled.insert(e); node.enabled = true }
@@ -277,9 +282,12 @@ final class ShortcutInventory<S: AXSource>: AXSource {
     if disabled.contains(e) { disabled.formUnion(children) }
     return children
   }
-  func match(root: S.Element, combo: Keys.Combo) -> (path: String, disabled: Bool)? {
-    guard let hit = MenuShortcuts.find(root: root, source: self, combo: combo) else { return nil }
-    return (hit.path, disabled.contains(hit.element))
+  func match(root: S.Element, combo: Keys.Combo, now: () -> Date = Date.init) -> MenuEquivalent {
+    switch MenuShortcuts.search(root: root, source: self, combo: combo, now: now) {
+    case .found(let element, let path): return .item(path: path, disabled: disabled.contains(element))
+    case .unlisted: return .unlisted
+    case .unread(let why): return .unread(why)
+    }
   }
 }
 
@@ -292,16 +300,28 @@ private struct ShortcutSource: AXSource {
   }
   private static let fields = [kAXRoleAttribute, kAXTitleAttribute, kAXEnabledAttribute, kAXMenuItemCmdCharAttribute,
                                kAXMenuItemCmdVirtualKeyAttribute, kAXMenuItemCmdModifiersAttribute] as CFArray
+  /// Reads the app left unanswered: an item's attributes, or the items of a menu. Kept by reference, so every copy
+  /// of this source counts into one place.
+  final class Silence { var count = 0 }
+  let silence = Silence()
+  var unanswered: Int { silence.count }
   func info(_ e: Item) -> NodeInfo {
     var values: CFArray?
-    guard AXUIElementCopyMultipleAttributeValues(e.ax, Self.fields, [], &values) == .success,
-          let a = values as? [AnyObject], a.count == 6 else { return NodeInfo(role: "AXUnknown") }
+    let answer = AXUIElementCopyMultipleAttributeValues(e.ax, Self.fields, [], &values)
+    guard answer == .success, let a = values as? [AnyObject], a.count == 6 else {
+      if AXCode.unanswered(answer.rawValue) { silence.count += 1 }
+      return NodeInfo(role: "AXUnknown")
+    }
     let key = MenuShortcut(char: a[3] as? String, virtualKey: (a[4] as? NSNumber)?.intValue, modifiers: (a[5] as? NSNumber)?.intValue ?? 0)
     return NodeInfo(role: a[0] as? String ?? "", label: a[1] as? String ?? "", enabled: a[2] as? Bool ?? true, shortcut: key)
   }
   func children(_ e: Item) -> [Item] {
     var value: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(e.ax, kAXChildrenAttribute as CFString, &value) == .success else { return [] }
+    let answer = AXUIElementCopyAttributeValue(e.ax, kAXChildrenAttribute as CFString, &value)
+    guard answer == .success else {
+      if AXCode.unanswered(answer.rawValue) { silence.count += 1 }
+      return []
+    }
     return (value as? [AXUIElement] ?? []).map(Item.init)
   }
 }
@@ -313,12 +333,14 @@ public extension Platform {
     guard let hit = pickCandidates(pid: w.pid, at: point).first(where: { $0.window == w.id }) else { return nil }
     return (hit.element, hit.info.secure ? [] : [AXTree.displayLabel(hit.info)])
   }
-  func menuEquivalent(pid: Int32, combo: Keys.Combo) -> (path: String, disabled: Bool)? {
+  func menuEquivalent(pid: Int32, combo: Keys.Combo) -> MenuEquivalent {
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(app, 2)
     var bar: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &bar) == .success,
-          let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else { return nil }
+    let answer = AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &bar)
+    // An app that does not answer for its menu bar may well have one. Any other failure is its answer: it has none.
+    if AXCode.unanswered(answer.rawValue) { return .unread(.silent) }
+    guard answer == .success, let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else { return .unlisted }
     return ShortcutInventory(ShortcutSource()).match(root: .init(ax: bar as! AXUIElement), combo: combo)
   }
 
@@ -723,6 +745,7 @@ public final class Runner<P: Platform> {
       watchLock.withLock { foregroundActs += 1; watches = [:] }
     }
     defer { if foreground { watchLock.withLock { foregroundActs -= 1 } } }
+    let borrowingUnder = a.borrowFocus ? leases.foregroundLease?.id : nil
     let focusBefore = foreground ? nil : platform.focusedPid()
     // Whatever happens next, put the user's front app back if the action took it (Safari came forward on an AX focus).
     var focusReport: (took: Bool, restored: Bool) = (false, false)
@@ -733,7 +756,7 @@ public final class Runner<P: Platform> {
             leases.switchInput(since: start, front: focusBefore, target: after) == .none else { return }
       // The front is not handed back over another agent's foreground lease, after a stop or under a locked
       // screen. The reply still says that it was taken.
-      guard leases.armed, leases.foregroundLease == nil, !platform.isLocked() else { focusReport = (true, false); return }
+      guard leases.canReturnFocus(for: lease, borrowingUnder: borrowingUnder, now: now()), !platform.isLocked() else { focusReport = (true, false); return }
       _ = platform.activate(pid: focusBefore)
       platform.pause(0.15)
       focusReport = (true, platform.focusedPid() == focusBefore)
@@ -1284,7 +1307,9 @@ public final class Runner<P: Platform> {
         throw ScreenError(unseen.code, "nothing was submitted: \(unseen.detail)", retryable: unseen.retryable, extra: unseen.extra)
       }
       if axEffect == .noEffect || (a.op == .setValue && !info.secure && !Self.sameValue(platform.value(element) ?? "", a.text ?? "", role: info.role)) {
-        throw ScreenError(.failed, "the field did not accept the text; nothing was submitted")
+        throw Self.notSubmitted(info, before: stateBefore?.value, now: info.secure ? nil : platform.value(element), wanted: a.text ?? "",
+                                keysWent: d.typed > 0 || pastedType || extra["fallback"] as? String == "paste",
+                                pressed: extra["focus_press"] != nil, clicked: extra["focus_click"] != nil)
       }
       // The window's title as the confirm goes out (`title_at_confirm`). A caller that looks for a new title after a
       // submit compares with this one and not with a title from before the act: the write can change a title too, as
@@ -2489,6 +2514,12 @@ public final class Runner<P: Platform> {
       _ = front()
       return .delivered(seen)
     }
+    // A rung given up after it wrote keyboard focus hands the front back too, if the write took it: the next rung
+    // of this click is not sent with the app in front on the click's account.
+    func givenUp(_ why: ClickLadder.Skip) -> ClickLadder.RungResult {
+      _ = front()
+      return .skipped(why)
+    }
     func refusal(_ code: ErrorCode, _ text: String, retryable: Bool? = nil, _ extra: JSON) -> ScreenError {
       var extra = extra
       let taken = front()
@@ -2515,16 +2546,20 @@ public final class Runner<P: Platform> {
           case .failed, .stillRunning: return .uncertain
           }
         case .focusKey:
-          // Keyboard focus is never written into an app that was not in front: the write can bring it forward, and
-          // the key would go wherever that app has its keyboard.
-          guard let key = c.key, inFront, platform.focusedPid() == w.pid else { return .skipped(.notInFront) }
+          // The way that takes the keyboard runs only in front, or when the caller asked for it. An app that is
+          // behind others, or was when the click began, gets no focus write and no key: the write can bring it
+          // forward (a WebKit page answers it by activating its app), and the key would go wherever that app has
+          // its keyboard. With borrow_focus the caller allows both for this click: the app may come forward for the
+          // write, the key goes only once the keyboard is on the control, and the front is handed back as soon as
+          // the way ends.
+          guard let key = c.key, a.borrowFocus || (inFront && platform.focusedPid() == w.pid) else { return .skipped(.notInFront) }
           // Keys go to the app's key window. Checked before focusing, so a rung that cannot go moves nothing.
           guard (try? checkKeyWindow(w)) != nil else { return .skipped(.notKeyWindow) }
           // A press often leaves keyboard focus on the control already. Focus is written only when it is not there.
           let held = platform.focusedElement(pid: w.pid)
           if held != c.control {
             d.left = true
-            guard platform.setFocused(c.control) else { return .skipped(.focusRefused) }
+            guard platform.setFocused(c.control) else { return givenUp(.focusRefused) }
             platform.pause(0.08)
             // Focus alone opens some controls: there the focus is what clicked, and it counts as sent.
             if saysClosed, platform.state(c.control)?.expanded == true { d.went(); return ended(.opened) }
@@ -2534,13 +2569,13 @@ public final class Runner<P: Platform> {
             let focus = platform.focusedElement(pid: w.pid)
             guard focus == c.control else {
               let within = focus.map { isInside($0, c.control, levels: ClickLadder.depth) } == true
-              if focus == held || within { return .skipped(.focusElsewhere) }
+              if focus == held || within { return givenUp(.focusElsewhere) }
               d.went()   // the page answered the focus write: it is what this click did
               return ended(.changed([.focus]))
             }
           }
-          guard !platform.isFocusedSecure(pid: w.pid) else { return .skipped(.secureFocus) }
-          guard (try? checkKeyWindow(w)) != nil else { return .skipped(.notKeyWindow) }
+          guard !platform.isFocusedSecure(pid: w.pid) else { return givenUp(.secureFocus) }
+          guard (try? checkKeyWindow(w)) != nil else { return givenUp(.notKeyWindow) }
           try checkCancelled(start, a, false)
           let before = mark()
           d.went()
@@ -2599,13 +2634,22 @@ public final class Runner<P: Platform> {
       }
       extra["reason"] = "still_closed"
       let what = "\(closed) Read the window before sending more"
+      // Focus plus the control's key is a way not tried as well where it was left out because the app is not in
+      // front: the front is what it needs, and a request can allow it there (borrow_focus). `tried` says
+      // `not_in_front` for it. Method ax asked for no pointer click, and nothing has looked at what one would land
+      // on, so the key is the one way named there.
+      if outcome.tried.contains(where: { $0.rung == .focusKey && $0.result == .skipped(.notInFront) }) {
+        let key = "focus plus its key, which was left out because \(w.app) was not in front"
+        let notTried = a.method == .ax ? "the way not tried is \(key)" : "the ways not tried are a click with method foreground, and \(key)"
+        throw refusal(.needsForeground, "\(what); \(notTried)", retryable: false, extra)
+      }
       if a.method == .ax {
         throw refusal(.failed, "\(what); accessibility has no other way to click it", retryable: false, extra)
       }
       throw refusal(.needsForeground, "\(what); a click with method foreground is the way not tried", retryable: false, extra)
     case .nothingSent:
-      // Nothing was sent that the app took, and the same call would end the same way. A run that stops short of the
-      // pointer event is one under method ax.
+      // Nothing was sent that the app took, and the same call would end the same way, except where all that was
+      // missing is the front (not_in_front). A run that stops short of the pointer event is one under method ax.
       let other = "; method auto or event sends a pointer event"
       switch outcome.tried.last?.result {
       case .refused?:
@@ -2627,6 +2671,13 @@ public final class Runner<P: Platform> {
       case .skipped(.secureFocus)?:
         extra["reason"] = "secure_field"
         throw refusal(.failed, "keyboard focus is in a password field, so no key was sent; nothing was pressed", retryable: false, extra)
+      case .skipped(.notInFront)?:
+        // Only the key was left, and it was left out because the app is not in front. Nothing was sent that the app
+        // took, and in front, or allowed to come forward, the same click sends the key.
+        extra["reason"] = "not_in_front"
+        let ways = outcome.tried.map { "\($0.rung.rawValue) \($0.result.word)" }.joined(separator: ", ")
+        throw refusal(.needsForeground, "nothing pressed \(name) through accessibility (\(ways)): focus plus its key was left out because \(w.app) was not in front" + other,
+                      retryable: true, extra)
       case .skipped(.covered)?:
         let said = covered(cover, name, w, extra)
         throw refusal(.failed, said.text, retryable: false, said.extra)
@@ -3174,7 +3225,9 @@ public final class Runner<P: Platform> {
   }
 
   /// Selects what the app's keyboard focus holds: its Select All menu item, or with the window in front, where no
-  /// menu lists one, the key itself. False when there is neither.
+  /// menu lists one, the key itself. False when there is neither. Either way it is counted as a key that went
+  /// (`combos_sent`), as a shortcut of a `keys` act is when its menu item is pressed: a refusal after it names it,
+  /// since what it selected is selected wherever the keyboard was, and the next key would replace that.
   private func selectAll(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, at point: CGPoint?, start: Date, _ d: Delivery) throws -> Bool {
     let foreground = a.method == .foreground
     guard let combo = (try? Keys.parseSequence("cmd+a"))?.first else { return false }
@@ -3182,6 +3235,7 @@ public final class Runner<P: Platform> {
     try checkCancelled(start, a, foreground)
     if platform.triggerMenuShortcut(pid: w.pid, combo: combo) != nil {
       d.went()
+      d.combosSent += 1
       return true
     }
     guard foreground else { return false }
@@ -3909,7 +3963,11 @@ public final class Runner<P: Platform> {
         try checkCancelled(start, a, foreground)
         // A background app drops Cmd key events posted to it, so a Cmd combo its menu bar lists is pressed there.
         if !foreground, a.method == .auto, combo.mods.contains(.cmd) {
-          let resolved = platform.menuEquivalent(pid: w.pid, combo: combo)
+          let looked = platform.menuEquivalent(pid: w.pid, combo: combo)
+          // A menu bar that was not read to the end may list the combination, and a command of the menu bar does
+          // not hear key events while its app is not in front. So the keys do not go out as events on a guess.
+          if case .unread(let why) = looked { throw Self.menuUnread(w, combo, why, sent: d.combosSent) }
+          let resolved = looked.item
           if let expected = a.expectedFacts {
             let approved = expected["menuPath"] as? [String]
             guard approved == resolved?.path.components(separatedBy: " > "), resolved?.disabled != true else {
@@ -3946,6 +4004,28 @@ public final class Runner<P: Platform> {
       throw ScreenError(.badRequest, "\(a.op.rawValue) is accessibility only")
     }
     return menuItems
+  }
+
+  /// The refusal for a Cmd combination whose menu bar was not read to the end: the app left a read unanswered, the
+  /// search ran out of time, or the bar has more elements than one search reads (MenuShortcuts.search). A menu may
+  /// list the combination, and its command does not hear key events while the app is not in front, so the keys did
+  /// not go out as events, which is what a combination that no menu lists gets. Nothing of this combination was
+  /// sent. `sent` counts the combinations of the same act that went before it: with none the same call is safe to
+  /// send again, and the act says either from what was delivered (`retryable`, `combos_sent`).
+  static func menuUnread(_ w: WindowInfo, _ combo: Keys.Combo, _ why: MenuShortcuts.Unread, sent: Int) -> ScreenError {
+    let what: String
+    switch why {
+    case .silent: what = "\(w.app) did not answer when its menu bar was read"
+    case .slow: what = "\(w.app)'s menu bar was not read to the end in \(Int(MenuShortcuts.budget)) s"
+    case .large: what = "\(w.app)'s menu bar has more than \(MenuShortcuts.maxNodes) elements, which is as many as are read"
+    }
+    let ways = "method foreground sends them to the app in front, and method event posts them to the window without the menu bar, for keys that no menu has"
+    let next: String
+    if sent > 0 { next = "\(sent) key combination\(sent == 1 ? "" : "s") went before them, so read the window before sending the rest" }
+    else if why == .large { next = ways }
+    else { next = "the app may be busy, so send the call again. Otherwise \(ways)" }
+    return ScreenError(.failed, "\(what), so whether a menu command has \(Keys.display(combo)) is not known and the keys were not sent; \(next)",
+                       extra: ["reason": "menu_unknown"])
   }
 
   /// Key events posted to a process go to its key window. Refuse when that is not the leased window, so an agent's
