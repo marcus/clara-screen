@@ -368,8 +368,8 @@ class PlatformStub: Platform {
   func effectProbe(window: WindowInfo, around local: CGPoint) -> (thumb: [UInt8], region: [UInt8])? { nil }
   func glide(agent: Agent, window: WindowInfo, to global: CGPoint?, label: String) {}
   func pause(_ seconds: Double) {}
-  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String? { nil }
-  func pasteText(_ text: String, pid: Int32) -> String? { nil }
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, before press: () throws -> Void) throws -> String? { nil }
+  func pasteText(_ text: String, pid: Int32, before press: () throws -> Void) throws -> String? { nil }
   func elementWindowID(_ e: String) -> UInt32? { nil }
 }
 

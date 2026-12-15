@@ -217,15 +217,24 @@ public protocol Platform: AnyObject {
   /// Presses the app's enabled menu item whose key equivalent `combo` is, through accessibility, and returns its path
   /// ("Edit > Select All"); nil when no menu item has it (a Chromium shortcut, a key no menu lists), and when the
   /// menu bar was not read to the end (MenuShortcuts.search).
-  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo) -> String?
+  ///
+  /// `before` is asked once the search has found the item, and the item is pressed right after it. The search of a
+  /// slow menu bar takes seconds, so what an act asks before it sends anything is asked there again, of the moment
+  /// of the press and not of the moment the search began (Runner.beforeMenuPress). What it throws is thrown on, and
+  /// nothing was pressed. It is not asked where there is no item to press.
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, before press: () throws -> Void) throws -> String?
   /// A guarded command must match the actual enabled menu item at dispatch.
-  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String?
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String, before press: () throws -> Void) throws -> String?
   /// Includes disabled equivalents. Only a combination that no menu lists can use window events directly: a menu
   /// bar that was not read to the end may list it.
   func menuEquivalent(pid: Int32, combo: Keys.Combo) -> MenuEquivalent
   /// Copies `text` to the pasteboard, presses Edit > Paste, and restores the prior pasteboard. Never called for secure fields.
-  func pasteText(_ text: String, pid: Int32) -> String?
-  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void) -> String?
+  ///
+  /// `before` is asked with the text on the pasteboard and the item found, and the item is pressed right after it,
+  /// as for a shortcut's menu item: the searches of the menu bar and the staging of the text take time. What it
+  /// throws is thrown on once the pasteboard is put back, and nothing was pasted.
+  func pasteText(_ text: String, pid: Int32, before press: () throws -> Void) throws -> String?
+  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void, before press: () throws -> Void) throws -> String?
   /// Replaces a text field's whole value without a key window: selects all of it through AXSelectedTextRange, reads
   /// the selection back, then writes AXSelectedText. Follows vercel-labs/agent-desktop (Apache-2.0), cell_editor.rs.
   func replaceTextViaSelection(_ e: Element, _ s: String) -> AXOutcome
@@ -333,7 +342,7 @@ private struct ShortcutSource: AXSource {
 }
 
 public extension Platform {
-  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String) -> String? { nil }
+  func triggerMenuShortcut(pid: Int32, combo: Keys.Combo, matching path: String, before press: () throws -> Void) throws -> String? { nil }
   func documentHost(_ w: WindowInfo) -> String? { nil }
   func policyHit(_ w: WindowInfo, at point: CGPoint) -> (element: Element, labels: [String])? {
     guard let hit = pickCandidates(pid: w.pid, at: point).first(where: { $0.window == w.id }) else { return nil }
@@ -365,8 +374,8 @@ public extension Platform {
   func finishCursor(agent: Agent, interrupted: Bool) {}
   func ownsFocusedWindow(_ w: WindowInfo) -> Bool { focusedWindow(pid: w.pid) == w.id }
   func keyFocus(pid: Int32) -> KeyFocus { .unreadable }
-  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void) -> String? {
-    pasteText(text, pid: pid)
+  func pasteText(_ text: String, pid: Int32, restoration: (String) -> Void, before press: () throws -> Void) throws -> String? {
+    try pasteText(text, pid: pid, before: press)
   }
   func isFocusedSecure(pid: Int32) -> Bool { false }
   func isInsideWebArea(_ e: Element) -> Bool { false }
@@ -704,10 +713,12 @@ public final class Runner<P: Platform> {
   /// The one way an act reaches the pasteboard: Edit > Paste pressed with the text staged there, and what was on it
   /// put back. An act whose request keeps the pasteboard out (`paste: false`, a caller whose policy does not allow
   /// the clipboard) stages nothing: this answers nil, as it does for an app with no Paste to press, so the keys
-  /// carry the text, and the act is marked as kept from pasting.
-  private func paste(_ text: String, _ a: ActRequest, _ w: WindowInfo, _ d: Delivery) -> String? {
+  /// carry the text, and the act is marked as kept from pasting. The press is held to what the act asks before it
+  /// sends (beforeMenuPress): a refusal there is thrown on, with the pasteboard put back and nothing pasted.
+  private func paste(_ text: String, _ a: ActRequest, _ w: WindowInfo, start: Date, foreground: Bool, _ d: Delivery) throws -> String? {
     guard a.paste else { d.pasteWithheld = true; return nil }
-    return platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 })
+    return try platform.pasteText(text, pid: w.pid, restoration: { d.restoration = $0 },
+                                  before: { try self.beforeMenuPress(a, w, start, foreground) })
   }
 
   /// The failure of an act that was kept from pasting says so (`paste_withheld`), whatever went wrong. Where the
@@ -3275,7 +3286,7 @@ public final class Runner<P: Platform> {
     if !foreground { try checkKeyWindow(w) }
     try checkCancelled(start, a, foreground)
     if focusedNow, a.paste { platform.pause(0.05) }   // let WebKit re-validate Edit > Paste after taking focus
-    guard let path = paste(text, a, w, d) else { return (true, false, nil, nil) }
+    guard let path = try paste(text, a, w, start: start, foreground: foreground, d) else { return (true, false, nil, nil) }
     d.went()
     if let before = target.before {
       if waitForChange(target.element, from: before) != nil {
@@ -3524,7 +3535,7 @@ public final class Runner<P: Platform> {
     guard let combo = (try? Keys.parseSequence("cmd+a"))?.first else { return false }
     if !foreground { try checkKeyWindow(w) }
     try checkCancelled(start, a, foreground)
-    if platform.triggerMenuShortcut(pid: w.pid, combo: combo) != nil {
+    if try platform.triggerMenuShortcut(pid: w.pid, combo: combo, before: { try self.beforeMenuPress(a, w, start, foreground) }) != nil {
       d.went()
       d.combosSent += 1
       return true
@@ -3709,7 +3720,7 @@ public final class Runner<P: Platform> {
     d.selectedForKeys = selected
     if pastes, !movesFocus, foreground || (try? checkKeyWindow(w)) != nil {
       try checkCancelled(start, a, foreground)
-      if let path = paste(text, a, w, d) {
+      if let path = try paste(text, a, w, start: start, foreground: foreground, d) {
         d.selectedForKeys = nil
         d.went()
         extra["fallback"] = "paste"; extra["menu_item"] = path
@@ -4336,9 +4347,12 @@ public final class Runner<P: Platform> {
             // adapter ignores disabled branches and can find another enabled copy of the command.
             try checkCancelled(start, a, foreground)
             try checkKeyWindow(w)
-            let pressed = a.expectedFacts == nil
-              ? platform.triggerMenuShortcut(pid: w.pid, combo: combo)
-              : platform.triggerMenuShortcut(pid: w.pid, combo: combo, matching: hit.path)
+            // The press searches the bar for the item itself, which can take as long again, and asks once more
+            // with the item found.
+            let hold = { try self.beforeMenuPress(a, w, start, foreground) }
+            let pressed = try a.expectedFacts == nil
+              ? platform.triggerMenuShortcut(pid: w.pid, combo: combo, before: hold)
+              : platform.triggerMenuShortcut(pid: w.pid, combo: combo, matching: hit.path, before: hold)
             if let item = pressed {
               d.went()
               d.combosSent += 1
@@ -4383,6 +4397,18 @@ public final class Runner<P: Platform> {
     else { next = "the app may be busy, so send the call again. Otherwise \(ways)" }
     return ScreenError(.failed, "\(what), so whether a menu command has \(Keys.display(combo)) is not known and the keys were not sent; \(next)",
                        extra: ["reason": "menu_unknown"])
+  }
+
+  /// What the platform asks once its search of the menu bar has found the item an act presses, right before the
+  /// press: a shortcut's menu item, Select All, Edit > Paste (Platform.triggerMenuShortcut, Platform.pasteText). A
+  /// search takes seconds on a slow menu bar, a paste can make three, and its text is staged first. In that time
+  /// the person can stop screen control or start using the window, a lease can run out, and the app's keyboard can
+  /// go to another of its windows, where a command of the menu bar then acts. So what the act asked before the
+  /// search is asked again of the moment of the press: the stop, the lease and the person's own input, and from
+  /// behind the key window. A refusal here has pressed nothing.
+  private func beforeMenuPress(_ a: ActRequest, _ w: WindowInfo, _ start: Date, _ foreground: Bool) throws {
+    try checkCancelled(start, a, foreground)
+    if !foreground { try checkKeyWindow(w) }
   }
 
   /// Key events posted to a process go to its key window. Refuse when that is not the leased window, so an agent's
