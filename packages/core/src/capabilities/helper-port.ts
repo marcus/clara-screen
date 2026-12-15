@@ -1243,6 +1243,7 @@ export class HelperClient {
       ...(typeof reply.context_menu === 'boolean' ? { contextMenu: reply.context_menu } : {}),
       // Only a word of the closed set is lifted: one this host does not know says nothing here.
       ...(KEYBOARD_AFTER.includes(reply.keyboard) ? { keyboard: reply.keyboard as KeyboardAfter } : {}),
+      ...(reply.focus_unread === true ? { focusUnread: true } : {}),
       ...(blockedBy ? { blockedBy } : {}),
       ...(reply.acted && typeof reply.acted === 'object' ? { acted: { role: reply.acted.role, label: reply.acted.label, ...(reply.acted.secure === true ? { secure: true } : {}) } } : {}),
       ...(tried ? { tried } : {}),

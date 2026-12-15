@@ -775,6 +775,13 @@ test('where the app says its keyboard is after a click, and whether a context cl
     reply = { method_used: 'event', effect: 'changed', basis: ['chrome'], chrome_opened: [92], context_menu }
     assert.equal((await click()).contextMenu, context_menu)
   }
+  // That a read of the keyboard focus failed on one side of the click: only the helper's own true.
+  reply = { method_used: 'event', effect: 'unknown', basis: ['focus'], focus_unread: true }
+  assert.equal((await click()).focusUnread, true)
+  for (const focus_unread of [false, 'yes', 1]) {
+    reply = { method_used: 'event', effect: 'unknown', basis: ['focus'], focus_unread }
+    assert.equal('focusUnread' in await click(), false, String(focus_unread))
+  }
   // A helper that says neither: nothing is made up for it, so its reply is read as it was.
   reply = { method_used: 'event', effect: 'changed', basis: ['focus'] }
   const silent = await click()

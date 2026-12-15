@@ -309,6 +309,13 @@ test('an intent carries in its detail where the app says its keyboard is after t
     const right = await router.click(MAIL, { name: 'Save', role: 'button' }, { strategy: 'event', button: 'right' })
     assert.deepEqual([right.ok, right.detail?.contextMenu, right.detail?.effect, 'keyboard' in (right.detail ?? {})], [true, context_menu, 'changed', false])
   }
+  // That the app answered where its keyboard is on one side of the click only.
+  desktop.onAct = () => ({ method_used: 'event', effect: 'unknown', basis: ['focus'], focus_unread: true })
+  const blind = await router.click(MAIL, { name: 'Save', role: 'button' }, { strategy: 'event' })
+  assert.deepEqual([blind.ok, blind.detail?.effect, blind.detail?.basis, blind.detail?.focusUnread], [true, 'unknown', ['focus'], true])
+  desktop.onAct = () => ({ method_used: 'event', effect: 'unknown', basis: ['focus'] })
+  const watched = await router.click(MAIL, { name: 'Save', role: 'button' }, { strategy: 'event' })
+  assert.equal('focusUnread' in (watched.detail ?? {}), false)
   // A reply that says neither adds neither.
   desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', basis: ['state'] })
   const silent = await router.click(MAIL, { name: 'Save', role: 'button' })

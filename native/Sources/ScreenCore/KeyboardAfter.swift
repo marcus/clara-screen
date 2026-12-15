@@ -60,13 +60,13 @@ extension Runner {
   /// What an act's reply says of the keyboard: the app's focused element, read once the act has settled, set
   /// against the element `e` the act was aimed at. The element is asked whether it is a place to type only where
   /// the app names it or something inside it, and what the app names is asked whether it is a password field only
-  /// there too.
+  /// there too. One that does not answer that is not known to be none, so nothing is said of the keyboard.
   func keyboardAfter(_ reading: FocusReading<P.Element>, on e: P.Element, _ info: NodeInfo) -> KeyboardAfter? {
     var named: P.Element?
     if case .named(let focused) = reading { named = focused }
     return KeyboardAfter.word(focus: judged(reading, against: e),
                               inside: named.map { focused in focused == e || holders(of: focused, until: { $0 == e }).elements.last == e } ?? false,
                               placeToType: takesCaret(e, info),
-                              anotherSecure: named.map { $0 != e && platform.info($0)?.secure == true } ?? false)
+                              anotherSecure: named.map { $0 != e && platform.info($0)?.secure != false } ?? false)
   }
 }

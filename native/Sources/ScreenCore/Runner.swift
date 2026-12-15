@@ -1588,22 +1588,32 @@ public final class Runner<P: Platform> {
     //
     // A context click is asked for its menu where nothing was seen to change, and also where a window above the app
     // came up. That window is the click's menu, or it is something that came up beside the click (a tooltip, a
-    // banner), and only the app says which. The reply says what the read found (context_menu): a window that came
-    // up beside a false there is no menu of this window's. System chrome is read as it was and says nothing of it:
-    // what a click there opens is a panel of its own, which is no menu to accessibility.
+    // banner). The reply says what the read found (context_menu), and a false there says no more than that: the
+    // read is one look at a bounded part of what the app lists (openMenu), so a menu can be up beside a false.
+    // System chrome is read as it was and says nothing of it: what a click there opens is a panel of its own, which
+    // is no menu to accessibility.
     if menuBefore == false, evidence.effect != .changed || (cameUp && !w.systemChrome) {
       let menu = platform.openMenu(window: w) != nil
       if menu { evidence.changed(.menu) }
       if !w.systemChrome { reply["context_menu"] = menu }
     }
     // Focus that appeared or went counts only against a definite no_effect, and only on the app's own word both
-    // times: a read that failed is no answer, before the click or after it. Focus is still read when all that
+    // times: a read that failed is no answer, before the click or after it. It is no word that nothing moved
+    // either. Where the app answered one of the two reads and not the other, what the click did to the keyboard
+    // is missing, not seen: a click can start work that keeps its app from answering. Against a picture that read
+    // the same that is not no_effect, which asks for the click again. The click is not settled, the focus is what
+    // that rests on, and the reply says that a read of it failed (focus_unread, below): where the keyboard is now
+    // is not known from this reply. Where the app answered neither read, nothing sets the click apart from one in
+    // an app that never answers that read, and the picture decides as it did. Focus is still read when all that
     // changed so far is elsewhere, so the verdict says everything it rests on.
+    var focusHalfRead = false   // the app answered one of the two reads of its focus around the click, not both
     if !evidence.changedAtTarget, pointerClick, let focusedBefore {
       switch (focusedBefore, focusAfter()) {
       case (.named(let was), .named(let named)): if was != named { evidence.changed(.focus) }
       case (.named, .nothing), (.nothing, .named): if evidence.effect == .noEffect { evidence.changed(.focus) }
-      default: break
+      case (.named, .unread), (.nothing, .unread), (.unread, .named), (.unread, .nothing):
+        if evidence.effect == .noEffect { evidence.unsettled(.focus); focusHalfRead = true }
+      case (.nothing, .nothing), (.unread, .unread): break
       }
     }
     // Another window of the app came or went while the target stayed on screen. That counts against a state or a
@@ -1674,6 +1684,9 @@ public final class Runner<P: Platform> {
     reply["effect"] = effect.rawValue
     // What the verdict rests on, when it rests on anything.
     if !basis.isEmpty { reply["basis"] = basis.map(\.rawValue) }
+    // That a read of the keyboard focus failed on one side of the click is said where the click stayed unsettled.
+    // Another window of the app that came or went since that look is a change, and the reply names it instead.
+    if focusHalfRead, effect == .unknown { reply["focus_unread"] = true }
     if !blockersBefore.isEmpty {
       // Where the input went: keys to the keyboard's owner; a pointer event to whatever is under its point. An
       // accessibility press reaches its element through any window in front, so only a modal one can block it.

@@ -804,6 +804,7 @@ export class IntentRouter {
       ...(result.chromeClosed ? { chromeClosed: result.chromeClosed } : {}),
       ...(result.contextMenu !== undefined ? { contextMenu: result.contextMenu } : {}),
       ...(result.keyboard ? { keyboard: result.keyboard } : {}),
+      ...(result.focusUnread ? { focusUnread: true } : {}),
       ...extra,
     })
     // The title a submit's confirm went out under goes beside the receipt, for the look that follows (submitSeen).
