@@ -2286,8 +2286,8 @@ public final class Runner<P: Platform> {
         return true
       }
       guard let f = platform.focusedPid() else { return false }
-      // Another app in front (the user switching, or another watched action's app) is followed, not a reason to stop:
-      // if this action's app comes forward later, focus goes back to whichever app was in front just before.
+      // Another app in front (the person's, or another watched action's app) is not a reason to stop: if this
+      // action's app comes forward later, the front goes back to the app that was in front just before.
       guard fw.matches(f, platform: platform) else {
         // Another watched action's app is that watch's to judge, and says nothing of where the person is. Any
         // other app is followed whatever brought it forward: input of the person's that the helper saw, a key it

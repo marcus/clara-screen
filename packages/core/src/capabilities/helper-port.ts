@@ -81,8 +81,8 @@ export interface HelperState { connected: boolean; socket: string; hello?: Helpe
 /**
  * An app that took the front during an act which reached it past the helper, and whether the front was handed back.
  * `focusNote` is the helper's reason beside a false: the front is left where it is when the person's own input may
- * have brought the app forward, when they had moved on, after the act's time, and while nothing may be brought
- * forward (a stop, a locked screen, another caller's hold).
+ * have brought the app forward, after the act's time, and while nothing may be brought forward (a stop, a locked
+ * screen, another caller's hold).
  */
 export interface FrontTaken { tookFocus: true; focusRestored: boolean; focusNote?: string }
 /** The helper's watch on the front for one such act (`HelperClient.watchFront`). */
