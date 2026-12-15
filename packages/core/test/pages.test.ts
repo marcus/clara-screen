@@ -2734,6 +2734,147 @@ test('a real page: words find the button that shows them and not a checkbox, a r
   } finally { await chrome.stop() }
 })
 
+/** A piece of a page's text as its scripts see it: a node that is no element. */
+const textNode = (text: string) => ({ nodeType: 3, textContent: text })
+/**
+ * A block of a page with what stands in it, in order: elements, and the text between them. Each part knows what
+ * comes after it and what it stands in, the block's own text is the text between its elements, and the block holds
+ * them. The block is a tag, or a tag with its attributes. Gives the block and its elements, in the order of the
+ * document.
+ */
+const blockOf = (tag: string | [tag: string, attrs: Record<string, string>], ...inside: (ReturnType<typeof element> | string)[]): ReturnType<typeof element>[] => {
+  const parts = inside.filter((part): part is ReturnType<typeof element> => typeof part !== 'string')
+  const nodes: object[] = inside.map(part => typeof part === 'string' ? textNode(part) : part)
+  const [name, attrs]: [string, Record<string, string>] = typeof tag === 'string' ? [tag, {}] : tag
+  const block = Object.assign(element(name, attrs, inside.map(part => typeof part === 'string' ? part : part.innerText).join(' ')), { childNodes: nodes as never[] })
+  nodes.forEach((node, at) => Object.assign(node, { nextSibling: nodes[at + 1] ?? null, parentElement: block }))
+  block.contains = (other: unknown) => other === block || parts.includes(other as ReturnType<typeof element>)
+  return [block, ...parts]
+}
+/** A checkbox, or a radio button, with the attributes the page wrote on it. A form sends `on` for one the page gave no value. */
+const box = (attrs: Record<string, string> = {}, kind: 'checkbox' | 'radio' = 'checkbox') => holding(attrs.value ?? 'on', 'input', { type: kind, ...attrs })
+
+test('a checkbox or a radio button with no label is named by the text right after it where that text is the page\'s own word for it, its value or its name attribute: a read prints it, the words find the control and not the block around it, and a word the page does not show there names nothing', async () => {
+  const button = (text: string) => holding('', 'button', {}, text)
+  // Two checkboxes in a paragraph, each with its word after it and the same word as its value. A read prints the
+  // word, and it finds the box: by a name, by a text, in any case, and with the role of a checkbox.
+  const extras = answering(blockOf('p', box({ name: 'extra', value: 'Bike' }), ' Bike', element('br'), box({ name: 'extra', value: 'Cabin' }), ' Cabin'))
+  assert.deepEqual(await namesOf(extras, {}), ['Bike', 'Cabin'])
+  assert.deepEqual([await rowOf(extras, { name: 'Cabin' }), await rowOf(extras, { text: 'cabin' }), await rowOf(extras, { name: 'Bike' }), await rowOf(extras, { name: 'Cabin', role: 'checkbox' }), await rowOf(extras, { name: 'Cabin', role: 'radio' })],
+    ['input 3', 'input 3', 'input 1', 'input 3', undefined])
+  // Two radio buttons on one line of a block, and one alone in a block whose whole text is its word: the block
+  // says the word too, and the control is what the word finds.
+  const decks = answering(blockOf('div', box({ name: 'deck', value: 'Upper' }, 'radio'), ' Upper ', box({ name: 'deck', value: 'Lower' }, 'radio'), ' Lower'))
+  assert.deepEqual(await namesOf(decks, {}), ['Upper', 'Lower'])
+  assert.deepEqual([await rowOf(decks, { name: 'Lower' }), await rowOf(decks, { name: 'Upper' }), await rowOf(decks, { name: 'Lower', role: 'radio' }), await rowOf(decks, { name: 'Lower', role: 'radiobutton' })], ['input 2', 'input 1', 'input 2', 'input 2'])
+  assert.equal(await rowOf(answering(blockOf('div', box({ value: 'Lower' }, 'radio'), ' Lower')), { name: 'Lower' }), 'input 1')
+  // A checkbox whose name attribute is the word after it, with a form value that is shown nowhere, and one with
+  // no value. The caption is a label: a part of it finds the control before the block that only has the words in
+  // its text. The form value finds nothing.
+  const letters: Record<string, string>[] = [{ name: 'newsletter', value: 'yes' }, { name: 'newsletter' }]
+  for (const attrs of letters) {
+    const news = answering(blockOf('div', box(attrs), ' Newsletter'))
+    assert.deepEqual([await namesOf(news, {}), await rowOf(news, { name: 'Newsletter' }), await rowOf(news, { name: 'news' }), await rowOf(news, { name: 'yes' }), await rowOf(news, { name: 'on' }), await rowOf(news, { name: 'yes', role: 'checkbox' })],
+      [['Newsletter'], 'input 1', 'input 1', undefined, undefined, undefined], JSON.stringify(attrs))
+  }
+  // What is no caption: the control has no name in a read, and with its role the word finds nothing. The text has
+  // to be the whole of the page's word, it has to come after the control, and it has to be text of the block
+  // itself. A value the page did not write is not its word, and a control that has a label has its name.
+  const none: [what: string, parts: () => ReturnType<typeof element>[], names: string[]][] = [
+    ['a text that says more than the word', () => blockOf('li', box({ value: 'cabin' }), ' Cabin (2 berths)'), ['']],
+    ['a word that says more than the text', () => blockOf('li', box({ value: 'Cabin class' }), ' Cabin'), ['']],
+    ['a word that stands before its box', () => blockOf('p', 'Bike ', box({ value: 'Bike' }), ' Cabin ', box({ value: 'Cabin' })), ['', '']],
+    ['a word in an element of its own', () => blockOf('div', box({ value: 'Cabin' }), element('span', {}, 'Cabin')), ['']],
+    ['on, which a form sends for a checkbox the page gave no value', () => blockOf('div', box(), ' On'), ['']],
+    ['a checkbox with an aria-label', () => blockOf('div', box({ value: 'Cabin', 'aria-label': 'Berth' }), ' Cabin'), ['Berth']],
+    ['a checkbox with a label element', () => blockOf('div', Object.assign(box({ value: 'Cabin' }), { labels: [{ innerText: 'Berth' }] as never[] }), ' Cabin'), ['']],
+  ]
+  for (const [what, parts, names] of none) {
+    assert.deepEqual([await namesOf(answering(parts()), {}), await rowOf(answering(parts()), { name: 'Cabin', role: 'checkbox' }), await rowOf(answering(parts()), { name: 'on', role: 'checkbox' })], [names, undefined, undefined], what)
+  }
+  // Only a checkbox and a radio button are named so. A field that takes text is not: the word after it is found
+  // as the text it is.
+  assert.equal(await rowOf(answering(blockOf('div', holding('', 'input', { name: 'cabin' }), ' Cabin')), { name: 'Cabin' }), 'div 0')
+  // A form value or a name attribute that is not the text after the control still names nothing, with text around
+  // it: the button that says the word is what the word finds.
+  const unshown: Record<string, string>[] = [{ value: 'Stern' }, { name: 'stern' }]
+  for (const attrs of unshown) {
+    assert.equal(await rowOf(answering([...blockOf('div', box(attrs), ' Keep a copy'), button('Stern')]), { name: 'Stern' }), 'button 2', JSON.stringify(attrs))
+  }
+  // A captioned checkbox beside a button that says the same word: the checkbox, whichever comes first, since a
+  // label is tried before a text. A checkbox with a label element is found the same way.
+  const captioned = () => blockOf('div', box({ value: 'Quiet' }), ' Quiet')
+  assert.deepEqual([await rowOf(answering([...captioned(), button('Quiet')]), { name: 'Quiet' }), await rowOf(answering([button('Quiet'), ...captioned()]), { name: 'Quiet' }),
+    await rowOf(answering([button('Quiet'), Object.assign(box(), { labels: [{ innerText: 'Quiet' }] as never[] })]), { name: 'Quiet' })], ['input 1', 'input 2', 'input 1'])
+})
+
+test('the words on an input that is a button find it beside its aria-label, and what a field or a range with an aria-label holds still finds nothing', async () => {
+  for (const type of ['submit', 'button', 'reset']) {
+    const go = answering([holding('Go', 'input', { type, 'aria-label': 'Search the timetable' })])
+    assert.deepEqual([await namesOf(go, {}), await rowOf(go, { name: 'Go' }), await rowOf(go, { name: 'search the timetable' }), await rowOf(go, { name: 'Go', role: 'button' })], [['Search the timetable'], 'input 0', 'input 0', 'input 0'], type)
+  }
+  // What an image button, a field and a range with a label hold is not drawn on them as words, and what a
+  // credential control holds is never read.
+  const held: [what: string, part: () => ReturnType<typeof holding>, words: string][] = [
+    ['an image button', () => holding('Go', 'input', { type: 'image', 'aria-label': 'Search the timetable' }), 'Go'],
+    ['a field', () => holding('Ada Lark', 'input', { 'aria-label': 'Passenger' }), 'Ada Lark'],
+    ['a range', () => holding('3', 'input', { type: 'range', 'aria-label': 'Bikes' }), '3'],
+    ['a field for a passphrase', () => holding('tide-4-kelp', 'input', { type: 'password', 'aria-label': 'Passphrase' }), 'tide-4-kelp'],
+    ['an input that is a button and is marked as a credential', () => holding('tide-4-kelp', 'input', { type: 'submit', autocomplete: 'current-password', 'aria-label': 'Sign in' }), 'tide-4-kelp'],
+  ]
+  for (const [what, part, words] of held) assert.equal(await rowOf(answering([part()]), { name: words }), undefined, what)
+})
+
+test('a real page: a click by the word right after a checkbox or a radio button with no label presses the control and not the block around it, a read prints the word, a form value that the page does not show there finds nothing, and the words on an input that is a button find it beside its aria-label', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0; font: 16px/24px sans-serif">
+      <p id="extras" style="margin: 0"><input id="bike" type="checkbox" name="extra" value="Bike"> Bike<br><input id="cabin" type="checkbox" name="extra" value="Cabin"> Cabin</p>
+      <div id="decks"><input id="upper" type="radio" name="deck" value="Upper"> Upper <input id="lower" type="radio" name="deck" value="Lower"> Lower</div>
+      <div id="news"><input id="letter" type="checkbox" name="newsletter" value="yes"> Newsletter</div>
+      <div id="side"><input id="aft" type="radio" value="Aft"><!-- port or starboard --> Aft</div>
+      <div id="copy"><input id="keep" type="checkbox" value="Stern"> Keep a copy <button id="stern" type="button">Stern</button></div>
+      <div id="both"><button id="hush" type="button">Quiet</button> <input id="quiet" type="checkbox" value="Quiet"> Quiet</div>
+      <form onsubmit="return false"><input id="go" type="submit" value="Go" aria-label="Search the timetable"></form>
+      <script>
+        const clicks = []
+        window.__clicks = () => clicks.splice(0)
+        document.addEventListener('click', event => clicks.push(event.target.id || event.target.tagName.toLowerCase()))
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    const state = () => page.evaluate<string>('window.__clicks().join(" ") + " | " + Array.from(document.querySelectorAll("input"), e => e.checked ? e.id : "").filter(Boolean).join(" ")')
+    const click = async (target: { name?: string; role?: string }) => {
+      const result = await session.intent(agent, { verb: 'click', window, target, strategy: 'cdp' })
+      return [result.ok, result.sent, result.error?.detail?.reason, await state()]
+    }
+    // The word after a checkbox in a paragraph of two, and after a radio button on a line of two: the control hears
+    // the click and is set, not the block the word stands in. With the role of the control as well.
+    assert.deepEqual(await click({ name: 'Cabin' }), [true, true, undefined, 'cabin | cabin'])
+    assert.deepEqual(await click({ name: 'Bike', role: 'checkbox' }), [true, true, undefined, 'bike | bike cabin'])
+    assert.deepEqual(await click({ name: 'Lower' }), [true, true, undefined, 'lower | bike cabin lower'])
+    assert.deepEqual(await click({ name: 'Upper', role: 'radio' }), [true, true, undefined, 'upper | bike cabin upper'])
+    // A checkbox whose name attribute is the word after it, and a radio button alone in a block whose whole text
+    // is its word, with a comment of the page between the two. The form value that the page shows nowhere finds
+    // nothing, and nothing is sent.
+    assert.deepEqual(await click({ name: 'Newsletter' }), [true, true, undefined, 'letter | bike cabin upper letter'])
+    assert.deepEqual(await click({ name: 'Aft' }), [true, true, undefined, 'aft | bike cabin upper letter aft'])
+    assert.deepEqual(await click({ name: 'yes' }), [false, false, 'target_not_found', ' | bike cabin upper letter aft'])
+    // A form value that is not the text after its checkbox does not take the click from the button that says the
+    // word. A captioned checkbox goes before a button that says the same word and stands before it, as a
+    // checkbox with a label element does.
+    assert.deepEqual(await click({ name: 'Stern' }), [true, true, undefined, 'stern | bike cabin upper letter aft'])
+    assert.deepEqual(await click({ name: 'Quiet' }), [true, true, undefined, 'quiet | bike cabin upper letter aft quiet'])
+    // The words on an input that is a button find it, and so does its label.
+    assert.deepEqual(await click({ name: 'Go' }), [true, true, undefined, 'go | bike cabin upper letter aft quiet'])
+    assert.deepEqual(await click({ name: 'Search the timetable' }), [true, true, undefined, 'go | bike cabin upper letter aft quiet'])
+    // The lines of a read: each captioned control by its caption, the checkbox whose form value is no caption by
+    // nothing, the input that is a button by its label.
+    assert.deepEqual(await namesOf(page, {}), ['Bike', 'Cabin', 'Upper', 'Lower', 'Newsletter', 'Aft', '', 'Stern', 'Quiet', 'Quiet', 'Search the timetable'])
+  } finally { await chrome.stop() }
+})
+
 // A click over DevTools looks at its point first
 
 test('a click over DevTools asks the page what is at its point before the press: one that would land on something else, or on a password field, is not sent', async () => {

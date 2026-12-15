@@ -514,7 +514,9 @@ const PAGE_VALUE = `value => typeof value === 'string' ? value : typeof value ==
  *
  * - A read names the element by what it holds. It is one that a read lists (PAGE_LISTED), it has no `aria-label`
  *   and no text, and it is no credential field. A progress bar or a meter with no role is not listed, a button
- *   with a text is named by the text, and a field or a slider with a label by the label.
+ *   with a text is named by the text, and a field or a slider with a label by the label. One more is found by
+ *   what it holds: an input that is a button with an `aria-label`. Its `value` is the words drawn on it
+ *   (PAGE_WORDS), which a person sees whatever else names it, so they find it beside the label.
  * - Text that an element holds is a label like its other labels: what a field holds, the words on an input that
  *   is a button. A state is not: a number, and the value of a range input, which is a number written as text
  *   (PAGE_RANGE). A state finds its element by the whole of it only, and only after every element that shows the
@@ -523,7 +525,8 @@ const PAGE_VALUE = `value => typeof value === 'string' ? value : typeof value ==
  *   number on every `li` of every page, 0 where the page gave it none. And the form value of a button, a
  *   checkbox, a radio button and a select, which is what a form sends for them: `on` for a checkbox the page
  *   gave none. It says nothing of the element, so a read does not print it either. (An option holds one too,
- *   and a read lists no option.)
+ *   and a read lists no option.) What names a checkbox or a radio button with no label is its caption, the text
+ *   the page shows right after it (PAGE_CAPTION).
  *
  * The `name` attribute is no label either. It is the page's own word for a control, shown nowhere, and radio
  * buttons share one. A target finds only a field that takes text by it (the `textfield` role), where it often
@@ -535,6 +538,32 @@ const PAGE_LISTED = 'a,button,input,select,textarea,[role],[contenteditable=true
 const PAGE_UNSHOWN = `e => /^(li|button|select)$/i.test(e.tagName || '') || (/^input$/i.test(e.tagName || '') && /^(checkbox|radio)$/i.test(e.type || ''))`
 /** Whether an element's `value` is a state written as text: a range input's. Evaluates to the function. */
 const PAGE_RANGE = `e => /^input$/i.test(e.tagName || '') && /^range$/i.test(e.type || '')`
+/** Whether an element's `value` is the words drawn on it: an input that is a button. Evaluates to the function. */
+const PAGE_WORDS = `e => /^input$/i.test(e.tagName || '') && /^(button|submit|reset)$/i.test(e.type || '')`
+/** Whether an element is a checkbox or a radio button that nothing labels: no `aria-label` and no `<label>`. Evaluates to the function. */
+const PAGE_BARE = `e => /^input$/i.test(e.tagName || '') && /^(checkbox|radio)$/i.test(e.type || '') && !e.getAttribute('aria-label') && !(e.labels && e.labels.length)`
+
+/**
+ * The caption of a checkbox or a radio button that has no label: the text right after it, where that text is the
+ * page's own word for the control. A page that writes `<input type="checkbox" value="Cabin"> Cabin` shows a box
+ * with its word beside it and links the two by nothing: no `<label>`, no `aria-label`. A person reads them as one,
+ * so the caption names the control as a label does, in a read and for a target. Evaluates to the function, which
+ * gives the caption as the page shows it, or nothing.
+ *
+ * The text is what follows the control up to the next element. It is the control's only where it is, in any case,
+ * the whole of the `value` the page wrote on the control or of its `name` attribute. Neither names anything by
+ * itself (PAGE_UNSHOWN, and the `name` attribute below), and the text alone is not enough: a page that writes the
+ * word before its box has the next box's word after this one. The two together are the page saying the same
+ * thing twice. A `value` the page did not write, `on`, is not its word.
+ */
+const PAGE_CAPTION = `e => {
+  if (!(${PAGE_BARE})(e)) return '';
+  let after = '';
+  for (let n = e.nextSibling; n && (n.nodeType === 3 || n.nodeType === 8); n = n.nextSibling) if (n.nodeType === 3) after += n.textContent;
+  after = after.replace(/\\s+/g, ' ').trim();
+  const says = word => typeof word === 'string' && word.replace(/\\s+/g, ' ').trim().toLowerCase() === after.toLowerCase();
+  return after && (says(e.getAttribute('value')) || says(e.getAttribute('name'))) ? after : '';
+}`
 
 /**
  * Text as it is typed on a keyboard, which is how the helper compares a query and an exact name with what a window
@@ -694,11 +723,13 @@ const LOCATE = `(q => {
   const valueText = ${PAGE_VALUE};
   const unshown = ${PAGE_UNSHOWN};
   const range = ${PAGE_RANGE};
+  const words = ${PAGE_WORDS};
+  const caption = ${PAGE_CAPTION};
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   const visible = el => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
   let listed = null;
   const named = e => !unshown(e) && !secret(e) && !e.getAttribute('aria-label') && !e.innerText && (listed || (listed = new Set(document.querySelectorAll('${PAGE_LISTED}')))).has(e);
-  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('alt'), typeof el.value === 'string' && el.value && !range(el) && named(el) ? el.value : null, el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
+  const label = el => [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('placeholder'), el.getAttribute('alt'), typeof el.value === 'string' && el.value && !range(el) && (named(el) || (words(el) && !secret(el))) ? el.value : null, caption(el) || null, el.labels && el.labels[0] && el.labels[0].innerText].filter(v => typeof v === 'string');
   let el = null;
   if (q.selector) el = document.querySelector(q.selector);
   else {
@@ -818,7 +849,8 @@ const TOOK = `((q, x, y) => {
  * An element with no `aria-label` and no text is named by what it holds: the text in a field, the words on an
  * input that is a button, the number of a slider or a progress bar, zero included. Not by a `value` that it never
  * shows (PAGE_UNSHOWN): the place of a list item in its list, the form value of a button, a checkbox, a radio
- * button or a select. Such an element has no name where nothing else names it.
+ * button or a select. Such an element has no name where nothing else names it. A checkbox or a radio button with
+ * no label is named by its caption, the text right after it where that is the page's own word for it (PAGE_CAPTION).
  *
  * The filters are applied to every element before the cut, and they compare as the helper's do (PAGE_FOLD, PAGE_ROLE).
  * `query` is text in what a line says of its element: the role, the name, whole even where the line cuts it, and
@@ -836,6 +868,7 @@ const OUTLINE = `(o => {
   const secret = ${SECRET_FIELD};
   const valueText = ${PAGE_VALUE};
   const unshown = ${PAGE_UNSHOWN};
+  const caption = ${PAGE_CAPTION};
   const tags = ${ROLE_TAGS};
   const fold = ${PAGE_FOLD};
   const bytes = s => { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c < 0x80) n += 1; else if (c < 0x800) n += 2; else if (c >= 0xd800 && c < 0xdc00) { n += 4; i++; } else n += 3; } return n; };
@@ -851,7 +884,7 @@ const OUTLINE = `(o => {
     if (!(r.width > 0 && r.height > 0)) continue;
     if (kind && !e.matches(kind)) continue;
     const hidden = secret(e);
-    const name = (e.getAttribute('aria-label') || e.innerText || (hidden || unshown(e) ? '' : valueText(e.value)) || e.getAttribute('placeholder') || (hidden && e.labels && e.labels[0] && e.labels[0].innerText) || '').replace(/\\s+/g, ' ').trim();
+    const name = (e.getAttribute('aria-label') || e.innerText || (hidden ? '' : unshown(e) ? caption(e) : valueText(e.value)) || e.getAttribute('placeholder') || (hidden && e.labels && e.labels[0] && e.labels[0].innerText) || '').replace(/\\s+/g, ' ').trim();
     if (exact !== null && (!exact || fold(name) !== exact)) continue;
     const label = name.length > 80 ? Array.from(name.slice(0, 162)).slice(0, 80).join('') : name;
     const cut = label.length < name.length;
