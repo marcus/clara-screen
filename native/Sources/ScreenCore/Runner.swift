@@ -2742,6 +2742,16 @@ public final class Runner<P: Platform> {
         // whether it could be. An empty field has no middle. A field whose value cannot be read has no end that can
         // be named, so nothing is written to its caret and the reply says that it was not moved.
         if clicked {
+          // The click went, and the looks after it took their time. The caret is moved in a field the person may be
+          // typing in by now: the stop and the lease, their own input and the lock are asked before it is.
+          do {
+            try checkCancelled(start, a, foreground)
+            if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
+          } catch var held as ScreenError {
+            held.extra["focus_click"] = true
+            held.retryable = false
+            throw held
+          }
           switch platform.value(e) {
           case nil: extra["caret_at_end"] = false
           case let held? where !held.isEmpty: extra["caret_at_end"] = platform.caretToEnd(e)
