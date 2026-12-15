@@ -541,6 +541,8 @@ export class IntentRouter {
       let attempted = false
       // Input that was sent and whose reply was lost. A scroll whose connection went names no reason for that.
       let lost = false
+      // What cut the check after this route's input short, where something did.
+      let cut: ScreenRefusal | undefined
       let after: void | ((receipt: Outcome) => void | Promise<void>) = undefined
       try {
         after = await ctx.gate?.(step, intent)
@@ -568,8 +570,18 @@ export class IntentRouter {
         if (ctx.verify && attempted && possiblyDelivered(outcome)) {
           // A target found out of view that stayed there is checked there: a read of what is in view cannot see it.
           const stayed = outcome.detail?.offscreen === true && outcome.detail.scrolledIntoView === false
-          verification = await ctx.verify(stayed ? { offscreen: true } : undefined)
-          if (!outcome.ok) {
+          try {
+            verification = await ctx.verify(stayed ? { offscreen: true } : undefined)
+          } catch (thrown) {
+            // The check was cut short by a refusal: the client cancelled the call while the check waited. An intent
+            // answers with a refusal and throws none, so it ends here, with that one where the route itself had
+            // answered ok. No other route is asked after it: this one may have delivered its input.
+            if (!(thrown instanceof ScreenRefusal)) throw thrown
+            cut = thrown
+          }
+          if (cut) {
+            if (!outcome.ok) outcome = { ...outcome, terminal: true, retryable: false }
+          } else if (!outcome.ok && verification) {
             // For input that was sent and not confirmed, the message says what the check found. What that settles is
             // the caller's to judge: only a check that nothing but the input can satisfy shows that it arrived.
             const found = outcome.detail?.reason !== 'delivery_unknown' && !lost ? undefined
@@ -582,6 +594,9 @@ export class IntentRouter {
       }
       if (outcome.ok) {
         attempts.push({ backend: step, ok: true, ms: this.now() - t0 })
+        // Once input of the intent went it is not one to make again, whatever cut its check short: the same intent
+        // would send that input a second time.
+        if (cut) return finish({ ok: false, backendUsed: step, detail: outcome.detail, error: said() ? { ...cut.toJSON(), retryable: false } : cut.toJSON() })
         if (verification && verification.outcome !== 'verified') {
           // A postcondition that is not met is a failure like any other: it names what a person must clear.
           try { blocker = await (ctx.blocker ? ctx.blocker() : this.registry.detectBlocker(intent.window)) } catch { /* nothing to add */ }

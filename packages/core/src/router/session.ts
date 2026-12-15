@@ -23,7 +23,7 @@ import { withoutPage } from '../capabilities/helper-port.ts'
 import { CONNECTION_LOST, HelperVlaSurface, bounded, windowFromHelper } from '../capabilities/helper-port.ts'
 import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
-import { countingSent } from '../capabilities/sent.ts'
+import { countingSent, sentSoFar } from '../capabilities/sent.ts'
 import { BLOCKER_BUNDLE_IDS, blockerFromWindow, blockerMessage } from '../capabilities/types.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockedBy, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
@@ -1205,8 +1205,13 @@ export const macLauncher: AppLauncher = createMacLauncher()
 interface Call { leases: Set<Lease>; cancelled?: AbortSignal; within?: Call }
 /** The call the running code is part of, if its host said so. */
 const calls = new AsyncLocalStorage<Call>()
-/** What a call is told once its client has cancelled it. No other call is. */
-const cancelledCall = (): ScreenRefusal => new ScreenRefusal('stopped', 'The client cancelled this call. It sends no more input', { retryable: true, detail: { reason: 'cancelled' } })
+/**
+ * What a call is told once its client has cancelled it. No other call is. It says of itself that it can be made
+ * again, but not once input of the call it is part of went out (capabilities/sent.ts): the same call would send that
+ * input a second time. That is asked where the cancel is seen, so it holds on every way out: a refusal of the helper
+ * that counts nothing (a paste, a value that was written, a click), and a wait for a check that the cancel cut short.
+ */
+const cancelledCall = (): ScreenRefusal => new ScreenRefusal('stopped', 'The client cancelled this call. It sends no more input', { retryable: !sentSoFar(), detail: { reason: 'cancelled' } })
 /**
  * Whether a refusal's detail counts or marks input of its call that went out before the call ended, by the marks
  * `leftNothing` reads: characters, key combinations, the click or press that put the keyboard in a field, part of a
@@ -1243,11 +1248,15 @@ const stopHoldsBatch = (caller: Caller, onAgent: boolean): ScreenRefusal => new 
  * person has unlocked the screen.
  */
 const screenLocked = (): ScreenRefusal => new ScreenRefusal('locked', blockerMessage('locked'), { retryable: true, detail: { reason: 'locked' } })
-/** A wait. It ends at once, as `stopped`, when the call it is part of is cancelled. */
+/**
+ * A wait. It ends at once, as `stopped`, when the call it is part of is cancelled. The cancel is heard in the code
+ * that aborts the signal, a client's notice, which is no part of this call. So what ends the wait is tied to the
+ * call that waits: the refusal is made as that call's, and says what that call sent.
+ */
 const sleep = (ms: number): Promise<void> => new Promise((resolve, reject) => {
   const cancelled = calls.getStore()?.cancelled
   if (cancelled?.aborted) return reject(cancelledCall())
-  const end = () => { clearTimeout(timer); reject(cancelledCall()) }
+  const end = AsyncLocalStorage.bind(() => { clearTimeout(timer); reject(cancelledCall()) })
   const timer = setTimeout(() => { cancelled?.removeEventListener('abort', end); resolve() }, ms)
   cancelled?.addEventListener('abort', end, { once: true })
 })
@@ -5082,8 +5091,10 @@ export class DesktopSession {
     if (result.error && why) result.error = { ...why.toJSON(), detail: { ...result.error.detail, ...why.detail } }
     // No route was started, so nothing was sent: the lease this intent took for itself is given back.
     if (!routeRan) await this.giveBack(caller, lease)
-    // As for an act (`explain`): an intent that its client cancelled is not one to make again once a route's input went out.
-    if (result.error?.retryable === true && result.error.detail?.reason === 'cancelled' && wentOut(result.error.detail)) result.error = { ...result.error, retryable: false }
+    // As for an act (`explain`): an intent that its client cancelled is not one to make again once a route's input went
+    // out. What the intent itself says went (`sent`) counts, as what the refusal counts does: the cancel may have been
+    // seen by a step that had sent nothing yet, after one that had.
+    if (result.error?.retryable === true && result.error.detail?.reason === 'cancelled' && (result.sent === true || wentOut(result.error.detail))) result.error = { ...result.error, retryable: false }
     // An intent writes no `screen.act` line, so its picture is on this one. A look a person approved for one of its routes covers it.
     if (guarded ? approvedAct : routeRan) {
       if (batchShot) batchShot.window = intent.window
