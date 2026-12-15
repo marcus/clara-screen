@@ -157,6 +157,8 @@ When two or more new windows stay, the `"$new"` step is refused as `stale_ref` w
 
 `desktop_open` waits out a starting app's first windows by the same rule, for a second and a half at most. `settling: true` in its reply means they were still changing then: list them again with `desktop_windows` before you choose one.
 
+While an agent holds the foreground, `desktop_open` starts no app that is not running unless you pass `activate`: an app that starts can come in front and take the keyboard, and nothing watches for that under a hold. The call is refused as `busy` with `error.detail.reason` `foreground_held`, and nothing was started. Send it again once `error.detail.holder` has let the foreground go. When the agent that holds it is you (`retryable: false`), start the app with `activate`, or let the foreground go first. An app that is already running is not started, so the call goes through.
+
 ## Open a web page in a window of your own
 
 `desktop_open` with `url` opens the page in a browser window that is yours: `{"url": "https://example.com/page"}`, with `app` for a browser other than Safari (Safari Technology Preview, Chrome, Chromium, Edge and Brave work). Use the `window` of the reply in the calls that follow. A browser window that was there before is the person's: open your own instead of typing an address into theirs.
@@ -167,13 +169,14 @@ The browser is not asked to come forward, so read the window with `desktop_ax` a
 
 Read a refusal before you try again:
 
-- `user_active`: the person is using that browser, or the Mac at all when the browser is of the Chromium family. Nothing was sent. Send the same call again after five seconds or more, and do other work first if they stay busy.
-- `busy` with `foreground_held`: an agent holds the foreground, and the new window would come in front of what it is doing there (a Chromium-family browser in any case, the Safari family while that browser is in front). Nothing was sent. Send the same call again once `error.detail.holder` has let the foreground go. When the agent that holds it is you (`retryable: false`), open the page with `activate`, or let the foreground go first.
+- `user_active`: the person is using that browser, or the Mac at all when the browser is of the Chromium family. Nothing was sent, and a Chromium-family browser that was not running was not started. Send the same call again after five seconds or more, and do other work first if they stay busy.
+- `busy` with `foreground_held`: an agent holds the foreground, and the new window would come in front of what it is doing there (a Chromium-family browser in any case, the Safari family while that browser is in front), or the browser is not running and would have to be started, which nothing watches under a hold. Nothing was sent and nothing was started. Send the same call again once `error.detail.holder` has let the foreground go. When the agent that holds it is you (`retryable: false`), open the page with `activate`, or let the foreground go first.
 - `stopped` or `locked`: a stop or a locked screen came while the call waited. Nothing more was sent. With `error.detail.window` the window was made, is yours and shows no page.
 - `no_grant` with `no_automation`, or `timeout` with `automation_unanswered`: macOS has not allowed Clara Screen to control that browser, and only a person can. Say so. Send the call again once they have answered.
 - `inconclusive` with `open_url_unconfirmed`: a window may have opened, and it is not yours. Do not open the page again and close nothing: list the windows and tell the person.
 - `policy_denied` with `url_host_refused`, or `bad_request` with `url_scheme_refused`: that address is not opened for an agent. Do not look for another way to it.
 - `unavailable` with `window_cap`: close one of the windows `error.detail.windows` lists.
+- `error.detail.started` on any of these: the browser was not running, and this call started it before it was refused, so it runs now. The rest of the refusal reads as above: what it says was sent is about the window and the page.
 
 ## Guide the optional visual pointer
 
