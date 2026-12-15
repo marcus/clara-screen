@@ -188,6 +188,28 @@ For `desktop_vla` (Dexter), pass a tight `roi` in window points with `x`, `y`, `
 Clara Screen pads with opaque black instead of expanding outside the ROI and blocks presses outside `effectiveRoi`. Check the returned view. Describe visible landmarks in plain language, for example “Drag the blue tab onto the folder below it.” Never put raw coordinates in the instruction.
 
 
+## Use what an earlier step found
+
+A step of a `desktop_batch` can have a name, `"as": "w"`, and a later step can take what it found, so a task you can plan runs in one call. Four things can be taken, each written as a string in the place it goes:
+
+- `"window": "$w.window"`: the named step's own window, the window an orient call chose (`orient.window`), or the one window a `desktop_windows` or `desktop_open` step listed.
+- `"window": "$w.opened"`: the new window that stays after the named act or intent, by the `"$new"` rule above, for any named step and not only the last one. `waitMs` on the step is the wait for it.
+- `"target": "$pier.ref"`: the one match of the named `desktop_ax` search by `exactName` (add `role` to tell two of a name apart), used in the window it was read in. A search by `query` or `role` names no one element, so a ref or a value asked of one is `bad_request` before step one.
+- `"text": "$pier.value"`: the value of that match, whole, up to 512 bytes. It is read from the match by its ref when the step that takes it runs, so it costs one `desktop_ax` read more. A static text's value is what it shows.
+
+```json
+{"steps": [
+ {"as": "w", "tool": "desktop_windows", "args": {"app": "Timetable", "titleContains": "Sailings"}},
+ {"as": "pier", "tool": "desktop_ax", "args": {"window": "$w.window", "exactName": "Pier", "role": "textfield"}},
+ {"tool": "desktop_intent", "args": {"window": "$w.window", "verb": "set_field", "target": "$pier.ref", "text": "North 4"},
+  "expect": {"ax": {"exactName": "Pier", "role": "textfield", "value": "North 4"}}}
+]}
+```
+
+A wrong name, field or place is `bad_request` before step one. When the step runs and its binding names nothing, or more than one thing, the step fails and nothing is sent: `no_window` for no window, `stale_ref` for several windows and for a search without one whole match. `error.detail` has `binding`, the step it was asked of (`from`), `reason` (`none`, `several`, `cut`, `no_ref`, `no_value`, `empty`, `value_cut`, `secure`, `other_window`, `unread`, `failed`), `matches`, and `candidates` to choose from. A value whose read was refused (`unread`) fails its step with that read's code. The batch stops there as at any failed step. Each bound step is the call you would have made with the value written out, so policy decides it when it runs. The step's entry says what was used: `window`, and `bound.target` or `bound.text`.
+
+Keys and text with no target are not taken in a bound window, nor after a click or press in one: give them a `target`, or the window as a number. Under `holdForeground` the first step that names a window gives its number. Nothing else is bound: no arithmetic, no joined strings, no conditions. When a task needs one, read and decide in a second call.
+
 ## Read the verdict
 
 An `expect` answers three ways. `verified` is `ok: true`. `failed` is error `no_effect` and names the checks that did not hold. `inconclusive` is error `inconclusive`: the check could not be made, `verification.reason` says why (`omitted`, `truncated`, `ambiguous`, `window_closed`, `page_asked` or `page_hidden` for a browser window read without its page, a refused read), and the act may have worked, so read before sending it again. `expect` reads the act's own window: one that closed verifies `window.closed` and `ax.exists: false`, and nothing else. An `ax` check that finds nothing of its element in view looks once past the visible part, so an element that only scrolled out of view fails `exists: false` (`verification.offscreen: true` says where it is) and is not reported gone. `set_field` with `submit` and no `expect` looks for a sign that the submit was taken (`detail.submitted`, `detail.sign`) and is `inconclusive` when nothing shows, so give it an `expect` when the app shows the result somewhere else. The signs are a window that closed, a title that changed after the confirm went out, a field that is gone or empty, and after Return a keyboard that left the field while the owner was idle. A field that holds other text than was sent is not one: the app may have completed it, so read the window. `already: true` on a press or a write that reported `no_effect` means nothing needed doing. In a batch, a press that says `already` with `selected` still stops before keys that name no target, since nothing read says where the keyboard is: give those keys a target. When `desktop_windows` returns `nativeError`, the list holds attached pages only: the helper could not list native windows, and the error says why.
