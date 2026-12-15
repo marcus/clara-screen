@@ -9,9 +9,15 @@ import XCTest
 /// Apple menu, as every app's menu bar does: it is the Mac's, it only stands there, and no test goes into it.
 ///
 /// A menu that is closed has no size, as an app's closed menu has none, and one that is open has one. A press on
-/// an item with a menu under it opens that menu, a press on an item of the menu bar closes the other menus of its
-/// app first, a press on a command closes every menu of its app, and a cancel closes the menu it is sent to with
-/// the menus under it. What the runner hands to a worker is kept, and a test runs it when a worker would.
+/// an item with a menu under it opens that menu, and the menus above the item with it where they are shut. A
+/// press on an item of the menu bar closes the other menus of its app first, a press on a command closes every
+/// menu of its app, and a cancel closes the menu it is sent to with the menus under it.
+///
+/// What a cancel sent to a submenu does to the menus above it was not seen on a Mac. So the tests that send one
+/// run under both models of it: the menus above stay up, or they go along (`cancelTakesTheChain`). What the helper
+/// answers has to be true under either.
+///
+/// What the runner hands to a worker is kept, and a test runs it when a worker would.
 final class OpenedMenusTests: XCTestCase {
   typealias Menus = OpenedMenus<String>
   var mac: FakeMac!
@@ -23,10 +29,16 @@ final class OpenedMenusTests: XCTestCase {
   let otto = Agent(name: "otto", colour: "#00a")
   let up = CGRect(x: 140, y: 24, width: 220, height: 180)
 
-  /// A press on an item with a menu under it leaves that menu closed: it comes up later, when a test opens it.
+  /// A press on an item with a menu under it brings nothing up: what it opens comes up later, when a test opens
+  /// it.
   var opensLate = false
+  /// A press on an item of a menu brings the menus above it up and leaves the one under it closed.
+  var submenuStaysShut = false
   /// The menu itself answers its cancel and stays up. A cancel sent to one of its items closes it.
   var menuIgnoresCancel = false
+  /// A cancel sent to a submenu closes the menus above it as well, up to the one under its item of the menu bar.
+  /// Off, it closes the submenu and what is under it, and the menus above stay up.
+  var cancelTakesTheChain = false
   /// Called inside a press on an item with a menu under it, before that menu opens.
   var duringPress: (() -> Void)?
   /// Called inside a cancel, before the menu closes.
@@ -95,6 +107,25 @@ final class OpenedMenusTests: XCTestCase {
     let own = bar(of: e)
     return mac.nodes.keys.filter { mac.nodes[$0]?.role == "AXMenu" && bar(of: $0) == own }
   }
+  /// The menus above an item, from the one it stands in up to the one under its item of the menu bar.
+  private func menus(above e: String) -> [String] {
+    var found: [String] = [], current = e
+    while let parent = mac.parents[current] {
+      if mac.nodes[parent]?.role == "AXMenu" { found.append(parent) }
+      current = parent
+    }
+    return found
+  }
+  /// The menu under the item of the menu bar that `menu` hangs from, or `menu` itself where it hangs from none.
+  private func outermost(_ menu: String) -> String {
+    var top = menu, current = menu
+    while let parent = mac.parents[current] {
+      if mac.nodes[parent]?.role == "AXMenuBarItem" { return top }
+      if mac.nodes[parent]?.role == "AXMenu" { top = parent }
+      current = parent
+    }
+    return menu
+  }
 
   private func pressed(_ e: String) {
     guard let under = menu(under: e) else {
@@ -104,14 +135,20 @@ final class OpenedMenusTests: XCTestCase {
     }
     duringPress?()
     if mac.nodes[e]?.role == "AXMenuBarItem" { menus(besides: e).forEach(shut) }
-    if !opensLate { open(under) }
+    else if !opensLate {
+      // An item of a shut menu: the menus above it come up with its own, in place of the app's other menus.
+      let above = menus(above: e)
+      if let top = above.last, !isUp(top) { menus(besides: e).forEach(shut) }
+      above.forEach(open)
+    }
+    if !opensLate, !submenuStaysShut { open(under) }
   }
 
   private func cancelled(_ e: String) {
     beforeCancel?()
     guard (mac.performResults["AXCancel"] ?? mac.axResult) == .ok else { return }
-    if mac.nodes[e]?.role == "AXMenu" { if !menuIgnoresCancel { shut(e) } }
-    else if let above = mac.parents[e], mac.nodes[above]?.role == "AXMenu" { shut(above) }
+    if mac.nodes[e]?.role == "AXMenu" { if !menuIgnoresCancel { shut(cancelTakesTheChain ? outermost(e) : e) } }
+    else if let above = mac.parents[e], mac.nodes[above]?.role == "AXMenu" { shut(cancelTakesTheChain ? outermost(above) : above) }
   }
 
   // MARK: What a test does
@@ -137,6 +174,18 @@ final class OpenedMenusTests: XCTestCase {
   private func second(_ agent: Agent, lease: String, window: UInt32?) throws {
     try leases.set(Lease(id: lease, agent: agent, window: window, expires: clock.addingTimeInterval(600)))
   }
+  /// Runs a scene under both models of what a submenu's cancel does to the menus above it, each from a fresh
+  /// start. The scene is told which model it runs under: true where the cancel takes the menus above along.
+  private func underBothModels(_ scene: (Bool) throws -> Void) rethrows {
+    for chain in [false, true] {
+      clock = Date(timeIntervalSince1970: 2_000_000)
+      setUp()
+      handed = []
+      opensLate = false; submenuStaysShut = false; menuIgnoresCancel = false; duringPress = nil; beforeCancel = nil
+      cancelTakesTheChain = chain
+      try scene(chain)
+    }
+  }
 
   // MARK: What is written down
 
@@ -150,9 +199,12 @@ final class OpenedMenusTests: XCTestCase {
     XCTAssertEqual(r.pressing, 0, "the press is over")
     XCTAssertTrue(r.seen, "the look as the act ended read the menu open")
     XCTAssertNil(r.cause)
-    // An item of the open menu with a menu under it: one menu is open above the one it opens.
+    // An item of that menu with a menu under it. The menu it stands in is on this agent's record, so the press is
+    // written there: one record holds the whole of what the agent has open under the item of the bar.
     try act(.click, "export")
-    XCTAssertEqual(record("export")?.depth, 1)
+    XCTAssertNil(record("export"))
+    XCTAssertEqual(runner.openedMenus.live().map(\.key.item), ["route"])
+    XCTAssertEqual(record("route")?.pressing, 0)
     XCTAssertTrue(isUp("exportMenu"))
     // An action by its name is a press like the others.
     try act(.action, "view") { $0.action = "press" }
@@ -205,7 +257,8 @@ final class OpenedMenusTests: XCTestCase {
     let lease = try XCTUnwrap(leases.all.first { $0.id == "L" })
     for op in ActOp.allCases where ![.press, .click, .action].contains(op) {
       var other = ActRequest(op: op, window: 7); other.lease = "L"; other.target = .ref(runner.refs.ref(for: "route", window: 7))
-      XCTAssertNil(runner.menuOpening("route", mac.nodes["route"], other, mac.windows[7]!, lease), op.rawValue)
+      let written = try runner.menuOpening("route", mac.nodes["route"], other, mac.windows[7]!, lease)
+      XCTAssertNil(written, op.rawValue)
     }
     XCTAssertTrue(runner.openedMenus.live().isEmpty, "none of them is on the record")
     handed = []
@@ -238,6 +291,237 @@ final class OpenedMenusTests: XCTestCase {
     let after = told("M")
     XCTAssertEqual(after["closed"] as? Bool, true)
     XCTAssertEqual(after["seen"] as? Bool, true)
+  }
+
+  // MARK: An item of a menu with a menu under it
+
+  func testAnItemPressedInAShutMenuIsWrittenDownAsItsItemOfTheMenuBar() throws {
+    try underBothModels { chain in
+      // The item is pressed by its ref while the menu it stands in is shut, as a path does that finds it listed.
+      try act(.press, "export")
+      XCTAssertTrue(isUp("routeMenu"), "the press brought the menu above it up as well")
+      XCTAssertTrue(isUp("exportMenu"))
+      XCTAssertNil(record("export"))
+      let r = try XCTUnwrap(record("route"), "written down as the outermost menu the press brought up")
+      XCTAssertEqual(r.depth, 0)
+      XCTAssertTrue(r.seen)
+      stop(); work()
+      XCTAssertEqual(cancels, ["perform routeMenu AXCancel"], "\(chain)")
+      XCTAssertFalse(isUp("routeMenu"), "\(chain)")
+      XCTAssertFalse(isUp("exportMenu"))
+      let reply = told()
+      XCTAssertEqual(reply["closed"] as? Bool, true)
+      XCTAssertEqual(reply["cause"] as? String, "stopped")
+      // A client that asks gets the same close.
+      leases.arm()
+      try second(clara, lease: "L", window: 7)
+      mac.log = []
+      try act(.press, "export")
+      let asked = told()
+      XCTAssertEqual(cancels, ["perform routeMenu AXCancel"], "\(chain)")
+      XCTAssertFalse(isUp("routeMenu"), "\(chain)")
+      XCTAssertEqual(asked["seen"] as? Bool, true)
+      XCTAssertEqual(asked["closed"] as? Bool, true)
+      XCTAssertNil(asked["cause"])
+    }
+  }
+
+  func testTheMenuAboveIsClosedWhereTheMenuUnderTheItemNeverCameUp() throws {
+    try underBothModels { chain in
+      submenuStaysShut = true
+      try act(.press, "export")
+      XCTAssertTrue(isUp("routeMenu"))
+      XCTAssertFalse(isUp("exportMenu"))
+      stop(); work()
+      XCTAssertEqual(cancels, ["perform routeMenu AXCancel"], "the menu that came up is closed, with no cancel for the one that did not: \(chain)")
+      XCTAssertFalse(isUp("routeMenu"))
+      XCTAssertEqual(told()["closed"] as? Bool, true)
+    }
+  }
+
+  func testACauseBetweenThePressAndItsMenusIsWaitedOut() throws {
+    try underBothModels { chain in
+      // The act has answered and nothing is up yet: what its press opens comes up a moment later.
+      opensLate = true
+      try act(.press, "export")
+      XCTAssertFalse(isUp("routeMenu"))
+      XCTAssertEqual(record("route")?.seen, false)
+      stop()
+      var looks = 0
+      mac.onPause = { [unowned self] in looks += 1; if looks == 3 { open("routeMenu"); open("exportMenu") } }
+      let before = mac.paused.count
+      work()
+      XCTAssertEqual(Array(mac.paused.dropFirst(before).prefix(3)), [0.1, 0.1, 0.1], "the menus are given their time to come up")
+      XCTAssertEqual(cancels, ["perform routeMenu AXCancel"], "\(chain)")
+      XCTAssertFalse(isUp("routeMenu"), "\(chain)")
+      XCTAssertFalse(isUp("exportMenu"))
+      let reply = told()
+      XCTAssertEqual(reply["seen"] as? Bool, true)
+      XCTAssertEqual(reply["closed"] as? Bool, true)
+    }
+  }
+
+  func testAnItemPressedInAMenuOnTheAgentsRecordIsWrittenOnThatRecord() throws {
+    try underBothModels { chain in
+      try act(.press, "route")
+      try act(.press, "export")
+      XCTAssertNil(record("export"), "one record for the whole of it")
+      XCTAssertEqual(runner.openedMenus.live().map(\.key.item), ["route"])
+      XCTAssertTrue(isUp("exportMenu"))
+      stop(); work()
+      XCTAssertEqual(cancels, ["perform routeMenu AXCancel"], "\(chain)")
+      XCTAssertFalse(isUp("routeMenu"))
+      XCTAssertFalse(isUp("exportMenu"))
+      XCTAssertEqual(told()["closed"] as? Bool, true)
+      // Under another lease of the same agent the press is written on the same item. The menu above it is the
+      // agent's own whichever lease opened it, and the end of either lease closes the whole of it.
+      leases.arm()
+      try second(clara, lease: "L", window: 7)
+      mac.windows[9] = WindowInfo(id: 9, pid: 200, bundle: "com.example.timetable", app: "Timetable", title: "Fares",
+                                  frame: CGRect(x: 120, y: 140, width: 600, height: 400))
+      try second(clara, lease: "L2", window: 9)
+      mac.log = []
+      try act(.press, "route")
+      try act(.press, "export", lease: "L2", window: 9)
+      XCTAssertNil(record("export", lease: "L2"))
+      XCTAssertEqual(record("route", lease: "L2")?.depth, 0)
+      runner.menusLeaseEnded(try XCTUnwrap(leases.clear("L2"))); work()
+      XCTAssertEqual(cancels, ["perform routeMenu AXCancel"], "\(chain)")
+      XCTAssertFalse(isUp("routeMenu"))
+    }
+  }
+
+  func testACauseThatClosesTheAgentsMenuWhileAPressInItIsGoingOutLeavesNothingUp() throws {
+    try underBothModels { chain in
+      try act(.press, "route")
+      duringPress = { [unowned self] in
+        // The person's key comes inside the press. Its worker closes the menu that is up, and the press then
+        // brings that menu up again with the one under the item.
+        runner.menusPersonActed(kind: "key"); work()
+        XCTAssertFalse(isUp("routeMenu"))
+      }
+      XCTAssertEqual(try act(.press, "export")["input_sent"] as? Bool, true)
+      XCTAssertFalse(isUp("routeMenu"), "the act closed what its press brought up again: \(chain)")
+      XCTAssertFalse(isUp("exportMenu"))
+      XCTAssertEqual(cancels, ["perform routeMenu AXCancel", "perform routeMenu AXCancel"])
+      let reply = told()
+      XCTAssertEqual(reply["cause"] as? String, "user_input")
+      XCTAssertEqual(reply["closed"] as? Bool, true)
+    }
+  }
+
+  func testAnItemPressedInAMenuThatIsNotTheAgentsIsWrittenDownAlone() throws {
+    try underBothModels { chain in
+      // The person has the Route menu open, and the agent presses Export in it.
+      open("routeMenu")
+      try act(.press, "export")
+      XCTAssertNil(record("route"), "the menu above was up before the press: it is not the act's")
+      XCTAssertEqual(record("export")?.depth, 1)
+      stop(); work()
+      XCTAssertEqual(cancels, ["perform exportMenu AXCancel"], "only what the press brought up is cancelled")
+      XCTAssertFalse(isUp("exportMenu"))
+      XCTAssertEqual(isUp("routeMenu"), !chain, "what that cancel does to the menu above is the system's to say")
+      XCTAssertEqual(told()["closed"] as? Bool, true, "said of the menu under the item, which was read")
+      // Another agent has it open, on a record of its own.
+      leases.arm()
+      try second(clara, lease: "L", window: 7)
+      mac.windows[9] = WindowInfo(id: 9, pid: 200, bundle: "com.example.timetable", app: "Timetable", title: "Fares",
+                                  frame: CGRect(x: 120, y: 140, width: 600, height: 400))
+      try second(otto, lease: "O", window: 9)
+      shut("routeMenu")
+      mac.log = []
+      try act(.press, "route", lease: "O", window: 9)
+      try act(.press, "export")
+      XCTAssertEqual(record("export")?.depth, 1)
+      runner.menusStopped(agent: "clara"); work()
+      XCTAssertEqual(cancels, ["perform exportMenu AXCancel"])
+      let theirs = try XCTUnwrap(record("route", lease: "O"), "the other agent's record is as it was")
+      XCTAssertNil(theirs.cause)
+      XCTAssertEqual(isUp("routeMenu"), !chain)
+    }
+  }
+
+  func testAnItemTwoMenusDownIsWrittenDownAsTheOutermostMenuItsPressBringsUp() throws {
+    try underBothModels { chain in
+      add("formats", "AXMenuItem", "Formats", under: "exportMenu")
+      add("formatsMenu", "AXMenu", under: "formats", actions: ["AXCancel"])
+      add("plain", "AXMenuItem", "Plain", under: "formatsMenu")
+      // Every menu above it is shut: the press brings all three up, and the record is the item of the bar.
+      try act(.press, "formats")
+      XCTAssertTrue(isUp("routeMenu") && isUp("exportMenu") && isUp("formatsMenu"))
+      XCTAssertEqual(runner.openedMenus.live().map(\.key.item), ["route"])
+      stop(); work()
+      XCTAssertEqual(cancels, ["perform routeMenu AXCancel"], "\(chain)")
+      XCTAssertFalse(isUp("routeMenu") || isUp("exportMenu") || isUp("formatsMenu"))
+      _ = told()
+      // The person has the Route menu open, and Export in it is shut. The press brings up Export's menu and the
+      // one under the item, and the record is Export: the outermost of the two.
+      leases.arm()
+      try second(clara, lease: "L", window: 7)
+      mac.log = []
+      open("routeMenu")
+      try act(.press, "formats")
+      XCTAssertNil(record("route"))
+      XCTAssertNil(record("formats"))
+      XCTAssertEqual(record("export")?.depth, 1)
+      // A press further down in what the agent has open is written on the same record.
+      try act(.press, "formats")
+      XCTAssertEqual(runner.openedMenus.live().map(\.key.item), ["export"])
+      stop(); work()
+      XCTAssertEqual(cancels, ["perform exportMenu AXCancel"], "\(chain)")
+      XCTAssertFalse(isUp("exportMenu") || isUp("formatsMenu"))
+      XCTAssertEqual(isUp("routeMenu"), !chain)
+    }
+  }
+
+  func testAPressWhoseMenusTheAppDoesNotSayIsRefusedWithNothingSent() throws {
+    func refused(_ why: String, line: UInt = #line) {
+      mac.log = []
+      let e = error { try self.act(.press, "export") }
+      XCTAssertEqual(e?.code, .timeout, why, line: line)
+      XCTAssertEqual(e?.retryable, true, why, line: line)
+      XCTAssertEqual(e?.extra["reason"] as? String, "menu_unread", why, line: line)
+      XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, why, line: line)
+      XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform ") }, why, line: line)
+      XCTAssertTrue(runner.openedMenus.live().isEmpty, why, line: line)
+    }
+    // The menu the item stands in does not say where it is: open or shut cannot be told.
+    mac.nodes["routeMenu"]?.frame = nil
+    refused("a menu above that does not say where it is")
+    mac.nodes["routeMenu"]?.frame = .zero
+    // The item does not say what it hangs from.
+    mac.parents["export"] = nil
+    refused("an item that names nothing above it")
+    // The item hangs from an item of the menu bar with no menu between them: which menu it stands in was not said.
+    mac.parents["export"] = "route"
+    refused("an item that stands in no menu")
+    mac.parents["export"] = "routeMenu"
+    // What is under the item does not answer. A command has nothing under it, and that was not said.
+    let exportMenu = mac.nodes["exportMenu"]
+    mac.nodes["exportMenu"] = nil
+    refused("a thing under the item that does not answer")
+    mac.nodes["exportMenu"] = exportMenu
+    // The words name the app and the way on, and they name the item that was asked for and no other.
+    mac.nodes["routeMenu"]?.frame = nil
+    let words = error { try self.act(.press, "export") }?.detail ?? ""
+    XCTAssertTrue(words.contains("(menuItem \"Export\") may open a menu, and Timetable did not say"), words)
+    XCTAssertTrue(words.hasSuffix("nothing was pressed. The app may be busy: send the call again"), words)
+    mac.nodes["routeMenu"]?.frame = .zero
+    // Asked of the writer itself, where the act's own checks do not come first: a menu above that does not
+    // answer, and an item that does not say what is under it.
+    let lease = try XCTUnwrap(leases.all.first { $0.id == "L" })
+    var press = ActRequest(op: .press, window: 7); press.lease = "L"; press.target = .ref(runner.refs.ref(for: "export", window: 7))
+    let export = try XCTUnwrap(mac.nodes["export"]), routeMenu = mac.nodes["routeMenu"]
+    mac.nodes["routeMenu"] = nil
+    XCTAssertEqual(error { try self.runner.menuOpening("export", export, press, self.mac.windows[7]!, lease) as Any }?.extra["reason"] as? String, "menu_unread")
+    mac.nodes["routeMenu"] = routeMenu
+    mac.nodes["export"] = nil
+    XCTAssertEqual(error { try self.runner.menuOpening("export", export, press, self.mac.windows[7]!, lease) as Any }?.extra["reason"] as? String, "menu_unread")
+    mac.nodes["export"] = export
+    XCTAssertTrue(runner.openedMenus.live().isEmpty)
+    // The app answers again: the same call goes through, and its menus are written down.
+    try act(.press, "export")
+    XCTAssertNotNil(record("route"))
   }
 
   // MARK: The causes
@@ -378,7 +662,8 @@ final class OpenedMenusTests: XCTestCase {
   func testTheFirstCauseStays() throws {
     try act(.press, "route")
     stop()
-    runner.menusPersonActed(kind: "key")
+    // The screen locks before the stop's worker has started.
+    runner.menusScreenLocked(true)
     work()
     XCTAssertEqual(cancels, ["perform routeMenu AXCancel"], "closed once")
     let reply = told()
@@ -393,6 +678,7 @@ final class OpenedMenusTests: XCTestCase {
     XCTAssertTrue(isUp("routeMenu"))
     let first = cancels.count
     mac.performResults = [:]
+    clock += MenuClosing.retryEvery
     runner.menusPersonActed(kind: "key"); work()
     XCTAssertFalse(isUp("routeMenu"))
     XCTAssertEqual(cancels.count, first + 1)
@@ -497,24 +783,14 @@ final class OpenedMenusTests: XCTestCase {
     XCTAssertEqual(told()["closed"] as? Bool, true)
   }
 
-  func testTheOutermostMenuIsClosedFirstAndTakesTheMenusUnderItAlong() throws {
-    try act(.press, "route")
-    try act(.press, "export")
-    XCTAssertTrue(isUp("exportMenu"))
-    stop(); work()
-    XCTAssertEqual(cancels, ["perform routeMenu AXCancel"], "the submenu read closed by the time its turn came")
-    XCTAssertFalse(isUp("exportMenu"))
-    XCTAssertEqual(told()["closed"] as? Bool, true)
-  }
-
   func testOneCloseOfAMenuAtATime() throws {
     try act(.press, "route")
     var again = true
     beforeCancel = { [unowned self] in
       guard again else { return }
       again = false
-      // A second cause comes while the first close is at the app.
-      runner.menusPersonActed(kind: "key"); work()
+      // A second cause comes while the first close is at the app: its worker finds the close taken.
+      runner.menusScreenLocked(true); work()
     }
     stop(); work()
     XCTAssertEqual(cancels, ["perform routeMenu AXCancel"])
@@ -563,38 +839,29 @@ final class OpenedMenusTests: XCTestCase {
     XCTAssertEqual(told()["closed"] as? Bool, true)
   }
 
-  func testASubmenuIsWaitedForOnlyWhileTheMenuItsItemStandsInIsUp() throws {
-    try act(.press, "route")
-    opensLate = true
-    try act(.press, "export")
-    XCTAssertEqual(record("export")?.seen, false)
-    // The stop closes the menu of the bar. The submenu's item then stands in a closed menu, where nothing can come
-    // up under it, so its two seconds are not waited out.
-    stop()
-    let before = mac.paused.count
-    work()
-    XCTAssertEqual(cancels, ["perform routeMenu AXCancel"])
-    XCTAssertEqual(Array(mac.paused.dropFirst(before)), [0.05], "one look after the cancel, and no wait for the submenu")
-    XCTAssertEqual(told()["closed"] as? Bool, true)
-    // While the menu its item stands in is up, a submenu on its way is waited for as any menu is. Here the end of
-    // the hold closes the submenu alone, which the agent pressed open under it.
-    leases.arm()
-    try second(clara, lease: "L", window: 7)
-    opensLate = false
-    mac.log = []
-    try act(.press, "route")
-    try second(clara, lease: "F", window: nil)
-    opensLate = true
-    try act(.press, "export")
-    XCTAssertEqual(record("export")?.hold, "F")
-    runner.menusLeaseEnded(try XCTUnwrap(leases.clear("F")))
-    var looks = 0
-    mac.onPause = { [unowned self] in looks += 1; if looks == 3 { open("exportMenu") } }
-    let later = mac.paused.count
-    work()
-    XCTAssertEqual(cancels, ["perform exportMenu AXCancel"])
-    XCTAssertEqual(Array(mac.paused.dropFirst(later).prefix(3)), [0.1, 0.1, 0.1])
-    XCTAssertTrue(isUp("routeMenu"), "the menu that the hold did not open is left up")
+  func testAMenuOnItsWayUpIsWaitedForWhateverTheMenuAboveItReads() throws {
+    try underBothModels { chain in
+      // The person has the Route menu open and the agent presses Export in it. Nothing has come up yet when the
+      // person closes their menu.
+      open("routeMenu")
+      opensLate = true
+      try act(.press, "export")
+      XCTAssertEqual(record("export")?.seen, false)
+      shut("routeMenu")
+      stop()
+      // A press on an item of a shut menu brings the menus above it up as well. So the press can still bring its
+      // menu up, and the close waits for it as it does anywhere.
+      var looks = 0
+      mac.onPause = { [unowned self] in looks += 1; if looks == 3 { open("routeMenu"); open("exportMenu") } }
+      let before = mac.paused.count
+      work()
+      XCTAssertEqual(Array(mac.paused.dropFirst(before).prefix(3)), [0.1, 0.1, 0.1])
+      XCTAssertEqual(cancels, ["perform exportMenu AXCancel"])
+      XCTAssertFalse(isUp("exportMenu"))
+      // The menu above read open before the press and came up again with it, so it is on no record. That is the
+      // race this unit leaves, and what the cancel under it does to it is the system's to say.
+      XCTAssertEqual(isUp("routeMenu"), !chain)
+    }
   }
 
   func testACauseThatComesWhileThePressIsGoingOutIsClosedByTheActItself() throws {
@@ -618,7 +885,7 @@ final class OpenedMenusTests: XCTestCase {
     // The person's key in another app: this agent's input is not held, and a worker has taken the close.
     runner.menusPersonActed(kind: "key")
     handed = []
-    let taken = try XCTUnwrap(runner.openedMenus.beginClose(key))
+    let taken = try XCTUnwrap(runner.openedMenus.beginClose(key, now: clock))
     // The item is pressed again while that close is at the app. The worker's cancel lands first and its close is
     // over while the act waits. The press then brings the menu up again.
     var pressedAgain = false, waits = 0
@@ -790,6 +1057,303 @@ final class OpenedMenusTests: XCTestCase {
     XCTAssertEqual(reply["cause"] as? String, "stopped")
   }
 
+  /// The app answers for an element and not for what is under it: the read of its children gets no answer.
+  private func silence(_ e: String) { mac.liveReadOverride[e] = mac.nodes[e].map(ElementRead.ok); mac.nodes[e] = nil }
+  /// It answers again.
+  private func answer(_ e: String) {
+    if case .ok(let info)? = mac.liveReadOverride[e] { mac.nodes[e] = info }
+    mac.liveReadOverride[e] = nil
+  }
+
+  func testAnUnansweredReadOfWhatIsUnderAnItemIsNotAClosedMenu() throws {
+    // A status item, where a menu is under the item only while it is up: no answer is not "nothing there".
+    mac.windows[30] = WindowInfo(id: 30, pid: 439, bundle: "", app: "Window Server", title: "Menubar",
+                                 frame: CGRect(x: 0, y: 0, width: 3008, height: 30), systemChrome: true)
+    mac.chrome = [30]
+    try second(clara, lease: "M", window: 30)
+    mac.nodes["tide"] = NodeInfo(role: "AXMenuBarItem", subrole: "AXMenuExtra", label: "Tide clock", actions: ["AXPress"],
+                                 frame: CGRect(x: 2800, y: 0, width: 22, height: 30))
+    add("tideMenu", "AXMenu", under: "tide", actions: ["AXCancel"])
+    try act(.press, "tide", lease: "M", window: 30)
+    XCTAssertEqual(record("tide", lease: "M")?.statusItem, true)
+    silence("tide")
+    runner.menusStopped(agent: "clara"); work()
+    XCTAssertTrue(cancels.isEmpty, "there is nothing to send the cancel to")
+    XCTAssertEqual(record("tide", lease: "M")?.live, true, "and nothing says that the menu is closed")
+    XCTAssertEqual(told("M")["closed"] as? Bool, false)
+    answer("tide")
+    XCTAssertEqual(told("M")["closed"] as? Bool, true, "it answers again: whoever asks gets it closed")
+    XCTAssertEqual(cancels, ["perform tideMenu AXCancel"])
+    // An item of a menu, which can have become a command: the same.
+    mac.log = []
+    open("routeMenu")   // the person's
+    try act(.press, "export")
+    XCTAssertEqual(record("export")?.depth, 1)
+    silence("export")
+    runner.menusStopped(agent: "clara"); work()
+    XCTAssertTrue(cancels.isEmpty)
+    XCTAssertEqual(told()["closed"] as? Bool, false)
+    answer("export")
+    // The thing under it does not answer: whether it is a menu was not said.
+    let exportMenu = mac.nodes["exportMenu"]
+    mac.nodes["exportMenu"] = nil
+    XCTAssertEqual(told()["closed"] as? Bool, false)
+    XCTAssertTrue(cancels.isEmpty)
+    mac.nodes["exportMenu"] = exportMenu
+    XCTAssertEqual(told()["closed"] as? Bool, true)
+    XCTAssertEqual(cancels, ["perform exportMenu AXCancel"])
+    // A look after an act of the agent leaves such a record where it is, too.
+    try act(.press, "view")
+    silence("view")
+    shut("viewMenu")
+    try act(.press, "ok")
+    XCTAssertNotNil(record("view"), "not known is not closed")
+    answer("view")
+    try act(.press, "ok")
+    XCTAssertNil(record("view"))
+  }
+
+  // MARK: A record that a close could not end
+
+  func testAMenuThatNeverSaysWhereItIsIsTriedForTenSecondsAndNoLonger() throws {
+    try act(.press, "route")
+    // It does not say where it is, and its cancel changes nothing.
+    mac.nodes["routeMenu"]?.frame = nil
+    mac.onPerform = nil
+    // The lease ends: the first close, which fails.
+    runner.menusLeaseEnded(try XCTUnwrap(leases.clear("L"))); work()
+    XCTAssertEqual(cancels.count, 1)
+    // The person types, clicks and scrolls four times a second, for a minute.
+    var workers = 0
+    for i in 1...240 {
+      clock += 0.25
+      runner.menusPersonActed(kind: ["key", "click", "scroll"][i % 3])
+      workers += handed.count
+      work()
+    }
+    XCTAssertEqual(cancels.count, 10, "one try a second, for ten seconds from the first close that failed")
+    XCTAssertEqual(workers, 9, "and a worker only for a try")
+    XCTAssertEqual(record("route")?.unclosed, true)
+    XCTAssertEqual(told()["released"] as? Bool, false, "what became of it was kept ten seconds, and that was a while ago")
+  }
+
+  func testABarItemWithNothingUnderItKeepsNoWorkerForEveryInput() throws {
+    try act(.press, "route")
+    mac.parents["routeMenu"] = nil   // the app does not say what is under the item
+    stop(); work()
+    var workers = 0
+    for _ in 1...39 { clock += 0.25; runner.menusPersonActed(kind: "key"); workers += handed.count; work() }
+    XCTAssertEqual(workers, 9, "a worker a second at the most")
+    XCTAssertEqual(record("route")?.live, true)
+    // Ten seconds after the first close that failed, the record ends: no worker, at this input or at any later.
+    clock += 0.25
+    runner.menusPersonActed(kind: "key")
+    XCTAssertTrue(handed.isEmpty)
+    XCTAssertEqual(record("route")?.live, false)
+    // Whoever asks is told once that it is not closed, and why the helper had set out to close it.
+    let reply = told()
+    XCTAssertEqual(reply["released"] as? Bool, true)
+    XCTAssertEqual(reply["closed"] as? Bool, false)
+    XCTAssertEqual(reply["cause"] as? String, "stopped")
+    XCTAssertEqual(told()["released"] as? Bool, false)
+    XCTAssertTrue(cancels.isEmpty, "there was never anything to send a cancel to")
+  }
+
+  func testAMenuThePersonOpensAtThatPlaceAfterTheRecordEndedGetsNoCancel() throws {
+    let comes: [(String, () throws -> Void)] = [
+      ("the person's key", { self.runner.menusPersonActed(kind: "key") }),
+      ("the person's click", { self.runner.menusPersonActed(kind: "click") }),
+      ("a stop", { self.stop() }),
+      ("the end of the hold the agent had", { self.runner.menusLeaseEnded(try XCTUnwrap(self.leases.clear("F"))) }),
+      ("the screen locking", { self.runner.menusScreenLocked(true) }),
+      ("an unlock", { self.runner.menusScreenLocked(false) }),
+      ("a client that asks", { XCTAssertEqual(self.told()["released"] as? Bool, false, "nothing is left to tell") }),
+    ]
+    for (what, come) in comes {
+      clock = Date(timeIntervalSince1970: 2_000_000)
+      setUp()
+      handed = []
+      try second(clara, lease: "F", window: nil)
+      try act(.press, "route")
+      // The app does not answer the cancel as the lease ends, and nothing asks after the menu again.
+      mac.performResults["AXCancel"] = .failed("the app did not answer")
+      runner.menusLeaseEnded(try XCTUnwrap(leases.clear("L"))); work()
+      XCTAssertEqual(record("route")?.live, true, what)
+      mac.performResults = [:]
+      // An hour later that menu is long gone, and the person has opened the menu at that place themselves.
+      clock += 3600
+      shut("routeMenu"); open("routeMenu")
+      mac.log = []
+      try come()
+      work()
+      XCTAssertTrue(cancels.isEmpty, what)
+      XCTAssertTrue(isUp("routeMenu"), what)
+      XCTAssertNotEqual(record("route")?.live, true, what)
+    }
+  }
+
+  func testACloseThatBeginsAfterTheTimeIsOverSendsNothing() throws {
+    try act(.press, "route")
+    mac.performResults["AXCancel"] = .failed("the app did not answer")
+    stop(); work()
+    mac.performResults = [:]
+    mac.log = []
+    // The person's key, a moment before the time is over: a worker is handed the close, and starts after it.
+    clock += MenuClosing.retryFor - 0.5
+    runner.menusPersonActed(kind: "key")
+    XCTAssertEqual(handed.count, 1)
+    clock += 1
+    work()
+    XCTAssertTrue(cancels.isEmpty)
+    XCTAssertTrue(isUp("routeMenu"))
+    let ended = try XCTUnwrap(record("route"))
+    XCTAssertFalse(ended.live)
+    XCTAssertEqual(ended.endedAt, clock - 0.5, "it ended when its time was over")
+    let reply = told()
+    XCTAssertEqual(reply["closed"] as? Bool, false)
+    XCTAssertEqual(reply["cause"] as? String, "stopped")
+  }
+
+  func testACloseThatIsUnderWayWhenTheTimeRunsOutSendsNoFurtherCancel() throws {
+    try act(.press, "route")
+    mac.performResults["AXCancel"] = .failed("the app did not answer")
+    stop(); work()
+    mac.performResults = [:]
+    mac.log = []
+    // A try that begins a quarter of a second before the time is over. The menu answers its cancel and stays up,
+    // and by the time an item of it would be cancelled the time is over.
+    menuIgnoresCancel = true
+    clock += MenuClosing.retryFor - 0.25
+    mac.onPause = { [unowned self] in clock += 0.125 }
+    runner.menusPersonActed(kind: "key"); work()
+    XCTAssertEqual(cancels, ["perform routeMenu AXCancel"], "the cancel that went out in time, and none after it")
+    XCTAssertTrue(isUp("routeMenu"))
+    XCTAssertEqual(record("route")?.live, false, "the end of that close is the end of the record")
+    XCTAssertEqual(record("route")?.unclosed, true)
+  }
+
+  func testACloseWhoseWaitForTheMenuOutlastsTheTimeSendsNothing() throws {
+    // The press has brought nothing up yet, and the app does not say where the menu is: the close at the end of the
+    // lease sends its cancel, and nothing says that the menu is closed.
+    opensLate = true
+    try act(.press, "route")
+    mac.nodes["routeMenu"]?.frame = nil
+    mac.onPerform = nil
+    runner.menusLeaseEnded(try XCTUnwrap(leases.clear("L"))); work()
+    XCTAssertEqual(cancels.count, 1)
+    // The menu reads closed now and was never seen open. A stop half a second on begins a close in time, and that
+    // close waits for the menu to come up. The Mac sleeps over the wait, and what is up after it is the person's.
+    mac.nodes["routeMenu"]?.frame = .zero
+    mac.log = []
+    clock += 0.5
+    mac.onPause = { [unowned self] in clock += 3600; open("routeMenu") }
+    stop(); work()
+    XCTAssertTrue(cancels.isEmpty, "the close asks right before its cancel, and the time was over by then")
+    XCTAssertTrue(isUp("routeMenu"))
+    XCTAssertEqual(record("route")?.unclosed, true)
+  }
+
+  func testAPressOfTheItemStartsTheTimeAnew() throws {
+    try act(.press, "route")
+    mac.performResults["AXCancel"] = .failed("the app did not answer")
+    runner.menusPersonActed(kind: "key"); work()
+    mac.performResults = [:]
+    // Nine seconds later the agent presses the item again: the menu is its own once more.
+    clock += MenuClosing.retryFor - 1
+    try act(.press, "route")
+    XCTAssertNil(record("route")?.cause)
+    mac.log = []
+    // Two seconds on, the person's key closes it. The time that ran for the menu before does not count.
+    clock += 2
+    runner.menusPersonActed(kind: "key"); work()
+    XCTAssertEqual(cancels, ["perform routeMenu AXCancel"])
+    XCTAssertFalse(isUp("routeMenu"))
+    _ = told()
+    // Nor does the wait between two tries, which is for a menu with a cause on it: one that a press brought up
+    // anew has none, and is closed at the person's next key.
+    try act(.press, "route")
+    mac.performResults["AXCancel"] = .failed("the app did not answer")
+    runner.menusPersonActed(kind: "key"); work()
+    mac.performResults = [:]
+    clock += 0.5
+    try act(.press, "route")
+    mac.log = []
+    clock += 0.25
+    runner.menusPersonActed(kind: "key"); work()
+    XCTAssertEqual(cancels, ["perform routeMenu AXCancel"])
+    XCTAssertFalse(isUp("routeMenu"))
+  }
+
+  func testNoTimeRunsUnderALockAndTheUnlockTriesAgain() throws {
+    try second(otto, lease: "O", window: 8)
+    try act(.press, "route")
+    try act(.press, "tools", lease: "O", window: 8)
+    // The ledger's menu would not close for a stop, two seconds before the screen locked.
+    mac.performResults["AXCancel"] = .failed("the app did not answer")
+    runner.menusStopped(agent: "otto"); work()
+    XCTAssertEqual(record("tools", lease: "O")?.cause, .stopped)
+    clock += 2
+    mac.locked = true
+    runner.menusScreenLocked(true); work()
+    XCTAssertTrue(isUp("routeMenu") && isUp("toolsMenu"), "neither app answers under the lock")
+    // An hour under the lock. The person's key there is for the lock screen and is no cause, and a lease that
+    // ends there tries its close and gives nothing up.
+    clock += 3600
+    runner.menusPersonActed(kind: "key")
+    XCTAssertTrue(handed.isEmpty)
+    runner.menusLeaseEnded(try XCTUnwrap(leases.clear("L"))); work()
+    XCTAssertEqual(record("route")?.live, true)
+    XCTAssertEqual(record("tools", lease: "O")?.live, true)
+    // The unlock: the apps answer again, and both menus are closed, whichever cause was written on them first.
+    mac.locked = false
+    mac.performResults = [:]
+    mac.log = []
+    runner.menusScreenLocked(false); work()
+    XCTAssertEqual(Set(cancels), ["perform routeMenu AXCancel", "perform toolsMenu AXCancel"])
+    XCTAssertFalse(isUp("routeMenu") || isUp("toolsMenu"))
+    XCTAssertEqual(told()["cause"] as? String, "locked")
+    XCTAssertEqual(told("O")["cause"] as? String, "stopped")
+    // A close that fails once the screen is unlocked has its ten seconds from there.
+    try second(clara, lease: "L", window: 7)
+    try act(.press, "route")
+    mac.locked = true
+    mac.performResults["AXCancel"] = .failed("the app did not answer")
+    runner.menusScreenLocked(true); work()
+    clock += 3600
+    mac.locked = false
+    runner.menusScreenLocked(false); work()
+    XCTAssertEqual(record("route")?.live, true)
+    clock += MenuClosing.retryFor
+    runner.menusPersonActed(kind: "key")
+    XCTAssertTrue(handed.isEmpty)
+    XCTAssertEqual(record("route")?.unclosed, true)
+  }
+
+  func testThePersonsInputAsksForNoSecondCloseWhileOneIsOwedOrUnderWay() throws {
+    try act(.press, "route")
+    // Three keys before the worker has started: one worker.
+    for _ in 0..<3 { runner.menusPersonActed(kind: "key") }
+    XCTAssertEqual(handed.count, 1)
+    // A click while its close is at the app, a second after that close began: no other.
+    var during = 0
+    beforeCancel = { [unowned self] in clock += MenuClosing.retryEvery; runner.menusPersonActed(kind: "click"); during += handed.count }
+    work()
+    XCTAssertEqual(during, 0)
+    XCTAssertEqual(cancels, ["perform routeMenu AXCancel"])
+    XCTAssertEqual(told()["kind"] as? String, "key", "what came first")
+    // A close that a client asked for has no cause on it. The person's key while it is at the app is written down
+    // all the same: it may have gone into the menu, and the client is told so.
+    try act(.press, "route")
+    beforeCancel = { [unowned self] in runner.menusPersonActed(kind: "key") }
+    let asked = told()
+    XCTAssertEqual(asked["cause"] as? String, "user_input")
+    XCTAssertEqual(asked["kind"] as? String, "key")
+    XCTAssertEqual(asked["closed"] as? Bool, true)
+    XCTAssertEqual(handed.count, 1, "one worker, which finds the menu closed")
+    work()
+    XCTAssertEqual(cancels.count, 2)
+  }
+
   // MARK: The release
 
   func testAReleaseIsAskedOfNoLeaseNoStopAndNoLock() throws {
@@ -814,7 +1378,7 @@ final class OpenedMenusTests: XCTestCase {
   func testAReleaseWaitsForACloseThatIsUnderWay() throws {
     try act(.press, "route")
     let key = Menus.Key(lease: "L", item: "route")
-    let taken = try XCTUnwrap(runner.openedMenus.beginClose(key), "a worker has taken the close")
+    let taken = try XCTUnwrap(runner.openedMenus.beginClose(key, now: clock), "a worker has taken the close")
     var waits = 0
     mac.onPause = { [unowned self] in
       waits += 1
@@ -826,7 +1390,7 @@ final class OpenedMenusTests: XCTestCase {
     XCTAssertEqual(reply["closed"] as? Bool, true)
     // A close that does not end is waited for three seconds and no longer.
     try act(.press, "view")
-    XCTAssertNotNil(runner.openedMenus.beginClose(Menus.Key(lease: "L", item: "view")))
+    XCTAssertNotNil(runner.openedMenus.beginClose(Menus.Key(lease: "L", item: "view"), now: clock))
     mac.onPause = nil
     let before = mac.paused.count
     let late = told()
@@ -935,26 +1499,26 @@ final class OpenedMenusTests: XCTestCase {
     XCTAssertEqual(table.idle(agent: "clara").map(\.key), [key])
     XCTAssertTrue(table.idle(agent: "otto").isEmpty)
     // A close is under way.
-    let first = table.beginClose(key)
+    let first = table.beginClose(key, now: clock)
     XCTAssertNotNil(first)
     XCTAssertTrue(table.idle().isEmpty)
     table.dropIdle(key, pressedAt: clock)
     XCTAssertNotNil(table.record(key), "nothing is dropped under a close")
-    XCTAssertNil(table.beginClose(key), "and the close has one taker")
+    XCTAssertNil(table.beginClose(key, now: clock), "and the close has one taker")
     first.map { table.endClose($0, seen: true, closed: false, now: clock) }
     XCTAssertEqual(table.idle().count, 1)
     // A cause is written on it: it is left for its close.
-    XCTAssertEqual(table.note(.stopped, kind: nil) { _ in true }, [key])
+    XCTAssertEqual(table.note(.stopped, kind: nil, now: clock) { _ in true }, [key])
     XCTAssertTrue(table.idle().isEmpty)
     XCTAssertFalse(table.lookDue(now: clock))
     table.dropIdle(key, pressedAt: clock)
     XCTAssertNotNil(table.record(key), "whoever asks is still told what became of it")
     // It is closed. What is left is a note, and nothing closes a note.
-    let second = table.beginClose(key)
+    let second = table.beginClose(key, now: clock)
     XCTAssertNotNil(second)
     second.map { table.endClose($0, seen: true, closed: true, now: clock) }
-    XCTAssertNil(table.beginClose(key))
-    XCTAssertTrue(table.note(.locked, kind: nil) { _ in true }.isEmpty)
+    XCTAssertNil(table.beginClose(key, now: clock))
+    XCTAssertTrue(table.note(.locked, kind: nil, now: clock) { _ in true }.isEmpty)
     XCTAssertTrue(table.idle().isEmpty)
   }
 
@@ -963,13 +1527,14 @@ final class OpenedMenusTests: XCTestCase {
     let key = Menus.Key(lease: "L", item: "route")
     // A press is going out while the close finds the menu closed: it can bring the menu up yet.
     XCTAssertTrue(table.pressing(key, depth: 0, statusItem: false, hold: nil, agent: "clara", now: clock))
-    XCTAssertEqual(table.note(.stopped, kind: nil) { _ in true }, [key])
-    table.endClose(try XCTUnwrap(table.beginClose(key)), seen: false, closed: true, now: clock)
+    XCTAssertEqual(table.note(.stopped, kind: nil, now: clock) { _ in true }, [key])
+    table.endClose(try XCTUnwrap(table.beginClose(key, now: clock)), seen: false, closed: true, now: clock)
     XCTAssertEqual(table.record(key)?.live, true)
     XCTAssertEqual(table.record(key)?.closing, false)
+    XCTAssertNil(table.record(key)?.since, "the act that is pressing closes the menu as it ends, and its time starts with that close")
     table.pressed(key, fresh: true, sent: true)
     // The item is pressed again while a close of its menu is at the app, and that press is over before the close.
-    let taken = try XCTUnwrap(table.beginClose(key))
+    let taken = try XCTUnwrap(table.beginClose(key, now: clock))
     XCTAssertFalse(table.pressing(key, depth: 0, statusItem: false, hold: nil, agent: "clara", now: clock.addingTimeInterval(1)),
                    "the record under a close is kept, cause and all")
     table.pressed(key, fresh: false, sent: true)
@@ -977,15 +1542,15 @@ final class OpenedMenusTests: XCTestCase {
     XCTAssertEqual(table.record(key)?.live, true, "the press since can have brought the menu up again")
     XCTAssertEqual(table.record(key)?.cause, .stopped)
     // The next close finds it closed with no press since: that is the end of it.
-    table.endClose(try XCTUnwrap(table.beginClose(key)), seen: false, closed: true, now: clock.addingTimeInterval(3))
+    table.endClose(try XCTUnwrap(table.beginClose(key, now: clock.addingTimeInterval(3))), seen: false, closed: true, now: clock.addingTimeInterval(3))
     XCTAssertEqual(table.record(key)?.live, false)
     XCTAssertEqual(table.record(key)?.seen, true, "what an earlier close saw is kept")
     // A press that set out before a close began, and was over while the close was still at the app.
     let view = Menus.Key(lease: "L", item: "view")
     func pressView() -> Bool { table.pressing(view, depth: 0, statusItem: false, hold: nil, agent: "clara", now: clock) }
     XCTAssertTrue(pressView())
-    XCTAssertEqual(table.note(.stopped, kind: nil) { $0.key == view }, [view])
-    let begun = try XCTUnwrap(table.beginClose(view))
+    XCTAssertEqual(table.note(.stopped, kind: nil, now: clock) { $0.key == view }, [view])
+    let begun = try XCTUnwrap(table.beginClose(view, now: clock))
     table.pressed(view, fresh: true, sent: true)
     table.endClose(begun, seen: false, closed: true, now: clock)
     XCTAssertEqual(table.record(view)?.live, true, "its press can have brought the menu up after the close's last look")
@@ -995,12 +1560,13 @@ final class OpenedMenusTests: XCTestCase {
     XCTAssertTrue(pressTools())
     XCTAssertFalse(pressTools())
     table.pressed(tools, fresh: false, sent: false)
-    XCTAssertEqual(table.note(.stopped, kind: nil) { $0.key == tools }, [tools])
-    let old = try XCTUnwrap(table.beginClose(tools))
+    XCTAssertEqual(table.note(.stopped, kind: nil, now: clock) { $0.key == tools }, [tools])
+    let old = try XCTUnwrap(table.beginClose(tools, now: clock))
     table.pressed(tools, fresh: true, sent: false)
     XCTAssertNil(table.record(tools), "nothing of either press went out")
     XCTAssertTrue(pressTools())
     table.pressed(tools, fresh: true, sent: true)
+    XCTAssertFalse(table.mayCancel(old, now: clock), "it sends no cancel to the menu that the new press brought up")
     table.endClose(old, seen: false, closed: true, now: clock)
     XCTAssertEqual(table.record(tools)?.live, true, "that close began before this record was written")
   }
@@ -1013,11 +1579,11 @@ final class OpenedMenusTests: XCTestCase {
     table.pressed(key, fresh: true, sent: true)
     table.sawOpen(key)
     // A cause is written down and its close is owed. A press of the item joins the record, and the cause stays.
-    XCTAssertEqual(table.note(.userInput, kind: "key") { _ in true }, [key])
+    XCTAssertEqual(table.note(.userInput, kind: "key", now: clock) { _ in true }, [key])
     XCTAssertFalse(press())
     XCTAssertEqual(table.record(key)?.cause, .userInput, "the close has not begun")
     // The close runs while that press is going out and finds the menu closed. The record stays for the act to close.
-    table.endClose(try XCTUnwrap(table.beginClose(key)), seen: true, closed: true, now: clock)
+    table.endClose(try XCTUnwrap(table.beginClose(key, now: clock)), seen: true, closed: true, now: clock)
     XCTAssertEqual(table.record(key)?.live, true)
     // Another press of the item while the first is still going out: the cause stays for both.
     XCTAssertFalse(press())
@@ -1025,7 +1591,7 @@ final class OpenedMenusTests: XCTestCase {
     table.pressed(key, fresh: false, sent: true)
     table.pressed(key, fresh: false, sent: true)
     // A close that ran and left the menu up. The cause is over, and the next press opens the menu anew.
-    table.endClose(try XCTUnwrap(table.beginClose(key)), seen: true, closed: false, now: clock)
+    table.endClose(try XCTUnwrap(table.beginClose(key, now: clock)), seen: true, closed: false, now: clock)
     XCTAssertEqual(table.record(key)?.cause, .userInput)
     XCTAssertFalse(press("F"), "the record is not written over")
     let anew = try XCTUnwrap(table.record(key))
@@ -1039,19 +1605,19 @@ final class OpenedMenusTests: XCTestCase {
     XCTAssertEqual(table.record(key)?.hold, "F", "a press under no hold takes none away")
     table.pressed(key, fresh: false, sent: true)
     // A cause that is to be tried again is owed its close as a new one is.
-    XCTAssertEqual(table.note(.locked, kind: nil) { _ in true }, [key])
-    table.endClose(try XCTUnwrap(table.beginClose(key)), seen: false, closed: false, now: clock)
-    XCTAssertEqual(table.note(nil, kind: nil) { $0.cause == .locked }, [key])
+    XCTAssertEqual(table.note(.locked, kind: nil, now: clock) { _ in true }, [key])
+    table.endClose(try XCTUnwrap(table.beginClose(key, now: clock)), seen: false, closed: false, now: clock)
+    XCTAssertEqual(table.note(nil, kind: nil, now: clock) { $0.cause == .locked }, [key])
     XCTAssertFalse(press())
     XCTAssertEqual(table.record(key)?.cause, .locked, "the close at the unlock has not begun")
     // A cause that comes while a close is under way is served by that close: nothing is owed after it.
     let view = Menus.Key(lease: "L", item: "view")
     XCTAssertTrue(table.pressing(view, depth: 0, statusItem: false, hold: nil, agent: "clara", now: clock))
     table.pressed(view, fresh: true, sent: true)
-    XCTAssertEqual(table.note(.stopped, kind: nil) { $0.key == view }, [view])
-    let under = try XCTUnwrap(table.beginClose(view))
-    XCTAssertEqual(table.note(.userInput, kind: "key") { $0.key == view }, [view])
-    XCTAssertNil(table.beginClose(view), "one close at a time")
+    XCTAssertEqual(table.note(.stopped, kind: nil, now: clock) { $0.key == view }, [view])
+    let under = try XCTUnwrap(table.beginClose(view, now: clock))
+    XCTAssertEqual(table.note(.leaseEnded, kind: nil, now: clock) { $0.key == view }, [view])
+    XCTAssertNil(table.beginClose(view, now: clock), "one close at a time")
     table.endClose(under, seen: true, closed: false, now: clock)
     XCTAssertFalse(table.pressing(view, depth: 0, statusItem: false, hold: nil, agent: "clara", now: clock))
     XCTAssertNil(table.record(view)?.cause, "the close that was owed has run")
@@ -1076,5 +1642,108 @@ final class OpenedMenusTests: XCTestCase {
     table.pressed(view, fresh: false, sent: true)
     table.pressed(view, fresh: true, sent: false)
     XCTAssertNotNil(table.record(view), "the other act's press can have opened the menu")
+  }
+
+  func testTheTableGivesTheOutermostMenuFirst() {
+    let table = Menus()
+    let under = Menus.Key(lease: "L", item: "export"), top = Menus.Key(lease: "L", item: "route")
+    XCTAssertTrue(table.pressing(under, depth: 1, statusItem: false, hold: nil, agent: "clara", now: clock))
+    XCTAssertTrue(table.pressing(top, depth: 0, statusItem: false, hold: nil, agent: "clara", now: clock.addingTimeInterval(1)))
+    XCTAssertEqual(table.live().map(\.key), [top, under], "though the menu under it was written down first")
+    XCTAssertEqual(table.all(lease: "L").map(\.key), [top, under])
+    XCTAssertEqual(table.note(.stopped, kind: nil, now: clock) { _ in true }, [top, under])
+  }
+
+  func testTheTableEndsARecordWhoseTimeIsOver() throws {
+    let table = Menus()
+    let key = Menus.Key(lease: "L", item: "route")
+    func failedClose(_ at: Date) throws {
+      table.endClose(try XCTUnwrap(table.beginClose(key, now: at)), seen: true, closed: false, now: at)
+    }
+    XCTAssertTrue(table.pressing(key, depth: 0, statusItem: false, hold: nil, agent: "clara", now: clock))
+    table.pressed(key, fresh: true, sent: true)
+    // A close that fails with no cause on the record starts no time. The menu is still looked at, and still
+    // closed at the next cause: its lease lives.
+    try failedClose(clock)
+    XCTAssertNil(table.record(key)?.since)
+    XCTAssertEqual(table.idle().map(\.key), [key])
+    // With a cause on it, the time runs from the end of the first close that left it there.
+    XCTAssertEqual(table.note(.leaseEnded, kind: nil, now: clock) { _ in true }, [key])
+    try failedClose(clock.addingTimeInterval(1))
+    try failedClose(clock.addingTimeInterval(3))
+    XCTAssertEqual(table.record(key)?.since, clock.addingTimeInterval(1), "the first of them")
+    // A moment before it is over a close may still begin, and may still send its cancel.
+    let late = clock.addingTimeInterval(1 + MenuClosing.retryFor - 0.25)
+    let taken = try XCTUnwrap(table.beginClose(key, now: late))
+    XCTAssertTrue(table.mayCancel(taken, now: late))
+    // Once it is over that close sends nothing more. It ends the record itself: no cause ends it under it.
+    let over = clock.addingTimeInterval(1 + MenuClosing.retryFor)
+    XCTAssertFalse(table.mayCancel(taken, now: over))
+    XCTAssertTrue(table.note(.stopped, kind: nil, now: over) { _ in true }.isEmpty)
+    table.prune(now: over)
+    XCTAssertEqual(table.record(key)?.live, true)
+    table.endClose(taken, seen: true, closed: false, now: over)
+    let ended = try XCTUnwrap(table.record(key))
+    XCTAssertFalse(ended.live)
+    XCTAssertTrue(ended.unclosed)
+    XCTAssertEqual(ended.endedAt, over)
+    XCTAssertNil(table.beginClose(key, now: over))
+    // Whoever asks is told once: not closed, and why the helper had set out to close it.
+    let told = table.tell(lease: "L")
+    XCTAssertFalse(told.closed)
+    XCTAssertEqual(told.cause, .leaseEnded)
+    XCTAssertNil(table.record(key))
+    XCTAssertTrue(table.tell(lease: "L").closed, "nothing is left to tell")
+    // A close that would begin once the time is over does not begin: the record ends there.
+    XCTAssertTrue(table.pressing(key, depth: 0, statusItem: false, hold: nil, agent: "clara", now: clock))
+    table.pressed(key, fresh: true, sent: true)
+    XCTAssertEqual(table.note(.stopped, kind: nil, now: clock) { _ in true }, [key])
+    try failedClose(clock)
+    XCTAssertNil(table.beginClose(key, now: clock.addingTimeInterval(MenuClosing.retryFor)))
+    XCTAssertEqual(table.record(key)?.unclosed, true)
+    // A menu the lease pressed open after that does not make it old news: it may be up yet.
+    let view = Menus.Key(lease: "L", item: "view")
+    XCTAssertTrue(table.pressing(view, depth: 0, statusItem: false, hold: nil, agent: "clara", now: clock.addingTimeInterval(MenuClosing.retryFor + 1)))
+    XCTAssertEqual(table.tell(lease: "L").cause, .stopped)
+  }
+
+  func testTheTableStartsNoTimeUnderALockAndEndsWhatIsFoundLateWhenItsTimeWasOver() throws {
+    let table = Menus()
+    let key = Menus.Key(lease: "L", item: "route")
+    func failedClose(_ at: Date, locked: Bool) throws {
+      table.endClose(try XCTUnwrap(table.beginClose(key, now: at)), seen: true, closed: false, now: at, locked: locked)
+    }
+    XCTAssertTrue(table.pressing(key, depth: 0, statusItem: false, hold: nil, agent: "clara", now: clock))
+    table.pressed(key, fresh: true, sent: true)
+    XCTAssertEqual(table.note(.locked, kind: nil, now: clock) { _ in true }, [key])
+    // The close under the lock fails: no time runs. An hour on, a lease that ends there tries again and gives
+    // nothing up.
+    try failedClose(clock, locked: true)
+    XCTAssertNil(table.record(key)?.since)
+    let hour = clock.addingTimeInterval(3600)
+    XCTAssertEqual(table.note(.leaseEnded, kind: nil, now: hour) { _ in true }, [key])
+    try failedClose(hour, locked: true)
+    XCTAssertEqual(table.record(key)?.live, true)
+    // A close that fails once the screen is unlocked starts the time, and a lock stops it again.
+    try failedClose(hour, locked: false)
+    XCTAssertEqual(table.record(key)?.since, hour)
+    try failedClose(hour.addingTimeInterval(1), locked: true)
+    XCTAssertNil(table.record(key)?.since)
+    // Found late, the record ended when its time was over, and what became of it is kept no longer for that.
+    try failedClose(hour.addingTimeInterval(2), locked: false)
+    let over = hour.addingTimeInterval(2 + MenuClosing.retryFor)
+    table.prune(now: over.addingTimeInterval(MenuClosing.noteKept - 1))
+    XCTAssertEqual(table.record(key)?.endedAt, over)
+    XCTAssertEqual(table.record(key)?.unclosed, true)
+    table.prune(now: over.addingTimeInterval(MenuClosing.noteKept))
+    XCTAssertNil(table.record(key))
+    // A clock that was set back ends a record as well: how long ago its close failed cannot be told.
+    XCTAssertTrue(table.pressing(key, depth: 0, statusItem: false, hold: nil, agent: "clara", now: clock))
+    table.pressed(key, fresh: true, sent: true)
+    XCTAssertEqual(table.note(.stopped, kind: nil, now: clock) { _ in true }, [key])
+    try failedClose(clock, locked: false)
+    XCTAssertTrue(table.note(.userInput, kind: "key", now: clock.addingTimeInterval(-60)) { _ in true }.isEmpty)
+    XCTAssertEqual(table.record(key)?.unclosed, true)
+    XCTAssertEqual(table.record(key)?.endedAt, clock.addingTimeInterval(-60))
   }
 }

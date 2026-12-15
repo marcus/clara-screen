@@ -16,16 +16,41 @@
 // A client that is done with a menu asks for the same close (`menu_release`). That is asked of no lease, no stop
 // and no pause after the person's input: it only lets go.
 //
+// What is written down is the outermost menu that the press brings up. A press on an item of the menu bar brings
+// up the menu under it. A press on an item that has a menu under it brings that menu up, and with it every menu
+// above the item that is shut: sent while the menu the item stands in is closed, it opens the menu of its item of
+// the menu bar as well. So the menus above such an item are read before its press.
+//  - Where an item above it is on the record of the same agent, the menus under that item are the agent's own,
+//    open or shut, and the press is written on that record: one record for the whole of what the agent has open
+//    under one item.
+//  - Else the record is of the outermost item whose menu the press brings up: the item of the menu bar where the
+//    menu the pressed item stands in is shut, and the item itself only where that menu reads open. A menu that
+//    was up before the press and is on no record of this agent is not the act's: the person opened it, or
+//    another agent did.
+//  - Where the app does not say what is under the item, or which menus are open above it, what the press would
+//    bring up cannot be written down, and the press is refused with nothing sent.
+//
 // Closing is the menu's own cancel action and nothing else, never a key and never an event. It goes only to an
-// element that reads as a menu under the item that was pressed, and only while that menu reads open or does not
-// say. So it cannot press a button of a sheet or a dialog, and a menu that is not on this record is left alone:
-// a context menu, the menu of a pop-up button and whatever a click at a point opened are not written down.
+// element that reads as a menu under the item that was written down, and only while that menu reads open or does
+// not say. So it cannot press a button of a sheet or a dialog, and a menu that is not on this record is left
+// alone: a context menu, the menu of a pop-up button and whatever a click at a point opened are not written down.
+// Whether the menu is closed is read from the same element, so it is said of the outermost menu the press brought
+// up, whose cancel takes the menus under it along. A read that the app does not answer is not a closed menu: it
+// is not known, here and where the record is looked at.
 //
 // A menu can close with nobody telling the helper: its app closes it, or a pointer that an agent drives clicks
 // somewhere else. A record of such a menu would take the menu the person opens there next for the one the act
 // opened. So the record is looked at again after each act of the agent that opened it, and when the person moves
 // the pointer, which is what comes before a click on the menu bar. A menu that reads closed by then is off the
 // record. A move closes nothing.
+//
+// A record with a cause on it that a close could not end is not kept for good, for the same reason. It is tried
+// again at the person's input, at most every `MenuClosing.retryEvery`, and for `MenuClosing.retryFor` from the
+// end of the first close that left it there. Then it ends as not closed, wherever it is next asked after, and
+// nothing more is sent to what stands under its item: not for a cause, not for a client that asks, and not by a
+// close that was under way. Under a locked screen no such time runs. Nobody opens a menu there, so what a lock
+// leaves open is tried again at the unlock, however long the lock lasted. A press of the item that sets out makes
+// the menu the agent's own once more: the time stops, and starts anew with the next close that leaves it there.
 //
 // Nothing here waits for an app where a stop or the input tap runs. Those write the cause down and hand the close
 // or the look to a worker (`Runner.spawn`). The table's lock is held for the table and for nothing else: never
@@ -36,6 +61,10 @@
 //    helper close the menu has gone to the menu already.
 //  - A locked screen for certain. The cancel is sent when the screen locks, and an app that does not answer then
 //    is asked again at the unlock.
+//  - A menu that will not close. After `MenuClosing.retryFor` of closes that failed it stays up, and whoever asks
+//    is told once that it is not closed.
+//  - The person's own menu at the same place, while a record lives. A menu they open under an item whose record
+//    is still there is taken for the one the act opened, and is closed at their next key or click.
 //  - A helper that has died. Its record went with it.
 import CoreGraphics
 import Foundation
@@ -64,13 +93,20 @@ public enum MenuClosing {
   public static let noteKept: TimeInterval = 10
   /// How often at most the record is looked at again while the person moves the pointer.
   public static let lookEvery: TimeInterval = 0.25
+  /// How often at most a menu that a close has been tried on is tried again at the person's input.
+  public static let retryEvery: TimeInterval = 1
+  /// How long a menu that a close left on the record is still tried. After that its record ends as not closed, and
+  /// nothing is sent to what stands at that place: by then it can be a menu the person opened.
+  public static let retryFor: TimeInterval = 10
 }
 
 /// The record itself: each menu by the lease its press was sent under and the item that was pressed.
 final class OpenedMenus<Element: Hashable> {
   struct Key: Hashable {
     let lease: String
-    /// The item that was pressed: an item of the menu bar, or an item of an open menu with a menu under it.
+    /// The item whose menu the press brought up outermost: an item of the menu bar, or an item of an open menu with
+    /// a menu under it. It is the item that was pressed, or one above it: where the press opened the menus above
+    /// it as well, or where one of them was on the agent's record already (`Runner.menuReach`).
     let item: Element
   }
 
@@ -78,7 +114,7 @@ final class OpenedMenus<Element: Hashable> {
     let key: Key
     /// Which record this is. One that was taken back and written again for the same item is another.
     let serial: Int
-    /// How many menus are open above the one this press opens: none for an item of the menu bar.
+    /// How many menus were open above the one under the item: none for an item of the menu bar.
     let depth: Int
     /// The item stands among the status items, where a menu is under it only while that menu is up.
     let statusItem: Bool
@@ -104,8 +140,16 @@ final class OpenedMenus<Element: Hashable> {
     var owed = false
     /// A close is under way: one at a time.
     var closing = false
-    /// Set once the menu reads closed. From then the record is a note for the client that asks.
+    /// When its last close began.
+    var triedAt: Date?
+    /// From when its time runs (`MenuClosing.retryFor`): the end of the first close that left it on the record with
+    /// a cause on it, since its item was last pressed. None while the screen is locked.
+    var since: Date?
+    /// Set once the menu reads closed, or once it is given up. From then the record is a note for the client that
+    /// asks.
     var endedAt: Date?
+    /// It was given up: its time was over, and it ended without reading closed.
+    var unclosed = false
     var live: Bool { endedAt == nil }
   }
 
@@ -139,10 +183,14 @@ final class OpenedMenus<Element: Hashable> {
   /// way is not lost to a press of the same item, and neither is one that another act is waiting to close as it
   /// ends. The act that sends this press then closes the menu as it ends. Only a cause whose close has run, with
   /// the menu still up after it and no press going out, is over: the press opens the menu anew, and the cause goes.
+  ///
+  /// A press of the item makes the menu the agent's own once more, whatever became of the closes before it. So
+  /// the time that ran for those closes stops here.
   func pressing(_ key: Key, depth: Int, statusItem: Bool, hold: String?, agent: String, now: Date) -> Bool {
     lock.withLock {
       if var r = records[key], r.live {
         if r.cause != nil, !r.owed, !r.closing, r.pressing == 0 { r.cause = nil; r.seen = false }
+        r.since = nil
         r.pressing += 1; r.at = now; r.hold = hold ?? r.hold
         records[key] = r
         return false
@@ -206,13 +254,49 @@ final class OpenedMenus<Element: Hashable> {
     lock.withLock { if let r = records[key], Self.idle(r), r.at == pressedAt { records[key] = nil } }
   }
 
+  /// Whether a record's time is over: a close left it on the record with a cause on it `MenuClosing.retryFor` ago
+  /// or longer, and its item was not pressed since. What stands at that place by then can be a menu the person
+  /// opened, so nothing more is sent there. A clock that was set back counts as over: how long ago that close was
+  /// cannot be told then.
+  static func over(_ r: Record, now: Date) -> Bool {
+    guard let since = r.since else { return false }
+    return now < since || now.timeIntervalSince(since) >= MenuClosing.retryFor
+  }
+
+  /// Ends a record whose time is over, as not closed, and says whether it did. It ended when its time was over,
+  /// not when that was found out, so what became of it is kept no longer for having been found late. A close that
+  /// is under way ends its record itself (`endClose`).
+  private static func giveUp(_ r: inout Record, now: Date) -> Bool {
+    guard r.live, !r.closing, over(r, now: now), let since = r.since else { return false }
+    r.owed = false; r.unclosed = true
+    r.endedAt = min(now, since.addingTimeInterval(MenuClosing.retryFor))
+    return true
+  }
+
   /// Writes `cause` on every menu still on the record that `matches` and has none, and answers with all that
   /// match, the outermost first. With no cause it only finds them. Each of them is owed a close from then on,
   /// until one begins (`beginClose`): whoever asks hands the close to a worker, which starts a moment later.
-  func note(_ cause: MenuCloseCause?, kind: String?, where matches: (Record) -> Bool) -> [Key] {
+  ///
+  /// A record whose time is over ends here, whatever the cause, and is among none of them. The person's input
+  /// is a cause many times over, so on a menu that has a cause on it already it sets off a close within bounds
+  /// of its own. While a close of that menu is owed or under way, their input asks for no other: that close
+  /// stands for it. And a close is tried again at their input at most every `MenuClosing.retryEvery`. A menu with
+  /// no cause on it takes theirs whatever is being done with it, a close that a client asked for included: the
+  /// input may have gone into the menu, and whoever asks is told so.
+  func note(_ cause: MenuCloseCause?, kind: String?, now: Date, where matches: (Record) -> Bool) -> [Key] {
     lock.withLock {
       var hit: [Record] = []
-      for (key, var r) in records where r.live && matches(r) {
+      for (key, var r) in records where r.live {
+        if Self.over(r, now: now) {
+          // One with a close under way is ended by that close (`endClose`).
+          if Self.giveUp(&r, now: now) { records[key] = r }
+          continue
+        }
+        guard matches(r) else { continue }
+        if cause == .userInput, r.cause != nil {
+          if r.owed || r.closing { continue }
+          if let tried = r.triedAt, now.timeIntervalSince(tried) < MenuClosing.retryEvery { continue }
+        }
         if r.cause == nil, let cause { r.cause = cause; r.kind = kind }
         r.owed = true
         records[key] = r
@@ -222,16 +306,28 @@ final class OpenedMenus<Element: Hashable> {
     }
   }
 
-  /// Takes the close of a menu, unless one is under way or the menu is off the record. A close that was owed is
-  /// owed no longer: it begins here, or the one under way stands for it.
-  func beginClose(_ key: Key) -> Record? {
+  /// Takes the close of a menu, unless one is under way, the menu is off the record or its time is over. Every
+  /// cancel begins here, so none begins on a record whose time is over, whoever asks for it: such a record ends
+  /// here instead. A close that was owed is owed no longer: it begins here, or the one under way stands for it.
+  func beginClose(_ key: Key, now: Date) -> Record? {
     lock.withLock {
       guard var r = records[key], r.live else { return nil }
+      if Self.giveUp(&r, now: now) { records[key] = r; return nil }
       r.owed = false
       let taken = !r.closing
       r.closing = true
+      if taken { r.triedAt = now }
       records[key] = r
       return taken ? r : nil
+    }
+  }
+
+  /// Whether the close that `taken` stands for may send a cancel now: the record is still the one it began with,
+  /// and its time is not over. A close waits for its app, so it asks right before each cancel it sends.
+  func mayCancel(_ taken: Record, now: Date) -> Bool {
+    lock.withLock {
+      guard let r = records[taken.key], r.live, r.serial == taken.serial else { return false }
+      return !Self.over(r, now: now)
     }
   }
 
@@ -240,27 +336,36 @@ final class OpenedMenus<Element: Hashable> {
   /// a press can bring the menu up after the close's last look, so the record stays as it is, with its cause, and
   /// the act that sends the press closes the menu as it ends. A record that was written since for the same item
   /// is not the one this close began with, and is left as it is.
-  func endClose(_ taken: Record, seen: Bool, closed: Bool, now: Date) {
+  ///
+  /// A record with a cause on it that this close leaves where it is has `MenuClosing.retryFor` from here, unless
+  /// its time runs already or a press of its item is going out: the act that sends that press closes the menu as
+  /// it ends, and the time starts with that close. Under a locked screen (`locked`) no time runs, and the one
+  /// that ran stops: nobody opens a menu there, and what the lock leaves open is tried again at the unlock.
+  func endClose(_ taken: Record, seen: Bool, closed: Bool, now: Date, locked: Bool = false) {
     lock.withLock {
       guard var r = records[taken.key], r.serial == taken.serial else { return }
       r.closing = false
       r.seen = r.seen || seen
       if closed, r.pressing == 0, r.pressEnded == taken.pressEnded { r.endedAt = now }
+      else if locked { r.since = nil }
+      else if r.since == nil, r.cause != nil, r.pressing == 0 { r.since = now }
+      _ = Self.giveUp(&r, now: now)
       records[taken.key] = r
     }
   }
 
-  /// What a client is told of a lease's menus, once: what is told of a menu that is closed is forgotten with it.
-  /// A cause that closed a menu before the lease last pressed one open is no news of the menus it has now.
+  /// What a client is told of a lease's menus, once: what is told of a menu that is closed is forgotten with it,
+  /// and so is what is told of one that was given up. A cause that closed a menu before the lease last pressed
+  /// one open is no news of the menus it has now. A menu that was given up is: it may still be up.
   func tell(lease: String) -> Told {
     lock.withLock {
       let mine = Self.ordered(records.values.filter { $0.key.lease == lease })
       var told = Told()
       guard let latest = mine.map(\.at).max() else { return told }
       for r in mine {
-        if let ended = r.endedAt, r.cause != nil, ended < latest { continue }
+        if let ended = r.endedAt, r.cause != nil, ended < latest, !r.unclosed { continue }
         if r.seen { told.seen = true }
-        if r.live { told.closed = false }
+        if r.live || r.unclosed { told.closed = false }
         if told.cause == nil, let cause = r.cause { told.cause = cause; told.kind = r.kind }
       }
       for r in mine where !r.live { records[r.key] = nil }
@@ -268,10 +373,11 @@ final class OpenedMenus<Element: Hashable> {
     }
   }
 
-  /// Forgets what became of the menus nobody asked after.
+  /// Ends the records whose time is over, and forgets what became of the menus nobody asked after.
   func prune(now: Date) {
     lock.withLock {
-      for (key, r) in records {
+      for (key, var r) in records {
+        if Self.giveUp(&r, now: now) { records[key] = r }
         if let ended = r.endedAt, now.timeIntervalSince(ended) >= MenuClosing.noteKept { records[key] = nil }
       }
     }
@@ -293,43 +399,107 @@ extension Runner {
     case closed
     /// The app did not answer, or the menu does not say where it is.
     case unknown
-    /// The item is gone, is no item of a menu any more, or stands in a menu that reads closed: nothing is up
-    /// under it, and nothing can come up.
+    /// The item is gone, or is no item of a menu any more: nothing is up under it, and nothing can come up.
     case gone
+  }
+
+  /// What a press on an item with a menu under it would bring up, as the menus above the item read before it.
+  enum MenuReach {
+    /// The item hangs from no item of the menu bar: it stands in a context menu or in the menu of a pop-up button.
+    case elsewhere
+    /// The app did not say which menus are open above the item: one of them did not answer, or does not say where
+    /// it is.
+    case unread
+    /// The item to write down: the outermost one whose menu is the agent's own or comes up with the press, and how
+    /// many menus are open above that one.
+    case from(P.Element, depth: Int)
   }
 
   /// Writes down the menu an act is about to open, and answers with its record. Only a press, a click or an action
   /// on a ref counts, on an item of the menu bar or on an item of a menu that has a menu under it and hangs from
   /// the menu bar. A cancel opens nothing. A context menu and the menu of a pop-up button hang from no item of the
   /// menu bar, and a click at a point names no element: none of those is written down.
-  func menuOpening(_ element: P.Element?, _ info: NodeInfo?, _ a: ActRequest, _ w: WindowInfo, _ lease: Lease) -> MenuOpening? {
+  ///
+  /// The record is of the outermost menu the press brings up (menuReach): for an item of a shut menu that is the
+  /// menu of an item above it. What cannot be written down is not opened: where the app does not say what is
+  /// under the item, or which menus are open above it, this throws, before anything is sent.
+  func menuOpening(_ element: P.Element?, _ info: NodeInfo?, _ a: ActRequest, _ w: WindowInfo, _ lease: Lease) throws -> MenuOpening? {
     guard let element, let info, case .ref? = a.target, [.press, .click, .action].contains(a.op) else { return nil }
     if a.op == .action, a.action.flatMap({ AXTree.resolveAction($0, in: info.actions) }) == "AXCancel" { return nil }
-    let depth: Int
+    var item = element, depth = 0
     switch info.role {
-    case "AXMenuBarItem": depth = 0
+    case "AXMenuBarItem": break
     case "AXMenuItem":
-      guard platform.children(element).contains(where: { platform.box($0)?.role == "AXMenu" }), let above = menusAbove(element) else { return nil }
-      depth = above
+      // A command has nothing under it. An app that does not say what is under an item has not said that.
+      guard let under = platform.glance(element)?.children.map({ platform.box($0)?.role }), !under.contains(where: { $0 == nil }) else {
+        throw menuUnread(info, a, w)
+      }
+      guard under.contains("AXMenu") else { return nil }
+      switch menuReach(of: element, agent: lease.agent.id) {
+      case .elsewhere: return nil
+      case .unread: throw menuUnread(info, a, w)
+      case .from(let outermost, let above): item = outermost; depth = above
+      }
     default: return nil
     }
     let front = leases.foregroundLease
-    let key = OpenedMenus<P.Element>.Key(lease: lease.id, item: element)
+    let key = OpenedMenus<P.Element>.Key(lease: lease.id, item: item)
     let fresh = openedMenus.pressing(key, depth: depth, statusItem: w.systemChrome, hold: front?.agent.id == lease.agent.id ? front?.id : nil,
                                      agent: lease.agent.id, now: now())
     return MenuOpening(key: key, fresh: fresh)
   }
 
-  /// How many menus are open above an item of a menu that hangs from the menu bar, and nil for one that does not.
-  private func menusAbove(_ e: P.Element) -> Int? {
-    var depth = 0, current = e
+  /// A press on an item with a menu under it opens that menu, and with it every menu above the item that is shut:
+  /// sent while the menu the item stands in is closed, it brings up the menu of its item of the menu bar and all
+  /// between. So the menus above the item are read before the press, each with the item it hangs from, up to the
+  /// item of the menu bar.
+  ///  - Where an item above is on the agent's record, the menus under it are the agent's own, open or shut: the
+  ///    press is written on that record, the outermost one. So a cause that closes the agent's menu while a press
+  ///    in it is going out finds that press on the record of the menu it then brings up again.
+  ///  - Else the look decides. Where the menu the item stands in reads open, somebody else has it open (the
+  ///    person, another agent): the press opens what is under the item and nothing above it, and the item itself
+  ///    is written down. Where it reads shut, the item it hangs from is looked at in the same way. A menu is up
+  ///    only out of open menus, so the first open one ends the look.
+  private func menuReach(of e: P.Element, agent: String) -> MenuReach {
+    // From the menu the item stands in up to the one under the item of the menu bar: each with where it is, and
+    // the item it hangs from.
+    var above: [(frame: CGRect?, item: P.Element)] = []
+    var frame: CGRect??   // the menu passed last, until the item it hangs from is reached
+    var current = e, reached = false
     for _ in 0..<15 {
-      guard let parent = platform.parent(current), let role = platform.box(parent)?.role else { return nil }
-      if role == "AXMenuBarItem" { return depth }
-      if role == "AXMenu" { depth += 1 } else if role != "AXMenuItem" { return nil }
+      guard let parent = platform.parent(current), let box = platform.box(parent) else { return .unread }
+      switch box.role {
+      case "AXMenu": frame = .some(box.frame)
+      case "AXMenuItem", "AXMenuBarItem":
+        if let passed = frame { above.append((passed, parent)); frame = nil }
+        reached = box.role == "AXMenuBarItem"
+      default: return .elsewhere
+      }
+      if reached { break }
       current = parent
     }
-    return nil
+    guard reached, !above.isEmpty else { return .unread }
+    let own = Set(openedMenus.live(agent: agent).map(\.key.item))
+    if let outermost = above.lastIndex(where: { own.contains($0.item) }) {
+      return .from(above[outermost].item, depth: above.count - outermost - 1)
+    }
+    var written = e
+    for (index, level) in above.enumerated() {
+      guard let place = level.frame else { return .unread }
+      if place.width != 0 || place.height != 0 { return .from(written, depth: above.count - index) }
+      written = level.item
+    }
+    return .from(written, depth: 0)
+  }
+
+  /// The refusal for a press on an item with a menu under it where the app did not say what such a press would
+  /// bring up. Nothing was sent, and the same call may be sent again.
+  private func menuUnread(_ info: NodeInfo, _ a: ActRequest, _ w: WindowInfo) -> ScreenError {
+    var what = "the item"
+    if case let .ref(r)? = a.target { what = r }
+    let name = info.label.isEmpty ? "" : " \"\(AXTree.clean(info.label, 40))\""
+    return ScreenError(.timeout, "\(what) (\(AXTree.shortRole(info.role))\(name)) may open a menu, and \(w.app) did not say what is under it or which menus are open above it, so the menus a press would bring up could not be written down; nothing was pressed. The app may be busy: send the call again",
+                       retryable: true, extra: ["reason": "menu_unread"])
   }
 
   /// An act of `agent` is over. The record it wrote goes again when nothing of the act went out. A cause that was
@@ -369,27 +539,28 @@ extension Runner {
       // The element is something else now: nothing under it is the menu that was opened.
       guard info.role == "AXMenuBarItem" || info.role == "AXMenuItem" else { return (.gone, nil) }
     }
-    for child in platform.children(item) {
-      guard let box = platform.box(child), box.role == "AXMenu" else { continue }
+    // What is under the item, read so that no answer is told apart from nothing there: an app too busy to say
+    // has not said that the menu is gone. The same holds for each thing under it.
+    guard let under = platform.glance(item)?.children else { return (.unknown, nil) }
+    for child in under {
+      guard let box = platform.box(child) else { return (.unknown, nil) }
+      guard box.role == "AXMenu" else { continue }
       guard let frame = box.frame else { return (.unknown, child) }
       if frame.width != 0 || frame.height != 0 { return (.open, child) }
-      return (standsInAClosedMenu(item) ? .gone : .closed, child)
+      // Closed, whatever the menu its item stands in reads: a press on an item of a shut menu brings the menus
+      // above it up as well, so a menu on its way up is waited for there as anywhere (cancelMenu).
+      return (.closed, child)
     }
-    // No menu under it. An item of an app's menu bar always has one, so there the app did not answer. A status
-    // item has one only while its menu is up, and an item of a menu can have become a command.
+    // No menu under it, and the app said so. An item of an app's menu bar always has one, so that is taken for no
+    // answer all the same. A status item has one only while its menu is up, and an item of a menu can have become
+    // a command.
     return (r.depth == 0 && !r.statusItem ? .unknown : .closed, nil)
   }
 
-  /// Whether the menu that an item stands in reads closed. A submenu comes up only out of an open menu, so a close
-  /// does not wait there for one on its way: the menu above it went a moment ago, and took it along. An item of
-  /// the menu bar stands in no menu.
-  private func standsInAClosedMenu(_ item: P.Element) -> Bool {
-    guard let above = platform.parent(item), let box = platform.box(above), box.role == "AXMenu", let frame = box.frame else { return false }
-    return frame.width == 0 && frame.height == 0
-  }
-
   /// Closes one menu on the record with its own cancel action, and answers whether it was seen open and whether it
-  /// reads closed now. It waits for an app, so it never runs where a stop or the input tap does.
+  /// reads closed now. It waits for an app, so it never runs where a stop or the input tap does. And since it
+  /// waits, it asks right before each cancel whether the record's time is over by now (OpenedMenus.mayCancel):
+  /// past that, what stands under the item can be a menu the person opened, and nothing is sent to it.
   private func cancelMenu(_ r: OpenedMenus<P.Element>.Record) -> (seen: Bool, closed: Bool) {
     var look = lookAtMenu(r)
     // The press may be on its way out, or its menu on its way up. One that reads closed and was never read open is
@@ -416,12 +587,13 @@ extension Runner {
       }
       return state
     }
+    guard openedMenus.mayCancel(r, now: now()) else { return (seen, false) }
     _ = platform.perform(menu, action: "AXCancel", timeout: MenuClosing.cancelLimit)
     var state = settled()
     // A menu can answer its cancel and stay up. Cancelling an item of it closes it, as it does for `choose`.
     if state == .open, let item = platform.children(menu).first(where: { child in
       platform.info(child).map { $0.role == "AXMenuItem" && $0.actions.contains("AXCancel") } ?? false
-    }) {
+    }), openedMenus.mayCancel(r, now: now()) {
       _ = platform.perform(item, action: "AXCancel", timeout: MenuClosing.cancelLimit)
       state = settled()
     }
@@ -431,9 +603,9 @@ extension Runner {
   /// One close of one menu. False when another close of it is under way, or it is off the record.
   @discardableResult
   private func closeMenu(_ key: OpenedMenus<P.Element>.Key) -> Bool {
-    guard let r = openedMenus.beginClose(key) else { return false }
+    guard let r = openedMenus.beginClose(key, now: now()) else { return false }
     let came = cancelMenu(r)
-    openedMenus.endClose(r, seen: came.seen, closed: came.closed, now: now())
+    openedMenus.endClose(r, seen: came.seen, closed: came.closed, now: now(), locked: platform.isLocked())
     // For the helper's log: why, and what the menu read after. Never what the menu is called.
     trace("menu: \(r.cause?.rawValue ?? "release"), seen \(came.seen), closed \(came.closed)")
     return true
@@ -450,9 +622,11 @@ extension Runner {
   }
 
   /// Writes the cause on the menus that match and hands their close to a worker. The caller is a stop, the input
-  /// tap or the end of a lease, and none of them waits for an app.
+  /// tap or the end of a lease, and none of them waits for an app: it takes the table's lock once and returns.
+  /// Where no close is owed, no worker is handed anything: nothing is on the record, the time of what was there
+  /// is over, or a close that is owed or was tried a moment ago stands for the person's input (`OpenedMenus.note`).
   private func closeMenus(_ cause: MenuCloseCause?, kind: String? = nil, where matches: (OpenedMenus<P.Element>.Record) -> Bool) {
-    let keys = openedMenus.note(cause, kind: kind, where: matches)
+    let keys = openedMenus.note(cause, kind: kind, now: now(), where: matches)
     guard !keys.isEmpty else { return }
     spawn { [self] in for key in keys { closeMenu(key) } }
   }
@@ -465,12 +639,18 @@ extension Runner {
   /// held this lease as the foreground.
   public func menusLeaseEnded(_ lease: Lease) { closeMenus(.leaseEnded) { $0.key.lease == lease.id || $0.hold == lease.id } }
   /// The person's own input was seen (`kind`: click, key, scroll, or a pointer move that counts): every menu on the
-  /// record is closed. The input itself is not held back and may have gone into the menu.
-  public func menusPersonActed(kind: String) { closeMenus(.userInput, kind: kind) { _ in true } }
+  /// record is closed. The input itself is not held back and may have gone into the menu. Under a locked screen
+  /// it is no cause: what they type there is for the lock screen, the lock was the cause, and an app that did not
+  /// answer it is asked at the unlock.
+  public func menusPersonActed(kind: String) {
+    guard !platform.isLocked() else { return }
+    closeMenus(.userInput, kind: kind) { _ in true }
+  }
   /// The screen locked: every menu on the record is closed where its app answers. It unlocked: those that the
-  /// lock left open are tried again.
+  /// lock left open are tried again, whichever cause was written on them first. No time ran for them under the
+  /// lock (`OpenedMenus.endClose`), however long it lasted.
   public func menusScreenLocked(_ locked: Bool) {
-    if locked { closeMenus(.locked) { _ in true } } else { closeMenus(nil) { $0.cause == .locked } }
+    if locked { closeMenus(.locked) { _ in true } } else { closeMenus(nil) { $0.cause != nil } }
   }
   /// The person moved the pointer. That closes nothing: it is when the record is looked at again, from a worker,
   /// one look at a time and not more often than `MenuClosing.lookEvery`, so that a menu which closed by itself is
