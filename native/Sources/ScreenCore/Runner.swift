@@ -1669,11 +1669,11 @@ public final class Runner<P: Platform> {
   /// What stands between `w` and keys sent to its app, by one read of the app's focused window. Where the app names
   /// one, it is that window when it is neither `w` nor a sheet of it (otherKeyWindow). Where it names none, it is a
   /// dialog of the app in front of `w` (dialogInFront), which is looked for only when `dialogs` says so: keys are
-  /// asked this, a pointer is not. `named` says which of the two it was, so that an app that names its focused
-  /// window is asked nothing more than it was.
-  private func keysElsewhere(_ w: WindowInfo, dialogs: Bool = true) -> (named: Bool, keyWindow: UInt32?, dialog: Blocker?) {
-    guard let k = platform.focusedWindow(pid: w.pid) else { return (false, nil, dialogs ? dialogInFront(w) : nil) }
-    return (true, k != w.id && !platform.ownsFocusedWindow(w) ? k : nil, nil)
+  /// asked this, a pointer is not. The windows in front are read only where no focused window is named, so an app
+  /// that names one costs this one read and no more.
+  private func keysElsewhere(_ w: WindowInfo, dialogs: Bool = true) -> (keyWindow: UInt32?, dialog: Blocker?) {
+    guard let k = platform.focusedWindow(pid: w.pid) else { return (nil, dialogs ? dialogInFront(w) : nil) }
+    return (k != w.id && !platform.ownsFocusedWindow(w) ? k : nil, nil)
   }
 
   /// Activates the target's process and raises its window, then waits up to a second for it to come forward: focus on
@@ -1741,8 +1741,10 @@ public final class Runner<P: Platform> {
       throw ScreenError(.failed, "window \(k) of \(w.app) stayed the key window after raising window \(w.id); nothing was sent", retryable: true)
     }
     // A dialog that came up with the raise (an app can ask about its document as it becomes active) has the keys
-    // of an app that named no focused window, as one that stood there before does: asked once more before any key.
-    if keyboard, !elsewhere.named, let dialog = keysElsewhere(w).dialog { throw Self.keysBehindDialog(dialog, w, inFront: true) }
+    // of an app that names no focused window now, as one that stood there before the raise does: asked once more
+    // before any key. What the app said before the raise does not count for this. One that named a window then
+    // and names none now, or whose read fails now, is taken at its pid from here on like one that never named any.
+    if keyboard, let dialog = keysElsewhere(w).dialog { throw Self.keysBehindDialog(dialog, w, inFront: true) }
     return before != w.pid
   }
 

@@ -8,8 +8,8 @@ import XCTest
 /// its focused element, its main window. Neither tells that a modal window of the app stands in front of the
 /// target, and that window has the keys. So keys, typed text and a paste are refused as they are for a dialog the
 /// app names as its key window (`blocked`, not retryable, the dialog in `blocked_by`): behind, in front before the
-/// window is raised, and at the looks between keys. An app that names its focused window is asked nothing more
-/// than it was, and neither is a pointer.
+/// window is raised and once it is, and at the looks between keys. An app that names its focused window has the
+/// windows in front of its target read no more often than before, and neither has a pointer.
 final class KeysBehindDialogTests: XCTestCase {
   var mac: FakeMac!
   var leases: LeaseTable!
@@ -161,6 +161,41 @@ final class KeysBehindDialogTests: XCTestCase {
     XCTAssertEqual(sent(e), false)
     XCTAssertTrue(mac.posted.isEmpty, "the Return did not go to the dialog")
     XCTAssertTrue(mac.log.contains("activate 200") && mac.log.contains("raise 7"), "the window was raised before the dialog was there: \(mac.log)")
+  }
+
+  /// What an app said of its key window before the raise says nothing of where its keys go after it. One that
+  /// named a window then, the target or a second document, and names none once it is in front, with its dialog up
+  /// by then, is asked like one that never named any: the windows in front are read after the raise, and no key,
+  /// text or paste goes.
+  func testInFrontAnAppThatNamedAKeyWindowBeforeTheRaiseAndNoneAfterItIsAskedForADialog() {
+    let second = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Crossings", frame: CGRect(x: 760, y: 100, width: 400, height: 300))
+    for named in [UInt32(7), 8] {
+      for c in keyActs(.foreground) {
+        setUp()
+        mac.keyWindow = named; mac.raiseTakesKey = false
+        mac.front = 100
+        mac.frontToBack = [7]
+        if named == 8 {
+          mac.windows[8] = second; mac.frontToBack = [8, 7]
+          mac.blockerList = [Blocker(window: second, modal: false)]
+        }
+        // The dialog comes up as the app becomes active, and from then on the app names no focused window.
+        mac.onPause = { [unowned self] in
+          if self.mac.log.contains("raise 7"), self.mac.windows[9] == nil { self.putDialogUp(); self.mac.keyWindow = nil }
+        }
+        let e = refusal(c.run)
+        let name = "\(c.name), window \(named) named before the raise"
+        XCTAssertEqual(e?.code, .failed, name)
+        XCTAssertEqual(e?.extra["reason"] as? String, "blocked", name)
+        XCTAssertEqual(e?.retryable, false, name)
+        XCTAssertEqual(blockedBy(e), 9, name)
+        XCTAssertEqual(e?.detail, inFront, name)
+        XCTAssertEqual(sent(e), false, name)
+        XCTAssertTrue(mac.posted.isEmpty, "\(name): nothing went to the dialog")
+        XCTAssertFalse(logged("paste ", "menu ", "focus ", "set "), "\(name): \(mac.log)")
+        XCTAssertTrue(mac.log.contains("activate 200") && mac.log.contains("raise 7"), "\(name): the window was raised before the dialog was there: \(mac.log)")
+      }
+    }
   }
 
   // MARK: behind
