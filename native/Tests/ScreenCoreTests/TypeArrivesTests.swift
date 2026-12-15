@@ -1574,6 +1574,14 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(wrong("harbour", "ar", "harboura"), .lost(atMost: 9), "the text was in the field already, and a key was dropped")
     XCTAssertEqual(wrong("To: ", "abc", "To: bc", "AXSearchField"), .lost(atMost: 7))
     XCTAssertEqual(wrong("To: ", "abc", "To: bc", "AXComboBox"), .lost(atMost: 7))
+    // A field that held only whitespace (as a composer can expose when empty) must still account for the change.
+    XCTAssertNil(wrong(" ", "alpha to beta", "alpha to beta", "AXTextArea"))
+    XCTAssertNil(wrong(" ", "alpha to beta", " alpha to beta", "AXTextArea"))
+    XCTAssertNil(wrong(" ", "alpha to beta", "alpha to beta ", "AXTextArea"))
+    XCTAssertEqual(wrong(" ", "alpha to beta", "alpha. tobeta", "AXTextArea"), .lost(atMost: 14))
+    XCTAssertEqual(wrong(" ", "hello  world", "hello. world", "AXTextArea"), .lost(atMost: 13))
+    XCTAssertEqual(wrong("  \n", "abc", "bc", "AXTextArea"), .lost(atMost: 6))
+    XCTAssertEqual(wrong("\u{00A0}", "alpha to beta", "alpha. tobeta", "AXTextArea"), .lost(atMost: 14))
     // A text area can be a terminal, where the value never repeats the keys: only the growth bound holds there.
     XCTAssertNil(wrong("(END)", "q", "$ ", "AXTextArea"))
     XCTAssertNil(wrong("To: ", "abc", "To: bc", "AXTextArea"))
@@ -1721,6 +1729,49 @@ final class TypeArrivesTests: XCTestCase {
       self.mac.values["area", default: ""] += s
     }
     XCTAssertEqual(try act(.type, ref("area")) { $0.text = "abc" }["effect"] as? String, "changed")
+  }
+
+  /// A composer text area can expose a space as its empty value. Same-length character mutation during background
+  /// event typing (such as space/period substitution) must fail with value_mismatch instead of returning changed.
+  func testBlankWhitespaceTextAreaDetectsSameLengthMutationWithoutRepairOrSubmit() throws {
+    let synthetic = "alpha to beta"
+    let mutated = "alpha. tobeta"
+    mac.values["area"] = " "
+    mac.focused = "area"
+    mac.selectionResult = .ok
+    var built = ""
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+      built += s
+      if built == synthetic { self.mac.values["area"] = mutated }
+      else { self.mac.values["area"] = built }
+    }
+    let e = error { try self.act(.type, self.ref("area")) { $0.text = synthetic; $0.confirm = true } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertEqual(e?.extra["expected_length"] as? Int, synthetic.count + 1)
+    XCTAssertEqual(e?.extra["actual_length"] as? Int, mutated.count)
+    XCTAssertEqual(e?.extra["typed_length"] as? Int, synthetic.count)
+    XCTAssertFalse(e?.detail.contains("alpha") ?? true, "refusal must never leak typed text")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") }, "whitespace-only prior value is not rewritten whole")
+    XCTAssertFalse(mac.posted.contains { if case .key(let k) = $0 { return k.keyCode == 36 }; return false }, "corrupted text must never be submitted")
+
+    // Clean typing into the same blank whitespace composer succeeds whether the space is replaced or kept.
+    for kept in [false, true] {
+      mac.posted = []
+      mac.values["area"] = " "
+      var buf = kept ? " " : ""
+      mac.onPost = { [unowned self] e in
+        guard case .key(let k) = e, k.down, let s = k.unicode else { return }
+        buf += s
+        self.mac.values["area"] = buf
+      }
+      let ok = try act(.type, ref("area")) { $0.text = synthetic }
+      XCTAssertEqual(ok["effect"] as? String, "changed")
+      XCTAssertEqual(ok["method_used"] as? String, "event")
+      XCTAssertEqual(mac.values["area"], kept ? " " + synthetic : synthetic)
+    }
   }
 
   /// The case that landed the text twice: the page moves the keyboard to another field after the third key. The
