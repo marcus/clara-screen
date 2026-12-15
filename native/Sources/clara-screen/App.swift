@@ -875,11 +875,11 @@ final class Helper {
   /// A client's connection ended: what it held ends with it now, not when another client next asks for it. The
   /// input it has in flight ends with its lease, at the next key or pointer event.
   func clientGone(_ client: String) {
-    // What it asked the change log about: a window it was the last to ask about is observed no longer.
-    changeWatch.gone(client: client)
     // The watches on the front that it armed and had not read end with it, as its leases do: nothing is brought
     // forward for an act nobody is there to answer for.
     runner.endWatches(client: client)
+    // What it asked the change log about: a window it was the last to ask about is observed no longer.
+    changeWatch.gone(client: client)
     let gone = leases.clear(client: client)
     guard !gone.isEmpty else { return }
     log("a client went away; ended \(gone.count) leases")

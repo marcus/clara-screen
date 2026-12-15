@@ -829,7 +829,9 @@ public final class Runner<P: Platform> {
     func restoreFocus() {
       guard let focusBefore, !focusReport.took || focusReport.restored,
             let after = platform.focusedPid(), after != focusBefore, watchPid == nil || after == watchPid else { return }
-      switch personsInput(since: start, back: focusBefore, brought: after, window: a.window) {
+      // A click that was allowed to bring its app forward (`borrow_focus`) did so itself: the front it borrowed
+      // goes back whatever the person pressed just before.
+      switch personsInput(since: start, back: focusBefore, brought: after, window: a.window, byAct: a.borrowFocus) {
       case .none: break
       // The person may have opened it themselves a moment ago: it stays in front, and the reply says so.
       case .opened: focusReport = (true, false); focusLeft = .opened; return
