@@ -328,6 +328,11 @@ Options
                           server (CLARA_SCREEN_AFTER_SHOT): afterShot in the result has its shot and path, and
                           with --audit so does the act's line. A call to the server cannot turn it off. The
                           picture's file is removed after about an hour: copy what is to be kept
+  --changed <on|off>      on asks every act, intent and batch of this command, or of the server
+                          (CLARA_SCREEN_CHANGED), to say what changed: changed in the result has the lines of the
+                          window's outline that appeared, are gone or were updated since this caller's last read
+                          of it, in at most 1024 bytes and 500 ms. A call that says changed: false gets none, and
+                          a batch gets one, at its end
   --compact               one-line JSON, which is the default unless stdout is a terminal
   --pretty                indented JSON, which is the default when stdout is a terminal
 A value follows its option or is joined to it with =. The name of an option the command takes is a value only when

@@ -7490,7 +7490,7 @@ class BorrowingHelper extends MemoryHelper {
  */
 const KINDS: Record<string, { by: string; always: string[]; base: Record<string, unknown>; value: Record<string, unknown>; idle: Record<string, unknown[]>; calls: Record<string, Record<string, unknown>[]> }> = {
   desktop_act: {
-    by: 'act', always: ['act', 'window', 'method', 'expect', 'sensitive', 'generation', 'settleMs', 'afterShot'], base: { window: 11, sensitive: false, generation: 1, settleMs: 100, afterShot: false },
+    by: 'act', always: ['act', 'window', 'method', 'expect', 'sensitive', 'generation', 'settleMs', 'afterShot', 'changed', 'changedBytes', 'changedMs'], base: { window: 11, sensitive: false, generation: 1, settleMs: 100, afterShot: false, changed: false, changedBytes: 512, changedMs: 250 },
     value: { target: 'ref:e3', to: 'point:40,50', path: ['point:20,25', 'point:40,50'], button: 'right', count: 2, mods: ['shift'], text: 'Harbour', keys: ['return'], name: 'AXShowMenu', dialog: 'confirm', dx: 2, dy: 3, unit: 'pixel', confirm: true, borrowFocus: true },
     idle: { path: [[]], button: ['left'], count: [1], mods: [[]], text: [''], keys: [[], ''], name: [''], dx: [0], dy: [0], unit: ['line'], confirm: [false], borrowFocus: [false] },
     calls: {
@@ -7509,7 +7509,7 @@ const KINDS: Record<string, { by: string; always: string[]; base: Record<string,
     },
   },
   desktop_intent: {
-    by: 'verb', always: ['verb', 'intent', 'window', 'strategy', 'hint', 'timeoutMs', 'roi', 'trace', 'noProgress', 'expect', 'afterShot'], base: { window: 11, strategy: 'auto', hint: 'in the toolbar', timeoutMs: 500, roi: '1,2,30,40', trace: true, noProgress: { windowMs: 900 }, afterShot: false },
+    by: 'verb', always: ['verb', 'intent', 'window', 'strategy', 'hint', 'timeoutMs', 'roi', 'trace', 'noProgress', 'expect', 'afterShot', 'changed', 'changedBytes', 'changedMs'], base: { window: 11, strategy: 'auto', hint: 'in the toolbar', timeoutMs: 500, roi: '1,2,30,40', trace: true, noProgress: { windowMs: 900 }, afterShot: false, changed: false, changedBytes: 512, changedMs: 250 },
     value: { target: 'Save', from: 'point:4,5', to: 'point:40,50', text: 'Hello', path: ['File', 'Export'], targetText: 'Sailing 9', container: 'ref:e3', button: 'right', count: 2, submit: true, direction: 'up', maxSteps: 1, step: 3 },
     idle: { target: [''], from: [''], to: [''], container: [''], text: [''], path: [[], ''], targetText: [''], button: ['left'], count: [1], submit: [false], direction: ['down'] },
     calls: {
@@ -8637,6 +8637,151 @@ test('a single command says the dialog it raised went with it, beside a refusal 
   } finally { await chrome.stop() }
 })
 
+// What changed after an act
+
+/** The windows whose tree the helper was asked for by a `changed` block: those reads alone carry a deadline. */
+const blockReads = (helper: MemoryHelper): number[] => helper.of('ax_tree').filter(read => read.max_ms !== undefined).map(read => read.window)
+type Block = { appeared?: string[]; gone?: string[]; updated?: string[]; sinceMs?: number; lookedMs?: number; replaced?: true; error?: { code: string } }
+type Blocked = { changed: Block }
+type BlockedBatch = { ok: boolean; failedAt?: number; stopped?: boolean; changed?: Block; results: { ok: boolean; result?: any; error?: any }[] }
+/** A block that compared the window with an outline its caller had, and found it as it was. */
+const same = (block: Block | undefined): boolean => block !== undefined && [block.appeared, block.gone, block.updated].every(list => Array.isArray(list) && list.length === 0)
+  && typeof block.sinceMs === 'number' && typeof block.lookedMs === 'number' && block.replaced === undefined
+/** One that had no outline to compare with, and gives the window's from its top. */
+const anew = (block: Block | undefined): boolean => block?.replaced === true && block.appeared?.length === 2 && block.sinceMs === undefined && block.gone === undefined
+const readOf = (window: number) => ({ tool: 'desktop_ax', args: { window } })
+
+test('changed on an act, an intent and a batch: what changed once it is done, on its result, and for a batch once at its end', async () => {
+  const { helper, rt } = await runtime()
+  helper.extraWindows = [ROUTES]
+  // One act with nothing read before it: the outline from its top. The next is compared with that read.
+  const one = await callTool(rt, 'desktop_act', { ...pressIn(11).args, changed: true }) as Blocked
+  assert.deepEqual([anew(one.changed), one.changed.appeared, blockReads(helper)], [true, ['e1 AXWindow "Inbox"', 'e3 AXButton "Save" press'], [11]])
+  assert.equal(same((await callTool(rt, 'desktop_act', { ...pressIn(11).args, changed: true }) as Blocked).changed), true)
+  // The caller's own read of a whole window is an outline to compare with, and a narrowed one is not.
+  await callTool(rt, 'desktop_ax', { window: 13, query: 'Save' })
+  assert.equal(anew((await callTool(rt, 'desktop_act', { ...pressIn(13).args, changed: true }) as Blocked).changed), true)
+  // An intent has it too, and every kind of act takes the key: it is no kind's own.
+  const intent = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save', changed: true }) as Blocked & { ok: boolean }
+  assert.deepEqual([intent.ok, same(intent.changed)], [true, true])
+  for (const args of [{ act: 'type', text: 'Harbour' }, { act: 'scroll', dy: 3 }, { act: 'keys', keys: 'cmd+s' }]) {
+    assert.equal(same((await callTool(rt, 'desktop_act', { window: 11, ...args, changed: true, changedBytes: 512, changedMs: 250 }) as Blocked).changed), true, args.act)
+  }
+  // false asks for none, as leaving the key out does. A word in its place is refused, not read as true, and so is a limit out of its range.
+  helper.calls = []
+  assert.equal('changed' in (await callTool(rt, 'desktop_act', { ...pressIn(11).args, changed: false }) as object), false)
+  for (const [extra, message] of [[{ changed: 'yes' }, 'changed is true or false, not "yes"'], [{ changed: true, changedBytes: 100 }, 'changedBytes is a whole number from 256 to 8192, not 100'], [{ changedMs: 6000 }, 'changedMs is a whole number from 50 to 5000, not 6000']] as const) {
+    const refused = await refusal(callTool(rt, 'desktop_act', { ...pressIn(11).args, ...extra }))
+    assert.deepEqual([refused.code, refused.message, refused.sent], ['bad_request', message, false])
+    const batch = await refusal(callTool(rt, 'desktop_batch', { ...extra, steps: [pressIn(11)] }))
+    assert.deepEqual([batch.code, batch.message], ['bad_request', message])
+  }
+  assert.deepEqual([helper.of('act').length, blockReads(helper)], [1, []])
+
+  // A batch: one block when it ends, of the window its last act went to, whatever was read after. No step has one.
+  helper.calls = []
+  const batch = await callTool(rt, 'desktop_batch', { changed: true, steps: [pressIn(11), pressIn(13), readOf(11)] }) as BlockedBatch
+  assert.deepEqual([batch.ok, same(batch.changed), blockReads(helper), batch.results.map(r => 'changed' in r.result)], [true, true, [13], [false, false, false]])
+  // Stopped at a step that failed: the block is of the window that step was sent to, and the step after it never ran.
+  helper.calls = []
+  const halted = await callTool(rt, 'desktop_batch', { changed: true, steps: [pressIn(11), { tool: 'desktop_act', args: { act: 'click', window: 13, target: { ref: 'e3' }, method: 'event' } }, pressIn(11)] }) as BlockedBatch
+  assert.deepEqual([halted.ok, halted.failedAt, halted.stopped, halted.results[1]!.error.code, same(halted.changed), blockReads(helper)], [false, 1, true, 'needs_foreground', true, [13]])
+  // A step that asks for its own has it on its result. When it is the batch's last act, that block is the batch's too: the window is read once.
+  helper.calls = []
+  const shared = await callTool(rt, 'desktop_batch', { changed: true, steps: [pressIn(11, { changed: true }), pressIn(13, { changed: true })] }) as BlockedBatch
+  const [first, last] = shared.results.map(r => (r.result as Blocked).changed)
+  assert.deepEqual([blockReads(helper), same(first), same(last), shared.changed], [[11, 13], true, true, last])
+  // Steps that ran after that act may have changed the window or read it, so then the batch makes its own when it ends.
+  helper.calls = []
+  const waited = await callTool(rt, 'desktop_batch', { changed: true, steps: [pressIn(11, { changed: true }), readOf(11)] }) as BlockedBatch
+  assert.deepEqual([blockReads(helper), same(waited.changed), same(waited.results[0]!.result.changed)], [[11, 11], true, true])
+  // A compact step keeps it: it is what the step was asked for.
+  const compact = await callTool(rt, 'desktop_batch', { compact: true, steps: [pressIn(11, { changed: true })] }) as BlockedBatch
+  assert.deepEqual(['changed' in compact.results[0]!.result, 'raw' in compact.results[0]!.result, 'changed' in compact], [true, false, false])
+  // A batch with no act or intent has nothing to say it of, and is refused before a step runs.
+  helper.calls = []
+  await assert.rejects(callTool(rt, 'desktop_batch', { changed: true, steps: [readOf(11)] }), (e: unknown) => refusedAs('bad_request')(e) && (e as ScreenRefusal).message === 'A batch changed needs an act or intent')
+  assert.equal(helper.of('ax_tree').length, 0)
+  // One that was cancelled says none, also when its act had gone to the helper by then: nothing more is read for a caller that has gone.
+  helper.calls = []
+  const gone = new AbortController()
+  const request = helper.request.bind(helper)
+  helper.request = async (op, fields) => { if (op === 'act') gone.abort(); return request(op, fields) }
+  const cancelled = await callTool(rt, 'desktop_batch', { changed: true, steps: [pressIn(11)] }, gone.signal).then(result => result as BlockedBatch, () => undefined)
+  helper.request = request
+  assert.deepEqual([helper.of('act').length, cancelled === undefined || !('changed' in cancelled), blockReads(helper)], [1, true, []])
+
+  // Over MCP it is in the structured result, for an act and for a batch.
+  const server = new McpServer(rt)
+  type Reply = { content: { type: string }[]; structuredContent: Blocked; isError: boolean }
+  const call = async (name: string, args: object) => (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))!.result as Reply
+  for (const [name, args] of [['desktop_act', { ...pressIn(11).args, changed: true }], ['desktop_batch', { changed: true, steps: [pressIn(11)] }]] as const) {
+    const reply = await call(name, args)
+    assert.deepEqual([reply.content.map(c => c.type), same(reply.structuredContent.changed), reply.isError], [['text'], true, false], name)
+  }
+  // The tool list says what an empty list is, where a caller reads it before its first call. It says it once, on
+  // the act: the intent and the batch name that text, and the two limits are numbers with a range and no words.
+  const keys = (tool: string) => TOOLS.find(t => t.name === tool)!.inputSchema.properties as Record<string, { description?: string; minimum?: number; maximum?: number }>
+  assert.match(keys('desktop_act').changed!.description!, /One read after the call: an empty list says that this read found no such line, never that nothing changed\./)
+  assert.match(keys('desktop_act').changed!.description!, /changedBytes \(default 1024\) and changedMs \(default 500\) are the most it takes\./)
+  for (const tool of ['desktop_act', 'desktop_intent', 'desktop_batch']) {
+    if (tool !== 'desktop_act') assert.match(keys(tool).changed!.description!, /changed (in|on) the result, as on desktop_act/, tool)
+    assert.deepEqual([keys(tool).changedBytes, keys(tool).changedMs], [{ type: 'integer', minimum: 256, maximum: 8192 }, { type: 'integer', minimum: 50, maximum: 5000 }], tool)
+  }
+  await rt.session.close()
+})
+
+test('--changed on asks every act and intent for what changed and a batch once at its end, and a call that says false gets none', async () => {
+  const { helper, rt } = await runtime({ changed: true })
+  const without = await runtime()
+  assert.deepEqual([rt.changed, without.rt.changed], [true, undefined])
+  await without.rt.session.close()
+  const said = await callTool(rt, 'desktop_act', pressIn(11).args) as Blocked
+  const no = await callTool(rt, 'desktop_act', { ...pressIn(11).args, changed: false }) as object
+  const intent = await callTool(rt, 'desktop_intent', { verb: 'click', window: 11, target: 'Save' }) as Blocked
+  assert.deepEqual([anew(said.changed), 'changed' in no, same(intent.changed), blockReads(helper)], [true, false, true, [11, 11]])
+
+  // In a batch: one block, at its end, and none a step. A step has one where its own args ask.
+  helper.calls = []
+  const batch = await callTool(rt, 'desktop_batch', { steps: [pressIn(11), readOf(11), pressIn(11)] }) as BlockedBatch
+  assert.deepEqual([blockReads(helper), batch.results.map(r => 'changed' in r.result), same(batch.changed)], [[11], [false, false, false], true])
+  helper.calls = []
+  const own = await callTool(rt, 'desktop_batch', { steps: [pressIn(11, { changed: true }), pressIn(11)] }) as BlockedBatch
+  assert.deepEqual([blockReads(helper), own.results.map(r => 'changed' in r.result), same(own.changed)], [[11, 11], [true, false], true])
+  // A batch that says false gets none, and one with no act or intent has nothing to say it of: neither is refused.
+  helper.calls = []
+  const off = await callTool(rt, 'desktop_batch', { changed: false, steps: [pressIn(11)] }) as BlockedBatch
+  const reads = await callTool(rt, 'desktop_batch', { steps: [readOf(11)] }) as BlockedBatch
+  assert.deepEqual([off.ok, 'changed' in off, 'changed' in off.results[0]!.result, reads.ok, 'changed' in reads, blockReads(helper)], [true, false, false, true, false, []])
+  await rt.session.close()
+
+  // The option as it is written: on or off, for the server and for every command.
+  assert.deepEqual([runtimeOptionsFromArgv(['--changed', 'on']), runtimeOptionsFromArgv(['act', 'press', '--changed=off'])], [{ changed: true }, { changed: false }])
+  assert.deepEqual(serverOptionsFromArgv(['--changed', 'on', '--socket', 'off']), { changed: true, socket: 'off' })
+  // Any other word would be read as off, and a host that asked for what changed after every call would get none, unsaid.
+  for (const word of ['yes', 'true', '1']) {
+    assert.throws(() => serverOptionsFromArgv(['--changed', word]), (e: unknown) => e instanceof OptionError && e.message === '--changed expects on or off', word)
+    const mistyped = await runRefused('act', 'press', '--window', '11', '--target', 'e3', '--changed', word)
+    assert.deepEqual([mistyped.code, mistyped.out, mistyped.err.split('\n')[0]], [2, '', 'clara-screen: --changed expects on or off'], word)
+  }
+  assert.throws(() => serverOptionsFromArgv(['--socket', 'off', '--changed']), (e: unknown) => e instanceof OptionError && e.message === '--changed needs a value')
+  assert.throws(() => runtimeOptionsFromArgv(['act', 'press', '--changed']), (e: unknown) => e instanceof OptionError && e.message === '--changed needs a value')
+  // The variable says it for a server whose command line a host does not write. The option wins, and a variable
+  // that is neither on nor off is not used, which health says.
+  process.env.CLARA_SCREEN_CHANGED = 'on'
+  try {
+    const [byVariable, byOption] = [await runtime(), await runtime({ changed: false })]
+    assert.deepEqual([byVariable.rt.changed, byOption.rt.changed, byVariable.rt.warnings], [true, undefined, []])
+    process.env.CLARA_SCREEN_CHANGED = 'yes'
+    const unread = await runtime()
+    assert.equal(unread.rt.changed, undefined)
+    assert.deepEqual((await callTool(unread.rt, 'desktop_health') as { warnings: string[] }).warnings, ['changed: CLARA_SCREEN_CHANGED is "yes", not on or off, and was not used'])
+    for (const made of [byVariable, byOption, unread]) await made.rt.session.close()
+  } finally { delete process.env.CLARA_SCREEN_CHANGED }
+  // The help names the option beside the one for pictures.
+  assert.ok((await run('help')).out.includes('--changed <on|off>'))
+})
+
 // A picture after an act
 
 /** What the helper was asked that these tests are about, in order: each act and each picture, with its window. */
@@ -8686,7 +8831,7 @@ test('afterShot on an act, an intent and a batch: a picture once it is done, as 
   assert.equal(stray.message, 'verb scroll_until does not take target (click, set_field, choose take it). It takes roi, trace, noProgress, expect, window, targetText, container, strategy, hint, direction, maxSteps, step, timeoutMs')
   assert.ok(Buffer.byteLength(stray.message) <= 200)
   // The refusal of a key that the tool does not take at all names every key of the tool, and this one among them.
-  assert.match((await refusal(callTool(rt, 'desktop_act', { ...pressIn(11).args, colour: 'red' }))).message, /^desktop_act does not take colour\. It takes expect, act, window, .*, settleMs, afterShot$/)
+  assert.match((await refusal(callTool(rt, 'desktop_act', { ...pressIn(11).args, colour: 'red' }))).message, /^desktop_act does not take colour\. It takes expect, act, window, .*, settleMs, afterShot, changed, changedBytes, changedMs$/)
 
   // A batch: one picture when it ends, of the window its last act went to, whatever was read after.
   helper.calls = []
