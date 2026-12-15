@@ -7805,11 +7805,16 @@ test('borrowFocus goes with a click or press on a window to a helper that reads 
   await callTool(rt2, 'desktop_act', { ...press, borrowFocus: false })
   assert.equal(old.of('act').length, 1, 'without the word the same helper is sent the press')
   await rt2.session.close()
-  // Where an agent reads it: the argument's description and the help.
-  assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.borrowFocus as { description: string }).description, /^For click or press on a ref, method auto or ax\..*not_in_front.*tookFocus and focusRestored/)
+  // Where an agent reads it: the argument's description and the help. Both say what the call is with the word, an
+  // act in front, and that it goes with a plain click. The description says it in the bytes it had: the tool list
+  // is read whole before a first call, and has no room for more.
+  const description = (TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.borrowFocus as { description: string }).description
+  assert.match(description, /^For a plain click or press on a ref, method auto or ax\..*not_in_front.*true allows it as an act in front \(foreground permission and lease\).*tookFocus and focusRestored/)
+  assert.ok(Buffer.byteLength(description) <= 391, `${Buffer.byteLength(description)} bytes`)
   const help = (await run('help')).out
   assert.match(help, /press, click --target P \[--button right\] \[--count 2\] \[--mods cmd,shift\] \[--borrow-focus\]/)
-  assert.match(help, /--borrow-focus on a click or press by ref \(method auto or ax\) allows the way that takes the keyboard/)
+  assert.match(help, /--borrow-focus on a plain click or press by ref \(method auto or ax, the left button, once, no --mods\)\n\s+allows the way that takes the keyboard/)
+  assert.match(help, /With it the command is an act in front: it needs\n\s+foreground permission and takes the foreground lease/)
 })
 
 test('a key that changes what a page is sent is one its kind takes for a page: the table refuses nothing the page route reads', async () => {
