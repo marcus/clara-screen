@@ -593,6 +593,46 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(mac.values["field"], "address")
   }
 
+  func testSidebarSearchFieldBeginsEditingBeforeWritingWithoutSubmitting() throws {
+    // SwiftUI .searchable(placement: .sidebar) places AXSearchField inside AXSplitGroup, not AXToolbar.
+    mac.nodes["field"]!.subrole = "AXSearchField"
+    mac.nodes["field"]!.actions = ["AXConfirm"]
+    mac.nodes["host1"] = NodeInfo(role: "AXGroup", subrole: "AXHostingView")
+    mac.nodes["split"] = NodeInfo(role: "AXSplitGroup")
+    mac.nodes["host2"] = NodeInfo(role: "AXGroup", subrole: "AXHostingView")
+    mac.nodes["win"] = NodeInfo(role: "AXWindow")
+    mac.parents = ["field": "host1", "host1": "split", "split": "host2", "host2": "win"]
+    mac.onFocus = { [unowned self] e in mac.states[e] = AXState(focused: true) }
+
+    let result = try act(.setValue, ref("field")) { $0.text = "abcd"; $0.method = .ax }
+    XCTAssertEqual(result["effect"] as? String, "changed")
+    XCTAssertEqual(result["method_used"] as? String, "ax")
+    XCTAssertEqual(result["took_focus"] as? Bool, false)
+    XCTAssertEqual(mac.log.filter { $0.contains("field") }, ["focus field", "set field abcd"])
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.front, 100)
+
+    // Clearing while already editing skips another focus write.
+    _ = try act(.setValue, ref("field")) { $0.text = ""; $0.method = .ax }
+    XCTAssertEqual(mac.log.filter { $0 == "focus field" }.count, 1, "already editing")
+
+    // Non-key window refuses before focusing or writing.
+    mac.states["field"] = AXState(focused: false)
+    mac.keyWindow = 8
+    mac.log = []
+    XCTAssertEqual(code { try self.act(.setValue, self.ref("field")) { $0.text = "efgh"; $0.method = .ax } }, .needsForeground)
+    XCTAssertFalse(mac.log.contains("focus field"))
+    XCTAssertEqual(mac.values["field"], "")
+
+    // A web search field nested under AXWebArea still keeps direct writes without focusing.
+    mac.keyWindow = 7
+    mac.nodes["split"]!.role = "AXWebArea"
+    mac.log = []
+    _ = try act(.setValue, ref("field")) { $0.text = "webq"; $0.method = .ax }
+    XCTAssertFalse(mac.log.contains("focus field"))
+    XCTAssertEqual(mac.values["field"], "webq")
+  }
+
   func code(_ f: () throws -> Any) -> ErrorCode? {
     do { _ = try f(); return nil } catch { return (error as? ScreenError)?.code }
   }
