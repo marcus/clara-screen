@@ -27,7 +27,8 @@ const NOTES = { window: 12, pid: 2, bundle: 'com.example.notes', app: 'Notes', t
 const caller: Caller = { id: 'agent-a', name: 'Agent A', colour: '#e55' }
 
 /**
- * A helper that is not there, with the part of the real one this is about. File > Open Recent lists nothing until
+ * A helper that is not there, with the part of the real one this is about. Its menu bar starts as an app's does,
+ * with the Apple menu and the app's own menu, and File stands after them. File > Open Recent lists nothing until
  * it has been open, and File > Duplicate reads disabled until File has been open. A press on an item with a menu
  * under it opens that menu and writes it down under the lease of the press. At a cause the helper writes the cause
  * on what is on its record, closes it where the app answers, and refuses acts from then on. `menu_release` is
@@ -59,6 +60,9 @@ class MenuHelper implements HelperPort {
 
   bar(): string {
     return [
+      // The Apple menu stands first in every app's menu bar, and the app's own menu after it. No path goes into either.
+      'a1 AXMenuBarItem "Apple" cancel,press,pick',
+      'a2 AXMenuBarItem "Timetable" cancel,press,pick',
       'm1 AXMenuBarItem "File" cancel,press,pick',
       '  m2 AXMenu "File" cancel',
       '    m3 AXMenuItem "Open Recent" cancel,press,pick',

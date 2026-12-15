@@ -4,12 +4,14 @@ import XCTest
 
 /// The menus of the menu bar that acts opened, and the helper closing them itself (OpenedMenus).
 ///
-/// The app here is a ferry timetable with two menus in its bar: Route (Add Stop, and Export with As Text under it)
-/// and View (Zoom). Beside it stands a ledger with one menu, Tools (Audit). A menu that is closed has no size, as
-/// an app's closed menu has none, and one that is open has one. A press on an item with a menu under it opens that
-/// menu, a press on an item of the menu bar closes the other menus of its app first, a press on a command closes
-/// every menu of its app, and a cancel closes the menu it is sent to with the menus under it. What the runner
-/// hands to a worker is kept, and a test runs it when a worker would.
+/// The app here is a ferry timetable with two menus of its own in its bar: Route (Add Stop, and Export with As Text
+/// under it) and View (Zoom). Beside it stands a ledger with one menu, Tools (Audit). Each bar starts with the
+/// Apple menu, as every app's menu bar does: it is the Mac's, it only stands there, and no test goes into it.
+///
+/// A menu that is closed has no size, as an app's closed menu has none, and one that is open has one. A press on
+/// an item with a menu under it opens that menu, a press on an item of the menu bar closes the other menus of its
+/// app first, a press on a command closes every menu of its app, and a cancel closes the menu it is sent to with
+/// the menus under it. What the runner hands to a worker is kept, and a test runs it when a worker would.
 final class OpenedMenusTests: XCTestCase {
   typealias Menus = OpenedMenus<String>
   var mac: FakeMac!
@@ -37,6 +39,8 @@ final class OpenedMenusTests: XCTestCase {
     mac.windows[8] = WindowInfo(id: 8, pid: 300, bundle: "com.example.ledger", app: "Ledger", title: "Harbour dues",
                                 frame: CGRect(x: 760, y: 100, width: 500, height: 400))
     add("bar", "AXMenuBar", actions: [])
+    // The Apple menu stands first: the fake gives a bar's items in the order of their names.
+    add("apple", "AXMenuBarItem", "Apple", under: "bar")
     add("route", "AXMenuBarItem", "Route", under: "bar")
     add("routeMenu", "AXMenu", under: "route", actions: ["AXCancel"])
     add("addStop", "AXMenuItem", "Add Stop", under: "routeMenu")
@@ -49,6 +53,7 @@ final class OpenedMenusTests: XCTestCase {
     mac.nodes["ok"] = NodeInfo(role: "AXButton", label: "OK", actions: ["AXPress"], frame: CGRect(x: 150, y: 150, width: 60, height: 30))
     // The other app: a ledger with one menu, Tools (Audit).
     add("ledgerBar", "AXMenuBar", actions: [])
+    add("ledgerApple", "AXMenuBarItem", "Apple", under: "ledgerBar")
     add("tools", "AXMenuBarItem", "Tools", under: "ledgerBar")
     add("toolsMenu", "AXMenu", under: "tools", actions: ["AXCancel"])
     add("audit", "AXMenuItem", "Audit", under: "toolsMenu")
@@ -160,6 +165,19 @@ final class OpenedMenusTests: XCTestCase {
     XCTAssertEqual(refused?.code, .badRequest)
     XCTAssertEqual(refused?.extra["input_sent"] as? Bool, false)
     XCTAssertNil(record("route"))
+    stop()
+    XCTAssertTrue(handed.isEmpty, "there is nothing to close")
+  }
+
+  func testAPressOnTheFirstItemOfTheBarWritesNothingDown() {
+    // The Apple menu is refused where it stands, before anything is written down or sent.
+    let refused = error { try self.act(.press, "apple") }
+    XCTAssertEqual(refused?.code, .badRequest)
+    XCTAssertEqual(refused?.extra["reason"] as? String, "apple_menu")
+    XCTAssertEqual(refused?.extra["input_sent"] as? Bool, false)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("perform ") }, "nothing was pressed")
+    XCTAssertNil(record("apple"))
+    XCTAssertTrue(runner.openedMenus.live().isEmpty)
     stop()
     XCTAssertTrue(handed.isEmpty, "there is nothing to close")
   }
