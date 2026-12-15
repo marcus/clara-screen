@@ -386,6 +386,19 @@ test('a named target found past the visible part is approved and acted on where 
   await f.session.close()
 })
 
+test('scroll_to on a named target found past the visible part is the one act that was asked for, and says what that scroll answered', async () => {
+  const f = fixture('prompt')
+  f.outside = 4
+  const scrolled = await f.session.act(caller, { window: 1, act: 'action', name: 'scroll_to', target: { exactName: 'Send' } })
+  assert.equal(f.approvals.length, 1, 'one approval, for the scroll')
+  assert.deepEqual(f.acts.map(a => [a.act, a.name]), [['action', 'scroll_to']])
+  // The helper says the element is in view now. The result says so in both its words for it, and the line too.
+  assert.deepEqual([scrolled.offscreen, scrolled.scrolledIntoView, scrolled.visible], [true, true, true])
+  const line = f.trail.filter(e => e.event === 'screen.act').at(-1)!.detail as Record<string, unknown>
+  assert.deepEqual([line.offscreen, line.scrolledIntoView], [true, true])
+  await f.session.close()
+})
+
 test('choose approves only the named offscreen control and option, without first revealing it', async () => {
   const f = fixture('prompt')
   f.outside = 1

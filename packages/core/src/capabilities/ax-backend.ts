@@ -239,13 +239,15 @@ export interface AxFound { ref: string; line?: string; offscreen?: true }
 export type AxReveal = 'shown' | 'away' | 'unsure' | 'stayed'
 /**
  * Why an act by name is not sent to an element that stayed out of view when asked to scroll there (AxReveal
- * `away`): a person cannot see it, so a name is not enough to act on it. Nothing was sent to it, the same call
- * would end the same way, and its ref is the way on: `detail.candidates` holds its line, which starts with it.
+ * `away`): a person cannot see it, so a name is not enough to act on it. The act was not sent to it, and the
+ * scroll it was asked to make is all that was: the words say so, beside a `sent` that is true for that scroll. The
+ * same call would end the same way, and its ref is the way on: `detail.candidates` holds its line, which starts
+ * with it.
  */
 export function awayFromView(found: AxFound, named: { name?: string; role?: string }): { message: string; detail: { reason: 'out_of_view'; matches: 1; candidates?: string[]; ref: string; offscreen: true; scrolledIntoView: false } } {
   const what = named.name ? `${JSON.stringify(named.name)} is ${found.ref}` : `The one ${named.role ?? ''} element is ${found.ref}`.replace('  ', ' ')
   return {
-    message: `${what}, which is outside the visible part of the window and stayed there when asked to scroll into view, so nothing was sent to it. A page parks what a person is not meant to see that way, and one that is slow to scroll shows it a moment later: read the window to tell. If it is the one meant, act on it by its ref.`,
+    message: `${what}, which is outside the visible part of the window and stayed there when asked to scroll into view. A page parks what a person is not meant to see that way, and one that is slow to scroll shows it a moment later: read the window to tell. That scroll is all that was sent to it, and the act itself was not: if it is the one meant, act on it by its ref.`,
     detail: { reason: 'out_of_view', matches: 1, ...(found.line ? { candidates: [found.line] } : {}), ref: found.ref, offscreen: true, scrolledIntoView: false },
   }
 }
@@ -575,6 +577,13 @@ export function choiceTarget(matches: readonly AxNode[], query: AxQuery): { ref:
   }
 }
 
+/**
+ * What a lookup of a name asks of a read: the most the helper gives one. A read that was cut short lists some of
+ * what matches, and cannot say that its match is the only one or the best of them. A name that many elements hold
+ * fills a smaller read before the listing reaches the one that has it whole, so a lookup leaves no byte unasked for.
+ */
+const LOOKUP_BYTES = 64 * 1024
+
 export class AxBackend implements CapabilityBackend {
   readonly id = 'ax' as const
   readonly surface: SurfaceTarget
@@ -613,7 +622,7 @@ export class AxBackend implements CapabilityBackend {
     const read = (offscreen: boolean) => this.helper.axTree({
       window, ...(words ? { query: words } : {}), ...(query.role ? { role: query.role } : {}),
       ...(options.menubar ? { menubar: true } : {}), ...(options.fresh ? { fresh: true } : {}), ...(offscreen ? { offscreen: true } : {}),
-      ...(options.in ? { in: options.in } : {}), maxBytes: 16 * 1024,
+      ...(options.in ? { in: options.in } : {}), maxBytes: LOOKUP_BYTES,
     })
     // What a write prefers is told to the order here too: it leaves out what only holds the words beside an exact
     // match, and the title bar's button must not be that exact match where a field holds them.

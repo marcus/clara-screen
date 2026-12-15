@@ -18,6 +18,7 @@ import { modifierFlags, parseKeys, typedTextLimit } from '../capabilities/cdp-ke
 import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
 import type { AxTreeOptions, AxTreeReply, FrontTaken, HelperReadTextReply, OpenUrlReply, TextRow } from '../capabilities/helper-port.ts'
+import { showsElement } from '../capabilities/helper-port.ts'
 import type { NoPage } from '../capabilities/helper-port.ts'
 import { withoutPage } from '../capabilities/helper-port.ts'
 import { CONNECTION_LOST, HelperVlaSurface, bounded, windowFromHelper } from '../capabilities/helper-port.ts'
@@ -419,7 +420,9 @@ export interface SessionActResult extends ActResult {
   offscreen?: true
   /**
    * With `offscreen`: whether it was brought into view before the act. False when it cannot scroll itself there, or
-   * under a target policy, where no act is added to the one asked for: the act then went to it where it is.
+   * under a target policy, where no act is added to the one asked for: the act then went to it where it is. An act
+   * that is that scroll itself (`action` with the name `scroll_to`) has none ahead of it: this is then what the
+   * act's own scroll answered, true where it says `visible: true`.
    */
   scrolledIntoView?: boolean
   incidentalChange?: true
@@ -3147,7 +3150,12 @@ export class DesktopSession {
       // Why the last read had no page in it, where it had none: that is not the same as nothing having matched.
       const pageless = result?.noPage
       const detail = { window: query.window, reads, waitedMs: elapsed(), ...(result ? { truncated: result.truncated } : {}), ...(pageless ? { noPage: pageless } : {}) }
-      if (!gone) throw new ScreenRefusal('timeout', 'No matching element appeared within the AX wait budget.' + (pageless ? ` The last read had no page in it: ${withoutPage(pageless)}.` : ''), { retryable: true, detail })
+      // A read is of what is in view. Where the last one left elements outside it, no match is not absence: the
+      // count says so, as it does on a read, and the words name the wait that looks there too. Only a read of what
+      // is in view counts any, so the count is also the word that this wait did not look there.
+      const outside = result?.offscreen ?? 0
+      if (!gone) throw new ScreenRefusal('timeout', 'No matching element appeared within the AX wait budget.' + (pageless ? ` The last read had no page in it: ${withoutPage(pageless)}.` : '')
+        + (outside ? ` The last read was of the visible part of the window, and elements lie outside it (offscreen: ${outside}): the same wait with offscreen looks there too.` : ''), { retryable: true, detail: { ...detail, ...(outside ? { offscreen: outside } : {}) } })
       if (!result) throw new ScreenRefusal('timeout', `Window ${query.window} is still listed but could not be read when the AX wait budget ended, so the wait cannot tell: ${unread?.message}`, {
         retryable: true, detail: { ...detail, reason: unread?.code },
       })
@@ -3764,6 +3772,12 @@ export class DesktopSession {
       let one: SessionActResult['found']   // the element an exact name stood for
       // What a check after the act is of when it names no element: the target as given, or the element its words stood for.
       let checkOf: unknown = target
+      // The act that asks its target to scroll into view is itself the scroll that a named target found out of view
+      // is given ahead of an act. None goes ahead of it: that would be the same scroll twice, and an element that
+      // stayed where it was would be refused for the very scroll that was asked for. What became of the element is
+      // the act's own answer (`visible`), as it is by ref, and `scrolledIntoView` says the same. The action's name is
+      // read as the helper reads it, whatever its spelling.
+      const itself = showsElement(request)
       if (isObject(target) && 'exactName' in target) {
         if (method === 'cdp' || request.window < 0 || typeof target.exactName !== 'string' || !target.exactName.trim()
             || Object.keys(target).some(k => k !== 'exactName' && k !== 'role' && k !== 'in')
@@ -3786,7 +3800,8 @@ export class DesktopSession {
         rest.generation ??= tree.generation
         // Found out of view: bring it into view first, where it can scroll itself there. Under a target policy every
         // helper act is approved on its own, so none is added and the act goes to the element where it is.
-        if (beyond && named.offscreen) {
+        if (beyond && named.offscreen && itself) found = { offscreen: true, scrolledIntoView: false }
+        else if (beyond && named.offscreen) {
           handed = true
           const shown = guarded ? undefined : await revealAndTrack(
             () => this.registry.ax!.reveal(info.window, named.ref, lease.id, rest.generation),
@@ -3830,7 +3845,8 @@ export class DesktopSession {
         checkOf = resolved
         // Found out of view: brought into view first, by the rule for an exact name above, and not acted on by its
         // words where it was asked to come into view and stayed outside it.
-        if (hit.offscreen) {
+        if (hit.offscreen && itself) found = { offscreen: true, scrolledIntoView: false }
+        else if (hit.offscreen) {
           handed = true
           const shown = guarded ? undefined : await revealAndTrack(
             () => ax.reveal(info.window, hit.ref, lease.id, rest.generation),
@@ -3917,6 +3933,8 @@ export class DesktopSession {
       if ((request.act === 'click' || request.act === 'press') && !request.mods?.some(m => ['ctrl', 'control'].includes(m))) {
         result = clickEvidence(result, request.button, info.systemChrome)
       }
+      // The act was the scroll into view: whether the element came into view is what it answered.
+      if (found && itself) found = { ...found, scrolledIntoView: result.visible === true }
       if (found) result = { ...result, ...found }
       const missed = unchangedHeader(result)
       if (missed) { result.ok = false; result.error = missed.toJSON() }
