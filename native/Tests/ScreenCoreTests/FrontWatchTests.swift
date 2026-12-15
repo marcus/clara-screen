@@ -324,6 +324,25 @@ extension RunnerTests {
     XCTAssertEqual(reply["focus_restored"] as? Bool, false)
   }
 
+  func testAnotherActsAppThatItsOwnWatchIsJudgingIsNotWhereAHandBackGoes() {
+    watchBrowser()
+    // A second agent's browser (pid 400), with an act of its own and a watch for it.
+    mac.apps[400] = ("Second", "com.example.second")
+    mac.windows[10] = WindowInfo(id: 10, pid: 400, bundle: "com.example.second", app: "Second", frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+    runner.watchFront(window: 10, token: "act-2", agent: Agent(name: "second", colour: ""))
+    XCTAssertEqual(held.count, 2)
+    var pauses = 0
+    // The second act's app comes forward, and before its own watch has looked the first act's app comes forward
+    // over it. An app that an act brought forward is not where the person is: the first watch does not follow it,
+    // and hands back to the app the person is in.
+    mac.onPause = { [unowned self] in pauses += 1; if pauses == 2 { mac.front = 400 }; if pauses == 5 { mac.front = 300 } }
+    held.removeFirst()()
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertEqual(mac.log.filter { $0.hasPrefix("activate") }, ["activate 100"], "never to an app that another act brought forward")
+    mac.onPause = nil
+    XCTAssertEqual(read()["focus_restored"] as? Bool, true)
+  }
+
   func testAnAppThatComesForwardAfterItsActsTimeIsReportedAndLeftInFront() {
     var clock = t0
     runner.now = { clock }
