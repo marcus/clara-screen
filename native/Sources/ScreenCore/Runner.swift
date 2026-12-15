@@ -3408,6 +3408,17 @@ public final class Runner<P: Platform> {
         d.left = true
         let r = d.went(platform.setValue(e, text, otherKind: way == .otherKind))
         if case .unsupported = r {} else { wrote = true }
+        // A value that the control refuses after an earlier way of this act went is refused in the same words but
+        // for one clause: nothing was written is true of the value alone, so the refusal says what did go. A value
+        // that the app did not answer for is not refused by the control. Its sentence speaks of what was sent, and
+        // is left as it is.
+        if way == .value, case .unsupported = r, !r.isSettableUnknown("AXValue"), wrote || ranged, !(foreground && ways.contains(.keys)) {
+          do {
+            try write(r, "the value", instead: ValueLadder.insteadOfWrite(role: info.role, subrole: info.subrole, actions: info.actions, secure: info.secure))
+          } catch let refused as ScreenError {
+            throw Self.refusedAfter(wrote ? Self.writtenNotShown : Self.selectionNotShown, refused)
+          }
+        }
         if way == .otherKind {
           // A control with one kind of value has nothing more to offer.
           try refuseDenied(r)
@@ -4169,6 +4180,21 @@ public final class Runner<P: Platform> {
   static var selectionNotShown: String { "A write of the field's selection went before that and the field did not show it, so read the field before sending the value again" }
   /// And one between two ways of writing a value: the way before it went, and the field did not show the value.
   static var writtenNotShown: String { "A write of the value went before that and the field did not show it, so read the field before sending the value again" }
+
+  /// The refusal of a value that the control does not take, where an earlier way of the same act went before it
+  /// (`went`: writtenNotShown, selectionNotShown). The sentence for such a value says that nothing was written.
+  /// That is true of the value and not of the act, and a caller reads it as a promise. So the clause gives way to
+  /// what went, and everything else stays: the code, the reason, the flag, and the way on that the sentence names
+  /// after it. A refusal that has no such clause keeps its words and says what went after them.
+  static func refusedAfter(_ went: String, _ refused: ScreenError) -> ScreenError {
+    var detail = refused.detail
+    if let clause = detail.range(of: "; nothing was written") {
+      detail.replaceSubrange(clause, with: ". \(went)")
+    } else {
+      detail += ". \(went)"
+    }
+    return ScreenError(refused.code, detail, retryable: refused.retryable, extra: refused.extra)
+  }
 
   /// Asked before a write that follows a wait inside one act. A press that moves a page's focus and the looks at
   /// what took it can take seconds, and so can the looks between two ways of writing a value: time in which the
