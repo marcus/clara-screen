@@ -55,7 +55,17 @@ export interface CdpLocated {
    * as its own, as a control the page builds can, is text on the page and is returned.
    */
   secure?: true
+  /** Asked for with `look`: what the page has at the point, as a click there would find it. */
+  under?: PageUnder
 }
+/**
+ * What a page has at a point, looked at before a click is pressed there (LOOK). `covered`: what is on top there is
+ * neither the element the click is meant for nor inside it, and `cover` names it by its role and its label. A
+ * credential field is never named: `secure` says that one is at the point, as the cover or inside the element.
+ * `unread`: the point lies in a frame of another origin, which a page cannot look into, so what a click lands on
+ * in there is not known. `name` is the element the click is meant for, in the words of a refusal.
+ */
+export interface PageUnder { covered?: true; cover?: { role: string; label: string }; secure?: true; unread?: 'frame'; name?: string }
 /** What a page says of its own viewport: its size in CSS pixels, scroll bars included, and how it is shown. */
 export interface PageLayout {
   width: number; height: number
@@ -95,6 +105,45 @@ export function pagePoint(frame: PageFrame | undefined, p: Point, window: number
     })
   }
   return { x: Math.round(x / frame.zoom * 100) / 100, y: Math.round(y / frame.zoom * 100) / 100 }
+}
+
+/** Text held to a number of UTF-8 bytes, cut between characters. */
+const heldTo = (text: string, bytes: number): string => {
+  let used = 0, out = ''
+  for (const ch of text) { used += Buffer.byteLength(ch); if (used > bytes) break; out += ch }
+  return out
+}
+
+/** The most bytes of a cover's label a refusal carries, as the helper's cover label. */
+const COVER_LABEL_BYTES = 512
+
+/**
+ * The refusal of a click over DevTools that would not land where it is meant to, from what the page had at its
+ * point before the press (PageUnder, LOOK). Nothing was sent, and the same click would be refused again. The
+ * reasons and the words are the helper's for a pointer click on a ref that something covers (`covered`, with the
+ * cover's role and label) and for a click at a point that is on a password field (`secure_field`, which names no
+ * field). The code is the page route's for a point that DevTools must not click (`bad_point`, as `under_surface`).
+ * What the page said is held to its limits again here: a page answers a look with its own script.
+ * Undefined when the click may go.
+ */
+export function clickRefusal(under: PageUnder | undefined): ScreenRefusal | undefined {
+  if (!under || typeof under !== 'object') return undefined
+  const name = typeof under.name === 'string' && under.name.trim() ? heldTo(under.name, 120) : undefined
+  const field = 'To act on the field, name it: an intent with a selector or its label, and strategy cdp'
+  if (under.covered === true) {
+    const secure = under.secure === true
+    const cover = !secure && under.cover && typeof under.cover === 'object' && typeof under.cover.role === 'string'
+      ? { role: heldTo(under.cover.role, 40), label: heldTo(typeof under.cover.label === 'string' ? under.cover.label : '', COVER_LABEL_BYTES) } : undefined
+    const over = secure ? 'a password field' : cover ? `${cover.role}${cover.label ? ` "${Array.from(cover.label).slice(0, 40).join('')}"` : ''}` : 'another element'
+    const whose = name ?? 'the element'
+    return new ScreenRefusal('bad_point', `${over} is over the middle of ${whose}, so a click there would go to it; nothing was clicked. ${secure ? field : 'Click that instead if it is what you mean'}, or scroll ${whose} clear of it`, {
+      retryable: false, detail: { reason: secure ? 'secure_field' : 'covered', ...(cover ? { cover } : {}), ...(under.unread === 'frame' ? { unlooked: 'cross_origin_frame' } : {}) },
+    })
+  }
+  if (under.secure === true) {
+    return new ScreenRefusal('bad_point', `a password field is ${name ? `at the middle of ${name}, so a click there would go to it` : 'under that point'}; nothing was clicked. ${field}`, { retryable: false, detail: { reason: 'secure_field' } })
+  }
+  return undefined
 }
 
 /** A call that waits for its reply. `input`: what it does to the page once it arrives (sentInput). `moves`: it is input of any kind, a pointer's move included. */
@@ -380,7 +429,64 @@ const PAGE_ROLE = `role => String(role).toLowerCase().replace(/^ax/, '')`
  */
 const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type=submit],input[type=reset],input[type=image]', link: 'a,[role=link]', textfield: 'input${['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'range', 'color'].map(type => `:not([type=${type}])`).join('')},textarea,[contenteditable=true],[role=textbox]', textarea: 'textarea,[contenteditable=true]', checkbox: 'input[type=checkbox],[role=checkbox]', radiobutton: 'input[type=radio],[role=radio]', radio: 'input[type=radio],[role=radio]', slider: 'input[type=range],[role=slider]', heading: 'h1,h2,h3,h4,h5,h6,[role=heading]', menuitem: '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],li,a,button' }`
 
-/** Finds an element in the page and returns the centre of its box in viewport CSS pixels, scrolled into view. */
+/**
+ * What the page has at a point, as a click there would find it. Evaluates to a function of the test for a credential
+ * field (SECRET_FIELD) that gives the look: `(x, y, el)`, in viewport CSS pixels, `el` being the element the click
+ * is meant for, or null for a click at a bare point.
+ *
+ * The page's own hit test says what is on top (`elementFromPoint`), and the look goes down from there as far as a
+ * page script can see: into an open shadow root, and into a frame of the page's own origin, with the point moved
+ * into the frame. A frame of another origin gives a page nothing of its inside, so the look stops at the frame and
+ * says so (`unread`): what the click lands on in there is not known, which is not the same as nothing being there.
+ *
+ * `covered`: what is on top is neither `el` nor inside it, so a click at the middle of `el` would go to that. It is
+ * named by its role and its label (`cover`), the label held to 512 bytes. A credential field is never named:
+ * `secure` says one is at the point, as the cover or inside `el`. `el` itself is not `secure` here: its caller
+ * named it. A value is never part of a label. `name` is `el` in the words of a refusal. Inside a frame or a shadow
+ * root a credential field is known by what it is now (its type, its autocomplete), since what is kept of a box that
+ * was one is kept with the top document.
+ */
+const LOOK = `(secret => {
+  const held = (s, most) => { let n = 0, out = ''; for (const ch of String(s)) { const c = ch.codePointAt(0); n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4; if (n > most) break; out += ch; } return out; };
+  const words = s => String(s || '').slice(0, 4096).replace(/\\s+/g, ' ').trim();
+  const attr = (e, name) => (typeof e.getAttribute === 'function' && e.getAttribute(name)) || '';
+  const said = e => ({
+    role: held(words(attr(e, 'role') || String(e.tagName || 'element').toLowerCase()), 40),
+    label: held(words(attr(e, 'aria-label') || e.innerText || attr(e, 'alt') || attr(e, 'title') || attr(e, 'placeholder') || (e.innerText === undefined ? e.textContent : '')), 512),
+  });
+  const hidden = e => { try { return !!secret(e); } catch (_) { return e.type === 'password'; } };
+  return (x, y, el) => {
+    const top = document.elementFromPoint(x, y), out = {};
+    let deep = top;
+    for (let i = 0; deep && i < 32; i++) {
+      const root = deep.shadowRoot;
+      const within = root && root.elementFromPoint(x, y);
+      if (within && within !== deep && within.getRootNode() === root) { deep = within; continue; }
+      if (!/^i?frame$/i.test(deep.tagName || '')) break;
+      let inside = null;
+      try { inside = deep.contentDocument; } catch (_) { inside = null; }
+      if (!inside) { out.unread = 'frame'; break; }
+      const box = deep.getBoundingClientRect(), style = getComputedStyle(deep);
+      x -= box.left + deep.clientLeft + (parseFloat(style.paddingLeft) || 0);
+      y -= box.top + deep.clientTop + (parseFloat(style.paddingTop) || 0);
+      const within2 = inside.elementFromPoint(x, y);
+      if (!within2) break;
+      deep = within2;
+    }
+    if (!top) return out;
+    if (el && el !== top && !el.contains(top)) {
+      out.covered = true;
+      if (hidden(deep) || hidden(top)) out.secure = true; else out.cover = said(deep);
+    } else if (deep !== el && hidden(deep)) out.secure = true;
+    if (el) { const own = said(el); out.name = hidden(el) ? 'the password field' : own.role + (own.label ? ' "' + Array.from(own.label).slice(0, 40).join('') + '"' : ''); }
+    return out;
+  };
+})`
+
+/**
+ * Finds an element in the page and returns the centre of its box in viewport CSS pixels, scrolled into view. With
+ * `look` it also says what the page has at that centre (LOOK), in the same turn of the page, for a click.
+ */
 const LOCATE = `(q => {
   const secret = ${SECRET_FIELD};
   const valueText = ${PAGE_VALUE};
@@ -405,7 +511,9 @@ const LOCATE = `(q => {
   if (!el) return null;
   let r = el.getBoundingClientRect();
   if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) { el.scrollIntoView({ block: 'center', inline: 'center' }); r = el.getBoundingClientRect(); }
-  return { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : valueText(el.value)) || '').slice(0, 120), ...(secret(el) ? { secure: true } : {}) };
+  const found = { x: r.left + r.width / 2, y: r.top + r.height / 2, frame: { x: r.left, y: r.top, width: r.width, height: r.height }, tag: el.tagName.toLowerCase(), text: (el.innerText || (secret(el) ? '' : valueText(el.value)) || '').slice(0, 120), ...(secret(el) ? { secure: true } : {}) };
+  if (q.look) found.under = ${LOOK}(secret)(found.x, found.y, el);
+  return found;
 })`
 
 /**
@@ -891,14 +999,28 @@ export class CdpBackend implements CapabilityBackend {
     }
   }
 
-  /** The element a query names, or a bare point. Undefined when the page has no such element. */
-  async locate(query: CdpQuery): Promise<CdpLocated | undefined> {
+  /**
+   * The element a query names, or a bare point. Undefined when the page has no such element. With `look`, for a
+   * click: what the page has at the point comes with it (`under`), asked before anything is pressed there.
+   */
+  async locate(query: CdpQuery, options: { look?: boolean } = {}): Promise<CdpLocated | undefined> {
     if (query.selector || query.text || query.name) {
-      const found = await this.evaluate<CdpLocated | null>(`${LOCATE}(${JSON.stringify({ selector: query.selector, text: query.text, name: query.name, role: query.role })})`)
+      const found = await this.evaluate<CdpLocated | null>(`${LOCATE}(${JSON.stringify({ selector: query.selector, text: query.text, name: query.name, role: query.role, ...(options.look ? { look: true } : {}) })})`)
       if (found) return found
       if (!query.point) return undefined
     }
-    return query.point ? { x: query.point.x, y: query.point.y, frame: { x: query.point.x, y: query.point.y, width: 0, height: 0 } } : undefined
+    if (!query.point) return undefined
+    return { x: query.point.x, y: query.point.y, frame: { x: query.point.x, y: query.point.y, width: 0, height: 0 }, ...(options.look ? { under: await this.under(query.point) } : {}) }
+  }
+
+  /**
+   * What the page has at a point of its viewport, in CSS pixels, for a click that names no element (LOOK). A read:
+   * nothing is sent to the page's input. A page that answers with anything but the look is taken to have said
+   * nothing of the point.
+   */
+  async under(point: Point): Promise<PageUnder> {
+    const seen = await this.evaluate<PageUnder | null>(`${LOOK}(${SECRET_FIELD})(${Number(point.x)}, ${Number(point.y)}, null)`)
+    return seen !== null && typeof seen === 'object' && !Array.isArray(seen) ? seen : {}
   }
 
   /**

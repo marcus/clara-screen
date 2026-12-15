@@ -521,7 +521,8 @@ test('keys, typed text and held modifiers reach a page as a keyboard and mouse w
   await session.act(agent, { act: 'click', window, target: { point: { x: 40, y: 30 } }, mods: ['shift'] })
   await session.act(agent, { act: 'drag', window, target: { point: { x: 10, y: 10 } }, to: { point: { x: 22, y: 10 } }, mods: ['opt', 'cmd'] })
   await session.act(agent, { act: 'scroll', window, target: { point: { x: 40, y: 30 } }, dy: 1, mods: ['ctrl'] })
-  assert.deepEqual(sent.splice(0, 3), ['mouseMoved 40,30 8', 'mousePressed 40,30 8', 'mouseReleased 40,30 8'])
+  // A click asks the page what is at its point before it presses there.
+  assert.deepEqual(sent.splice(0, 4), ['Runtime.evaluate', 'mouseMoved 40,30 8', 'mousePressed 40,30 8', 'mouseReleased 40,30 8'])
   assert.ok(sent.slice(0, -1).every(s => s.endsWith(' 5')) && sent.length === 16, 'every event of the drag holds option and command')
   assert.equal(sent.pop(), 'mouseWheel 40,30 2')
   sent.length = 0
@@ -2319,5 +2320,132 @@ test('a real page: a filter takes a name as it is typed and a role as a window r
     assert.deepEqual([(await page.locate({ name: 'Decks', role: 'AXHeading' }))?.tag, (await page.locate({ name: 'Book', role: 'textfield' }))?.tag, (await page.locate({ name: 'Book' }))?.tag], ['h4', 'textarea', 'input'])
     // The number a read prints as the name of a control the page built is a name a target finds it by.
     assert.deepEqual([(await page.locate({ name: '50' }))?.tag, (await page.locate({ name: '50' }))?.text], ['ferry-slider', '50'])
+  } finally { await chrome.stop() }
+})
+
+// A click over DevTools looks at its point first
+
+test('a click over DevTools asks the page what is at its point before the press: one that would land on something else, or on a password field, is not sent', async () => {
+  // What the page says it has at the point of the click that comes next.
+  let under: Record<string, unknown> = {}
+  const { page, heard } = scriptedPage(call => {
+    if (call.method !== 'Runtime.evaluate') return {}
+    const asked = String(call.params.expression)
+    if (asked.includes('"look":true')) return { result: { value: { x: 60, y: 22, frame: { x: 0, y: 12, width: 120, height: 20 }, tag: 'button', text: 'Save', under } } }
+    return asked.startsWith('(secret =>') ? { result: { value: under } } : onePage(call)
+  })
+  const registry = new CapabilityRegistry()
+  const window = registry.attachCdp(page)
+  const session = new DesktopSession({ registry })
+  // The input the page was sent since the last look at it.
+  let seen = 0
+  const input = () => { const all = heard().flat().filter(call => !/^(Runtime|Page)\./.test(call)); const fresh = all.slice(seen); seen = all.length; return fresh }
+  const save = { verb: 'click', window, target: { selector: '#save' }, strategy: 'cdp' } as const
+  const meant = async (how: object = {}) => {
+    const result = await session.intent(agent, { ...save, ...how })
+    return [result.ok, result.error?.code, result.error?.retryable, result.sent, result.error?.detail, result.triedBackends, input()]
+  }
+  const acted = async (how: object = {}) => {
+    const error = await session.act(agent, { act: 'click', window, target: { point: { x: 60, y: 22 } }, ...how }).then(() => undefined, (thrown: unknown) => thrown as ScreenRefusal)
+    return [error?.code, error?.retryable, error?.sent, error?.detail, error?.message, input()]
+  }
+  const field = 'To act on the field, name it: an intent with a selector or its label, and strategy cdp'
+
+  // Something else is over the middle of the element. A click of any button or count is not sent, and says what is there.
+  under = { covered: true, cover: { role: 'a', label: 'Island route' }, name: 'button "Save"' }
+  const covered = [false, 'bad_point', false, false, { point: { x: 60, y: 22 }, reason: 'covered', cover: { role: 'a', label: 'Island route' } }, ['cdp'], []]
+  for (const how of [{}, { button: 'right' }, { count: 2 }]) assert.deepEqual(await meant(how), covered, JSON.stringify(how))
+  assert.equal((await session.intent(agent, save)).error?.message, 'a "Island route" is over the middle of button "Save", so a click there would go to it; nothing was clicked. Click that instead if it is what you mean, or scroll button "Save" clear of it')
+
+  // A password field over it is not named, and neither is one inside the element at its middle.
+  under = { covered: true, secure: true, cover: { role: 'input', label: 'Passphrase' }, name: 'button "Save"' }
+  assert.deepEqual(await meant(), [false, 'bad_point', false, false, { point: { x: 60, y: 22 }, reason: 'secure_field' }, ['cdp'], []])
+  assert.equal((await session.intent(agent, save)).error?.message, `a password field is over the middle of button "Save", so a click there would go to it; nothing was clicked. ${field}, or scroll button "Save" clear of it`)
+  under = { secure: true, name: 'form "Sign in"' }
+  assert.deepEqual(await meant({ count: 2 }), [false, 'bad_point', false, false, { point: { x: 60, y: 22 }, reason: 'secure_field' }, ['cdp'], []])
+  assert.equal((await session.intent(agent, save)).error?.message, `a password field is at the middle of form "Sign in", so a click there would go to it; nothing was clicked. ${field}`)
+
+  // A click at a bare point names no element, so nothing covers it. A password field under the point is not clicked
+  // blind, with any button, count or key held, by an act or by an intent.
+  under = { secure: true }
+  const blind = ['bad_point', false, false, { reason: 'secure_field' }, `a password field is under that point; nothing was clicked. ${field}`, []]
+  for (const how of [{}, { button: 'right' }, { count: 2 }, { mods: ['shift'] }, { act: 'press' }]) assert.deepEqual(await acted(how), blind, JSON.stringify(how))
+  assert.deepEqual(await meant({ target: { point: { x: 60, y: 22 } } }), [false, 'bad_point', false, false, { point: { x: 60, y: 22 }, reason: 'secure_field' }, ['cdp'], []])
+
+  // What a page says of itself is held to its limits here too: a role to 40 characters, a label to 512 bytes whole
+  // and to 40 characters in the sentence.
+  under = { covered: true, cover: { role: 'r'.repeat(90), label: 'é'.repeat(600) }, name: 'button "Save"' }
+  const long = (await session.intent(agent, save)).error
+  const cover = long?.detail?.cover as { role: string; label: string }
+  assert.deepEqual([cover.role.length, Buffer.byteLength(cover.label), cover.label.length], [40, 512, 256])
+  assert.ok(long!.message.startsWith(`${'r'.repeat(40)} "${'é'.repeat(40)}" is over the middle of button "Save"`), long!.message)
+  input()
+
+  // A frame of another origin shows a page nothing of its inside. The click goes, and its reply says what was not looked at.
+  under = { unread: 'frame', name: 'iframe "Payment"' }
+  const framed = await session.intent(agent, save)
+  assert.deepEqual([framed.ok, framed.sent, framed.detail?.unlooked, framed.detail?.point, input()], [true, true, 'cross_origin_frame', { x: 60, y: 22 }, ['mouseMoved', 'mousePressed', 'mouseReleased']])
+  under = { unread: 'frame' }
+  const pointed = await session.act(agent, { act: 'click', window, target: { point: { x: 60, y: 22 } } })
+  assert.deepEqual([pointed.unlooked, pointed.sent, input()], ['cross_origin_frame', true, ['mouseMoved', 'mousePressed', 'mouseReleased']])
+
+  // Nothing in the way, or a page that says nothing of the point: the click goes as it did.
+  for (const said of [{}, { name: 'button "Save"' }, 'button "Save" 10,10 120x24'] as unknown[]) {
+    under = said as Record<string, unknown>
+    const went = await session.intent(agent, { ...save, button: 'right' })
+    assert.deepEqual([went.ok, went.detail?.unlooked, went.detail?.point, input()], [true, undefined, { x: 60, y: 22 }, ['mouseMoved', 'mousePressed', 'mouseReleased']], JSON.stringify(said))
+    assert.deepEqual([(await session.act(agent, { act: 'click', window, target: { point: { x: 60, y: 22 } }, count: 2 })).unlooked, input().length], [undefined, 5])
+  }
+})
+
+test('a real page: a click over DevTools on an element that something covers is not sent, through a shadow root and a frame of the page, and a frame of another origin is said not to have been looked into', needsChrome, async () => {
+  const chrome = await headlessChrome()
+  try {
+    const box = (left: number, top: number, height = 40) => `position: absolute; left: ${left}px; top: ${top}px; width: 200px; height: ${height}px`
+    const fills = 'position: absolute; left: 0; top: 0; width: 200px; height: 60px; border: 0; margin: 0'
+    const page = await chrome.open(`<!doctype html><title>Ferry booking</title><body style="margin: 0">
+      <button id="save" style="${box(20, 20)}">Save</button>
+      <a id="banner" href="#island" style="${box(0, 0, 80)}; width: 400px; background: white">Island route</a>
+      <button id="book" style="${box(20, 120)}"><span>Book</span></button>
+      <form id="signin" aria-label="Sign in" style="${box(20, 220, 60)}"><input type="password" aria-label="Passphrase" style="${fills}"></form>
+      <div id="card" role="group" aria-label="Card" style="${box(20, 320, 60)}"></div>
+      <iframe id="same" title="Crew sign-in" style="${box(20, 420, 60)}; border: 0" srcdoc="<input type='password' style='${fills}'>"></iframe>
+      <iframe id="other" title="Payment" style="${box(260, 420, 60)}; border: 0" src="data:text/html,<button style='${fills}'>Pay</button>"></iframe>
+      <script>
+        const clicks = []
+        window.__clicks = () => clicks.splice(0)
+        for (const id of ['save', 'banner', 'book']) document.getElementById(id).addEventListener('click', () => clicks.push(id))
+        document.getElementById('banner').addEventListener('click', event => event.preventDefault())
+        document.getElementById('card').attachShadow({ mode: 'open' }).innerHTML = '<input type="password" style="${fills}">'
+      </script>`)
+    const registry = new CapabilityRegistry()
+    const window = registry.attachCdp(page)
+    const session = new DesktopSession({ registry })
+    const clicks = () => page.evaluate<string[]>('window.__clicks()')
+    const meant = async (selector: string, how: object = {}) => {
+      const result = await session.intent(agent, { verb: 'click', window, target: { selector }, strategy: 'cdp', ...how })
+      return [result.ok, result.error?.code, result.error?.detail?.reason, result.error?.detail?.cover, result.sent, result.detail?.unlooked, await clicks()]
+    }
+    // The link lies over the button's middle: a click there would follow the link. None is sent, with any button or count.
+    for (const how of [{}, { button: 'right' }, { count: 2 }]) {
+      assert.deepEqual(await meant('#save', how), [false, 'bad_point', 'covered', { role: 'a', label: 'Island route' }, false, undefined, []], JSON.stringify(how))
+    }
+    assert.match((await session.intent(agent, { verb: 'click', window, target: { selector: '#save' }, strategy: 'cdp' })).error!.message, /^a "Island route" is over the middle of button "Save", so a click there would go to it; nothing was clicked\. /)
+    // What is inside the element is the element: the text of a button is no cover.
+    assert.deepEqual(await meant('#book'), [true, undefined, undefined, undefined, true, undefined, ['book']])
+    // A password field at the middle of what was named is not clicked blind: in the page's own tree, inside a shadow
+    // root, and inside a frame of the page's own origin.
+    for (const selector of ['#signin', '#card', '#same']) assert.deepEqual(await meant(selector), [false, 'bad_point', 'secure_field', undefined, false, undefined, []], selector)
+    // Named itself, the field takes the click.
+    assert.deepEqual((await meant('#signin input')).slice(0, 2), [true, undefined])
+    // A frame of another origin: the page cannot say what is in it. The click goes, and says so.
+    assert.deepEqual(await meant('#other'), [true, undefined, undefined, undefined, true, 'cross_origin_frame', []])
+    // A click at a bare point names no element. It goes to whatever is there, the link included, and never to a password field.
+    const at = async (selector: string) => { const found = (await page.locate({ selector }))!; return { point: { x: found.x, y: found.y } } }
+    const blind = await session.act(agent, { act: 'click', window, target: await at('#signin'), mods: ['shift'] }).then(() => undefined, (error: unknown) => error as ScreenRefusal)
+    assert.deepEqual([blind?.code, blind?.retryable, blind?.sent, blind?.detail], ['bad_point', false, false, { reason: 'secure_field' }])
+    await session.act(agent, { act: 'click', window, target: await at('#save') })
+    assert.deepEqual(await clicks(), ['banner'])
+    assert.equal((await session.act(agent, { act: 'click', window, target: await at('#other') })).unlooked, 'cross_origin_frame')
   } finally { await chrome.stop() }
 })

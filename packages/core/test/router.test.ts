@@ -423,6 +423,18 @@ test('a click that was delivered ends the intent while its control still reads c
   assert.deepEqual(log.filter(l => l.startsWith('click')), [])
 })
 
+test('something over the element on its page ends the intent as well: the routes after DevTools click nothing', async () => {
+  // A click of two has no accessibility form, so it starts with the page. The page says that a link lies over the
+  // button's middle. Nothing is clicked there, and no pointer event or foreground click is sent in its place.
+  const under = { covered: true as const, cover: { role: 'a', label: 'Island route' }, name: 'button "Save"' }
+  const { cdp, log } = fakePage({ locate: () => ({ x: 100, y: 50, frame: { x: 60, y: 40, width: 80, height: 20 }, under }) })
+  const { desktop, router } = setup({ page: cdp })
+  const r = await router.click(MAIL, { name: 'Save', role: 'button' }, { count: 2 })
+  assert.deepEqual([r.ok, r.triedBackends, r.error?.code, r.error?.retryable, r.error?.detail?.reason, r.error?.detail?.cover, r.sent],
+    [false, ['cdp'], 'bad_point', false, 'covered', { role: 'a', label: 'Island route' }, false])
+  assert.deepEqual([log.filter(l => l.startsWith('click')), desktop.calls.filter(c => c.op === 'act')], [[], []])
+})
+
 test('something over the target ends the intent: no route clicks what covers it', async () => {
   // The text of a card under its stretched link. Nothing presses a text, and the pointer event is refused because
   // the link is what a click there reaches. The real pointer would click the link just the same.

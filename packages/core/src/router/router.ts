@@ -9,7 +9,7 @@
  */
 import { AX_CHOICE_ROLES, awayFromView, choiceTarget, parseAxText } from '../capabilities/ax-backend.ts'
 import type { AxReveal } from '../capabilities/ax-backend.ts'
-import { CdpVlaSurface, pagePoint, sentPartWay } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, clickRefusal, pagePoint, sentPartWay } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
 import { HelperVlaSurface, neverWritten, replyLost } from '../capabilities/helper-port.ts'
@@ -1060,10 +1060,19 @@ export class IntentRouter {
         run: async () => {
           const cdp = r.cdpFor(window)!
           const [query] = await this.cdpQueries(window, ctx, t)
-          const at = await cdp.locate(query!)
+          // The page says what it has at the point before anything is pressed there, as the helper looks under the
+          // middle of a ref: a click of any button or count that would land on something else, or on a password
+          // field, is not sent, and ends the intent as it does on the helper's routes. No other route reaches the
+          // element past what is over it.
+          const at = await cdp.locate(query!, { look: true })
           if (!at) return notFound(describeTarget(t) ?? 'the element')
+          const point = { x: at.x, y: at.y }
+          const elsewhere = clickRefusal(at.under)
+          if (elsewhere) return { ok: false, code: 'bad_point', message: elsewhere.message, terminal: true, retryable: false, unsent: true, detail: { point, ...elsewhere.detail } }
+          // A frame of another origin shows a page nothing of its inside: the click goes, and says what was not looked at.
+          const known = { point, ...(at.under?.unread === 'frame' ? { unlooked: 'cross_origin_frame' } : {}) }
           // A click that a dialog kept from going out is refused by the page, and one that went out in part says so: neither is a click that was sent.
-          return sent('cdp', cdp.click(at.x, at.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }).then(() => undefined), { point: { x: at.x, y: at.y } })
+          return sent('cdp', cdp.click(at.x, at.y, { ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }).then(() => undefined), known)
         },
       },
       vla: {

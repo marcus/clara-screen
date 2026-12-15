@@ -13,7 +13,7 @@ import { mkdir, readdir, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
-import { CdpVlaSurface, pagePoint, replyTaken, sentPartWay, untilStopped } from '../capabilities/cdp-backend.ts'
+import { CdpVlaSurface, clickRefusal, pagePoint, replyTaken, sentPartWay, untilStopped } from '../capabilities/cdp-backend.ts'
 import { modifierFlags, parseKeys } from '../capabilities/cdp-keys.ts'
 import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
@@ -360,6 +360,11 @@ export interface SessionActResult extends ActResult {
   combosSent?: number
   /** For a `dialog` act: the dialog that was answered, and how. */
   answered?: PageDialog & { accepted: boolean }
+  /**
+   * For a click over DevTools: its point lies in a frame of another origin, which a page cannot look into. The
+   * click was sent, and what it landed on in the frame was not looked at first, as it is everywhere else on a page.
+   */
+  unlooked?: 'cross_origin_frame'
   matchedMenu?: string
   /** The named target was not in view: a second read found it past the visible part of the window. */
   offscreen?: true
@@ -3786,9 +3791,20 @@ export class DesktopSession {
       }
     }
     let answered: SessionActResult['answered']
+    let unlooked: SessionActResult['unlooked']
     switch (request.act) {
       case 'dialog': answered = { ...await page.answerDialog(request.name === 'accept', request.text), accepted: request.name === 'accept' }; break
-      case 'click': case 'press': { const p = await point(request.target, 'target'); sent = await page.click(p.x, p.y, { ...(request.button ? { button: request.button } : {}), ...(request.count ? { count: request.count } : {}), ...modifiers }); break }
+      case 'click': case 'press': {
+        const p = await point(request.target, 'target')
+        // The page says what it has at the point before anything is pressed there. A password field is not clicked
+        // blind, with any button, count or key held, as a click at a point is not on the helper's routes.
+        const under = await page.under(p)
+        const elsewhere = clickRefusal(under)
+        if (elsewhere) throw elsewhere
+        if (under.unread === 'frame') unlooked = 'cross_origin_frame'
+        sent = await page.click(p.x, p.y, { ...(request.button ? { button: request.button } : {}), ...(request.count ? { count: request.count } : {}), ...modifiers })
+        break
+      }
       case 'drag': { const from = await point(request.target, 'target'), to = await point(request.path?.at(-1) ?? request.to, 'to'); sent = await page.drag(from, to, modifiers); break }
       case 'scroll': { const p = await point(request.target, 'target'), k = request.unit === 'pixel' ? 1 : 40; await page.wheel(p.x, p.y, (request.dx ?? 0) * k, (request.dy ?? 0) * k, held); break }
       case 'type': await aimed(() => page.type(request.text ?? '', request.confirm ? { confirm: true } : {}), { typedChars: 0 }); break
@@ -3804,7 +3820,7 @@ export class DesktopSession {
     // A dialog is open: all of the act went out, and the page now waits on the answer. What the act wrote is said
     // beside it. An act that a dialog kept from going out whole was refused above, by the page.
     const dialog = page.dialog
-    return { methodUsed: 'cdp', raw: {}, ...(answered ? { answered } : {}), ...(dialog ? { dialog, ...sent } : {}) }
+    return { methodUsed: 'cdp', raw: {}, ...(answered ? { answered } : {}), ...(unlooked ? { unlooked } : {}), ...(dialog ? { dialog, ...sent } : {}) }
   }
 
   /**
