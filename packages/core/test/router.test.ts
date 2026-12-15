@@ -3948,6 +3948,148 @@ test('a read of a browser window without its page says why in its result, and is
   assert.equal('noPage' in await session.ax(alice, { window: MAIL, fresh: true }), false)
 })
 
+/**
+ * A browser's window whose page comes and goes in what the helper reads. `run` scripts the reads that follow, one
+ * entry for each and the last for every read after it: `button`, the page is in the tree and holds a `Send order`
+ * button; `noPage`, the page is not in it and the helper says why. The toolbar's `Back` button is in every read.
+ */
+function browserRig() {
+  const rig = sessionFor()
+  const toolbar = 'e2 AXButton "Back" press @6,46 34×34'
+  type Read = { button?: true; noPage?: Record<string, unknown> }
+  let script: Read[] = [{}], at = 0
+  const now = (): Read => script[Math.min(at, script.length - 1)]!
+  rig.desktop.tree = () => now().button ? `${toolbar}\n  e9 AXButton "Send order" press @20,300 120×24` : toolbar
+  const request = rig.desktop.request.bind(rig.desktop)
+  rig.desktop.request = async (op, fields) => {
+    const reply = await request(op, fields)
+    if (op !== 'ax_tree') return reply
+    const { noPage } = now()
+    at++
+    return noPage ? { ...reply, no_page: noPage } : reply
+  }
+  return { ...rig, toolbar, run: (reads: Read[]) => { script = reads; at = 0 } }
+}
+/** What the helper says of a page it asked for and did not get in time, and of one in a window that window 12 covers. */
+const PAGE_ASKED = { reason: 'page_asked', retryable: true }
+const PAGE_HIDDEN = { reason: 'page_hidden', retryable: false, occludedBy: [NOTES] }
+const PAGE_HIDDEN_RAW = { reason: 'page_hidden', retryable: false, occluded_by: [NOTES] }
+
+test('a browser window read without its page shows nothing gone: a gone wait goes on, and ends by saying why it cannot tell', async () => {
+  const { session, run } = browserRig()
+  // The button is there. The app stops giving its pages, and the page is not back when the helper's wait ends. It
+  // comes back with the button still on it, and then the button goes: that last read is the one that says so.
+  run([{ button: true }, { noPage: PAGE_ASKED }, { button: true }, {}])
+  const gone = await session.ax(alice, { window: MAIL, exactName: 'Send order', gone: true, waitMs: 5000 })
+  assert.deepEqual([gone.gone, gone.reads, gone.refs, 'noPage' in gone, 'neverSeen' in gone], [true, 4, 0, false, false])
+
+  // The budget ends on a read without the page: the wait cannot tell, and says why. A page just asked for may come,
+  // so the same wait may tell. One in a window that is not showing does not come.
+  for (const [raw, noPage, why] of [[PAGE_ASKED, PAGE_ASKED, /was asked for them again, and the page had not come/], [PAGE_HIDDEN_RAW, PAGE_HIDDEN, /is not showing \(covered by window 12\)/]] as const) {
+    run([{ noPage: raw }])
+    await assert.rejects(session.ax(alice, { window: MAIL, exactName: 'Send order', gone: true, waitMs: 0 }), (e: any) => {
+      assert.equal(e.code, 'timeout')
+      assert.match(e.message, /^Window 11 was read without its page when the AX wait budget ended, so the wait cannot tell whether the element is gone: /)
+      assert.match(e.message, why)
+      assert.deepEqual([e.retryable, e.detail.reason, e.detail.noPage, e.detail.reads, e.detail.window], [noPage.retryable, noPage.reason, noPage, 1, MAIL])
+      return true
+    })
+  }
+  // What such a read does list is there: the toolbar's button is still there, page or no page.
+  run([{ noPage: PAGE_HIDDEN_RAW }])
+  await assert.rejects(session.ax(alice, { window: MAIL, exactName: 'Back', gone: true, waitMs: 0 }), (e: any) =>
+    e.code === 'timeout' && /^A matching element was still there when the AX wait budget ended\./.test(e.message) && e.detail.matches === 1)
+  // A wait for an element to show ends as it always did, and says that the last read had no page in it.
+  run([{ noPage: PAGE_ASKED }])
+  await assert.rejects(session.ax(alice, { window: MAIL, exactName: 'Send order', waitMs: 0 }), (e: any) => {
+    assert.equal(e.code, 'timeout')
+    assert.equal(e.message, 'No matching element appeared within the AX wait budget. The last read had no page in it: the app had stopped giving its pages to accessibility and was asked for them again, and the page had not come into the tree when the read ended.')
+    assert.deepEqual([e.retryable, e.detail.noPage], [true, PAGE_ASKED])
+    return true
+  })
+  // With the page in the tree nothing is added to either.
+  run([{}])
+  await assert.rejects(session.ax(alice, { window: MAIL, exactName: 'Send order', waitMs: 0 }), (e: any) =>
+    e.message === 'No matching element appeared within the AX wait budget.' && !('noPage' in e.detail))
+  await session.close()
+})
+
+test('a check on a browser window read without its page is inconclusive for what that read cannot show, and says why', async () => {
+  const { session, run } = browserRig()
+  const press = { window: MAIL, act: 'press', target: { ref: 'e2' } } as const
+  // The press may have closed the order form, or the page may only be out of the tree: the read cannot say which.
+  run([{ noPage: PAGE_ASKED }])
+  const open = await session.act(alice, { ...press, expect: { ax: { exactName: 'Send order', exists: false }, waitMs: 0 } })
+  assert.deepEqual([open.ok, open.error?.code, open.verification?.outcome, open.verification?.checks, open.verification?.reason, open.verification?.matches, open.verification?.noPage],
+    [false, 'inconclusive', 'inconclusive', { exists: 'inconclusive' }, 'page_asked', 0, PAGE_ASKED])
+  assert.match(open.error!.message, /^Postcondition not checked: the read had no page in it, so it cannot show that the element is gone, or that it is the only one: the app had stopped giving its pages to accessibility and was asked for them again, and the page had not come into the tree when the read ended\. The press was delivered/)
+  assert.deepEqual([open.error?.detail?.reason, open.error?.detail?.noPage], ['page_asked', PAGE_ASKED])
+  // A check that needs the element to be there is not failed by such a read either.
+  const needed = await session.act(alice, { ...press, expect: { ax: { exactName: 'Send order' }, waitMs: 0 } })
+  assert.deepEqual([needed.ok, needed.error?.code, needed.verification?.checks, needed.verification?.reason], [false, 'inconclusive', { exists: 'inconclusive' }, 'page_asked'])
+
+  // What the read did find is there: the toolbar's button exists, page or no page.
+  run([{ noPage: PAGE_HIDDEN_RAW }])
+  const there = await session.act(alice, { ...press, expect: { ax: { exactName: 'Back' }, waitMs: 0 } })
+  assert.deepEqual([there.ok, there.verification?.outcome, there.verification?.checks, there.verification?.matches, there.verification?.noPage], [true, 'verified', { exists: 'verified' }, 1, PAGE_HIDDEN])
+  const stays = await session.act(alice, { ...press, expect: { ax: { exactName: 'Back', exists: false }, waitMs: 0 } })
+  assert.deepEqual([stays.ok, stays.error?.code, stays.verification?.checks], [false, 'no_effect', { exists: 'failed' }])
+  // Its state is not read off it: the page may hold another element of that name, and the read would then not say
+  // which one it is the state of.
+  const state = await session.act(alice, { ...press, expect: { ax: { exactName: 'Back', focused: false }, waitMs: 0 } })
+  assert.deepEqual([state.ok, state.error?.code, state.verification?.checks, state.verification?.reason, state.verification?.ref], [false, 'inconclusive', { exists: 'verified', focused: 'inconclusive' }, 'page_hidden', undefined])
+  assert.match(state.error!.message, /the window is not showing \(covered by window 12\), and the app builds no accessibility tree for a page then: show part of the window, or read the page over DevTools\. The press was delivered/)
+
+  // The page comes back within the check's wait, without the button: verified, by the read that had the page.
+  run([{ noPage: PAGE_ASKED }, {}])
+  const later = await session.act(alice, { ...press, expect: { ax: { exactName: 'Send order', exists: false }, waitMs: 3000 } })
+  assert.deepEqual([later.ok, later.verification?.outcome, later.verification?.reads, 'noPage' in later.verification!], [true, 'verified', 2, false])
+  await session.close()
+})
+
+test('an act by name on a browser window read without its page is refused with why the page is not there, and nothing is sent', async () => {
+  const { desktop, registry, session, toolbar, run } = browserRig()
+  const press = (exactName: string) => session.act(alice, { window: MAIL, act: 'press', target: { exactName } })
+  // The name is an element of the page, and the page is out of the tree: that is not "no such element".
+  run([{ noPage: PAGE_ASKED }])
+  await assert.rejects(press('Send order'), (e: any) => {
+    assert.equal(e.code, 'stale_ref')
+    assert.equal(e.message, 'No element is named "Send order" in what was read, and the window\'s page was not in it: the app had stopped giving its pages to accessibility and was asked for them again, and the page had not come into the tree when the read ended. The same call may find it.')
+    assert.deepEqual([e.retryable, e.sent, e.detail.reason, e.detail.noPage, e.detail.matches, e.detail.window], [true, false, 'page_asked', PAGE_ASKED, 0, MAIL])
+    return true
+  })
+  // One element of the toolbar has the name. A link of the page may have it too, so it is not taken for the one
+  // meant: its line comes back, and its ref is the way to it.
+  run([{ noPage: PAGE_HIDDEN_RAW }])
+  await assert.rejects(press('Back'), (e: any) => {
+    assert.equal(e.code, 'stale_ref')
+    assert.match(e.message, /^One element is named "Back" in what was read, and the window's page was not in it, where another may have the name: the window is not showing \(covered by window 12\).* If this one is meant, aim at it by its ref\.$/)
+    assert.deepEqual([e.retryable, e.sent, e.detail.reason, e.detail.noPage, e.detail.matches, e.detail.candidates], [false, false, 'page_hidden', PAGE_HIDDEN, 1, [toolbar]])
+    return true
+  })
+  assert.deepEqual(desktop.acts(), [], 'nothing was sent')
+
+  // An intent says the same before any route is tried, and whether the same call would end the same way.
+  const router = new IntentRouter(registry, { scrollSettleMs: 0, focusSettleMs: 0 })
+  run([{ noPage: PAGE_ASKED }])
+  const asked = await router.click(MAIL, { exactName: 'Send order' })
+  assert.deepEqual([asked.ok, asked.error?.code, asked.error?.retryable, asked.error?.detail?.reason, asked.error?.detail?.noPage, asked.triedBackends], [false, 'not_found', undefined, 'page_asked', PAGE_ASKED, []])
+  assert.match(asked.error!.message, /^No element is named "Send order" in what was read, and the window's page was not in it: /)
+  run([{ noPage: PAGE_HIDDEN_RAW }])
+  const hidden = await router.click(MAIL, { exactName: 'Back' })
+  assert.deepEqual([hidden.ok, hidden.error?.code, hidden.error?.retryable, hidden.error?.detail?.reason, hidden.error?.detail?.noPage, hidden.triedBackends], [false, 'not_found', false, 'page_hidden', PAGE_HIDDEN, []])
+  // Through the session it is the same answer.
+  const through = await session.intent(alice, { window: MAIL, verb: 'click', target: { exactName: 'Back' } })
+  assert.deepEqual([through.ok, through.error?.code, through.error?.retryable, through.error?.detail?.reason], [false, 'not_found', false, 'page_hidden'])
+  assert.deepEqual(desktop.acts(), [], 'and nothing was sent')
+
+  // With the page in the tree the name is one element, and the act goes to it.
+  run([{ button: true }])
+  await press('Send order')
+  assert.deepEqual(desktop.of('act').map(a => [a.act, a.target.ref]), [['press', 'e9']])
+  await session.close()
+})
+
 test('the readonly profile observes but denies every act', async () => {
   const { desktop, session } = sessionFor({ config: { defaultProfile: 'readonly' } })
   assert.equal((await session.windows(alice)).length, 4)
@@ -5487,6 +5629,16 @@ test('a call that is refused before any of its input went out leaves no lease be
     // A reason that says the same call would be refused again says that nothing was sent, whatever `retryable` says.
     ['a control that is disabled', async ({ desktop, session }) => {
       desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'e3 (button "Save") is disabled; nothing was done', retryable: false, reason: 'disabled' }) }
+      await session.act(alice, press)
+    }, 'unavailable'],
+    // Text that named no element, held back because the page of a browser's window is out of the tree: the helper
+    // could not read what has the keyboard, and sent nothing. A page just asked for may be there the next time.
+    ['text with no element named while the page was just asked for', async ({ desktop, session }) => {
+      desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'Ferry Desk was not giving its pages to accessibility and has been asked for them; nothing was typed', retryable: true, input_sent: false, reason: 'page_asked', no_page: { reason: 'page_asked', retryable: true } }) }
+      await session.act(alice, press)
+    }, 'unavailable'],
+    ['text with no element named while the window is covered', async ({ desktop, session }) => {
+      desktop.onAct = () => { throw refusalFromHelper({ ok: false, error: 'failed', detail: 'other windows cover window 11; nothing was typed', retryable: false, input_sent: false, reason: 'page_hidden', no_page: { reason: 'page_hidden', retryable: false } }) }
       await session.act(alice, press)
     }, 'unavailable'],
     ['a ref that something covers', async ({ desktop, session }) => {
@@ -11203,6 +11355,7 @@ test('a field is gone only when a fresh, whole read of the window has none of it
     ['a read with rows it did not list', { named: () => ({ text: '', refs: 0, truncated: false, omitted: 40, cached: false, window: MAIL, generation: 1 }) }],
     ['a read from before the confirm', { named: () => ({ text: '', refs: 0, truncated: false, cached: true, window: MAIL, generation: 1 }) }],
     ['a read of another window', { named: () => ({ text: '', refs: 0, truncated: false, cached: false, window: NOTES, generation: 1 }) }],
+    ["a read of a browser's window without its page", { named: () => ({ text: '', refs: 0, truncated: false, cached: false, window: MAIL, generation: 1, no_page: { reason: 'page_asked', retryable: true } }) }],
     ['a helper that did not say what it acted on', { silent: ['acted'] }],
     ['a password field, which the helper leaves unnamed', { field: { role: 'AXSecureTextField', secure: true } }],
   ]

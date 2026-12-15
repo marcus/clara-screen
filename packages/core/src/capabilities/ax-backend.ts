@@ -6,6 +6,8 @@ import { ScreenRefusal } from '../types.ts'
 import type { Frame } from '../types.ts'
 import type { ScreenErrorCode } from '../types.ts'
 import type { AxTreeOptions, AxTreeReply, HelperClient } from './helper-port.ts'
+import { withoutPage } from './helper-port.ts'
+import type { NoPage } from './helper-port.ts'
 import type { ActResult, BackendHealth, BlockedBy, CapabilityBackend, SurfaceTarget } from './types.ts'
 
 /** What is open over a window. A menu is on top of a popover, which is on top of a sheet or a dialog. */
@@ -244,11 +246,20 @@ export function awayFromView(found: AxFound, named: { name?: string; role?: stri
  * Why a name is not one element: what to say, how many it fits, and up to AX_CANDIDATES of their lines.
  * `offscreen`: nothing in view matched, and these are what a look past the visible part of the window found.
  */
-export interface AxUnresolved { message: string; detail: { matches: number; truncated?: boolean; candidates?: string[]; offscreen?: true } }
+export interface AxUnresolved {
+  message: string
+  /**
+   * `noPage`, with its `reason` beside it: the read was of a browser's window and had no page in it, so it does not
+   * show that no element has the name, nor that the one it found is the only one.
+   */
+  detail: { matches: number; truncated?: boolean; candidates?: string[]; offscreen?: true; reason?: string; noPage?: NoPage }
+  /** Whether the same call may find the element. Said only for a read with no page in it. */
+  retryable?: boolean
+}
 /** The matches of a search, best first. `truncated`: the read that listed them was cut short, so there may be more. */
 interface AxSearch { found: AxNode[]; truncated: boolean }
 /** A read by exact name, as the helper answered it. */
-export interface AxNamedRead { window: number; text: string; refs: number; truncated: boolean; uniqueRef?: string; generation?: number; cached?: boolean; timedOut?: boolean; offscreen?: number }
+export interface AxNamedRead { window: number; text: string; refs: number; truncated: boolean; uniqueRef?: string; generation?: number; cached?: boolean; timedOut?: boolean; offscreen?: number; noPage?: NoPage }
 
 /**
  * Whether a read by exact name found nothing in view and left elements outside the visible part of the window: the
@@ -265,21 +276,39 @@ export function leftOutOfView(read: AxNamedRead, window: number): boolean {
  * A read that falls short of that says neither "none" nor "one" and is refused in the words it always was, with
  * what it fell short by when it was cut or ran out of time. A whole read says which: no element has the name, or
  * this many do. The lines of the ones it counted come back with it.
+ *
+ * A read of a browser's window that has no page in it (`noPage`) is whole and lists nothing of the page. It says
+ * neither "none" nor "one" either: the name may be an element of the page, and the one element it found outside
+ * the page may share the name with one in it. Such a read is refused with why the page is not there, as `reason`
+ * and `noPage` in the detail, and `retryable` says whether the same call may find the element.
  */
 export function exactAxTarget(read: AxNamedRead, query: { window: number; exactName: string; role?: string }): AxFound | AxUnresolved {
   const nodes = parseAxText(read.text), lines = nodes.map(axLine)
   const here = read.window === query.window
   const whole = here && !read.truncated && !read.timedOut && !read.cached && Number.isInteger(read.generation)
-  if (whole && read.refs === 1 && read.uniqueRef) {
+  // What a whole read without its page leaves open: that none has the name, or that the one found is the only one.
+  const noPage = whole && read.refs <= 1 ? read.noPage : undefined
+  if (whole && !noPage && read.refs === 1 && read.uniqueRef) {
     const at = nodes.findIndex(n => n.ref === read.uniqueRef)
     return { ref: read.uniqueRef, ...(at >= 0 ? { line: lines[at]! } : {}), ...(nodes[at]?.offscreen ? { offscreen: true as const } : {}) }
   }
   const named = `named ${JSON.stringify(query.exactName)}${query.role ? ` with role ${query.role}` : ''}`
+  const pageless = (): string => read.refs === 0
+    ? `No element is ${named} in what was read, and the window's page was not in it: ${withoutPage(noPage!)}.${noPage!.retryable ? ' The same call may find it.' : ''}`
+    : `One element is ${named} in what was read, and the window's page was not in it, where another may have the name: ${withoutPage(noPage!)}. If this one is meant, aim at it by its ref.`
   const message = here && read.refs > 1 ? `${read.refs}${read.truncated || read.timedOut ? ' or more' : ''} elements are ${named}. Aim at one by its ref${query.role ? '' : ', or narrow by role'}.`
+    : noPage ? pageless()
     : whole && read.refs === 0 ? `No element is ${named}. An exact name is the whole label, in the same case. Read the window for what is there.`
     : `No unique AX target${here && (read.truncated || read.timedOut) ? `: the read ${read.truncated ? 'was cut short' : 'ran out of time'} and may not list every match` : ''}. Read the window and narrow by role or use a ref.`
   // A read that counted nothing has no candidates, whatever its text is.
-  return { message, detail: { matches: read.refs, truncated: read.truncated, ...(read.refs > 0 && lines.length ? { candidates: lines.slice(0, AX_CANDIDATES) } : {}) } }
+  return {
+    message,
+    detail: {
+      matches: read.refs, truncated: read.truncated, ...(read.refs > 0 && lines.length ? { candidates: lines.slice(0, AX_CANDIDATES) } : {}),
+      ...(noPage ? { reason: noPage.reason, noPage } : {}),
+    },
+    ...(noPage ? { retryable: noPage.retryable } : {}),
+  }
 }
 
 /** Whether a label or a value of the node satisfies `test`, each compared as a name is (`fold`). */
@@ -693,13 +722,15 @@ export class AxBackend implements CapabilityBackend {
    * elements outside the visible part, one more past it. `ref`: exactly one element is that, under this ref now.
    * `gone`: a whole read found none, from a helper that says what a read left out of view. Nothing when the reads
    * do not settle it: several such elements, or a read that fell short (cut at its size limit, out of time, from a
-   * cache, of another window, with rows it did not list).
+   * cache, of another window, with rows it did not list, or of a browser's window without its page: `noPage`, where
+   * the element may be in the page that the read does not hold).
    */
   async again(window: number, role: string, label: string): Promise<{ ref: string } | { gone: true } | undefined> {
     const like = normaliseRole(role)
     const read = async (offscreen: boolean): Promise<{ refs: string[]; outside: boolean } | undefined> => {
       const reply = await this.helper.axTree({ window, role, ...(label ? { exactName: label } : {}), fresh: true, maxBytes: 65536, ...(offscreen ? { offscreen: true } : {}) })
       if (reply.window !== window || reply.truncated || reply.raw.cached || reply.raw.timed_out || Number(reply.raw.omitted) > 0 || !Number.isInteger(reply.raw.refs)) return undefined
+      if (reply.noPage) return undefined
       const nodes = parseAxText(reply.text)
       if (nodes.length < reply.refs) return undefined
       // By name the helper keeps the elements whose whole label it is. A read for a role alone lists every element

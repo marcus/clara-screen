@@ -13,6 +13,7 @@ import { CdpVlaSurface, pagePoint, sentPartWay } from '../capabilities/cdp-backe
 import type { CdpBackend, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
 import { HelperVlaSurface, neverWritten, replyLost } from '../capabilities/helper-port.ts'
+import { withoutPage } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry } from '../capabilities/registry.ts'
 import { countingSent } from '../capabilities/sent.ts'
 import { fieldHolds } from '../capabilities/ax-backend.ts'
@@ -367,6 +368,8 @@ export class IntentRouter {
   private static readonly UNCHECKED: Readonly<Record<string, (v: Verification) => string>> = {
     omitted: v => `the read left ${v.omitted ?? 'some'} rows unlisted, so it cannot show that the element is gone`,
     truncated: () => 'the read was cut at its size limit, so it cannot show that the element is gone, or that it is the only one',
+    page_asked: v => `the read had no page in it, so it cannot show that the element is gone, or that it is the only one${v.noPage ? `: ${withoutPage(v.noPage)}` : ''}`,
+    page_hidden: v => `the read had no page in it, so it cannot show that the element is gone, or that it is the only one${v.noPage ? `: ${withoutPage(v.noPage)}` : ''}`,
     cached: () => 'the helper answered from an earlier read',
     timed_out: () => 'the read ran out of time',
     unreadable: () => 'the read came back in a form that cannot be checked',
@@ -404,7 +407,7 @@ export class IntentRouter {
     const how = typeof receipt.how === 'string' && receipt.how !== 'unknown' ? ` by ${receipt.how}` : ''
     const did = receipt.effect === 'no_effect' ? ' and showed no effect of its own' : `${typeof receipt.effect === 'string' ? ` (effect ${receipt.effect})` : ''} and may have worked`
     return new ScreenRefusal('inconclusive', `Postcondition not checked: ${why}. The ${receipt.what} was delivered${how}${did}: ${verification.closed ? 'list the windows' : 'read the window'} again before sending more input.`,
-      { retryable: false, detail: { reason } })
+      { retryable: false, detail: { reason, ...(verification.noPage ? { noPage: verification.noPage } : {}) } })
   }
 
   // Verbs
@@ -829,7 +832,8 @@ export class IntentRouter {
     const found = t.exactName
       ? await ax.named(window, t.exactName, t.role, { offscreen: true })
       : await ax.only(window, { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }, { menubar: options.menubar, prefer: options.prefer, fresh: options.dropdown, offscreen: true })
-    if (found && !('ref' in found)) throw new Unresolved(found.message, found.detail)
+    // A read without its page that will not get one (a window that is not showing) would end the same way again.
+    if (found && !('ref' in found)) throw new Unresolved(found.message, found.detail, found.retryable === false)
     if (!found) return undefined
     if (options.dropdown) {
       // Validate the role before even scrolling. A ref given directly is checked by the helper.
@@ -870,8 +874,8 @@ export class IntentRouter {
       for (const [t, options] of aims) names.set(lookupKey(intent.window, t, options), { found: await this.lookUp(intent.window, t, options), at: this.now() })
     } catch (thrown) {
       if (!(thrown instanceof Unresolved)) return undefined
-      const { code, message, detail } = thrown.outcome
-      return { code, message, ...(detail ? { detail } : {}) }
+      const { code, message, retryable, detail } = thrown.outcome
+      return { code, message, ...(retryable !== undefined ? { retryable } : {}), ...(detail ? { detail } : {}) }
     }
     this.settled.set(ctx, names)
     return undefined

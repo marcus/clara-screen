@@ -261,6 +261,7 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
   const code = (HELPER_CODES.has(helperCode) ? helperCode : 'unavailable') as ScreenErrorCode
   const blockedBy = blockedByOf(message.blocked_by)
   const landedIn = landedInOf(message.landed_in)
+  const noPage = noPageOf(message.no_page)
   const text = typeof message.detail === 'string' ? message.detail : message.detail !== undefined ? JSON.stringify(message.detail) : `Clara Screen refused (${helperCode})`
   // `unavailable` alone reads as an outage when the helper is there and a control is disabled, a password field or
   // read-only. So the helper's `reason` leads the detail, and the sentence too unless the sentence already has its
@@ -290,6 +291,9 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
       ...(message.focus_press === true ? { focusPress: true } : {}),
       ...(landedIn ? { landedIn } : {}),
       ...(blockedBy ? { blockedBy } : {}),
+      // Text that named no element was not sent into a browser's window: its page is out of the accessibility
+      // tree, so what has the keyboard could not be read. The same words a read of the window carries.
+      ...(noPage ? { noPage } : {}),
       ...(typeof message.window === 'number' ? { window: message.window } : {}),
       ...(typeof message.page_sent === 'boolean' ? { pageSent: message.page_sent } : {}),
       ...(message.frame && typeof message.frame === 'object' ? { frame: frameOf(message.frame) } : {}),
@@ -647,6 +651,17 @@ export interface AxTreeOptions {
  * which a move is enough, or read the page over DevTools.
  */
 export interface NoPage { reason: string; retryable: boolean; occludedBy?: number[] }
+/**
+ * Why a read has no page in it, in words for a refusal or for a check that such a read leaves open, with the way on
+ * where it is the same for every caller. No full stop at its end. A reason this version does not know is named as
+ * it came.
+ */
+export function withoutPage(noPage: NoPage): string {
+  if (noPage.reason === 'page_asked') return 'the app had stopped giving its pages to accessibility and was asked for them again, and the page had not come into the tree when the read ended'
+  if (noPage.reason !== 'page_hidden') return `the helper gives ${noPage.reason} as the reason`
+  const covers = noPage.occludedBy?.length ? ` (covered by window${noPage.occludedBy.length > 1 ? 's' : ''} ${noPage.occludedBy.join(', ')})` : ''
+  return `the window is not showing${covers}, and the app builds no accessibility tree for a page then: show part of the window, or read the page over DevTools`
+}
 export interface AxTreeReply {
   text: string; refs: number; generation?: number; truncated: boolean; uniqueRef?: string; window: number
   /** Labels and values the text shows only in part, when the helper counts them. */

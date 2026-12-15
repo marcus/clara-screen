@@ -301,6 +301,11 @@ final class FakeMac: Platform {
   var onWebContent: ((WindowInfo) -> Void)?
   var webContentWaits = false
   func askForWebContent(in w: WindowInfo) -> Bool { webContentAsks.append(w.id); onWebContent?(w); return webContentWaits }
+  /// Why the window's page is not in its tree, when it is not, and what each act that asked was told: the window,
+  /// and whether its own ask had waited for the page.
+  var pageMissing: WebContent.Missing?
+  var missingPageAsks: [(window: UInt32, settling: Bool)] = []
+  func missingPage(in w: WindowInfo, settling: Bool) -> WebContent.Missing? { missingPageAsks.append((w.id, settling)); return pageMissing }
   /// The attributes an element names as its own, whatever a read of their value answers.
   var listed: [String: Set<String>] = [:]
   func listsAttribute(_ e: String, _ attribute: String) -> Bool { listed[e]?.contains(attribute) == true }

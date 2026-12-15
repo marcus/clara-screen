@@ -19,6 +19,7 @@ import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backen
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
 import type { AxTreeOptions, AxTreeReply, FrontTaken, HelperReadTextReply, OpenUrlReply, TextRow } from '../capabilities/helper-port.ts'
 import type { NoPage } from '../capabilities/helper-port.ts'
+import { withoutPage } from '../capabilities/helper-port.ts'
 import { CONNECTION_LOST, HelperVlaSurface, windowFromHelper } from '../capabilities/helper-port.ts'
 import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
@@ -122,6 +123,8 @@ export interface Verification {
    * Set whenever the outcome is `inconclusive`: why the first check that could not be made could not. One of the
    * words below, or the code of a refused read (`stale_ref`, `not_held`, `locked`).
    *   omitted, truncated: the read was cut, so it cannot show that an element is gone (or, truncated, the only one)
+   *   page_asked, page_hidden: the read was of a browser's window and had no page in it (`noPage` says why), so it
+   *     cannot show that an element is gone, or that the one it found is the only one
    *   cached, timed_out, unreadable, another_window, changed_under_read: the read itself settles nothing
    *   sheet_in_parent_window: the window is a sheet whose controls are listed in `sheetInParentWindow`
    *   ambiguous, inexact_match, not_found: no one element to read the state of
@@ -140,15 +143,22 @@ export interface Verification {
   /** The window was gone when the check was made. That verifies `ax.exists: false` and `window.closed: true`. */
   closed?: true
   sheetInParentWindow?: number
+  /**
+   * The check's read was of a Chromium browser's or an Electron app's window and had no page in it (see
+   * `AxResult.noPage`). An element it found is there. One it did not find is not shown to be gone, and a state is
+   * not read off the one it found, since the page may hold another of that name: those checks are `inconclusive`.
+   */
+  noPage?: NoPage
 }
 
 type AxObservation = { matches: number; ref?: string; generation?: number; value?: string; selected?: boolean; focused?: boolean; offscreen?: true }
 /**
  * What one look shows of the element an `expect.ax` names. `unread`: nothing, and why. Otherwise what it found, and
  * `cut` when the read left part of the window out: it then shows what is there, and cannot show what is not.
+ * `noPage`: the same of a browser's window read without its page, which is whole and holds nothing of the page.
  * `offscreen`: what it found lies outside the visible part of the window.
  */
-type AxLook = { unread: string; sheet?: number } | (AxObservation & { cut?: 'truncated' | 'omitted'; omitted?: number })
+type AxLook = { unread: string; sheet?: number } | (AxObservation & { cut?: 'truncated' | 'omitted'; omitted?: number; noPage?: NoPage })
 type OwnerSnapshot = { owner: WindowInfo; windows: WindowInfo[] }
 const sameOwner = (a: WindowInfo, b: WindowInfo) => a.pid === b.pid && a.bundle === b.bundle && !!a.systemChrome === !!b.systemChrome && a.panelFor === b.panelFor
 const openedSince = (before: OwnerSnapshot, after: WindowInfo[]) => {
@@ -1207,9 +1217,9 @@ function heldByAnotherClient(error: unknown): ScreenRefusal | undefined {
  * "Read a refusal", kind 1). `key_window` is one where it comes from the foreground: a panel whose sibling kept the
  * keyboard. Behind, it comes with `needs_foreground`, which is not read here at all.
  */
-const MAY_BE_SENT_AGAIN: ReadonlySet<unknown> = new Set([undefined, 'settable_unknown', 'state_unknown', 'focus_unknown', 'menu_unknown', 'key_window'])
+const MAY_BE_SENT_AGAIN: ReadonlySet<unknown> = new Set([undefined, 'settable_unknown', 'state_unknown', 'focus_unknown', 'menu_unknown', 'key_window', 'page_asked'])
 /** Its reasons for one it refused with nothing sent and would refuse again (kind 3). `selection_unconfirmed` is of that kind and is not here: a Select All may have gone before it. Nor is `blocked`, which comes with `needs_foreground`. */
-const REFUSED_AGAIN: ReadonlySet<unknown> = new Set(['disabled', 'not_settable', 'unsupported_action', 'secure_field', 'covered', 'focus_refused'])
+const REFUSED_AGAIN: ReadonlySet<unknown> = new Set(['disabled', 'not_settable', 'unsupported_action', 'secure_field', 'covered', 'focus_refused', 'page_hidden'])
 /**
  * Whether a refusal of the helper says that nothing of the call was sent to the window, as docs/architecture.md
  * reads one ("Read a refusal"): a reason of kind 3, or `retryable: true` with no reason or one of kind 1, and in
@@ -3034,8 +3044,11 @@ export class DesktopSession {
       const matched = result !== undefined && (outline ? result.text.trim() !== '' : result.refs > 0)
       if (!gone && result && matched && !result.cached) return { ...result, reads, waitedMs: elapsed() }
       seen ||= matched
-      // Gone is said only by a read that could have found the element: fresh, and not cut by bytes, nodes or time.
-      const whole = result !== undefined && !matched && !result.cached && !result.truncated && !result.timedOut
+      // Gone is said only by a read that could have found the element: fresh, not cut by bytes, nodes or time, and
+      // with the window's page in it. A browser's window read without its page (`noPage`) lists nothing of the page,
+      // so an element of the page is not in it whether it has gone or not: the wait goes on, and the next look asks
+      // the app again.
+      const whole = result !== undefined && !matched && !result.cached && !result.truncated && !result.timedOut && !result.noPage
       const left = waitMs - elapsed()
       // An element that was seen and is no longer listed has gone. One that never was may not have shown yet, as
       // right after the act that starts the work: the wait goes on looking for NEVER_SEEN_MS, or to the end of its
@@ -3044,10 +3057,17 @@ export class DesktopSession {
       if (gone && result && whole && unseenFor <= 0) return { ...result, gone: true, ...(seen ? {} : { neverSeen: true as const }), reads, waitedMs: elapsed() }
       // The last look is taken when the time is up, so a slow read's long rest costs none of the budget.
       if (left > 0) { await pause(Math.min(left, restAfter(this.now() - began), ...(gone && unseenFor > 0 ? [unseenFor] : [])), signal); continue }
-      const detail = { window: query.window, reads, waitedMs: elapsed(), ...(result ? { truncated: result.truncated } : {}) }
-      if (!gone) throw new ScreenRefusal('timeout', 'No matching element appeared within the AX wait budget.', { retryable: true, detail })
+      // Why the last read had no page in it, where it had none: that is not the same as nothing having matched.
+      const pageless = result?.noPage
+      const detail = { window: query.window, reads, waitedMs: elapsed(), ...(result ? { truncated: result.truncated } : {}), ...(pageless ? { noPage: pageless } : {}) }
+      if (!gone) throw new ScreenRefusal('timeout', 'No matching element appeared within the AX wait budget.' + (pageless ? ` The last read had no page in it: ${withoutPage(pageless)}.` : ''), { retryable: true, detail })
       if (!result) throw new ScreenRefusal('timeout', `Window ${query.window} is still listed but could not be read when the AX wait budget ended, so the wait cannot tell: ${unread?.message}`, {
         retryable: true, detail: { ...detail, reason: unread?.code },
+      })
+      // A read without its page ends the wait as a window that cannot be read does: it cannot tell. Whether the same
+      // wait may tell is the reason's to say: a page just asked for may come, one that is hidden does not.
+      if (!matched && pageless) throw new ScreenRefusal('timeout', `Window ${query.window} was read without its page when the AX wait budget ended, so the wait cannot tell whether the element is gone: ${withoutPage(pageless)}.`, {
+        retryable: pageless.retryable, detail: { ...detail, reason: pageless.reason },
       })
       if (!matched) throw new ScreenRefusal('timeout', 'The last read found no match, but it was cached, cut short or timed out and cannot show that it is gone. Give ref to read a smaller part, or raise maxBytes.', {
         retryable: true, detail: { ...detail, ...(result.cached ? { cached: true } : {}), ...(result.timedOut ? { timedOut: true } : {}) },
@@ -3267,7 +3287,10 @@ export class DesktopSession {
     const nodes = parseAxText(tree.text)
     if (!Number.isInteger(tree.raw.refs) || tree.refs < 0 || nodes.length < tree.refs) return { unread: 'unreadable' }
     const omitted = Number(tree.raw.omitted) > 0 ? Number(tree.raw.omitted) : 0
-    const partial = { ...(tree.truncated ? { cut: 'truncated' as const } : omitted ? { cut: 'omitted' as const } : {}), ...(omitted ? { omitted } : {}) }
+    const partial = {
+      ...(tree.truncated ? { cut: 'truncated' as const } : omitted ? { cut: 'omitted' as const } : {}), ...(omitted ? { omitted } : {}),
+      ...(tree.noPage ? { noPage: tree.noPage } : {}),
+    }
     const unique = ref ?? tree.uniqueRef
     const matches = nodes.filter(n => unique ? n.ref === unique :
       (!role || normaliseRole(n.role) === normaliseRole(role)) && (!exactName || n.label === exactName))
@@ -3275,8 +3298,9 @@ export class DesktopSession {
     if (!matches.length && (tree.refs || ref)) return { unread: ref ? 'unreadable' : 'inexact_match' }
     // Found, and all of it outside the visible part of the window: said beside the verdict, which holds either way.
     const away = matches.length > 0 && matches.every(n => n.offscreen) ? { offscreen: true as const } : {}
-    // A cut text may have lost another match: the one it kept is there, and is not known to be the one meant.
-    if (matches.length !== 1 || tree.truncated) return { matches: matches.length, ...partial, ...away }
+    // A cut text may have lost another match: the one it kept is there, and is not known to be the one meant. Nor is
+    // the one found in a browser's window whose page the read does not hold.
+    if (matches.length !== 1 || tree.truncated || tree.noPage) return { matches: matches.length, ...partial, ...away }
     const node = matches[0]!
     const flags = node.rest.replace(/"(?:[^"\\]|\\.)*"/g, '').split(/\s+/)
     let value = node.value
@@ -3334,7 +3358,7 @@ export class DesktopSession {
       // `final`: no later read can say anything else (the read was refused, or the window has gone), so a wait ends here.
       const read = async (): Promise<Omit<Verification, 'reads' | 'waitedMs'> & { final?: true }> => {
         const checks: Verification['checks'] = {}
-        const evidence: Pick<Verification, 'matches' | 'ref' | 'opened' | 'omitted' | 'offscreen' | 'closed' | 'sheetInParentWindow'> = {}
+        const evidence: Pick<Verification, 'matches' | 'ref' | 'opened' | 'omitted' | 'offscreen' | 'closed' | 'sheetInParentWindow' | 'noPage'> = {}
         // Why the first check that could not be made could not. A check that was made is a verdict, and needs no reason.
         let reason: string | undefined
         const settle = (check: string, verdict: Verdict, why: string) => { checks[check] = verdict; if (verdict === 'inconclusive') reason ??= why }
@@ -3381,12 +3405,16 @@ export class DesktopSession {
               for (const check of ['exists', ...state]) settle(check, 'inconclusive', look.unread)
             } else {
               const hit = look
-              Object.assign(evidence, { matches: hit.matches, ref: hit.ref }, hit.omitted ? { omitted: hit.omitted } : {}, hit.offscreen ? { offscreen: true } : {})
+              Object.assign(evidence, { matches: hit.matches, ref: hit.ref }, hit.omitted ? { omitted: hit.omitted } : {}, hit.offscreen ? { offscreen: true } : {},
+                hit.noPage ? { noPage: hit.noPage } : {})
               // A read that found the element shows it is there, whatever it left out. One that found nothing shows
-              // that it is gone only when it left nothing out.
-              settle('exists', hit.matches > 0 || !hit.cut ? compare(hit.matches > 0, ax.exists ?? true) : 'inconclusive', hit.cut ?? 'read_failed')
-              // A state is read off one element: not off none, not off several, and not off the one a cut text kept.
-              const none = hit.matches === 0 ? hit.cut ?? 'not_found' : hit.matches > 1 ? 'ambiguous' : hit.cut === 'truncated' ? 'truncated' : undefined
+              // that it is gone only when it left nothing out, and a browser's window read without its page leaves
+              // the page out: the reason is then the one the read gave for that.
+              const short = hit.cut ?? hit.noPage?.reason
+              settle('exists', hit.matches > 0 || !short ? compare(hit.matches > 0, ax.exists ?? true) : 'inconclusive', short ?? 'read_failed')
+              // A state is read off one element: not off none, not off several, not off the one a cut text kept, and
+              // not off the one found beside a page that is not in the read.
+              const none = hit.matches === 0 ? short ?? 'not_found' : hit.matches > 1 ? 'ambiguous' : hit.cut === 'truncated' ? 'truncated' : hit.noPage?.reason
               if (ax.value !== undefined) {
                 const value = hit.value
                 const binary = value === '1' ? 'true' : value === '0' ? 'false' : value
@@ -3649,7 +3677,11 @@ export class DesktopSession {
         // One element or none: which it is, and the lines of the ones it could be, are the router's answer too.
         // Several out of view are refused like several in view: the first of them would be a guess.
         const named = exactAxTarget(tree, lookup)
-        if (!('ref' in named)) throw new ScreenRefusal('stale_ref', named.message, { detail: { window: info.window, ...named.detail, ...(beyond ? { offscreen: true } : {}) } })
+        // A read without its page says why in `detail.noPage`, and `retryable` whether the same call may find it.
+        if (!('ref' in named)) throw new ScreenRefusal('stale_ref', named.message, {
+          ...(named.retryable !== undefined ? { retryable: named.retryable } : {}),
+          detail: { window: info.window, ...named.detail, ...(beyond ? { offscreen: true } : {}) },
+        })
         one = { ref: named.ref, ...(named.line ? { line: named.line } : {}) }
         resolved = { ref: named.ref }
         rest.generation ??= tree.generation

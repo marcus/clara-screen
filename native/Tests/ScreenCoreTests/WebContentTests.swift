@@ -381,6 +381,15 @@ final class WebContentTests: XCTestCase {
     }
   }
 
+  func testWhyTextWithNoElementNamedIsNotSentSaysWhatCannotBeSeenAndTheWayOn() {
+    let asked = WebContent.Missing.asked.unseenKeyboard(app: "Ferry Desk", window: 7, held: "nothing was typed")
+    XCTAssertEqual(asked, "Ferry Desk was not giving its pages to accessibility and has been asked for them, and the page of window 7 is not in the tree yet, so the field that has the keyboard cannot be read, and it may be a password field; nothing was typed. Send it again, when the page may be there, or read the window first")
+    let covered = WebContent.Missing.hidden(covered: true).unseenKeyboard(app: "Ferry Desk", window: 7, held: "no key was sent")
+    XCTAssertEqual(covered, "other windows cover window 7, and Ferry Desk does not build a page's accessibility tree while its window is not showing, so the field that has the keyboard cannot be read, and it may be a password field; no key was sent. Show part of the window, or act on the page over DevTools")
+    let away = WebContent.Missing.hidden(covered: false).unseenKeyboard(app: "Ferry Desk", window: 7, held: "nothing was clicked or typed")
+    XCTAssertEqual(away, "window 7 is not on screen, and Ferry Desk does not build a page's accessibility tree while its window is not showing, so the field that has the keyboard cannot be read, and it may be a password field; nothing was clicked or typed. Bring the window on screen, or act on the page over DevTools")
+  }
+
   func testNothingIsSaidOfAPageThatIsThereOrMayBe() {
     var probed = 0
     func why(_ look: WebContent.Look, met: Bool = false, _ tree: WebContent.Probe = .absent, covered: Bool = true) -> WebContent.Missing? {
@@ -556,5 +565,106 @@ final class WebContentActTests: XCTestCase {
     mac.onWebContent = { [unowned self] _ in _ = leases.stop() }
     XCTAssertEqual(error { try self.click() }?.code, .stopped)
     XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  // MARK: text with no element named, while the page is out of the tree
+
+  /// The page of window 7 is out of the tree, and the app names the frame around it as its keyboard focus, or
+  /// nothing at all. A password field of the page may have the keyboard: nothing here can see it.
+  private func pageOut(_ why: WebContent.Missing, focus: String? = "frame") {
+    mac.pageMissing = why
+    mac.nodes["frame"] = NodeInfo(role: "AXGroup", label: "Ferry notes - Browser", frame: mac.windows[7]!.frame)
+    mac.focused = focus
+  }
+
+  func testTextWithNoElementNamedIsNotSentWhileThePageIsOutOfTheTree() {
+    pageOut(.hidden(covered: true))
+    let e = error { try self.act(.type, nil) { $0.text = "hunter2" } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "page_hidden")
+    XCTAssertEqual(e?.retryable, false, "the same call would be refused again while the window is covered")
+    XCTAssertEqual((e?.extra["no_page"] as? JSON)?["reason"] as? String, "page_hidden")
+    XCTAssertEqual((e?.extra["no_page"] as? JSON)?["retryable"] as? Bool, false)
+    XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, "and it says that nothing went into the app")
+    XCTAssertEqual(e?.detail, WebContent.Missing.hidden(covered: true).unseenKeyboard(app: "Target", window: 7, held: "nothing was typed"))
+    XCTAssertNil(e?.extra["typed_chars"])
+    XCTAssertTrue(mac.posted.isEmpty, "no key went")
+    // The app names nothing as its keyboard focus: that is no look that saw no password field either.
+    pageOut(.hidden(covered: false), focus: nil)
+    XCTAssertEqual(error { try self.act(.type, nil) { $0.text = "a" } }?.extra["reason"] as? String, "page_hidden")
+    // A page just asked for may be there the next time: the same call may go through.
+    pageOut(.asked)
+    let again = error { try self.act(.type, nil) { $0.text = "hunter2" } }
+    XCTAssertEqual(again?.extra["reason"] as? String, "page_asked")
+    XCTAssertEqual(again?.retryable, true)
+    XCTAssertEqual((again?.extra["no_page"] as? JSON)?["retryable"] as? Bool, true)
+    // A point puts a click before the text. The field under it cannot be read either, so neither is sent.
+    let aimed = error { try self.act(.type, .point(CGPoint(x: 60, y: 60))) { $0.text = "hunter2"; $0.method = .event } }
+    XCTAssertEqual(aimed?.extra["reason"] as? String, "page_asked")
+    XCTAssertEqual(aimed?.detail, WebContent.Missing.asked.unseenKeyboard(app: "Target", window: 7, held: "nothing was clicked or typed"))
+    XCTAssertTrue(mac.posted.isEmpty, "no click and no key went")
+  }
+
+  func testKeysThatMakeTextAreNotSentWhileThePageIsOutOfTheTree() throws {
+    pageOut(.hidden(covered: true))
+    for sequence in ["x", "7", "space", "shift+a", "tab,x"] {
+      let e = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence(sequence) } }
+      XCTAssertEqual(e?.extra["reason"] as? String, "page_hidden", sequence)
+      XCTAssertEqual(e?.detail, WebContent.Missing.hidden(covered: true).unseenKeyboard(app: "Target", window: 7, held: "no key was sent"), sequence)
+    }
+    XCTAssertTrue(mac.posted.isEmpty, "no key went")
+    // Keys that make no text are what an app takes anywhere, and they go as before: nothing is asked for them.
+    mac.missingPageAsks = []
+    for sequence in ["escape", "down", "return", "tab", "shift+tab"] {
+      mac.posted = []
+      do {
+        _ = try act(.keys, nil) { $0.keys = try! Keys.parseSequence(sequence) }
+        XCTAssertFalse(mac.posted.isEmpty, sequence)
+      } catch { XCTFail("\(sequence): \(error)") }
+    }
+    XCTAssertTrue(mac.missingPageAsks.isEmpty)
+  }
+
+  func testTextGoesToAFieldOfTheAppsOwnThatHasTheKeyboardAndAPasswordFieldStillStopsIt() throws {
+    // A browser's address bar is no part of the page. With the keyboard in it, what has the keyboard is read as
+    // ever, page or no page.
+    pageOut(.hidden(covered: true), focus: "address")
+    mac.nodes["address"] = NodeInfo(role: "AXTextField", label: "Address and search bar", frame: CGRect(x: 180, y: 130, width: 300, height: 24))
+    let sent = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("x") }
+    XCTAssertEqual(sent["method_used"] as? String, "event")
+    XCTAssertFalse(mac.posted.isEmpty)
+    let typed = error { try self.act(.type, nil) { $0.text = "ferry" } }
+    XCTAssertNil(typed?.extra["no_page"], "typing there is not refused for the page")
+    // A password field the app does name stops the text for its own reason, as it always did.
+    pageOut(.hidden(covered: true))
+    mac.focusedSecure = { true }
+    mac.posted = []
+    XCTAssertEqual(error { try self.act(.type, nil) { $0.text = "hunter2" } }?.extra["reason"] as? String, "secure_field")
+    XCTAssertEqual(error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("x") } }?.extra["reason"] as? String, "secure_field")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testOnlyTextWithNoElementNamedAsksWhetherThePageIsThere() throws {
+    // Text sent to an element by its ref is held to that element, and a click sends no text: neither asks.
+    pageOut(.hidden(covered: true))
+    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+    mac.nodes["subject"] = NodeInfo(role: "AXTextField", label: "Subject", frame: CGRect(x: 150, y: 200, width: 200, height: 24))
+    let named = error { try self.act(.type, .ref(self.runner.refs.ref(for: "subject", window: 7))) { $0.text = "ferry" } }
+    XCTAssertNil(named?.extra["no_page"])
+    _ = try click()
+    XCTAssertTrue(mac.missingPageAsks.isEmpty)
+    // The act says whether its own ask had waited for the page: a page just asked for is told from one that is hidden.
+    mac.webContentWaits = true
+    _ = error { try self.act(.type, nil) { $0.text = "a" } }
+    XCTAssertEqual(mac.missingPageAsks.map { $0.window }, [7])
+    XCTAssertEqual(mac.missingPageAsks.map { $0.settling }, [true])
+    mac.webContentWaits = false
+    _ = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("x") } }
+    XCTAssertEqual(mac.missingPageAsks.map { $0.settling }, [true, false])
+    // With the page in the tree the text goes as it always did.
+    mac.pageMissing = nil
+    mac.posted = []
+    _ = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("x") }
+    XCTAssertFalse(mac.posted.isEmpty)
   }
 }
