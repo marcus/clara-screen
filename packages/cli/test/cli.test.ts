@@ -8332,6 +8332,10 @@ test('a word a command does not take, a value on a switch and an aim given twice
   assert.equal(await stray('act', 'click', 'e3', '--window', '11'), 'clara-screen: act takes one word after it, the kind of act, not e3')
   assert.equal(await stray('intent', 'click', 'Save', 'now', '--window', '11'), 'clara-screen: intent takes one word after it, the verb, not Save now')
   assert.equal(await stray('lease', 'hold', '11'), 'clara-screen: lease takes one word after it, list, hold or release, not 11')
+  // A release that names no window gives back everything, so a window that was meant and not written is refused,
+  // not read as none.
+  assert.equal(await stray('lease', 'release', '--window'), 'clara-screen: --window needs a value')
+  assert.equal(await stray('lease', 'release', '--window='), 'clara-screen: --window must be a number')
   assert.equal(await stray('policy', 'check', 'act.background'), 'clara-screen: policy takes one word after it, show, profiles or check, not act.background')
   assert.equal(await stray('clipboard', 'read', 'text'), 'clara-screen: clipboard takes one word after it, read, write or copy, not text')
   assert.equal(await stray('window', '11', '40', '60'), 'clara-screen: window takes one word after it, the window number, not 40 60')
