@@ -28,16 +28,31 @@ private final class PagedRows: AXSource {
   }
 }
 
-/// A source some of whose elements do not answer when asked for their children, as a busy app's do not.
+/// A source some of whose elements do not answer, as a busy app's do not: when asked for their children (`silent`),
+/// for whether they can open (`unsure`), or for their own attributes (`blank`). It gives what the helper's own source
+/// gives for each, and counts an element once however many of its reads it left open (`LiveReads` in `MacAX.swift`):
+/// no children, a row that cannot open, an element of the role `AXUnknown`.
 private final class BusyAX: AXSource {
   let base: FakeAX
   var silent: Set<String>
+  var unsure: Set<String> = [], blank: Set<String> = []
+  /// The rows that can open, where they answer.
+  var opens: Set<String> = []
   private(set) var unanswered = 0
+  private var open: Set<String> = []
   init(_ base: FakeAX, silent: Set<String>) { self.base = base; self.silent = silent }
-  func info(_ e: String) -> NodeInfo { base.info(e) }
+  private func left(_ e: String) { if open.insert(e).inserted { unanswered += 1 } }
+  func info(_ e: String) -> NodeInfo {
+    if blank.contains(e) { left(e); return NodeInfo(role: "AXUnknown") }
+    return base.info(e)
+  }
   func children(_ e: String) -> [String] {
-    if silent.contains(e) { unanswered += 1; return [] }
+    if silent.contains(e) { left(e); return [] }
     return base.children(e)
+  }
+  func canOpen(_ e: String) -> Bool {
+    if unsure.contains(e) { left(e); return false }
+    return opens.contains(e)
   }
 }
 
@@ -370,6 +385,63 @@ final class AXOffscreenTests: XCTestCase {
     let skeleton = read(BusyAX(page(), silent: ["web"]), AXTree.Options(skeleton: true))
     XCTAssertTrue(skeleton.truncated)
     XCTAssertEqual(skeleton.unanswered, 1)
+  }
+
+  /// An outline of three closed rows, the last with no name, and a text after it.
+  func closedRows() -> FakeAX {
+    let at = { (i: Int) in CGRect(x: 0, y: 40 + CGFloat(i) * 20, width: 800, height: 20) }
+    return FakeAX(nodes: [
+      "w": (NodeInfo(role: "AXWindow", label: "Harbour office", frame: win), ["files", "note"]),
+      "files": (NodeInfo(role: "AXOutline", label: "Files", frame: CGRect(x: 0, y: 40, width: 800, height: 200)), ["archive", "charts", "r3"]),
+      "archive": (NodeInfo(role: "AXRow", label: "archive", frame: at(0), mayBeCollapsed: true), []),
+      "charts": (NodeInfo(role: "AXRow", label: "charts", frame: at(1), mayBeCollapsed: true), []),
+      "r3": (NodeInfo(role: "AXRow", frame: at(2), mayBeCollapsed: true), ["c3"]),
+      "c3": (NodeInfo(role: "AXCell", label: "tides", frame: at(2)), []),
+      "note": (NodeInfo(role: "AXStaticText", label: "Closed at dusk", frame: CGRect(x: 0, y: 300, width: 400, height: 20)), []),
+    ])
+  }
+
+  /// A closed row that did not say whether it can open is listed as one that cannot, and one with no name, which is
+  /// listed only for such a state, has no line: the state is left off, never wrong. The read says it is not whole.
+  func testARowThatDoesNotSayWhetherItCanOpenLeavesTheReadIncomplete() {
+    let answered = BusyAX(closedRows(), silent: [])
+    answered.opens = ["archive", "charts", "r3"]
+    let whole = read(answered)
+    XCTAssertEqual(whole.text, "files AXOutline \"Files\"\n  archive AXRow \"archive\" collapsed\n  charts AXRow \"charts\" collapsed\n"
+                   + "  r3 AXRow \"\" collapsed\n    c3 AXCell \"tides\"\nnote AXStaticText \"Closed at dusk\"\n")
+    XCTAssertEqual(whole.unanswered, 0); XCTAssertFalse(whole.truncated); XCTAssertTrue(whole.cacheable)
+
+    let busy = BusyAX(closedRows(), silent: [])
+    busy.opens = ["archive", "charts", "r3"]
+    busy.unsure = ["charts", "r3"]
+    let res = read(busy)
+    XCTAssertEqual(res.text, "files AXOutline \"Files\"\n  archive AXRow \"archive\" collapsed\n  charts AXRow \"charts\"\n"
+                   + "  c3 AXCell \"tides\"\nnote AXStaticText \"Closed at dusk\"\n… 2 elements did not answer and may hold more; read again\n")
+    XCTAssertEqual(res.unanswered, 2)
+    XCTAssertTrue(res.truncated, "a row may be closed where the read shows none")
+    XCTAssertFalse(res.cacheable)
+    // A lookup by name asks no row, so it leaves nothing open.
+    let found = read(busy, AXTree.Options(exactName: "Closed at dusk"))
+    XCTAssertEqual(found.uniqueRef, "note"); XCTAssertEqual(found.unanswered, 0)
+  }
+
+  /// An element whose own attributes did not come has no line, and what is under it is listed where it stood. The
+  /// read says it is not whole. One that also left its children unread counts once.
+  func testAnElementWhoseAttributesDidNotComeLeavesTheReadIncomplete() {
+    let busy = BusyAX(closedRows(), silent: [])
+    busy.opens = ["archive", "charts", "r3"]
+    busy.blank = ["charts", "r3"]
+    let res = read(busy)
+    XCTAssertEqual(res.text, "files AXOutline \"Files\"\n  archive AXRow \"archive\" collapsed\n  c3 AXCell \"tides\"\n"
+                   + "note AXStaticText \"Closed at dusk\"\n… 2 elements did not answer and may hold more; read again\n")
+    XCTAssertEqual(res.unanswered, 2); XCTAssertTrue(res.truncated); XCTAssertFalse(res.cacheable)
+
+    let hung = BusyAX(closedRows(), silent: ["r3"])
+    hung.blank = ["r3"]
+    let one = read(hung)
+    XCTAssertEqual(one.unanswered, 1)
+    XCTAssertTrue(one.text.hasSuffix("note AXStaticText \"Closed at dusk\"\n… 1 element did not answer and may hold more; read again\n"), one.text)
+    XCTAssertNil(line(one, "c3"))
   }
 
   func testAnAnsweredReadSaysNothingOfIt() {
