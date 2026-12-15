@@ -1,8 +1,8 @@
 /**
  * The policy file. Read loosely so a hand edit cannot stop the service, but never loosely in the permissive
- * direction: an entry that cannot be understood falls to the stricter reading (an app becomes `hidden`, a profile
- * reference becomes `readonly`, a missing effect becomes `deny`, an app written twice in two spellings keeps the
- * stricter of its two rules) and is named in `warnings`.
+ * direction: an entry that cannot be understood falls to the stricter reading where one is sure to be stricter (an
+ * app becomes `hidden`, a missing effect becomes `deny`, a restriction that cannot be read is kept, an app written
+ * twice in two spellings keeps the stricter of its two rules) and is named in `warnings`.
  *
  * What has no stricter reading is the exception, and stops the file as `bad_config`: an app rule whose key cannot
  * be read. It names no app to be strict about, so read loosely it is the default instead of the rule that was
@@ -25,6 +25,9 @@
  *   file inside a section. `idleOnlyForeground` inside `effects` restricted nothing, and `defaultProfile` inside
  *   `callers` was a caller nobody has. A key of the writer's own inside `effects` is passed over, as in a profile,
  *   and may be written there as often as its writer likes.
+ * - a built-in profile written again, stricter or looser: the built-in was the one that applied.
+ * - a profile that cannot be read, and a reference to a profile that is not there: it fell to `readonly`, which
+ *   lets a caller look, and a profile of the file's own may deny that.
  *
  * Every one of those stops goes through one function (`unreadable` in parsePolicyConfig), so whether such a file
  * stops or loads without the part and with a warning is decided in one place.
@@ -109,6 +112,8 @@ const unreadKey = (path: (string | number)[]): boolean => {
 const PLACE_KEYS = 4
 /** A few names in a sentence: all of up to three, else the first three and how many more there are. */
 const some = (names: readonly string[]): string => names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ')
+/** What a value is, for a sentence that does not repeat it. A file holds the first six: the last is for what an embedder hands over. */
+const kind = (value: unknown): string => value === null ? 'null' : Array.isArray(value) ? 'a list' : typeof value === 'object' ? 'an object' : typeof value === 'string' ? 'a text' : typeof value === 'number' ? 'a number' : typeof value === 'boolean' ? 'true or false' : typeof value
 
 /** Accepts a parsed object or the file's text. Unreadable text throws `bad_config`: guessing would drop every rule. */
 export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
@@ -156,8 +161,12 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
 
   const profiles: Record<string, RiskProfile> = {}
   for (const [name, value] of entries(file.profiles)) {
-    const builtin = Object.hasOwn(BUILTIN_PROFILES, name)
-    if (builtin || !NAME.test(name) || !isObject(value)) { warnings.push(`profile ${name} dropped: ${builtin ? 'built-in profiles cannot be redefined' : 'not a usable profile'}`); continue }
+    // A built-in name written again was dropped, and the built-in applied: written stricter, the session ran looser
+    // than the file. A profile that cannot be read was dropped too, and what named it fell to `readonly`.
+    if (Object.hasOwn(BUILTIN_PROFILES, name)) { unreadable(`profiles in the policy file holds ${name}, which is a built-in profile: a built-in is not written again. Give yours another name`); continue }
+    if (!NAME.test(name)) { unreadable(`profile ${shown(name)} cannot be read: a profile's name is up to 128 letters, digits, ".", "_", ":", "/" and "-", and starts with a letter or digit`); continue }
+    if (!isObject(value)) { unreadable(`profile ${cut(name)} in the policy file is an object, not ${kind(value)}`); continue }
+    if (value.name !== undefined && value.name !== name) { unreadable(`profile ${cut(name)} has another name inside: its name is its key, and name is left out or says the same`); continue }
     fileKeys(`profile ${name}`, value, PROFILE_KEYS, unreadable)
     // `effects` takes the classes and nothing else. A key of the profile written there, a brace too late, was passed
     // over: `idleOnlyForeground` inside `effects` left the foreground open while the person is active. So was a
@@ -185,9 +194,13 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
     }
   }
   const known = (name: unknown): name is string => typeof name === 'string' && (Object.hasOwn(BUILTIN_PROFILES, name) || Object.hasOwn(profiles, name))
+  // A reference that names no profile stops the file. It fell to `readonly`, which lets a caller look, and a
+  // profile of the file's own may deny that: no reading of it is sure to be the stricter one.
   const profileRef = (what: string, name: unknown): string => {
     if (known(name)) return name
-    warnings.push(`${what} names unknown profile ${String(name)}; using readonly`)
+    const own = Object.keys(profiles)
+    const there = `${[...Object.keys(BUILTIN_PROFILES), ...own.slice(0, 8).map(cut)].join(', ')}${own.length > 8 ? ` and ${own.length - 8} more` : ''}`
+    unreadable(`${what} ${typeof name === 'string' ? 'names a profile that is not there' : `takes the name of a profile, not ${kind(name)}`}. The profiles are ${there}`)
     return 'readonly'
   }
 
@@ -227,7 +240,7 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
 
   const bindings = (what: string, value: unknown): Record<string, string> => {
     const out: Record<string, string> = {}
-    for (const [key, name] of entries(value)) if (key) out[key] = profileRef(`${what} ${key}`, name)
+    for (const [key, name] of entries(value)) if (key) out[key] = profileRef(`${what} ${cut(key)}`, name)
     return out
   }
 

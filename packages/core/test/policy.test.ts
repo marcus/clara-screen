@@ -548,30 +548,26 @@ test('a legacy entry whose key cannot be read stops the file, and bundles win ov
 
 test('entries that cannot be understood fall to the stricter reading, with a warning', () => {
   const { config, warnings } = parsePolicyConfig({
-    defaultProfile: 'yolo',
+    defaultProfile: 'half',
     bundles: { 'com.example.A': 'hiden', 'com.example.B': 'look' },
-    callers: { 'agent-1': 'missing', 'agent-2': 'half' },
-    trustTiers: { trusted: 42 },
+    callers: { 'agent-2': 'half' },
     profiles: {
-      readonly: { name: 'readonly', effects: BUILTIN_PROFILES.unattended.effects },
       half: { effects: { 'observe.metadata': 'allow', 'act.background': 'always' }, idleOnlyForeground: 'yes' },
-      broken: 'nope',
     },
   })
   assert.deepEqual(config, {
-    defaultProfile: 'readonly',
+    defaultProfile: 'half',
     bundles: { 'com.example.A': 'hidden', 'com.example.B': 'look' },
-    callers: { 'agent-1': 'readonly', 'agent-2': 'half' },
-    trustTiers: { trusted: 'readonly' },
+    callers: { 'agent-2': 'half' },
+    trustTiers: {},
     profiles: { half: { name: 'half', effects: { 'observe.metadata': 'allow', 'observe.ax': 'deny', 'observe.pixels': 'deny', 'act.background': 'deny', 'act.foreground': 'deny', 'act.sensitive': 'deny' }, idleOnlyForeground: true } },
     systemChrome: true,
   })
-  assert.equal(warnings.length, 12)
+  assert.equal(warnings.length, 7)
   // A restriction that is there and cannot be read is kept: "yes" was read as off, and said nothing.
-  assert.ok(warnings.includes('profile half: idleOnlyForeground is true or false, not "yes"; keeping the foreground for when the user is idle'))
-  assert.ok(warnings.includes('app com.example.A has unknown access hiden; hiding it'))
-  assert.ok(warnings.includes('profile readonly dropped: built-in profiles cannot be redefined'))
-  // Whatever the parser returns, the engine accepts, and the real readonly is untouched.
+  assert.ok(warnings.some(warning => warning.startsWith('profile half: idleOnlyForeground is true or false')))
+  assert.ok(warnings.some(warning => /^app com\.example\.A has .*; hiding it$/.test(warning)))
+  // Whatever the parser returns, the engine accepts.
   const engine = new PolicyEngine(config)
   assert.equal(engine.evaluate({ caller: agent, actionClass: 'act.background', bundle: MAIL }).effect, 'deny')
 })
@@ -893,6 +889,60 @@ test('a key in the wrong place stops the file: inside effects a key of the profi
   assert.equal(said({ name: 'careful', effects: { ...open, idleOnlyForeground: true } }), 'profile careful has an effect for idleOnlyForeground, which is no class')
   assert.equal(said({ name: 'careful', effects: { ...open, ['k'.repeat(5000)]: 'deny' } }), `profile careful has an effect for ${'k'.repeat(40)}..., which is no class`)
   assert.doesNotThrow(() => new PolicyEngine({ profiles: { careful: { name: 'careful', effects: open } } }))
+})
+
+test('a built-in profile written again stops the file, and so does a profile that cannot be read and a reference to one that is not there: each ran a caller under rules the file did not write', () => {
+  /** What the file is stopped with: a sentence, and nothing beside it. */
+  const said = (input: unknown): string => { try { parsePolicyConfig(input) } catch (error) { assert.ok(badConfig(error), String(error)); assert.equal((error as ScreenRefusal).detail, undefined); return (error as ScreenRefusal).message } return assert.fail(`read: ${JSON.stringify(input).slice(0, 200)}`) }
+  const none = Object.fromEntries(ACTION_CLASSES.map(actionClass => [actionClass, 'deny']))
+  const builtins = 'readonly, supervised, concurrent, unattended'
+  const looks = (config: PolicyConfig): string => new PolicyEngine(config).evaluate({ caller: agent, actionClass: 'observe.pixels', bundle: MAIL }).effect
+
+  // `readonly` written again to deny looking too. It was dropped with a warning that an agent reads, and the
+  // built-in applied, which lets a caller look: the session ran looser than the file. Written looser, it ran
+  // stricter. Neither is what the file says.
+  for (const name of Object.keys(BUILTIN_PROFILES)) {
+    for (const effects of [none, BUILTIN_PROFILES.unattended.effects]) assert.equal(said({ defaultProfile: name, profiles: { [name]: { effects } } }), `profiles in the policy file holds ${name}, which is a built-in profile: a built-in is not written again. Give yours another name`)
+  }
+  // Under a name of its own the same profile is read, and it denies the look.
+  assert.equal(looks(parsePolicyConfig({ defaultProfile: 'blind', profiles: { blind: { effects: none } } }).config), 'deny')
+  // Another case is another name, and a profile of the file's own.
+  assert.equal(looks(parsePolicyConfig({ defaultProfile: 'Readonly', profiles: { Readonly: { effects: none } } }).config), 'deny')
+
+  // A profile that cannot be read was dropped, and what named it fell to `readonly`.
+  const rule = 'a profile\'s name is up to 128 letters, digits, ".", "_", ":", "/" and "-", and starts with a letter or digit'
+  assert.equal(said({ profiles: { 'night desk': { effects: none } } }), `profile "night desk" cannot be read: ${rule}`)
+  assert.equal(said({ profiles: { _comment: 'profiles of the night desk' } }), `profile "_comment" cannot be read: ${rule}`)
+  assert.equal(said({ profiles: { ['p'.repeat(129)]: { effects: none } } }), `profile "${'p'.repeat(39)}... cannot be read: ${rule}`)
+  for (const [value, what] of [['readonly', 'a text'], [null, 'null'], [['deny'], 'a list'], [7, 'a number'], [true, 'true or false']] as const) {
+    assert.equal(said({ profiles: { blind: value } }), `profile blind in the policy file is an object, not ${what}`)
+  }
+  // Its name is its key. Another name inside was passed over, and what named that one fell to `readonly`.
+  assert.equal(said({ defaultProfile: 'strict', profiles: { blind: { name: 'strict', effects: none } } }), 'profile blind has another name inside: its name is its key, and name is left out or says the same')
+  assert.equal(said({ profiles: { blind: { name: 7, effects: none } } }), 'profile blind has another name inside: its name is its key, and name is left out or says the same')
+  assert.equal(parsePolicyConfig({ profiles: { blind: { name: 'blind', effects: none } } }).config.profiles.blind!.name, 'blind')
+  assert.equal(said({ profiles: { ['p'.repeat(128)]: 'readonly' } }), `profile ${'p'.repeat(40)}... in the policy file is an object, not a text`)
+
+  // A reference to a profile that is not there fell to `readonly`, which lets a caller look, where the profile that
+  // was meant denies it. The profiles there are are listed, and what was written in their place is not.
+  const profiles = { blind: { effects: none } }
+  assert.equal(looks(parsePolicyConfig({ defaultProfile: 'blind', profiles }).config), 'deny')
+  assert.equal(said({ defaultProfile: 'blnd', profiles }), `defaultProfile names a profile that is not there. The profiles are ${builtins}, blind`)
+  assert.equal(said({ callers: { 'night-desk': 'Blind' }, profiles }), `caller night-desk names a profile that is not there. The profiles are ${builtins}, blind`)
+  assert.equal(said({ trustTiers: { local: 'read-only' } }), `trust tier local names a profile that is not there. The profiles are ${builtins}`)
+  for (const [value, what] of [[null, 'null'], [7, 'a number'], [true, 'true or false'], [['readonly'], 'a list'], [{ profile: 'readonly' }, 'an object']] as const) {
+    assert.equal(said({ defaultProfile: value }), `defaultProfile takes the name of a profile, not ${what}. The profiles are ${builtins}`)
+    assert.equal(said({ callers: { 'night-desk': value } }), `caller night-desk takes the name of a profile, not ${what}. The profiles are ${builtins}`)
+    assert.equal(said({ trustTiers: { local: value } }), `trust tier local takes the name of a profile, not ${what}. The profiles are ${builtins}`)
+  }
+  // A note among the callers is a caller, and its text is no profile.
+  assert.equal(said({ callers: { _comment: 'the night desk reads' } }), `caller _comment names a profile that is not there. The profiles are ${builtins}`)
+  // The keys of the file's own profiles are listed cut, and eight of them at most with a count of the rest. The key
+  // of a caller is cut the same way, and nothing that a reference holds is repeated.
+  const many = Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`p${i}-${'x'.repeat(60)}`, { effects: none }]))
+  assert.equal(said({ defaultProfile: 'p', profiles: many }), `defaultProfile names a profile that is not there. The profiles are ${builtins}, ${Array.from({ length: 8 }, (_, i) => `p${i}-${'x'.repeat(37)}...`).join(', ')} and 3 more`)
+  const long = said({ callers: { ['c'.repeat(5000)]: 'v'.repeat(5000) } })
+  assert.equal(long, `caller ${'c'.repeat(40)}... names a profile that is not there. The profiles are ${builtins}`)
 })
 
 // Preferences
