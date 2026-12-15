@@ -2165,9 +2165,12 @@ test('initialize negotiates a version and names the server; notifications get no
   assert.equal((newer!.result as { protocolVersion: string }).protocolVersion, MCP_PROTOCOL_VERSIONS[0])
   // A revision the server speaks is answered with itself, the latest included: a client is not sent back to an older
   // one. One it does not know is answered with the latest.
-  const answered = async (protocolVersion: string) => ((await server.handle({ jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion } }))!.result as { protocolVersion: string }).protocolVersion
+  const answered = async (protocolVersion: unknown) => ((await server.handle({ jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion } }))!.result as { protocolVersion: string }).protocolVersion
   for (const version of ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']) assert.equal(await answered(version), version)
   assert.equal(await answered('2025-11-26'), '2025-11-25')
+  // What is no text names no revision. Left out, or null, a number, a list, an object, true: each is answered with
+  // the latest, and none is handed back as the revision that was agreed.
+  for (const none of [undefined, null, 20251125, ['2025-06-18'], { revision: '2025-06-18' }, true]) assert.equal(await answered(none), '2025-11-25', JSON.stringify(none))
   // 2025-11-25 has tasks, and the server offers none: a call that asks to run as one is run and answered as any other.
   const plain = await server.handle({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'desktop_policy', arguments: { action: 'profiles' }, task: { ttl: 60_000 } } })
   assert.deepEqual([Object.keys(plain!.result as object), (plain!.result as { isError: boolean }).isError], [['content', 'structuredContent', 'isError'], false])
