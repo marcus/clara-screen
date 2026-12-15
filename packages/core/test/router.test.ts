@@ -1340,6 +1340,18 @@ const wire = <T extends { desktop: Desktop; registry: CapabilityRegistry }>(made
   const router = new IntentRouter(made.registry, { scrollSettleMs: 0, focusSettleMs: 0, sleep: async ms => { waits.push(ms) } })
   return { ...made, router, field, waits, reads: () => made.desktop.of('ax_tree').filter(f => f.ref).length }
 }
+// What a read of one element says of it beside its text, by ref: its role and its actions, as the helper sends
+// them. The router reads the element once after its value was refused outright, to tell a control that takes typed
+// text from one that takes none.
+const readsAs = <T extends { desktop: Desktop }>(made: T, elements: Record<string, Record<string, unknown>>): T => {
+  const request = made.desktop.request.bind(made.desktop)
+  made.desktop.request = async (op, fields, timeoutMs) => {
+    const reply = await request(op, fields, timeoutMs)
+    const ref = op === 'ax_tree' ? fields?.ref : undefined
+    return typeof ref === 'string' && elements[ref] ? { ...reply, element: { ref, ...elements[ref] } } : reply
+  }
+  return made
+}
 // A web field as WebKit serves it: the write is acknowledged and changes nothing. Keys reach it, at the caret.
 const ignoresWrites = (f: Record<string, any>, field: { value: string }): HelperReply => {
   if (f.act === 'set_value') return { method_used: 'ax', effect: 'no_effect' }
@@ -10794,6 +10806,232 @@ test('a helper refusal that says why nothing was written lets the next route try
     let checks = 0
     const result = await router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Hello' }, { verify: async () => { checks++; return verified } })
     assert.deepEqual([result.ok, desktop.of('act').map(a => a.act), checks], [acts.length > 1, acts, 1], name)
+  }
+})
+
+test('a value the helper refuses outright ends set_field where its target takes no typed text, with one act and nobody asked for the foreground', async () => {
+  // The helper's two lines for a value it did not write, on a control that takes no typing: macOS says the value is
+  // read-only, or the element has no value at all, as a push button may. Nothing of the act went out.
+  const lines = {
+    not_settable: 'the element refused the value (AXValue is not settable); nothing was written. Read the element before trying another way',
+    unsupported_action: 'the element refused the value (the element has no AXValue); nothing was written. Use another target or value, or key events',
+  }
+  const refusal = (reason: keyof typeof lines, more: Record<string, unknown> = {}) =>
+    refusalFromHelper({ ok: false, error: 'failed', retryable: false, reason, input_sent: false, detail: lines[reason], ...more })
+  const foreground = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).length
+  const elementReads = (desktop: Desktop) => desktop.of('ax_tree').filter(t => typeof t.ref === 'string').length
+  // A helper that names these reasons replaces a field's text by keys, and says so.
+  const keys = { skylight_post: true, set_value_keys: true, act_no_paste: true }
+  // "Save" is the name of a button of the window, and of nothing else in it.
+  const named = { verb: 'set_field' as const, window: MAIL, target: { name: 'Save' }, text: 'Hello' }
+  const BUTTON = { e3: { role: 'AXButton', actions: ['press'] } }
+  const noTyping = (role: string, press: boolean) => `No other route was tried: no route types into an element of this role (${role}). ${press ? 'To press it, send a click. ' : ''}If a field was meant, read the window and name it by its ref. If this one takes text once it is clicked, click it and send type with no target, or give set_field its point.`
+
+  for (const reason of ['not_settable', 'unsupported_action'] as const) {
+    // The refusal as the router gets it, in the words a caller is sent.
+    const said = refusal(reason).message
+    const refuses = (desktop: Desktop, more: Record<string, unknown> = {}) => {
+      desktop.hello = { ...desktop.hello, capabilities: keys }
+      desktop.onAct = f => { if (f.act === 'set_value') throw refusal(reason, more); return { method_used: f.method } }
+    }
+
+    // On main the same intent went on: a second route, a third, and a foreground lease on the way to the same refusal.
+    const a = readsAs(sessionFor(), BUTTON)
+    refuses(a.desktop)
+    const ended = await a.session.intent(alice, named)
+    await a.session.close()
+    assert.deepEqual([ended.ok, ended.triedBackends, ended.error?.code, ended.error?.retryable, ended.error?.detail?.reason, ended.sent],
+      [false, ['ax'], 'unavailable', false, reason, false], reason)
+    assert.equal(ended.error?.message, `${said}. ${noTyping('button', true)}`)
+    assert.deepEqual([a.desktop.acts(), foreground(a.desktop), elementReads(a.desktop)], [['set_value:auto'], 0, 1], `${reason}: one act, one read of the element, and no foreground lease`)
+
+    // Nothing was sent, so a postcondition is not read as if something had been.
+    let checks = 0
+    const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+    const b = readsAs(setup(), BUTTON)
+    refuses(b.desktop)
+    const checked = await b.router.run(named, { verify })
+    assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.detail?.reason, checked.verification, checks], [false, ['ax'], reason, undefined, 0], reason)
+
+    // A refusal that names input it sent is not one of these, and is read as it was: what was asked for is checked
+    // first, the intent ends under the helper's own words, and the element is not read for its role.
+    const c = readsAs(setup(), BUTTON)
+    refuses(c.desktop, { input_sent: true, focus_click: true })
+    const clicked = await c.router.run(named, { verify })
+    assert.deepEqual([clicked.ok, clicked.error?.message, c.desktop.acts(), elementReads(c.desktop), checks], [false, said, ['set_value:auto'], 0, 1], reason)
+
+    // Pinned to one route there is no route after it to save: the helper's refusal is the answer as it is, and the
+    // element is not read for it.
+    const d = readsAs(setup(), BUTTON)
+    refuses(d.desktop)
+    const pinned = await d.router.run({ ...named, strategy: 'ax' })
+    assert.deepEqual([pinned.ok, pinned.triedBackends, pinned.error?.message, pinned.error?.retryable, d.desktop.acts(), elementReads(d.desktop)],
+      [false, ['ax'], said, false, ['set_value:ax'], 0], reason)
+
+    // A target that names a point as well is typed into at the point by the routes that follow, whatever the
+    // element found by name is: a label beside the field that the point is in. It is not read, and they go on.
+    const e = readsAs(setup(), BUTTON)
+    refuses(e.desktop)
+    const atPoint = await e.router.run({ ...named, target: { name: 'Save', point: { x: 40, y: 60 } } })
+    assert.deepEqual([atPoint.ok, atPoint.backendUsed, e.desktop.acts(), elementReads(e.desktop)], [true, 'window_event', ['set_value:auto', 'click:event', 'type:event'], 0], reason)
+
+    // In a window with a page attached the page route comes next, and finds its field its own way.
+    const page = fakePage()
+    const f = readsAs(setup({ page: page.cdp }), BUTTON)
+    refuses(f.desktop)
+    const viaPage = await f.router.run(named)
+    assert.deepEqual([viaPage.ok, viaPage.backendUsed, viaPage.triedBackends, page.log, elementReads(f.desktop)], [true, 'cdp', ['ax', 'cdp'], ['focus Save', 'insert Hello'], 0], reason)
+    // A ref gives the page route nothing to go by, so there the intent ends as it does in any other window.
+    const g = readsAs(setup({ page: fakePage().cdp }), BUTTON)
+    refuses(g.desktop)
+    const byRef = await g.router.run({ ...named, target: { ref: 'e3' } })
+    assert.deepEqual([byRef.ok, byRef.triedBackends, byRef.error?.message, g.desktop.acts()], [false, ['ax'], `${said}. ${noTyping('button', true)}`, ['set_value:auto']], reason)
+
+    // By the role alone, as the helper has it (ValueLadder.takesKeys): the five kinds of control it types a value
+    // into go on to the next route, whichever of the two reasons it gave, and so does a password field. Any other
+    // ends. A text field that takes no value written to it is one the helper types into all the same: a file's
+    // name in a list of files. A password field it writes by every method, so there the keys are refused too.
+    for (const [element, goesOn, role] of [
+      [{ role: 'AXTextField' }, true, ''], [{ role: 'AXTextArea' }, true, ''], [{ role: 'AXSearchField' }, true, ''], [{ role: 'AXComboBox' }, true, ''],
+      [{ role: 'AXIncrementor' }, true, ''], [{ role: 'AXTextField', secure: true }, true, ''], [{ role: 'AXSecureTextField' }, true, ''],
+      // A password field is told by `secure`, whatever role it has.
+      [{ role: 'AXGroup', secure: true }, true, ''],
+      [{ role: 'AXButton' }, false, 'button'], [{ role: 'AXCheckBox' }, false, 'checkBox'], [{ role: 'AXLink' }, false, 'link'], [{ role: 'AXPopUpButton' }, false, 'popUpButton'],
+      [{ role: 'AXSlider' }, false, 'slider'], [{ role: 'AXStaticText' }, false, 'staticText'], [{ role: 'AXGroup' }, false, 'group'],
+    ] as const) {
+      const h = readsAs(setup(), { e5: element })
+      h.desktop.hello = { ...h.desktop.hello, capabilities: keys }
+      // The value by keys is taken, except by a password field.
+      const password = 'secure' in element || element.role === 'AXSecureTextField'
+      h.desktop.onAct = x => { if (x.method !== 'event' || password) throw refusal(reason); return { method_used: 'event', effect: 'changed' } }
+      const result = await h.router.run({ verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'Hello' })
+      assert.deepEqual([result.ok, h.desktop.acts()], [goesOn && !password, goesOn ? ['set_value:auto', 'set_value:event'] : ['set_value:auto']], `${reason} ${JSON.stringify(element)}`)
+      // An element that lists no press is not told to be clicked.
+      if (!goesOn) assert.equal(result.error?.message, `${said}. ${noTyping(role, false)}`)
+    }
+  }
+})
+
+test('a value refused outright on a target whose role could not be read is asked for by keys, and a second refusal ends set_field before the foreground', async () => {
+  const lines = {
+    not_settable: 'the element refused the value (AXValue is not settable); nothing was written. Read the element before trying another way',
+    unsupported_action: 'the element refused the value (the element has no AXValue); nothing was written. Use another target or value, or key events',
+  }
+  const refusal = (reason: keyof typeof lines) => refusalFromHelper({ ok: false, error: 'failed', retryable: false, reason, input_sent: false, detail: lines[reason] })
+  const foreground = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).length
+  const elementReads = (desktop: Desktop) => desktop.of('ax_tree').filter(t => typeof t.ref === 'string').length
+  const named = { verb: 'set_field' as const, window: MAIL, target: { name: 'Save' }, text: 'Hello' }
+  const keys = { skylight_post: true, set_value_keys: true, act_no_paste: true }
+  const inFront = 'The foreground route was not tried: it sends the same value with the window in front, and the helper refuses it the same way.'
+
+  for (const reason of ['not_settable', 'unsupported_action'] as const) {
+    const said = refusal(reason).message
+    const refuses = (desktop: Desktop) => {
+      desktop.hello = { ...desktop.hello, capabilities: keys }
+      desktop.onAct = f => { if (f.act === 'set_value') throw refusal(reason); return { method_used: f.method } }
+    }
+
+    // The fake window gives no element for a read of one ref, as a read that ran out of time gives none. The next
+    // route asks the helper for the value by keys. It types into what takes typing and writes the value of anything
+    // else, which it refuses as it did before: the route in front would send that write once more, so it is not
+    // tried and nobody is asked for the foreground.
+    const a = sessionFor()
+    refuses(a.desktop)
+    const ended = await a.session.intent(alice, named)
+    await a.session.close()
+    assert.deepEqual([ended.ok, ended.triedBackends, ended.error?.code, ended.error?.retryable, ended.error?.detail?.reason, ended.sent],
+      [false, ['ax', 'window_event'], 'unavailable', false, reason, false], reason)
+    assert.equal(ended.error?.message, `${said}. ${inFront}`)
+    assert.deepEqual([a.desktop.acts(), foreground(a.desktop), elementReads(a.desktop)], [['set_value:auto', 'set_value:event'], 0, 1], reason)
+
+    // Where the keys do carry the value, that is the answer.
+    const b = sessionFor()
+    b.desktop.hello = { ...b.desktop.hello, capabilities: keys }
+    b.desktop.onAct = f => { if (f.method === 'auto') throw refusal(reason); return { method_used: f.method, effect: 'changed' } }
+    const typed = await b.session.intent(alice, named)
+    await b.session.close()
+    assert.deepEqual([typed.ok, typed.backendUsed, b.desktop.acts(), foreground(b.desktop)], [true, 'window_event', ['set_value:auto', 'set_value:event'], 0], reason)
+
+    // Pinned to the keys there is no route in front to save: the helper's refusal is the answer as it is.
+    const c = setup()
+    refuses(c.desktop)
+    const pinned = await c.router.run({ ...named, strategy: 'event' })
+    assert.deepEqual([pinned.ok, pinned.triedBackends, pinned.error?.message, c.desktop.acts()], [false, ['window_event'], said, ['set_value:event']], reason)
+
+    // Nothing was sent by either route, so a postcondition is not read as if something had been.
+    let checks = 0
+    const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+    const d = setup()
+    refuses(d.desktop)
+    const checked = await d.router.run(named, { verify })
+    assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.detail?.reason, checked.verification, checks], [false, ['ax', 'window_event'], reason, undefined, 0], reason)
+  }
+})
+
+test('a value refused again by the keys route ends set_field before the foreground, whatever the role: a password field whose value is read-only ends after two routes', async () => {
+  // A password field goes on to the keys route after the first refusal, as a text field does. But a set_value is
+  // never typed into a password field: the helper writes its value by every method. So the keys route is refused
+  // the write again, and the route in front would send it a third time. On main it did, after the foreground was
+  // asked for.
+  const lines = {
+    not_settable: "the element refused the value (AXValue is not settable); nothing was written. Type it by the field's ref instead: keys add to what the field holds",
+    unsupported_action: 'the element refused the value (the element has no AXValue); nothing was written. Use another target or value, or key events',
+  }
+  const refusal = (reason: keyof typeof lines, more: Record<string, unknown> = {}) =>
+    refusalFromHelper({ ok: false, error: 'failed', retryable: false, reason, input_sent: false, detail: lines[reason], ...more })
+  const foreground = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).length
+  const elementReads = (desktop: Desktop) => desktop.of('ax_tree').filter(t => typeof t.ref === 'string').length
+  const keys = { skylight_post: true, set_value_keys: true, act_no_paste: true }
+  const field = { verb: 'set_field' as const, window: MAIL, target: { ref: 'e5' }, text: 'Hello' }
+  const inFront = 'The foreground route was not tried: it sends the same value with the window in front, and the helper refuses it the same way.'
+
+  for (const reason of ['not_settable', 'unsupported_action'] as const) {
+    const said = refusal(reason).message
+    const refuses = (desktop: Desktop) => {
+      desktop.hello = { ...desktop.hello, capabilities: keys }
+      desktop.onAct = f => { if (f.act === 'set_value') throw refusal(reason); return { method_used: f.method } }
+    }
+    // A password field as a read gives it: by its mark, under either role, and by its own role alone.
+    for (const element of [{ role: 'AXSecureTextField', secure: true }, { role: 'AXTextField', secure: true }, { role: 'AXSecureTextField' }]) {
+      const a = readsAs(sessionFor(), { e5: element })
+      refuses(a.desktop)
+      const ended = await a.session.intent(alice, field)
+      await a.session.close()
+      assert.deepEqual([ended.ok, ended.triedBackends, ended.error?.code, ended.error?.retryable, ended.error?.detail?.reason, ended.sent],
+        [false, ['ax', 'window_event'], 'unavailable', false, reason, false], `${reason} ${JSON.stringify(element)}`)
+      assert.equal(ended.error?.message, `${said}. ${inFront}`)
+      // Two acts, one read of the field after the first, and nobody asked for the foreground.
+      assert.deepEqual([a.desktop.acts(), foreground(a.desktop), elementReads(a.desktop)], [['set_value:auto', 'set_value:event'], 0, 1], `${reason} ${JSON.stringify(element)}`)
+    }
+    const SECRET = { e5: { role: 'AXSecureTextField', secure: true } }
+
+    // With a submit the same two routes, and the same end.
+    const b = readsAs(setup(), SECRET)
+    refuses(b.desktop)
+    const submitted = await b.router.run({ ...field, submit: true })
+    assert.deepEqual([submitted.ok, submitted.triedBackends, submitted.error?.message, b.desktop.acts()], [false, ['ax', 'window_event'], `${said}. ${inFront}`, ['set_value:ax', 'set_value:event']], reason)
+
+    // Nothing was sent by either route, so a postcondition is not read as if something had been.
+    let checks = 0
+    const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+    const c = readsAs(setup(), SECRET)
+    refuses(c.desktop)
+    const checked = await c.router.run(field, { verify })
+    assert.deepEqual([checked.ok, checked.triedBackends, checked.error?.detail?.reason, checked.verification, checks], [false, ['ax', 'window_event'], reason, undefined, 0], reason)
+
+    // Only a second refusal of the same kind is this end. Where the keys route was refused another way, here by an
+    // app that did not answer whether the value can be written, the route in front tries, as before.
+    const d = readsAs(sessionFor(), SECRET)
+    d.desktop.hello = { ...d.desktop.hello, capabilities: keys }
+    d.desktop.onAct = f => {
+      throw f.method === 'event'
+        ? refusalFromHelper({ ok: false, error: 'failed', retryable: true, reason: 'settable_unknown', input_sent: false, detail: 'the value was not written (macOS did not say whether AXValue is settable: AXError -25204); nothing was sent' })
+        : refusal(reason)
+    }
+    const third = await d.session.intent(alice, field)
+    await d.session.close()
+    assert.deepEqual([third.ok, third.triedBackends, third.error?.message, d.desktop.acts(), foreground(d.desktop)],
+      [false, ['ax', 'window_event', 'foreground'], said, ['set_value:auto', 'set_value:event', 'set_value:foreground'], 1], reason)
   }
 })
 
