@@ -1819,6 +1819,59 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty)
   }
 
+  /// The look at what has the keyboard is what keeps a text with no target out of a password field and off the
+  /// frame around a page. A look that failed says neither: the app did not answer, or what it named does not say
+  /// what it is. Nothing is typed then, and the refusal names the ways on. An app that answers that nothing has
+  /// its keyboard has answered, and is typed at as before.
+  func testTextWithNoTargetIsNotSentWhileTheLookAtTheKeyboardFails() throws {
+    let shapes: [(what: String, fail: (FakeMac) -> Void)] = [
+      ("the app does not answer", { $0.focusUnread = true }),
+      ("what it names does not say what it is", { $0.nodes["pw"] = nil }),
+    ]
+    for shape in shapes {
+      for method in [InputMethod.auto, .event, .foreground] {
+        setUp()
+        try foregroundLease()
+        browser(focus: "pw")   // a password field of the page has the keyboard, and the keys would land in it
+        mac.onPaste = { _ in "Edit > Paste" }
+        shape.fail(mac)
+        let what = "\(shape.what), \(method)"
+        let e = error { try self.act(.type, nil) { $0.text = "quiet words"; $0.method = method } }
+        XCTAssertEqual(e?.code, .failed, what)
+        XCTAssertEqual(e?.retryable, true, "\(what): the same call looks again")
+        XCTAssertEqual(e?.extra["reason"] as? String, "focus_unknown", what)
+        XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, what)
+        XCTAssertEqual(e?.detail, "Target did not say what has its keyboard focus, so whether a password field has it is not known and nothing was typed; it may be busy, so send the call again, or name the field by its ref", what)
+        XCTAssertNil(e?.extra["typed_chars"], what)
+        XCTAssertTrue(mac.posted.isEmpty, "\(what): no key went")
+        XCTAssertFalse(mac.log.contains { $0.hasPrefix("paste ") || $0.hasPrefix("menu ") }, "\(what): nothing was pasted")
+        XCTAssertNil(mac.values["pw"], "\(what): nothing reached the password field")
+      }
+    }
+    // The frame around a page is not found on a look that failed either, so the text that would be lost there, and
+    // typed into the page's first field after its Tab, is held as well.
+    setUp()
+    browser(focus: "frame")
+    mac.focusUnread = true
+    let lost = error { try self.act(.type, nil) { $0.text = "ada\tquiet words" } }
+    XCTAssertEqual(lost?.extra["reason"] as? String, "focus_unknown")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertNil(mac.values["other"])
+    // An app that answers that nothing has its keyboard is typed at as before, with nothing to name.
+    setUp()
+    browser(focus: nil)
+    mac.onPost = nil
+    let silent = try act(.type, nil) { $0.text = "ab" }
+    XCTAssertEqual(keysPosted, "ab")
+    XCTAssertNil(silent["acted"])
+    // And so is one that names what has it: the reply says where the text went.
+    setUp()
+    browser(focus: "other")
+    let named = try act(.type, nil) { $0.text = "north" }
+    XCTAssertEqual((named["acted"] as? JSON)?["label"] as? String, "Search")
+    XCTAssertEqual(mac.values["other"], "north")
+  }
+
   func testTheLookForAPageUnderTheWindowsMiddleIsBounded() {
     let middle = CGPoint(x: 400, y: 300), over = CGRect(x: 100, y: 100, width: 600, height: 400)
     // Five levels down is found. Past twelve levels the walk gives up, and the type is sent as it was before.

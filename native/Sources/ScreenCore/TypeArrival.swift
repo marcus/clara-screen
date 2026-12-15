@@ -479,4 +479,14 @@ extension Runner {
     guard let other = movedTo ?? strayedTo else { return nil }
     return movedTo != nil ? "\(app) now has its keyboard focus on \(other)" : "\(app) had its keyboard focus on \(other) while the text was typed"
   }
+
+  /// The refusal for a text sent with no element named while the look at what has the keyboard failed: the app did
+  /// not say which element has its focus, or what it named does not say what it is. A password field may have the
+  /// keyboard, and only a look that was answered says that none has. Nothing was typed, and nothing of the act
+  /// went before the look, so the same call may be sent again: it looks again. The way that needs no such look is
+  /// named too, which is the field by its ref.
+  static func keyboardUnread(_ w: WindowInfo) -> ScreenError {
+    ScreenError(.failed, "\(w.app) did not say what has its keyboard focus, so whether a password field has it is not known and nothing was typed; it may be busy, so send the call again, or name the field by its ref",
+                retryable: true, extra: ["reason": "focus_unknown"])
+  }
 }
