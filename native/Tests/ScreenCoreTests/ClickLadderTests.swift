@@ -1134,6 +1134,21 @@ final class ClickLadderRunnerTests: XCTestCase {
     }
   }
 
+  func testAFrontThatAClickBorrowedGoesBackWhateverThePersonPressedJustBefore() throws {
+    // The caller allowed this click to bring its app forward, so the app in front is the click's own doing. The
+    // person's Return a moment before, which could have opened an app, does not leave it there.
+    mac.stealFocusOnFocus = true
+    mac.onFocus = { [unowned self] e in mac.focused = e }
+    openPort(onKey: 125)
+    leases.noteOpenInput(now: t0.addingTimeInterval(-0.4))
+    let r = try click("port") { $0.borrowFocus = true }
+    XCTAssertEqual(r["took_focus"] as? Bool, true)
+    XCTAssertEqual(r["focus_restored"] as? Bool, true)
+    XCTAssertNil(r["focus_note"])
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertTrue(mac.log.contains("activate 100"))
+  }
+
   func testAKeyWayGivenUpAfterItsFocusWriteHandsTheFrontBackBeforeThePointerEvent() throws {
     // The write brought the browser forward and the keyboard stayed where it was, so no key goes. The pointer event
     // that follows is not sent with the browser still in front on the click's account.

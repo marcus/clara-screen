@@ -43,4 +43,16 @@ public enum TapClassifier {
     default: return false
     }
   }
+
+  /// Return and the keypad's Enter, by key code: the keys that open what is selected. Space is not among them. It
+  /// presses a control and shows a preview, but it is in nearly every two seconds of a person who types and almost
+  /// never brings another app forward: counted, it would leave an agent's app in front exactly while the person
+  /// types, and their next keys would go into it.
+  public static let openKeys: Set<Int64> = [36, 76]
+
+  /// Whether a key of the user's could open what is selected where they are, and so bring another app forward a
+  /// moment later: Return or Enter. With Command or Control it is a shortcut (`couldSwitchApps`).
+  public static func couldOpen(_ t: CGEventType, keyCode: Int64, flags: CGEventFlags) -> Bool {
+    t == .keyDown && openKeys.contains(keyCode) && flags.intersection([.maskCommand, .maskControl]).isEmpty
+  }
 }

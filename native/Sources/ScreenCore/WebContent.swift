@@ -129,6 +129,21 @@ public enum WebContent {
     }
     /// What the reply carries beside the line.
     public var json: JSON { ["reason": reason, "retryable": retryable] }
+    /// Why text that names no element is not sent into the window. Such text goes to whatever has the keyboard,
+    /// and a password field is told by reading that element. With the page out of the tree the field that has the
+    /// keyboard is out of it too: the look that would stop the text cannot see it, and that is not a look that saw
+    /// no password field. `held`: what was kept back, as a refusal says it ("nothing was typed").
+    public func unseenKeyboard(app: String, window: UInt32, held: String) -> String {
+      let unseen = "so the field that has the keyboard cannot be read, and it may be a password field; \(held)"
+      switch self {
+      case .asked:
+        return "\(app) was not giving its pages to accessibility and has been asked for them, and the page of window \(window) is not in the tree yet, \(unseen). Send it again, when the page may be there, or read the window first"
+      case .hidden(let covered):
+        let why = covered ? "other windows cover window \(window)" : "window \(window) is not on screen"
+        let way = covered ? "Show part of the window" : "Bring the window on screen"
+        return "\(why), and \(app) does not build a page's accessibility tree while its window is not showing, \(unseen). \(way), or act on the page over DevTools"
+      }
+    }
   }
 
   /// Why a whole-window read of a Chromium or Electron app's window has no page, as far as the helper can know.

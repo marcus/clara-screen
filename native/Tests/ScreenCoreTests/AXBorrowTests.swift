@@ -364,19 +364,22 @@ final class AXBorrowRunnerTests: XCTestCase {
   }
 
   /// A read-only field: macOS says its value is not settable, so the write is never sent. The same call would be
-  /// refused again, so it is not retryable, and the sentence names the way that can work.
+  /// refused again, so it is not retryable, and the sentence names the way that can work. For text that was to be
+  /// added or cleared that is key events. A set_value replaces what the field holds, which a type does not: it
+  /// names the same call by the keyboard.
   func testAValueThatIsNotSettableSaysSoAndNamesKeys() {
     mac.setResult = .notSettable("AXValue")
     mac.attrResults["AXValue"] = .notSettable("AXValue")
     mac.insertResult = .unsupported("AXError -25205")
-    func refused(_ what: String, _ e: ScreenError?) {
+    func refused(_ what: String, _ e: ScreenError?, names way: String = "Send key events instead: type or keys") {
       XCTAssertEqual(e?.code, .failed, what)
       XCTAssertEqual(e?.extra["reason"] as? String, "not_settable", what)
       XCTAssertEqual(e?.retryable, false, "\(what): the same call would be refused again")
-      XCTAssertTrue(e?.detail.hasSuffix("(AXValue is not settable); nothing was written. Send key events instead: type or keys") == true, e?.detail ?? what)
+      XCTAssertTrue(e?.detail.hasSuffix("(AXValue is not settable); nothing was written. \(way)") == true, e?.detail ?? what)
       XCTAssertFalse(e?.detail.contains("private") == true, "\(what): what was to be typed never goes in an error")
     }
-    refused("set_value", error { try self.act(.setValue, "field") { $0.text = "private words" } })
+    refused("set_value", error { try self.act(.setValue, "field") { $0.text = "private words" } },
+            names: "Where it takes typing, send the value with method event, which selects what the field holds and types over it; a type would add to it")
     refused("type", error { try self.act(.type, "field") { $0.text = "private words"; $0.method = .ax } })
     refused("clear", error { try self.verb("field", "clear") })
     refused("clear a password field", error { try self.verb("pw", "clear") })

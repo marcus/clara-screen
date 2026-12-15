@@ -347,7 +347,10 @@ extension Runner {
   /// is safe to send again. A click is input: once one went (`focus_click`) the refusal is not retryable, says so,
   /// and the caller reads the window first. In the background it is needs_foreground: a real click can move the
   /// focus where a click sent to the window is ignored. In the foreground the real pointer has clicked already, so
-  /// the same call would get the same answer, and the reply names the two ways that need no keyboard focus. Typing
+  /// the same call would get the same answer, and the reply names the two ways that need no keyboard focus. An app
+  /// can name the field a moment after a click that went to its window, later than this waits, so after one the
+  /// reply names the same call too, for a caller that has read the window and found the keyboard in the field:
+  /// that call then types with nothing more written or clicked. It stays not retryable, since a click went. Typing
   /// without a target is not offered as a way out, since those keys go to whatever the app does name. The element
   /// that kept the focus is named by role and label, never by what is in it. `other` is the element the app named
   /// at an earlier look, for an app that names nothing now: the keyboard was there, and nothing shows that it moved.
@@ -359,7 +362,7 @@ extension Runner {
       : "\(w.app) kept its keyboard focus on \(held), not on \(Self.called(field))"
     let next: String
     if foreground { next = "the same call would get the same answer: method ax (inserts through accessibility) and set_value (replaces the value) need no keyboard focus" }
-    else if clicked { next = "read the window, then retry with method foreground" }
+    else if clicked { next = "read the window, then send this again if \(Self.called(field)) has the keyboard by then, or retry with method foreground" }
     else { next = "retry with method foreground" }
     var extra: JSON = ["reason": "focus_elsewhere"]
     if clicked { extra["focus_click"] = true }

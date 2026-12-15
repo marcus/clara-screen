@@ -216,6 +216,8 @@ Commands
          until it is answered. Only the connection that saw it open can answer: a single command dismisses a
          dialog it leaves open where it may answer one (dismissedOnExit), and says which it left and why
          (leftOpenOnExit), so to accept one, act and answer in one batch or over the MCP server
+         act dialog --dialog alert|confirm|prompt|beforeunload says which kind the answer is for: with another
+         kind open nothing is answered (dialog_changed)
          act action --target ref:e12 --name check|uncheck|expand|collapse|select|clear|scroll_to reaches that state
          and reads it back as checked, expanded, selected or visible. already: true means it was so: nothing needed doing
          (scroll_to always asks the app to scroll, so it never says already)
@@ -226,8 +228,9 @@ Commands
          verification.outcome is verified, failed or inconclusive. Inspect before repeating a mutation.
          failed is error no_effect and names the checks that did not hold. inconclusive is error inconclusive:
          the check could not be made, verification.reason says why (omitted, truncated, ambiguous, window_closed,
-         a refused read), and the act may have worked. expect reads the act's own window: one that closed
-         verifies closed and an ax check with exists false, and nothing else.
+         page_asked or page_hidden for a browser window read without its page, a refused read), and the act may
+         have worked. expect reads the act's own window: one that closed verifies closed and an ax check with
+         exists false, and nothing else.
          intent set_field --submit with no --expect looks for a sign that the submit was taken: detail.submitted
          with detail.sign, or error inconclusive (submit_not_seen) when nothing shows. --expect replaces that look.
          the signs: window_closed (its owner no longer lists it), title_changed (since the confirm went out, from a
@@ -257,6 +260,8 @@ Commands
                                         closed, so nothing shows where those keys would go
                                         a click by point or pointer event that only moved keyboard focus stops too: the keys would go
                                         wherever the keyboard is. Each of these stops names detail.reason click_unseen
+                                        a step between the click and those keys changes nothing of it unless it places the keyboard:
+                                        a click, a press, or a focus, type or keys with a target. A scroll or a set_value places none
                                         requireEffect false opts out, true rejects no_effect and incidental title or chrome changes
                                         "changed" rejects unknown too
                                         a state verb goes by the state it read back instead: the one it names passes both (already: true,
@@ -264,6 +269,8 @@ Commands
                                         --continue-on-error runs the steps after a failed one, except after input that went out and is not
                                         known to have done what was asked: delivery_unknown, wrong_field, focus_changed, a count in typedChars
                                         or combosSent, or error inconclusive. A step that a password field stopped (secure_field) ends it too
+                                        so does a failed click or press that untargeted keys/type follow, unless its error says
+                                        sent false: those keys are held back with or without it
                                         ok covers delivery and checks. unverified lists steps without observed changes,
                                         and clicks that said stillClosed
                                         a gone wait that never saw what it waited for is listed there too
@@ -272,7 +279,7 @@ Commands
                                         window "$new" or "$opened" waits for the one new same-owner window that stays after an act or intent
                                         one that closes again first is passed over; several that stay are refused with numbers and titles
                                         waitMs is bounded to 30000. AX also takes exact_name, wait_ms and max_bytes
-                                        --compact-steps omits raw data from successful acts. Failures keep their evidence
+                                        --compact-steps omits raw data and timing from successful acts. Failures keep their evidence
                                         use desktop_intent with verb and e.g. path "File>Export"
   lease list|hold|release [--window N|foreground]
                                         release with no --window gives back everything the caller holds and answers
@@ -287,11 +294,16 @@ Commands
 A target T is a name ("Save"), or ref:e12, point:120,40, shot:<id>:x,y, selector:#save, text:Save, or JSON.
 A name fits a label that holds the words. exactName:Go Back, or '{"exactName":"Go Back","role":"button"}', is the whole
 label of one element. A name that fits several elements of one kind acts on none, by any route: the error lists them,
-each with its ref. The title bar's own close, minimize, zoom and full screen buttons give way to a control of that very
-name, and to a control that holds the words in a sheet or dialog on top. A name that is only part of their label means
-whatever else matches it, and set_field and choose take a field or a dropdown that matches before them.
+each with its ref. The title bar's own close, minimize, zoom and full screen buttons (a read marks their lines titlebar)
+give way to a control of that very name, and to a control that holds the words in a sheet or dialog on top. A name that
+is only part of their label means whatever else matches it, and set_field and choose take a field or a dropdown that
+matches before them.
 An act target P is ref:e12 (or e12), point:120,40 (or 120,40), shot:<id>:x,y, or JSON.
 For a unique fresh AX match use --target "name:Go Back" or --target '{"exactName":"Go Back","role":"button"}'.
+An act also takes the words of a name, as T does: --target text:back, or '{"name":"back"}',
+'{"text":"back","role":"button"}' and '{"role":"AXSlider"}'. One element is acted on. Several, or none, are stale_ref
+with detail.reason target_ambiguous or target_not_found. A name by any of these takes "in":"web": only what is inside
+the window's web page.
 point:x,y is in window points and shot:<id>:x,y in the pixels of that look: they differ on a retina display and in a
 crop. A shot is refused as stale_shot once its window changed, you scrolled it, or its owner was seen using it: look
 again. No refusal does not prove the picture is current. The owner is seen only in a window you hold, for 20 to 60 s
@@ -347,7 +359,7 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
   ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone'],
   intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'expect', ...POINTER_MODEL],
-  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms', 'borrow-focus'],
+  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dialog', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms', 'borrow-focus'],
   vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
   cdp: ['window', 'method', 'params'], batch: ['steps', 'expect', 'continue-on-error', 'hold-foreground', 'compact-steps'],
   lease: ['window'], call: ['args'], clipboard: ['window', 'text', 'types'],
@@ -560,7 +572,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         args: defined({
           // `--from` is what intent drag calls the start, so act takes it too.
           act: sub.replace(/-/g, '_'), window, expect, target: actTarget(text(flags, 'target') ?? text(flags, 'from'), text(flags, 'target') !== undefined ? 'target' : 'from'), to: actTarget(text(flags, 'to'), 'to'), method: text(flags, 'method'),
-          text: text(flags, 'text'), keys: keySequence(text(flags, 'keys')), name: text(flags, 'name'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
+          text: text(flags, 'text'), keys: keySequence(text(flags, 'keys')), name: text(flags, 'name'), dialog: text(flags, 'dialog'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
           unit: text(flags, 'unit'), button: text(flags, 'button'), count: number(flags, 'count'), confirm: flags.confirm, sensitive: flags.sensitive, borrowFocus: flags['borrow-focus'],
           mods: text(flags, 'mods')?.split(',').map(s => s.trim()).filter(Boolean),
           settleMs: settleFlag(flags),

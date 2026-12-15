@@ -181,15 +181,29 @@ extension RunnerTests {
     XCTAssertEqual(late.count, 1)
   }
 
-  func testBackgroundLaunchIgnoresOtherAppsAndCatchesDelayedActivation() {
+  func testBackgroundLaunchIgnoresOtherAppsAndSaysADelayedActivationItDoesNotUndoOverThem() {
     watchTimerLaunch()
     mac.front = 300
     runner.checkLaunch(token: "request", cancel: false)
     XCTAssertEqual(mac.front, 300)
     mac.front = 200
     held.removeFirst()()
+    // Another app had come forward since the launch by nothing the helper saw. The person may be there, so the app
+    // they were in before is not brought back over it. The launched app in front is said.
+    XCTAssertEqual(mac.front, 200)
+    XCTAssertFalse(mac.log.contains("activate 100"))
+    XCTAssertEqual(late.first?["pid"] as? Int, 200)
+    XCTAssertEqual(late.first?["restored"] as? Bool, false)
+  }
+
+  func testBackgroundLaunchCatchesDelayedActivationAndHandsTheFrontBack() {
+    watchTimerLaunch()
+    runner.checkLaunch(token: "request", cancel: false)   // nothing in front yet but the person's app
+    mac.front = 200
+    held.removeFirst()()
     XCTAssertEqual(mac.front, 100)
     XCTAssertEqual(late.first?["pid"] as? Int, 200)
+    XCTAssertEqual(late.first?["restored"] as? Bool, true)
   }
 
   func testLaunchWatchThatHasRunOutIsArmedAnewRightBeforeTheAppIsAskedForAWindow() {

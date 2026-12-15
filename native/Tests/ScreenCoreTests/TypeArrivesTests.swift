@@ -372,7 +372,7 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere")
     XCTAssertEqual(e?.retryable, false, "a click is input: after one the window is read before anything is sent again")
     XCTAssertNil(e?.extra["typed_chars"])
-    XCTAssertEqual(e?.detail, "Target kept its keyboard focus on textField \"Search\", not on textField \"Cabin note\", which was clicked once, so nothing was typed; read the window, then retry with method foreground")
+    XCTAssertEqual(e?.detail, "Target kept its keyboard focus on textField \"Search\", not on textField \"Cabin note\", which was clicked once, so nothing was typed; read the window, then send this again if textField \"Cabin note\" has the keyboard by then, or retry with method foreground")
     XCTAssertEqual(e?.extra["focus_click"] as? Bool, true, "the refusal says a click went out")
     XCTAssertFalse(e?.detail.contains("harbour") ?? true, "the element that kept the focus is named, never what is in it")
     XCTAssertEqual(keysPosted, "")
@@ -463,7 +463,7 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(e?.extra["reason"] as? String, "focus_elsewhere")
     XCTAssertEqual(e?.extra["focus_click"] as? Bool, true, "the field was clicked once before giving up")
     XCTAssertEqual(e?.retryable, false)
-    XCTAssertEqual(e?.detail, "Target had its keyboard focus on textField \"Search\" and does not say that it moved to textField \"Cabin note\", which was clicked once, so nothing was typed; read the window, then retry with method foreground")
+    XCTAssertEqual(e?.detail, "Target had its keyboard focus on textField \"Search\" and does not say that it moved to textField \"Cabin note\", which was clicked once, so nothing was typed; read the window, then send this again if textField \"Cabin note\" has the keyboard by then, or retry with method foreground")
     XCTAssertEqual(keysPosted, "")
     XCTAssertEqual(clicks, 1)
     XCTAssertEqual(mac.values["other"], "harbour")
@@ -808,6 +808,157 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertNil(r["focus_confirmed"])
     XCTAssertNil(r["focus_click"])
     XCTAssertEqual(r["effect"] as? String, "unknown")
+  }
+
+  /// A page in a window of a browser on WebKit that is not in front: its fields are in web content and list no
+  /// ChromeAXNodeId, another field has the keyboard, and a focus written to an element brings the browser forward.
+  /// Keys land in whatever the app names.
+  private func webKitPage() {
+    setUp()
+    mac.webArea = ["field", "other", "pw"]
+    mac.values["field"] = ""
+    mac.focused = "other"
+    mac.stealFocusOnFocus = true
+    mac.onFocus = { [unowned self] e in self.mac.focused = e }
+    keysLand { [unowned self] in self.mac.focused }
+  }
+
+  /// A browser on WebKit comes to the front when the keyboard focus is written to an element of its page. So for a
+  /// window that is not in front that focus is not written: no click and no key goes either, and the refusal says
+  /// that the same call works with the window in front.
+  func testAFieldOfAWebKitPageThatIsNotInFrontGetsNoFocusWriteAndNoKey() {
+    let sentence = "textField \"Cabin note\" does not have the keyboard, and a keyboard focus written to an element of this page from the background brings Target to the front, "
+      + "so it was not written and no key was sent; retry with method foreground, or click the field first and send this again"
+    for method in [InputMethod.auto, .event] {
+      webKitPage()
+      let e = error { try self.act(.type, self.ref("field")) { $0.text = "Deck 4"; $0.method = method } }
+      XCTAssertEqual(e?.code, .needsForeground, "\(method)")
+      XCTAssertEqual(e?.extra["reason"] as? String, "takes_front", "\(method)")
+      XCTAssertEqual(e?.retryable, true, "\(method): nothing went, so the same call is safe in front")
+      XCTAssertEqual(e?.detail, sentence, "\(method)")
+      XCTAssertFalse(mac.log.contains("focus field"), "\(method): the focus was not written")
+      XCTAssertTrue(mac.posted.isEmpty, "\(method): no click and no key")
+      XCTAssertEqual(mac.front, 100, "\(method): the browser stayed where it was")
+      XCTAssertFalse(mac.log.contains("activate 100"), "\(method): so nothing had to be handed back")
+      XCTAssertEqual(mac.values["field"], "", "\(method)")
+    }
+    // A field the app already names has the keyboard: it is typed into where it is, with nothing written.
+    webKitPage()
+    mac.focused = "field"
+    let named = try? act(.type, ref("field")) { $0.text = "Deck 4" }
+    XCTAssertNotNil(named, "the app names the field: the text goes")
+    XCTAssertFalse(mac.log.contains("focus field"))
+    XCTAssertEqual(mac.values["field"], "Deck 4")
+    XCTAssertEqual(mac.front, 100)
+    XCTAssertNotEqual(named?["took_focus"] as? Bool, true)
+  }
+
+  /// What takes a focus write where it is keeps it: a Chromium page, whose elements list ChromeAXNodeId, an app's
+  /// own field, a window that is in front already, and a call that asked for the window to come forward.
+  func testAChromiumPageAnAppsOwnFieldAWindowInFrontAndTheForegroundKeepTheFocusWrite() throws {
+    webKitPage()
+    mac.stealFocusOnFocus = false
+    mac.listed["field"] = ["ChromeAXNodeId"]
+    XCTAssertNil(error { try self.act(.type, self.ref("field")) { $0.text = "Deck 4" } }, "a Chromium page")
+    XCTAssertTrue(mac.log.contains("focus field"), "a Chromium page: the write goes")
+    XCTAssertEqual(mac.values["field"], "Deck 4", "a Chromium page")
+
+    webKitPage()
+    mac.stealFocusOnFocus = false
+    mac.webArea = []
+    XCTAssertNil(error { try self.act(.type, self.ref("field")) { $0.text = "Deck 4" } }, "an app's own field")
+    XCTAssertTrue(mac.log.contains("focus field"), "an app's own field: the write goes")
+    XCTAssertEqual(mac.values["field"], "Deck 4", "an app's own field")
+
+    // A window that is in front already has no front left to take.
+    webKitPage()
+    mac.front = 200
+    XCTAssertNil(error { try self.act(.type, self.ref("field")) { $0.text = "Deck 4" } }, "in front")
+    XCTAssertTrue(mac.log.contains("focus field"), "in front: the write goes")
+    XCTAssertEqual(mac.values["field"], "Deck 4", "in front")
+
+    webKitPage()
+    try foregroundLease()
+    let front = try? act(.type, ref("field")) { $0.text = "Deck 4"; $0.method = .foreground }
+    XCTAssertEqual(front?["method_used"] as? String, "foreground")
+    XCTAssertTrue(mac.log.contains("focus field"), "method foreground: the write goes")
+    XCTAssertEqual(mac.values["field"], "Deck 4", "method foreground")
+  }
+
+  /// Keys aimed at an element of such a page, and text for what is not a plain text field, keep the old rule of a
+  /// focus write and nothing more, so they get the same refusal. No click is named for an element that is not a
+  /// text field, since a click would press it, nor for a password field, which gets no pointer event and is only
+  /// ever called that. An element the app already names gets its keys with nothing written.
+  func testKeysAtAnElementOfAWebKitPageThatIsNotInFrontAreNotSentUnlessTheAppNamesIt() {
+    let way = "does not have the keyboard, and a keyboard focus written to an element of this page from the background brings Target to the front, "
+      + "so it was not written and no key was sent; retry with method foreground"
+    func row() {
+      webKitPage()
+      mac.nodes["row"] = NodeInfo(role: "AXRow", label: "Berth 12", frame: CGRect(x: 150, y: 300, width: 200, height: 24))
+      mac.webArea.insert("row")
+    }
+    row()
+    let keys = error { try self.act(.keys, self.ref("row")) { $0.keys = try! Keys.parseSequence("down") } }
+    XCTAssertEqual(keys?.code, .needsForeground)
+    XCTAssertEqual(keys?.extra["reason"] as? String, "takes_front")
+    XCTAssertEqual(keys?.retryable, true)
+    XCTAssertEqual(keys?.detail, "row \"Berth 12\" " + way)
+    XCTAssertFalse(mac.log.contains("focus row"))
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.front, 100)
+
+    // Keys at a text field by ref: a click on it is a way, as for a type.
+    webKitPage()
+    let atField = error { try self.act(.keys, self.ref("field")) { $0.keys = try! Keys.parseSequence("return") } }
+    XCTAssertEqual(atField?.extra["reason"] as? String, "takes_front")
+    XCTAssertEqual(atField?.detail, "textField \"Cabin note\" " + way + ", or click the field first and send this again")
+    XCTAssertFalse(mac.log.contains("focus field"))
+    XCTAssertTrue(mac.posted.isEmpty)
+
+    webKitPage()
+    let secret = error { try self.act(.type, self.ref("pw")) { $0.text = "abc" } }
+    XCTAssertEqual(secret?.code, .needsForeground)
+    XCTAssertEqual(secret?.extra["reason"] as? String, "takes_front")
+    XCTAssertEqual(secret?.detail, "a password field " + way)
+    XCTAssertFalse(mac.log.contains("focus pw"))
+    XCTAssertTrue(mac.posted.isEmpty)
+
+    row()
+    mac.focused = "row"
+    XCTAssertNil(error { try self.act(.keys, self.ref("row")) { $0.keys = try! Keys.parseSequence("down") } }, "the app names the row")
+    XCTAssertFalse(mac.log.contains("focus row"), "the app names it: nothing is written")
+    XCTAssertFalse(mac.posted.isEmpty, "and the key goes")
+    XCTAssertEqual(mac.front, 100)
+  }
+
+  /// A window that is not the app's key window can get the keyboard by a click in the field, which goes with a
+  /// focus write. In a page of a WebKit browser that is not in front neither is sent, and the refusal is the one
+  /// for a window that is not key.
+  func testAFieldOfAWebKitPageInAWindowThatIsNotKeyIsNotClickedForTheKeyboardFromTheBackground() throws {
+    mac.values["field"] = ""
+    mac.keyWindow = 8   // another window of the app has the keyboard
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    mac.webArea = ["field", "other"]
+    mac.stealFocusOnFocus = true
+    let e = error { try self.act(.type, self.ref("field")) { $0.text = "Deck 4" } }
+    XCTAssertEqual(e?.code, .needsForeground)
+    XCTAssertEqual(e?.detail, "Target's key window is another window, so keys would go there; retry with method foreground")
+    XCTAssertNotEqual(e?.retryable, false, "nothing went, and the refusal does not say otherwise")
+    XCTAssertNil(e?.extra["focus_click"])
+    XCTAssertFalse(mac.log.contains("focus field"))
+    XCTAssertEqual(clicks, 0, "no click for the keyboard")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.front, 100)
+    // A Chromium page in the same place is clicked as before.
+    setUp()
+    mac.values["field"] = ""
+    mac.keyWindow = 8
+    mac.candidates = [("field", mac.nodes["field"]!, false, true, 7)]
+    mac.webArea = ["field", "other"]
+    mac.listed["field"] = ["ChromeAXNodeId"]
+    let chromium = error { try self.act(.type, self.ref("field")) { $0.text = "Deck 4" } }
+    XCTAssertEqual(chromium?.extra["focus_click"] as? Bool, true)
+    XCTAssertEqual(clicks, 1)
   }
 
   func testAFieldThatBecomesAPasswordFieldWhenItTakesTheKeyboardIsNotTypedInto() throws {

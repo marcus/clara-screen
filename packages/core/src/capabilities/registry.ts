@@ -141,13 +141,17 @@ export class CapabilityRegistry {
   async pageFrame(window: number, size?: { width: number; height: number }): Promise<PageFrame | undefined> {
     const page = this.pages.get(window)
     if (!page || window < 0) return undefined
-    const lost = (reason: string, why: string): never => {
-      throw new ScreenRefusal('bad_point', `a point of window ${window} cannot be placed in its page: ${why}; use method event for a point, or name the element`, { detail: { reason, window } })
+    const lost = (reason: string, why: string, way = '; use method event for a point, or name the element'): never => {
+      throw new ScreenRefusal('bad_point', `a point of window ${window} cannot be placed in its page: ${why}${way}`, { detail: { reason, window } })
     }
     if (!this.ax) return lost('no_accessibility', 'there is no accessibility backend to say where the page is')
     for (let settled = false; ; settled = true) {
       const view = await page.layout()
-      if (!view.visible) return lost('page_hidden', 'the page is not showing there (a background tab, or a window that is minimized, fully covered or on another desktop)')
+      // Window events are no sure way to a page that is not showing. They go to what the window shows, which for a
+      // background tab is another page, and where a window of the same app covers this one they go to that window.
+      // The window's tree may hold no page either. What finds an element in the page itself needs no point.
+      if (!view.visible) return lost('page_hidden', 'the page is not showing there (a background tab, or a window that is minimized, fully covered or on another desktop)',
+        '. A point by method event goes to what the window shows, which may not be this page: name an element of this page by its text or a selector instead (an intent with strategy cdp needs no point), or show the page first')
       if (Math.abs(view.scale - 1) > 0.01) return lost('page_scaled', 'the page is shown at a scale of its own (a pinch zoom, or a device emulated with one)')
       const placed = await this.place(window, view, size)
       if ('zoom' in placed) return placed

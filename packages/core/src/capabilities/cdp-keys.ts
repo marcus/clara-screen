@@ -209,6 +209,28 @@ export function keyEvents(combo: KeyCombo): PageKeyEvent[] {
   return out
 }
 
+/** The most characters one `type` takes on a page, as on the native route (ActRequest.maxText in Methods.swift). */
+export const MAX_TYPED_TEXT = 10_000
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+
+/**
+ * Refuses text that is longer than one `type` takes on a page, before anything is sent. A character that has a key
+ * is a press and a release, each a message the page answers, so 20,000 characters are 40,000 of them and a text of
+ * any length would hold the page for as long as that takes. Characters are counted as the native route counts
+ * them: an emoji sequence is one, and so is a line break written as two.
+ */
+export function typedTextLimit(text: string): void {
+  // No text has more characters than it has code units.
+  if (text.length <= MAX_TYPED_TEXT) return
+  const each = GRAPHEMES.segment(text)[Symbol.iterator]()
+  let count = 0
+  while (count <= MAX_TYPED_TEXT && !each.next().done) count += 1
+  if (count <= MAX_TYPED_TEXT) return
+  throw new ScreenRefusal('bad_request', `text is at most ${MAX_TYPED_TEXT} characters in one act, on a page as in a window; send a longer text in parts, each a type of its own, or whole with intent set_field and strategy cdp, which puts it in place of what the field holds and presses no key`, {
+    retryable: false, detail: { reason: 'text_too_long', limit: MAX_TYPED_TEXT },
+  })
+}
+
 /**
  * Typed text as a keyboard gives it to a page. A newline is the Return key and a tab the Tab key, so a field that acts
  * on them does. A character a US keyboard has a key for is that key's press, with the shift flag where it takes shift,
