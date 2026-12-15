@@ -268,8 +268,10 @@ function certainRefusal(detail: Record<string, unknown> | undefined, message: st
 
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
  * pre-delivery refusal makes another route safe while checking a mutation. A menu path that stopped before its
- * command says so itself (detail.pressed false). */
-function possiblyDelivered(outcome: Outcome): boolean {
+ * command says so itself (detail.pressed false). `nothingWent`: the refusal that the route threw says that none of
+ * its act went out (ScreenRefusal.sent), and the intent has put no input into the app so far, this route included,
+ * by the count of what it sent (capabilities/sent.ts). */
+function possiblyDelivered(outcome: Outcome, nothingWent: boolean): boolean {
   // A name that fits several elements, or none, was never sent anywhere.
   if (!outcome.ok && outcome.unsent) return false
   if (outcome.ok) return true
@@ -294,6 +296,10 @@ function possiblyDelivered(outcome: Outcome): boolean {
   // choose names the refusals after which no option was sent and another route may still choose.
   if (outcome.detail?.helper && CHOOSE_GOES_ON.has(String(outcome.detail.reason))) return false
   if (outcome.detail?.helper && (outcome.retryable === true || certainRefusal(outcome.detail, outcome.message))) return false
+  // The helper's own failure that names no reason is read as input that may have arrived: one from before `sent`
+  // does not say. One that says that none of its act went (`sent: false`) is taken at its word while nothing else of
+  // the intent has gone out: a field that would not take the keyboard for a submit, before its value was written.
+  if (outcome.detail?.helper && outcome.detail.helperCode === 'failed' && outcome.detail.reason === undefined && nothingWent) return false
   // The cover stopped the pointer, but an earlier press or key may already have reached the app.
   if (outcome.detail?.helper && outcome.detail.reason === 'covered') return deliveredWays(outcome.detail).length > 0
   return !TERMINAL.has(outcome.code)
@@ -528,6 +534,8 @@ export class IntentRouter {
       }
       const t0 = this.now()
       let outcome: Outcome
+      // The refusal that the route threw says of its own act that none of it went out (ScreenRefusal.sent).
+      let saysUnsent = false
       let attempted = false
       // Input that was sent and whose reply was lost. A scroll whose connection went names no reason for that.
       let lost = false
@@ -539,6 +547,7 @@ export class IntentRouter {
       } catch (thrown) {
         outcome = this.fromThrown(thrown)
         lost = replyLost(thrown) && !outcome.ok && outcome.retryable === false
+        saysUnsent = thrown instanceof ScreenRefusal && thrown.sent === false
         // The helper names the way out of an act, `method foreground`. An intent takes no method: its way out is the strategy.
         if (!outcome.ok && outcome.detail?.helper) outcome = { ...outcome, message: outcome.message.replaceAll('with method foreground', 'with strategy foreground') }
         blocker ??= blockerFromError(thrown, this.registry.surface)
@@ -555,7 +564,7 @@ export class IntentRouter {
         if (outcome.ok && step === 'ax') await this.markAlready(intent, outcome.detail)
         // Only a known pre-delivery miss can try another backend with a postcondition. A timed-out
         // model, a dropped response or a negative effect probe may all have delivered input.
-        if (ctx.verify && attempted && possiblyDelivered(outcome)) {
+        if (ctx.verify && attempted && possiblyDelivered(outcome, saysUnsent && !said())) {
           // A target found out of view that stayed there is checked there: a read of what is in view cannot see it.
           const stayed = outcome.detail?.offscreen === true && outcome.detail.scrolledIntoView === false
           verification = await ctx.verify(stayed ? { offscreen: true } : undefined)

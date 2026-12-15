@@ -11035,6 +11035,48 @@ test('a value refused again by the keys route ends set_field before the foregrou
   }
 })
 
+test('a field that would not take the keyboard for a submit, before its value was written, lets the next route try under a postcondition too', async () => {
+  // The helper's own failure with no reason: the focus for the submit was refused, and the value was not written.
+  // One that says that nothing of its act went out is taken at its word. One from before it said so is read as
+  // input that may have arrived, as it was.
+  const refused = (fields: Record<string, unknown> = {}) => refusalFromHelper({ ok: false, error: 'failed', detail: 'the field refused focus for submission', retryable: false, ...fields })
+  const field = { verb: 'set_field' as const, window: MAIL, target: { ref: 'e5' }, text: 'Hello', submit: true }
+  // The field as a read of it gives it before the next route types: a text field that is empty.
+  const EMPTY = { e5: { role: 'AXTextField', value: '' } }
+  for (const [name, fields, acts] of [
+    ['it says that nothing went', { input_sent: false }, ['set_value', 'type']],
+    ['it does not say', {}, ['set_value']],
+    ['it says that input went', { input_sent: true }, ['set_value']],
+    // A reason beside it keeps the reading that reason has.
+    ['it says that nothing went, and names a disabled control', { input_sent: false, reason: 'disabled' }, ['set_value']],
+  ] as const) {
+    let checks = 0
+    const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+    const a = readsAs(setup(), EMPTY)
+    a.desktop.onAct = f => { if (f.act === 'set_value') throw refused(fields); return { method_used: f.method } }
+    const result = await a.router.run(field, { verify })
+    assert.deepEqual([a.desktop.of('act').map(x => x.act), result.triedBackends, checks], [acts, acts.length > 1 ? ['ax', 'window_event'] : ['ax'], 1], name)
+    // Without a postcondition the next route tried in every one of these, as it did.
+    const b = readsAs(setup(), EMPTY)
+    b.desktop.onAct = f => { if (f.act === 'set_value') throw refused(fields); return { method_used: f.method } }
+    const plain = await b.router.run(field)
+    assert.deepEqual([plain.ok, b.desktop.of('act').map(x => x.act)], [true, ['set_value', 'type']], name)
+  }
+
+  // Where the intent sent input of its own before that act, here the scroll that brought the field into view, the
+  // act's word is about the act alone: what was asked for is checked first, and no other route is tried.
+  const below = '  e10 AXTextField "Berth" value="" offscreen @20,900 300×24'
+  let checks = 0
+  const verify = async () => { checks += 1; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } }
+  const far = setup()
+  far.desktop.tree = (_window, f) => f.offscreen ? `${TREE}\n${below}` : TREE
+  far.desktop.outside = 5
+  far.desktop.hello = { ...far.desktop.hello, capabilities: { skylight_post: true, ax_offscreen: true } }
+  far.desktop.onAct = f => { if (f.act === 'set_value') throw refused({ input_sent: false }); return { method_used: f.method, ...(f.name === 'scroll_to' ? { visible: true } : {}) } }
+  const scrolled = await far.router.run({ ...field, target: { name: 'Berth' } }, { verify })
+  assert.deepEqual([far.desktop.of('act').map(x => x.act), scrolled.triedBackends, checks], [['action', 'set_value'], ['ax'], 1])
+})
+
 test('an intent that needs the foreground is told the strategy, since it takes no method', async () => {
   // The helper's sentences for keys it will not send from the background, each naming the way out of an act.
   for (const line of [
