@@ -57,6 +57,16 @@ As a `desktop_batch` step a wait holds back the steps after it: they do not run 
 
 A `stale_shot` refusal means that after that look the window changed, you scrolled it, or its owner was seen using it. Look again and aim at the new image. No refusal does not mean the picture is current: the owner is seen only in a window you hold, for under a minute after your last act there, and never between two CLI commands. A picture is a moment: after a pause, or on content that moves by itself such as a live table or a feed, look again or target by name or ref. A bare `point:x,y` is in window points, never image pixels. One that fits only the image is refused as `bad_point` with the `shot:` spelling to send. When a result carries a `hint`, read it before the next act.
 
+## Ask what an act changed
+
+Add `changed: true` to a `desktop_act`, a `desktop_intent` or a `desktop_batch`, and the result says how the window's outline differs from your last whole `desktop_ax` of it, or from your last `changed`: `appeared` (lines as `desktop_ax` writes them, with refs to act on next), `gone`, `updated`, `windows` (windows of the app that opened) and `focus` (where the keyboard is). Use it where the next step depends on what the act did, in place of a read after it.
+
+- It is one read, taken once the call is done. Empty lists say that this read found no such line, never that nothing changed. What an app shows later is not in it: for that, wait with `desktop_ax` and `waitMs`.
+- `more: true`: the lists are cut, so read the window. `timedOut: true`: the time ran out. `replaced: true`: there was nothing to compare with, or the window shows another view, and `appeared` is its first lines. `error`: there was no read (`approval_unavailable` where a read of your own would ask a person), and the call's own answer stands.
+- Read the whole window once before the first act, so that the first block has an outline to compare with. A read with `query`, `role`, `exactName`, `ref`, `skeleton` or `menubar` is not one.
+- A refused act that sent input has it in `error.detail.changed`, and a call that sent nothing has none. A batch says it once, at its end, of the window its last act or intent went to.
+- `changedBytes` (256 to 8192, default 1024) and `changedMs` (50 to 5000, default 500) bound its size and its time.
+
 ## Choose in a dropdown
 
 Use `desktop_intent` with `verb: "choose"`, the control as `target` and the option as `text` for a pop-up button, a page select, a combo box or a list. `set_field` does not set a pop-up, and pressing one in the background can open a menu that takes the keyboard of the whole desktop.

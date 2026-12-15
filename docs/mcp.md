@@ -61,6 +61,36 @@ To have one taken after every act and every intent without touching a call, add 
 
 The file is removed after about an hour, so a host that keeps pictures copies each one as it comes. [Audit and approval hooks](security-and-policy.md#audit-and-approval-hooks) says how long exactly, what policy has to say about the look, and which calls take no picture.
 
+## What changed after an act
+
+`desktop_act`, `desktop_intent` and `desktop_batch` take `changed: true`. Once the call is done the window’s outline is read once, as `desktop_ax` reads it, and compared with the last whole outline this caller was given of that window: its own `desktop_ax` of the whole window (one with no `query`, `role`, `exactName`, `ref`, `skeleton` or `menubar`), or the read of an earlier `changed`. The read repeats the view of that earlier one (`offscreen`, `in`, `full`, `maxBytes`, `maxDepth`, `inline`), so the two list the same things. The result has `changed`:
+
+| Key | What it holds |
+| --- | --- |
+| `appeared` | The lines listed now and not before, as `desktop_ax` writes them without their indent. A ref in one is good for the next act |
+| `gone` | `<ref> <role> "<label>"` for each line that is no longer listed |
+| `updated` | The lines whose words changed, as they are now. A line that only moved, or that only gained or lost the keyboard, is not one |
+| `windows` | The windows of the same app that are listed now and were not when the call began, four at most: `{ window, title, lines }` with the first six lines of each, or `{ window, reason }` for one this caller may not read without someone being asked |
+| `focus` | `<ref> <role> "<label>"` of the line that has the keyboard, where the outline marks one |
+| `sinceMs` | How long ago the caller was given the outline this one is compared with |
+| `lookedMs` | How long the comparison took, from the end of the call to the end of its reads |
+
+It is two reads compared and no more. A list that is there and empty says that this read found no such line. It never says that nothing changed, and what the app shows later is not in it.
+
+- `more: true`: the lists do not hold everything, because the block is at its size or a read was cut at its own. Read the window for the rest.
+- `timedOut: true`: the time ran out. The lists hold what was read by then, with no `gone`, as after any read that was cut. Where no read came back in time there are no lists.
+- `replaced: true`: there was no outline to compare with, the window’s refs are of another generation, or more than half of the earlier lines are gone. `appeared` is then the outline from its top, with no `gone` and no `updated`.
+- A page attached over DevTools has no `updated`. Its lines carry no refs, so a line that says something else is one that went and one that appeared, and one that only moved is neither.
+- `error` with a code and a message, and nothing else: no read was allowed or possible. The call’s own answer stands. Nobody is asked for this read, so one that would need a person’s yes gives `approval_unavailable`.
+
+`changedBytes` (256 to 8192, default 1024) is the most the block takes as JSON, and `changedMs` (50 to 5000, default 500) is the most time it takes. A reply with `changed` is larger than the same reply without it by at most `changedBytes` bytes, and later by at most `changedMs`.
+
+An act that was refused after input went has its block in `error.detail.changed`. A call that failed and sent nothing has none, and nothing is read for it. An intent says it once it has ended. A batch says it once, when it ends or stops, of the window its last act or intent step went to, and a batch that was cancelled says none. A step asks for its own in its `args`, and where the last step that ran made one, that block is the batch’s too. A step’s own block in a batch that holds the foreground is read under that hold: its time counts inside the hold’s own limits and never extends them, and where the hold would end first the block is `timedOut`. `changed: true` on a batch with no act or intent step is refused as `bad_request`.
+
+To have every act, intent and batch say it without touching a call, add `--changed on` to the server’s command line (`clara-screen mcp` and `clara-screen-mcp` both take it, and so does every `clara-screen` command) or set `CLARA_SCREEN_CHANGED=on`. A call that says `changed: false` gets none. In a batch the option gives one block at its end and none a step. The value is `on` or `off`. A command line with any other word, or with no value after the option, is refused with exit status 2. From the environment such a value is not used, and `desktop_health` lists a warning.
+
+A session keeps the outlines of four windows a caller, for sixteen callers, and the one given longest ago goes first. An outline also goes when its window is found closed, when its caller’s lease on the window ends (a lease that a refused call gives back unused keeps it) and when the caller ends. [Audit and approval hooks](security-and-policy.md#audit-and-approval-hooks) says what policy has to say about the read.
+
 ## Verify the connection
 
 Restart the client or reload its MCP configuration. In a new session ask it to perform these steps in order.
