@@ -73,6 +73,12 @@ private func manifest(named: Bool) -> Part {
   return window([outline("files", "Files", rows), button("send", "Send order")])
 }
 
+/// A list of six notices with `last` after them, and a button after the list.
+private func notices(then last: Part) -> Part {
+  let items: [Part] = (1...6).map { text("n\($0)", "Notice \($0)") } + [last]
+  return window([list("boards", "Boards", items), button("done", "Done")])
+}
+
 /// The tree as a source that reads it the way a live one is read. `reading` says how its collections give their
 /// children: all at once, as a source that does not page does; in pages of their children; or, for a table or an
 /// outline, as the rows on screen with the header first. The helper's own source (`LiveAX` in `MacAX.swift`) gives
@@ -474,6 +480,28 @@ final class AXCutCountTests: XCTestCase {
     }
   }
 
+  // MARK: what is no row of the table
+
+  /// Every row of a table selected is said once, in a line under the table that is written when the walk meets the
+  /// first row. Where the share ends right after that line, nothing of the first row is listed: the line is the
+  /// table's. The count took that row for listed and said one too few, `… 11 more rows omitted` of twelve.
+  func testARowWithOnlyTheLineOfAllRowsSelectedIsCountedAsLeftOut() {
+    for reading in NestedAX.Reading.allCases {
+      let crew = (1...12).map { row("r\($0)", selected: true, holds: [cell("c\($0)", "Deckhand \($0)")]) }
+      let src = NestedAX(notices(then: table("crew", "Crew", crew)), reading)
+      let whole = read(src, max: 65536).text
+      XCTAssertTrue(whole.contains("  crew AXTable \"Crew\"\n    … all 12 rows selected\n    c1 AXCell \"Deckhand 1\"\n"), whole)
+      // The list's share ends ten bytes into the line of the first cell.
+      let head = whole.components(separatedBy: "    c1 AXCell")[0].utf8.count
+      let share = head - "boards AXList \"Boards\"\n".utf8.count + 10
+      let limit = (share...4 * share).first { Int(Double($0) * 0.7) >= share }!
+      let cut = read(src, max: limit)
+      XCTAssertTrue(cut.text.hasSuffix(listing(["  crew AXTable \"Crew\"", "    … all 12 rows selected", "    … 12 more rows omitted; use query or maxBytes",
+                                                "done AXButton \"Done\" press"])), "\(reading), \(limit) bytes\n\(cut.text)")
+      XCTAssertEqual(cut.omitted, 12, "\(reading)")
+    }
+  }
+
   // MARK: every limit
 
   private var trees: [Tree] {
@@ -499,6 +527,10 @@ final class AXCutCountTests: XCTestCase {
                     row("o2", selected: true, holds: [cell("n2", "ledger")]), row("o3", holds: [cell("n3", "tides")])]
         let rows: [Part] = lead + rest
         return window([outline("files", "Files", rows), button("send", "Send order")])
+      },
+      Tree(name: "a table whose rows are all selected in a list", top: "boards", levels: 1) {
+        let crew = (1...10).map { row("r\($0)", selected: true, holds: [cell("c\($0)", "Deckhand \($0)")]) }
+        return window([list("boards", "Boards", [text("watch", "On watch today"), table("crew", "Crew", crew)]), button("done", "Done")])
       },
     ]
   }

@@ -1044,8 +1044,9 @@ public enum AXTree {
     // they hold is listed under them yet. A line that does not fit takes them back with it (`takeBack`), so a read
     // that is cut there does not end on a row that shows nothing.
     var pending: [(limit: Int, start: String.Index, refs: Int, marks: Int, cuts: Int, removable: Int, last: String?)] = []
-    // The table or outline whose rows are being walked, for what is said once of all of them.
-    var rows: (of: S.Element, indent: Int, asked: Bool, allSelected: Bool)?
+    // The table or outline whose rows are being walked, for what is said once of all of them. `noteEnd`: where its
+    // line of all rows selected ends in the text, 0 while it has none.
+    var rows: (of: S.Element, indent: Int, asked: Bool, allSelected: Bool, noteEnd: Int)?
     /// `stateOnly`: the line is a row's or a cell's that is listed only for its state.
     func appendLine(_ line: String, root: Bool = false, stateLimit: Int? = nil) {
       let stateOnly = stateLimit != nil
@@ -1106,6 +1107,10 @@ public enum AXTree {
       capNoted = true
       omitted += left
     }
+    /// Where what is listed of a child begins, for one whose walk began at `before`. The line that says all of a
+    /// table's rows are selected is written in the walk of its first row and is the table's: a row with nothing
+    /// after that line has nothing listed.
+    func listedFrom(_ before: Int) -> Int { max(before, rows?.noteEnd ?? 0) }
     // The elements the walk is under, the root's first: with `above`, the parents of the one it is looking at.
     var under: [Above] = []
     /// Out of view, by the one test for it. A walk with no clip (a menu bar, an open menu) has no view to be out of.
@@ -1167,6 +1172,7 @@ public enum AXTree {
             if !counting {
               if out.utf8.count + note.utf8.count <= limit {
                 appendLine(note)
+                table.noteEnd = out.utf8.count
               } else {
                 // No room for the line: the listing ends here, as it does at a row that does not fit.
                 exhausted(limit, missing: 0)
@@ -1282,7 +1288,7 @@ public enum AXTree {
       // What is said once of all of a table's rows goes under its line, before the first of them. A table inside
       // one of its cells has rows of its own.
       let hasRows = info.role == "AXTable" || info.role == "AXOutline", outerRows = rows
-      if hasRows { rows = (of: e, indent: nextIndent, asked: false, allSelected: false) }
+      if hasRows { rows = (of: e, indent: nextIndent, asked: false, allSelected: false, noteEnd: 0) }
       defer { if hasRows { rows = outerRows } }
       if pagedRoles.contains(info.role), let paged = pagedSource(e) {
         walkPaged(e, paged, info: info, depth: childDepth, raw: raw, indent: nextIndent, limit: limit, childLimit: childLimit,
@@ -1307,7 +1313,7 @@ public enum AXTree {
           // and what a collection inside that child noted is then counted with it.
           let rowsOnly = kids.contains { $0.1.role == "AXRow" }
           let counts = { (k: NodeInfo) in !rowsOnly || k.role == "AXRow" }
-          let unlisted = out.utf8.count <= before
+          let unlisted = out.utf8.count <= listedFrom(before)
           if unlisted { cutNotes.removeAll() }
           let withChild = unlisted && counts(ci)
           cutNotes.append((nextIndent, kids[(i + 1)...].filter { counts($0.1) }.count + (withChild ? 1 : 0), withChild))
@@ -1372,7 +1378,7 @@ public enum AXTree {
           // As where a collection is read at once: this one notes its own rows, whichever collection's share ended.
           // The child the cap stopped in is left out too when nothing of it is listed. Rows an app gave with no
           // total it can be held to are not counted.
-          let unlisted = out.utf8.count <= before
+          let unlisted = out.utf8.count <= listedFrom(before)
           if unlisted { cutNotes.removeAll() }
           var rows: Int?, withChild = false
           if paged.counted {
