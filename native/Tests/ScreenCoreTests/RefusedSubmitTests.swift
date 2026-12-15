@@ -150,6 +150,17 @@ final class RefusedSubmitTests: XCTestCase {
     XCTAssertNil(written.extra["combos_sent"], "no key and no menu command went")
     XCTAssertTrue(mac.wholeSelected.contains("field"), "the whole of the field's text is still selected")
     XCTAssertEqual(Wire.failure(3, written)["selection_written"] as? Bool, true, "the mark is on the wire, beside the reason")
+
+    // A Select All that went and that the field does not show selected something, perhaps somewhere else: the
+    // window is read before the field is clicked for another try.
+    setUp()
+    mac.ignoreSetValue = true
+    try faces[0].prepare(self)
+    let unshown = try XCTUnwrap(refusal { try self.set("Pier 9", confirm: true) })
+    XCTAssertEqual(unshown.extra["combos_sent"] as? Int, 1)
+    XCTAssertTrue(unshown.detail.hasSuffix("Target does not say that textField \"Cabin note\" has the keyboard, and textField \"Cabin note\" did not show its text selected after Select All, "
+      + "so nothing was typed over it; read the window, then click textField \"Cabin note\" and send the value again"), unshown.detail)
+    XCTAssertTrue(mac.allSelected)
   }
 
   /// Where the keys could not start and sent nothing of their own, the write is all that went, and with `confirm`
@@ -239,6 +250,71 @@ final class RefusedSubmitTests: XCTestCase {
     XCTAssertEqual(r["effect"] as? String, "changed")
     XCTAssertNil(r["selection_written"])
     XCTAssertEqual(mac.values["field"], "Pier 9")
+  }
+
+  /// Between the selection of what a field holds and the text that replaces it the act looks at the field and at
+  /// the app's focus, which takes a moment. A stop, the person's own key, the lock or the end of the lease in that
+  /// moment holds the text. The refusal is the one of what came, and it says what the act leaves behind: the
+  /// selection, which the next key would replace. It was that refusal as it stands before anything is sent, beside
+  /// a count of 1 or no count at all, with no word that anything is selected.
+  func testWhatComesBetweenTheSelectionAndTheTextSaysThatItIsStillSelected() throws {
+    let interruptions: [(what: String, code: ErrorCode, come: (RefusedSubmitTests) -> Void)] = [
+      ("a stop", .stopped, { t in _ = t.leases.stop(now: t.t0.addingTimeInterval(1)) }),
+      ("the person's own key", .userActive, { t in _ = t.leases.noteUserInput(window: 7, now: t.t0.addingTimeInterval(1), kind: "key") }),
+      ("the lock", .locked, { t in t.mac.locked = true }),
+      ("the end of the lease", .notLeased, { t in t.runner.now = { [unowned t] in t.t0.addingTimeInterval(61) } }),
+    ]
+    for (what, code, come) in interruptions {
+      for confirm in [false, true] {
+        let which = "\(what), confirm \(confirm)"
+        // A Select All that was pressed: whatever has the keyboard is selected.
+        setUp()
+        selectAllInTheMenu()
+        mac.ignoreSetValue = true
+        mac.focused = "field"
+        mac.onMenuPress = { [unowned self] _ in come(self) }
+        let pressed = try XCTUnwrap(refusal { try self.set("Pier 9", confirm: confirm) }, which)
+        XCTAssertEqual(pressed.code, code, which)
+        XCTAssertTrue(pressed.detail.hasSuffix(". Select All was pressed before that and no text followed, so what it selected is still selected: read the window before sending anything more"),
+                      "\(which): \(pressed.detail)")
+        XCTAssertEqual(pressed.extra["combos_sent"] as? Int, 1, which)
+        XCTAssertEqual(pressed.extra["input_sent"] as? Bool, true, which)
+        XCTAssertEqual(pressed.retryable, false, which)
+        XCTAssertTrue(mac.allSelected, "\(which): what the field holds is still selected")
+        XCTAssertTrue(mac.posted.isEmpty, "\(which): no key followed")
+        XCTAssertFalse(mac.log.contains { $0.hasPrefix("paste ") }, "\(which): no paste followed: \(mac.log)")
+        XCTAssertFalse(submitted, which)
+        XCTAssertEqual(mac.values, ["field": "Ferry ticket", "other": "Ada"], which)
+
+        // The field's own selection that was written: the whole of its text is selected.
+        setUp()
+        mac.ignoreSetValue = true
+        mac.focused = "field"
+        mac.onSelectWhole = { [unowned self] _ in come(self); return true }
+        let written = try XCTUnwrap(refusal { try self.set("Pier 9", confirm: confirm) }, which)
+        XCTAssertEqual(written.code, code, which)
+        XCTAssertTrue(written.detail.hasSuffix(". What the field holds was selected through the field itself before that and no text followed, so it may still be selected: read the field before typing into it"),
+                      "\(which): \(written.detail)")
+        XCTAssertEqual(written.extra["selection_written"] as? Bool, true, which)
+        XCTAssertNil(written.extra["combos_sent"], which)
+        XCTAssertEqual(written.extra["input_sent"] as? Bool, true, which)
+        XCTAssertEqual(written.retryable, false, which)
+        XCTAssertTrue(mac.wholeSelected.contains("field"), "\(which): the field's text is still selected")
+        XCTAssertTrue(mac.posted.isEmpty, "\(which): no key followed")
+        XCTAssertFalse(submitted, which)
+        XCTAssertEqual(mac.values, ["field": "Ferry ticket", "other": "Ada"], which)
+      }
+    }
+
+    // A field that read empty had nothing to select, and nothing is said of a selection.
+    setUp()
+    mac.values["field"] = ""
+    mac.ignoreSetValue = true
+    mac.focused = "field"
+    mac.onPost = { [unowned self] _ in _ = self.leases.stop(now: self.t0.addingTimeInterval(1)) }
+    let empty = try XCTUnwrap(refusal { try self.set("Pier 9", .event) })
+    XCTAssertEqual(empty.code, .stopped)
+    XCTAssertFalse(empty.detail.contains("selected"), empty.detail)
   }
 
   /// A refusal of the keys that names no reason is given `write_ignored`, which is right while the write is all

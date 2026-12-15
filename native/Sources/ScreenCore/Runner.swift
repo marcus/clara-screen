@@ -3510,6 +3510,10 @@ public final class Runner<P: Platform> {
           keysRefused = refused
           break ladder
         }
+        // What the field held is selected by now, and the looks that followed took a moment. A stop, a lock, the
+        // person's own input or a lease that ran out holds the text that was to replace it, and the refusal says
+        // what the act leaves behind: the selection, which the next key replaces.
+        if let selected { try holdTheWrite(start, a, foreground, behind: Self.selectedNotReplaced(selected)) }
         let r = try replaceByKeys(a, w, e, info, held: held, selected: selected, at: point, start: start, d, &extra, repair: repair)
         method = r.method
         last = r.verdict

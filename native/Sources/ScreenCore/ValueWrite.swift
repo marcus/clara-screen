@@ -254,6 +254,16 @@ extension Runner {
     d.combosSent > 0 || extra["focus_click"] != nil || d.selectionWritten
   }
 
+  /// What a refusal that comes between the selection of what a field holds and the text that was to replace it
+  /// says the act has left behind (Runner.holdTheWrite): the selection. A Select All selected whatever has the
+  /// keyboard, so the window is read. A selection written to the field is in that field alone.
+  static func selectedNotReplaced(_ how: FieldSelection) -> String {
+    switch how {
+    case .selectAll: return "Select All was pressed before that and no text followed, so what it selected is still selected: read the window before sending anything more"
+    case .ownRange: return "What the field holds was selected through the field itself before that and no text followed, so it may still be selected: read the field before typing into it"
+    }
+  }
+
   /// The refusal for a field whose text could not be shown to be selected, so that keys would replace it and
   /// nothing else (SelectionDoubt). What follows a Select All replaces everything in whatever has the keyboard,
   /// so nothing followed. The same call would end the same way, so it is not one to send again, and each case
@@ -283,7 +293,7 @@ extension Runner {
     case .unshown where appNamesIt:
       what = "\(w.app) names \(field) as its keyboard focus, and \(field) did not show its text selected after Select All, so nothing was typed over it; read the window, then \(ValueLadder.hint(role: info.role, subrole: info.subrole, actions: info.actions, method: .auto))"
     case .unshown:
-      what = "\(w.app) does not say that \(field) has the keyboard, and \(field) did not show its text selected after Select All, so nothing was typed over it; click \(field) and send the value again"
+      what = "\(w.app) does not say that \(field) has the keyboard, and \(field) did not show its text selected after Select All, so nothing was typed over it; read the window, then click \(field) and send the value again"
     case .unnamed:
       what = "\(w.app) named \(field) as its keyboard focus before Select All and does not after it, so nothing was typed; read the window, then click \(field) and send the value again"
     case .wentElsewhere(let other):
