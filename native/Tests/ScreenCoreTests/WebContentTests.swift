@@ -439,7 +439,7 @@ final class WebContentTests: XCTestCase {
   }
 
   func testEachNoteIsOneClosingLine() {
-    for why in [WebContent.Missing.asked, .hidden(covered: true), .hidden(covered: false), .unseen(covered: true), .unseen(covered: false)] {
+    for why in [WebContent.Missing.asked, .hidden(covered: true), .hidden(covered: false), .unseen(covered: true), .unseen(covered: false), .awaited] {
       let note = why.note(app: "Ferry Desk")
       XCTAssertTrue(note.hasPrefix("… no page in this read: "), note)
       XCTAssertEqual(note.filter { $0 == "\n" }.count, 1, note)
@@ -600,6 +600,283 @@ final class WebContentTests: XCTestCase {
     XCTAssertEqual(read(), .hidden(covered: true))
     XCTAssertEqual(rests, [], "and waits for nothing")
     XCTAssertEqual(app.writes, ["enhanced"])
+  }
+
+  // MARK: a page that was said to be out is awaited once its window shows
+
+  /// What a read of a window says of its page, as the helper makes it: the look, then the gate's answer. `covered`
+  /// puts other windows over it, `away` takes it off the screen, and `met` is a read whose own walk came to a page.
+  func said(covered: Bool = false, away: Bool = false, met: Bool = false, of other: WindowInfo? = nil) -> WebContent.Missing? {
+    var w = other ?? window
+    if away { w.onscreen = false }
+    return gate.missing(in: w, look: gate.look(w), metPage: met, covered: { covered })
+  }
+
+  func testAWindowThatWasReadWithoutItsPageKeepsSayingSoOnceItShows() {
+    // Other windows cover a window whose page is out of the tree, and the read says what hides the page. The
+    // caller shows part of the window, as that read advised, and reads at once. No write was recent, so nothing is
+    // waited for, and a page takes seconds to be built: this read lists the app's own controls and nothing of the
+    // page. It said nothing of that, and passed for a whole one.
+    app.on = [.enhanced]
+    XCTAssertEqual(said(covered: true), .hidden(covered: true))
+    clock += 60
+    // The page comes three seconds after the window shows, as one was seen to.
+    app.pageFrom = clock + 3
+    let shown = said()
+    XCTAssertEqual(shown, .awaited)
+    XCTAssertEqual(shown?.reason, "page_asked", "for a caller it is the reason that says to read again")
+    XCTAssertEqual(shown?.retryable, true)
+    XCTAssertEqual(shown?.json["reason"] as? String, "page_asked")
+    XCTAssertEqual(shown?.json["retryable"] as? Bool, true)
+    XCTAssertEqual(shown?.note(app: "Ferry Desk"),
+                   "… no page in this read: this window had none in its accessibility tree at an earlier look either, and Ferry Desk may still be building one now that the window is showing; read again\n")
+    XCTAssertEqual(rests, [], "nothing is waited for: the caller reads again")
+    XCTAssertEqual(app.writes, [], "and nothing is written")
+    // It keeps saying so until the page is there.
+    clock += 2.75
+    XCTAssertEqual(said(), .awaited)
+    clock += 0.25
+    XCTAssertNil(said(), "three seconds on the read has the page, and nothing is said")
+    // Nothing is remembered after that: without a page the window says nothing while it shows, as it did.
+    app.pageFrom = nil
+    XCTAssertNil(said())
+  }
+
+  func testAPageThatDoesNotComeIsAwaitedForItsTimeAndNoLonger() {
+    app.on = [.enhanced]
+    XCTAssertEqual(said(away: true), .hidden(covered: false))
+    // While the window stays off the screen no page is built for it, and no time runs.
+    clock += 600
+    XCTAssertEqual(said(away: true), .hidden(covered: false))
+    // The time runs from the first look that finds the window showing.
+    XCTAssertEqual(said(), .awaited)
+    clock += WebContent.arrival - 0.25
+    XCTAssertEqual(said(), .awaited)
+    clock += 0.25
+    XCTAssertNil(said(), "the page has had its time: the window says nothing again, as one that has no page")
+    XCTAssertNil(said())
+    XCTAssertEqual(WebContent.arrival, 8)
+    XCTAssertGreaterThan(WebContent.arrival, WebContent.settle, "longer than the wait after a write")
+  }
+
+  func testAPageAskedForWhileItsWindowShowsIsAwaitedFromTheWrite() {
+    // The flag had fallen. The look writes it and waits out its bound, the page takes longer than that, and the
+    // read says to read again. The next read is past the bound of the write: it waits for nothing, and said nothing.
+    XCTAssertEqual(said(), .asked)
+    XCTAssertEqual(clock, 1000 + WebContent.settle, accuracy: 0.001)
+    rests = []
+    XCTAssertEqual(said(), .awaited)
+    XCTAssertEqual(rests, [])
+    clock = 1000 + WebContent.arrival - 0.1
+    XCTAssertEqual(said(), .awaited)
+    clock = 1000 + WebContent.arrival
+    XCTAssertNil(said(), "the page has been on its way since the write, and its time runs from there")
+    // A page that comes six seconds after the write: later than the helper waits, and within its time.
+    setUp()
+    pageReturns(after: 6)
+    XCTAssertEqual(said(), .asked)
+    XCTAssertEqual(clock, 1000 + WebContent.settle, accuracy: 0.001)
+    XCTAssertEqual(said(), .awaited, "read again at once, past the bound of the write")
+    clock += 2.5
+    XCTAssertNil(said(), "the read has the page")
+    app.pageFrom = nil
+    XCTAssertNil(said(), "and nothing is remembered")
+  }
+
+  func testAPageAskedForWhileItsWindowIsCoveredIsAwaitedFromTheLookThatFindsItShowing() {
+    // Asked at 1000, and the window was covered then: no page is built for it, so no time has run when it shows.
+    XCTAssertEqual(said(covered: true), .asked)
+    clock = 1005
+    XCTAssertEqual(said(), .awaited)
+    clock = 1005 + WebContent.arrival - 0.1
+    XCTAssertEqual(said(), .awaited, "well past eight seconds after the write")
+    clock = 1005 + WebContent.arrival
+    XCTAssertNil(said())
+    // What covers the window is asked once of a page that was asked for, and no second time of one that is hidden.
+    setUp()
+    var askedWhatCovers = 0
+    let justAsked = gate.missing(in: window, look: gate.look(window), metPage: false, covered: { askedWhatCovers += 1; return true })
+    XCTAssertEqual(justAsked, .asked)
+    XCTAssertEqual(askedWhatCovers, 1)
+    clock += 30
+    let hidden = gate.missing(in: window, look: gate.look(window), metPage: false, covered: { askedWhatCovers += 1; return true })
+    XCTAssertEqual(hidden, .hidden(covered: true))
+    XCTAssertEqual(askedWhatCovers, 2)
+  }
+
+  func testSaidToBeOutAnewThePageStartsOver() {
+    app.on = [.enhanced]
+    XCTAssertEqual(said(covered: true), .hidden(covered: true))
+    XCTAssertEqual(said(), .awaited)
+    clock += 7
+    XCTAssertEqual(said(covered: true), .hidden(covered: true), "covered again before its page came")
+    clock += 7
+    XCTAssertEqual(said(), .awaited, "fourteen seconds after it was first seen showing")
+    clock += 7
+    XCTAssertEqual(said(), .awaited)
+    clock += 1
+    XCTAssertNil(said())
+    // A flag that falls while the page is awaited is written again, and the page is asked for anew.
+    setUp(); app.on = [.enhanced]
+    XCTAssertEqual(said(away: true), .hidden(covered: false))
+    XCTAssertEqual(said(), .awaited)
+    clock += 7; app.on = []
+    XCTAssertEqual(said(), .asked)
+    XCTAssertEqual(app.writes, ["enhanced"])
+    clock += 3.75
+    XCTAssertEqual(said(), .awaited, "almost eight seconds after that write, and fifteen after it was first seen showing")
+    clock += 0.25
+    XCTAssertNil(said())
+  }
+
+  func testAWebAreaSeenAnyWayEndsIt() {
+    // The read's own walk came to one.
+    app.on = [.enhanced]
+    XCTAssertEqual(said(covered: true), .hidden(covered: true))
+    XCTAssertNil(said(met: true))
+    XCTAssertNil(said(), "and the window is one that says nothing again")
+    // The look through the tree found one, in a window that is covered: it kept its page.
+    XCTAssertEqual(said(covered: true), .hidden(covered: true))
+    app.tree = .found
+    XCTAssertNil(said(covered: true))
+    app.tree = .absent
+    XCTAssertNil(said())
+    // The look that waited after a write saw it come. An act that looks its target up asks and waits as a read
+    // does and asks nothing more (text for an element by its ref): the page it saw is awaited no longer.
+    setUp(); app.on = [.enhanced]
+    XCTAssertEqual(said(covered: true), .hidden(covered: true))
+    app.on = []; pageReturns(after: 2.3)
+    XCTAssertEqual(gate.look(window).page, true)
+    app.pageFrom = nil; clock += 60
+    XCTAssertNil(said())
+  }
+
+  func testALookThatCouldNotSeeAllOfTheTreeChangesNothing() {
+    app.on = [.enhanced]
+    XCTAssertEqual(said(covered: true), .hidden(covered: true))
+    app.tree = .unknown
+    XCTAssertNil(said(), "the window may have a page that the look did not reach, so nothing is said of it")
+    XCTAssertNil(said(covered: true))
+    app.tree = .absent
+    XCTAssertEqual(said(), .awaited, "and the page is awaited as it was")
+  }
+
+  func testOnlyAWindowThatWasSaidToBeWithoutItsPageIsAwaited() {
+    app.on = [.enhanced]
+    // A window that shows and has no page says nothing, as it did: a page that is missing and a window that never
+    // had one look the same.
+    XCTAssertNil(said())
+    clock += 1
+    XCTAssertNil(said())
+    // What was said of one window says nothing of another one.
+    XCTAssertEqual(said(covered: true), .hidden(covered: true))
+    let beside = WindowInfo(id: 8, pid: 200, bundle: "org.example.browser", app: "Ferry Desk", title: "Fares", frame: window.frame)
+    XCTAssertNil(said(of: beside))
+    XCTAssertEqual(said(), .awaited)
+    // Nor of another process's window that has its number.
+    app.builds = [200, 201]
+    let later = WindowInfo(id: 7, pid: 201, bundle: "org.example.notes", app: "Harbour Notes", title: "Berths", frame: window.frame)
+    XCTAssertNil(said(of: later))
+    // An app that builds no pages on request is asked nothing, and nothing is kept of its windows.
+    let plain = WindowInfo(id: 9, pid: 300, bundle: "org.example.plain", app: "Tide Table", frame: window.frame)
+    XCTAssertNil(said(covered: true, of: plain))
+    XCTAssertNil(said(of: plain))
+  }
+
+  func testNoMoreWindowsAreRememberedThanTheBound() {
+    app.on = [.enhanced]
+    func numbered(_ id: Int) -> WindowInfo {
+      WindowInfo(id: UInt32(100 + id), pid: 200, bundle: "org.example.browser", app: "Ferry Desk", frame: window.frame)
+    }
+    for id in 0...WebContent.windowsRemembered {
+      clock += 1
+      XCTAssertEqual(said(covered: true, of: numbered(id)), .hidden(covered: true))
+    }
+    XCTAssertNil(said(of: numbered(0)), "the one heard of longest ago made room for the last")
+    XCTAssertEqual(said(of: numbered(1)), .awaited)
+    XCTAssertEqual(said(of: numbered(WebContent.windowsRemembered)), .awaited)
+    // A window that is said to be out again takes no second place: the ones heard of longest ago stay.
+    for _ in 0..<3 { XCTAssertEqual(said(covered: true, of: numbered(WebContent.windowsRemembered)), .hidden(covered: true)) }
+    XCTAssertEqual(said(of: numbered(2)), .awaited)
+    XCTAssertEqual(said(of: numbered(4)), .awaited)
+  }
+
+  func testWhatAnAnswerAboutAPageRestsOn() {
+    func sight(_ look: WebContent.Look, met: Bool = false, onscreen: Bool = true, _ tree: WebContent.Probe = .absent, covered: Bool = false) -> WebContent.Sight {
+      WebContent.sight(look: look, metPage: met, onscreen: onscreen, probe: { tree }, covered: { covered })
+    }
+    XCTAssertEqual(sight(WebContent.Look()), .unsaid, "an app that builds no pages on request")
+    XCTAssertEqual(sight(givesPages, met: true), .page)
+    XCTAssertEqual(sight(WebContent.Look(applies: true, asked: true, settling: true, page: true, seconds: 2.75)), .page)
+    XCTAssertEqual(sight(givesPages, .found, covered: true), .page)
+    XCTAssertEqual(sight(givesPages, .unknown, covered: true), .unsaid, "the look could not see all of the tree")
+    XCTAssertEqual(sight(asked), .out(.asked))
+    XCTAssertEqual(sight(givesPages, onscreen: false), .out(.hidden(covered: false)))
+    XCTAssertEqual(sight(givesPages, covered: true), .out(.hidden(covered: true)))
+    XCTAssertEqual(sight(givesPages), .showing)
+    // `missing` says what keeps a page out, and nothing for the rest.
+    XCTAssertEqual(WebContent.missing(look: givesPages, metPage: false, onscreen: true, probe: { .absent }, covered: { true }), .hidden(covered: true))
+    XCTAssertNil(WebContent.missing(look: givesPages, metPage: false, onscreen: true, probe: { .absent }, covered: { false }))
+  }
+
+  // MARK: text with no element named is held by the same memory
+
+  /// What an act that would send text with no element named is told of the window, as the helper makes it: the
+  /// act's ask, then the gate's answer. `middle`: a web area lies under the middle of the window.
+  func beforeText(covered: Bool = false, away: Bool = false, middle: Bool = false) -> WebContent.Missing? {
+    var w = window
+    if away { w.onscreen = false }
+    let settling = gate.look(w).settling
+    return gate.missingBeforeText(in: w, look: WebContent.Look(applies: true, settling: settling), middle: { middle }, covered: { covered })
+  }
+
+  func testTextIsHeldWhileAPageIsAwaitedInATreeThatCouldNotBeSeenWhole() {
+    // More tabs than the look goes through, other windows over the window, and no web area under its middle: an
+    // act that would send text is told that the page may be out of the tree. A read says nothing of such a tree.
+    app.on = [.enhanced]; app.tree = .unknown
+    XCTAssertEqual(beforeText(covered: true), .unseen(covered: true))
+    XCTAssertNil(said(covered: true), "a read says nothing of a tree it could not see all of")
+    // The window is shown, and no web area is under its middle yet. A showing window says nothing by itself, so the
+    // text went through here. It is held now, as what a caller may send again.
+    let shown = beforeText()
+    XCTAssertEqual(shown, .awaited)
+    XCTAssertEqual(shown?.reason, "page_asked")
+    XCTAssertEqual(shown?.retryable, true)
+    XCTAssertNil(said(), "the read still says nothing of this tree, and ends nothing")
+    clock += WebContent.arrival - 0.25
+    XCTAssertEqual(beforeText(), .awaited)
+    // A web area under the middle: the page is in the tree. The text goes on, and nothing is remembered.
+    XCTAssertNil(beforeText(middle: true))
+    XCTAssertNil(beforeText(), "a showing window that was not said to be without its page holds no text")
+    // The page has its time and no more, as in a read.
+    XCTAssertEqual(beforeText(away: true), .unseen(covered: false))
+    XCTAssertEqual(beforeText(), .awaited)
+    clock += WebContent.arrival
+    XCTAssertNil(beforeText())
+    XCTAssertEqual(rests, [], "nothing was waited for")
+    XCTAssertEqual(app.writes, [], "and nothing was written")
+  }
+
+  func testWhatAReadSaidHoldsTheTextAndWhatAnActWasToldIsInTheRead() {
+    // One memory for both. A read said the page was hidden: text with no element named is held once the window
+    // shows, and the read says that the page is awaited.
+    app.on = [.enhanced]
+    XCTAssertEqual(said(covered: true), .hidden(covered: true))
+    XCTAssertEqual(beforeText(), .awaited)
+    XCTAssertEqual(said(), .awaited)
+    // An act was told so: the read after it, of the window that shows now, says that the page is awaited.
+    setUp(); app.on = [.enhanced]
+    XCTAssertEqual(beforeText(away: true), .hidden(covered: false))
+    XCTAssertEqual(said(), .awaited)
+    XCTAssertEqual(beforeText(), .awaited)
+    // An act whose own ask wrote the flag and waited is told to send again. From then on the page is awaited from
+    // that write, as in a read, in a tree that could not be seen whole as well.
+    setUp(); app.tree = .unknown
+    XCTAssertEqual(beforeText(), .asked)
+    XCTAssertEqual(clock, 1000 + WebContent.settle, accuracy: 0.001)
+    XCTAssertEqual(beforeText(), .awaited)
+    clock = 1000 + WebContent.arrival
+    XCTAssertNil(beforeText())
   }
 
   // MARK: a read counts the web areas it came to
@@ -840,6 +1117,25 @@ final class WebContentActTests: XCTestCase {
       } catch { XCTFail("\(sequence): \(error)") }
     }
     XCTAssertTrue(mac.missingPageAsks.isEmpty)
+  }
+
+  func testTextWithNoElementNamedIsNotSentWhileThePageIsAwaited() {
+    // The window was found without its page a moment ago and is showing now. Its page may be on its way, and until
+    // it is in the tree the field that has the keyboard cannot be read: the same refusal, and one that may go through
+    // the next time.
+    pageOut(.awaited)
+    let e = error { try self.act(.type, nil) { $0.text = "hunter2" } }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "page_asked")
+    XCTAssertEqual(e?.retryable, true)
+    XCTAssertEqual((e?.extra["no_page"] as? JSON)?["reason"] as? String, "page_asked")
+    XCTAssertEqual((e?.extra["no_page"] as? JSON)?["retryable"] as? Bool, true)
+    XCTAssertEqual(e?.extra["input_sent"] as? Bool, false)
+    XCTAssertEqual(e?.detail, "window 7 had no page in its accessibility tree at an earlier look and has none yet, and Target may still be building one now that the window is showing, so the field that has the keyboard cannot be read, and it may be a password field; nothing was typed. Send it again, when the page may be there, or read the window first")
+    let keys = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("x") } }
+    XCTAssertEqual(keys?.extra["reason"] as? String, "page_asked")
+    XCTAssertEqual(keys?.detail, WebContent.Missing.awaited.unseenKeyboard(app: "Target", window: 7, held: "no key was sent"))
+    XCTAssertTrue(mac.posted.isEmpty, "no key went")
   }
 
   func testTextGoesToAFieldOfTheAppsOwnThatHasTheKeyboardAndAPasswordFieldStillStopsIt() throws {

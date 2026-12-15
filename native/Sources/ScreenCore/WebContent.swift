@@ -137,18 +137,23 @@ public enum WebContent {
     /// text to wherever the keyboard is (missingBeforeText). A read is never given this: `missing` says nothing of
     /// a tree it could not see all of, since the window may have its page. `covered` as for `hidden`.
     case unseen(covered: Bool)
+    /// An earlier look said that the window's page was out of the tree. The window is showing now and the app
+    /// gives its pages, and still no page is in the tree: one may be on its way, since a page takes seconds to come
+    /// once its window shows or once the app was asked. The same read may find it (WebContentGate.missing).
+    case awaited
 
     /// The reason as a caller reads it: `page_asked`, `page_hidden` as for a point that cannot be placed in a page
-    /// that is not showing, or `page_unknown`.
+    /// that is not showing, or `page_unknown`. A page that is awaited says `page_asked` too: either way the same
+    /// call may find the page, and that is all a caller does with it.
     public var reason: String {
       switch self {
-      case .asked: return "page_asked"
+      case .asked, .awaited: return "page_asked"
       case .hidden: return "page_hidden"
       case .unseen: return "page_unknown"
       }
     }
     /// Whether the same read may find the page.
-    public var retryable: Bool { self == .asked }
+    public var retryable: Bool { reason == "page_asked" }
     /// The closing line of the read. Like every line that starts with an ellipsis it is no element. It says what
     /// is not there, why, and the way that works. It does not say that the window has a page: that is not known
     /// while none is in the tree.
@@ -156,6 +161,8 @@ public enum WebContent {
       switch self {
       case .asked:
         return "… no page in this read: \(app) was not giving its pages to accessibility and has been asked for them; read again\n"
+      case .awaited:
+        return "… no page in this read: this window had none in its accessibility tree at an earlier look either, and \(app) may still be building one now that the window is showing; read again\n"
       case .hidden(let covered):
         let why = covered ? "other windows cover this window" : "this window is not on screen"
         let way = covered ? "show part of the window" : "bring the window on screen"
@@ -183,6 +190,8 @@ public enum WebContent {
       switch self {
       case .asked:
         return "\(app) was not giving its pages to accessibility and has been asked for them, and the page of window \(window) is not in the tree yet, \(unseen). Send it again, when the page may be there, or read the window first"
+      case .awaited:
+        return "window \(window) had no page in its accessibility tree at an earlier look and has none yet, and \(app) may still be building one now that the window is showing, \(unseen). Send it again, when the page may be there, or read the window first"
       case .hidden(let covered):
         let why = covered ? "other windows cover window \(window)" : "window \(window) is not on screen"
         let way = covered ? "Show part of the window" : "Bring the window on screen"
@@ -205,10 +214,40 @@ public enum WebContent {
   /// A page that was just asked for is told apart from one that is hidden: right after a write the helper cannot
   /// know that the page will stay out, so that read says to read again, and the next one says what hides it.
   public static func missing(look: Look, metPage: Bool, onscreen: Bool, probe: () -> Probe, covered: () -> Bool) -> Missing? {
-    guard look.applies, !metPage, look.page != true, probe() == .absent else { return nil }
-    if look.asked || look.settling { return .asked }
-    if !onscreen { return .hidden(covered: false) }
-    return covered() ? .hidden(covered: true) : nil
+    if case .out(let why) = sight(look: look, metPage: metPage, onscreen: onscreen, probe: probe, covered: covered) { return why }
+    return nil
+  }
+
+  /// What one answer about a window's page rests on. `missing` says the second of these and nothing for the
+  /// others. The gate needs to tell them apart (WebContentGate.missing): a window that is showing with no page in
+  /// its tree says nothing by itself, and says that its page is awaited when a look has just said the page was out.
+  public enum Sight: Equatable {
+    /// A web area is in the tree: the read met one, the look that waited saw it come, or the look through the
+    /// tree found it.
+    case page
+    /// No web area was found, and this can keep a page out of the tree.
+    case out(Missing)
+    /// No web area was found, while the window is showing, the app gives its pages and no write is recent. A
+    /// window that never had a page looks like this, and so does one whose page is on its way.
+    case showing
+    /// Nothing is known either way: the app is none that builds its pages on request, or the answer is for a read
+    /// and the look could not see all of the tree, so the window may have a page that it did not reach.
+    case unsaid
+  }
+
+  /// `missing`, with what it rests on. `probe` and `covered` are asked as there: each only where the answer depends
+  /// on it.
+  public static func sight(look: Look, metPage: Bool, onscreen: Bool, probe: () -> Probe, covered: () -> Bool) -> Sight {
+    guard look.applies else { return .unsaid }
+    if metPage || look.page == true { return .page }
+    switch probe() {
+    case .found: return .page
+    case .unknown: return .unsaid
+    case .absent: break
+    }
+    if look.asked || look.settling { return .out(.asked) }
+    if !onscreen { return .out(.hidden(covered: false)) }
+    return covered() ? .out(.hidden(covered: true)) : .showing
   }
 
   /// Why text that names no element may not be sent into a window of a Chromium or Electron app: what `missing`
@@ -223,19 +262,38 @@ public enum WebContent {
   /// none built; and nothing for a window that is showing while the app gives its pages, since a page it has is in
   /// the tree then. `middle` and `covered` are asked only when the answer depends on them.
   public static func missingBeforeText(look: Look, onscreen: Bool, probe: () -> Probe, middle: () -> Bool, covered: () -> Bool) -> Missing? {
-    guard look.applies, look.page != true else { return nil }
-    let whole = probe()
-    if whole == .found || (whole == .unknown && middle()) { return nil }
-    if look.asked || look.settling { return .asked }
-    let seen = whole == .absent
-    if !onscreen { return seen ? .hidden(covered: false) : .unseen(covered: false) }
-    guard covered() else { return nil }
-    return seen ? .hidden(covered: true) : .unseen(covered: true)
+    if case .out(let why) = sightBeforeText(look: look, onscreen: onscreen, probe: probe, middle: middle, covered: covered) { return why }
+    return nil
   }
+
+  /// `missingBeforeText`, with what it rests on. A tree that could not be seen whole is not left unsaid here: with
+  /// no web area under the middle of the window it counts as one without a page, showing or not.
+  public static func sightBeforeText(look: Look, onscreen: Bool, probe: () -> Probe, middle: () -> Bool, covered: () -> Bool) -> Sight {
+    guard look.applies else { return .unsaid }
+    if look.page == true { return .page }
+    let whole = probe()
+    if whole == .found || (whole == .unknown && middle()) { return .page }
+    if look.asked || look.settling { return .out(.asked) }
+    let seen = whole == .absent
+    if !onscreen { return .out(seen ? .hidden(covered: false) : .unseen(covered: false)) }
+    if covered() { return .out(seen ? .hidden(covered: true) : .unseen(covered: true)) }
+    return .showing
+  }
+
+  /// How long a page that a look said was out of the tree is awaited once its window shows (WebContentGate.missing).
+  /// A judgement that rests on one measurement: a page was seen back in the tree three seconds after part of its
+  /// covered window was shown. It is twice the bound after a write, which rests on more. It is a bound and not a
+  /// rest: nothing waits for it, and it ends as soon as a page is in the tree.
+  public static let arrival: TimeInterval = 8
+  /// How many windows the gate remembers as said to be without their page. One more drops the one it heard of
+  /// longest ago.
+  public static let windowsRemembered = 64
 }
 
 /// Asks Chromium and Electron apps for their pages. It keeps, by process, when a flag was last written and which
 /// flags the app did not show on after a write, and nothing that says "asked": every look reads the flags again.
+/// By window it keeps that a look said the window's page was out of the tree, until the page is seen or has had
+/// its time to come (missing).
 public final class WebContentGate<Host: WebContentHost> {
   public let host: Host
   /// Seconds on a clock that never runs backwards, and a rest of so many seconds. A test replaces both.
@@ -250,9 +308,81 @@ public final class WebContentGate<Host: WebContentHost> {
     var notShown: Set<WebContent.Flag> = []
   }
   private var records: [Int32: Record] = [:]
+  /// A window that a look said was without its page, by its id. `showingSince`: from when its page has had the
+  /// chance to come, which is nil while the window was not seen showing. `heard`: when a look last said
+  /// something of it.
+  private struct SaidOut {
+    var pid: Int32
+    var showingSince: TimeInterval?
+    var heard: TimeInterval
+  }
+  private var saidOut: [UInt32: SaidOut] = [:]
   private let lock = NSLock()
 
   public init(host: Host) { self.host = host }
+
+  /// Why the page of `w` is not in a read of it, or in the tree an act is about to send text into: what
+  /// WebContent.missing answers from this look alone, and what only an earlier look can tell.
+  ///
+  /// A window that is showing while the app gives its pages says nothing there, because a page that is missing
+  /// and a window that never had one look the same. They do not look the same right after the helper has said
+  /// that the window's page was out: a page takes seconds to come into the tree once its window shows again, and
+  /// can take longer than the wait after a write. A read in that time lists the app's own controls and nothing of
+  /// the page, and would pass for a whole one. So the gate remembers, by window, that a look said the page was
+  /// out, whatever the reason. From then on a look that finds the window showing with no web area answers
+  /// `awaited`: the page may be on its way, and the same call may find it.
+  ///
+  /// That ends when a web area is seen in the window, and when the page has had `WebContent.arrival` to come: the
+  /// window then says nothing again, as one that has no page does. The time runs from the first look that finds
+  /// the window showing, since no page is built for it before, and from the write where the page was asked for
+  /// while the window showed. A window that is said to be out anew (covered again, or its app asked again) starts
+  /// over. A read's look that could not see all of the tree changes nothing.
+  public func missing(in w: WindowInfo, look: WebContent.Look, metPage: Bool, covered: () -> Bool) -> WebContent.Missing? {
+    remembering(WebContent.sight(look: look, metPage: metPage, onscreen: w.onscreen, probe: { host.page(in: w) }, covered: covered),
+                of: w, covered: covered)
+  }
+
+  /// The same for an act that would send text to wherever the keyboard is: what WebContent.missingBeforeText
+  /// answers from this look alone, with what an earlier look said of the window. A tree that could not be seen
+  /// whole is not left unsaid for text, so a window that was said to be `unseen` is remembered as the others are,
+  /// and a window that shows with no web area under its middle holds text while its page is awaited.
+  public func missingBeforeText(in w: WindowInfo, look: WebContent.Look, middle: () -> Bool, covered: () -> Bool) -> WebContent.Missing? {
+    remembering(WebContent.sightBeforeText(look: look, onscreen: w.onscreen, probe: { host.page(in: w) }, middle: middle, covered: covered),
+                of: w, covered: covered)
+  }
+
+  /// What a look says of the page of `w`, once what earlier looks said of the window is taken in, and what this
+  /// one adds to that.
+  private func remembering(_ sight: WebContent.Sight, of w: WindowInfo, covered: () -> Bool) -> WebContent.Missing? {
+    let t = now()
+    // Whether the page was asked for while its window showed. Only that case asks `covered` a first time here.
+    let askedInView = sight == .out(.asked) && w.onscreen && !covered()
+    return lock.withLock { () -> WebContent.Missing? in
+      switch sight {
+      case .unsaid:
+        return nil
+      case .page:
+        saidOut[w.id] = nil
+        return nil
+      case .out(let why):
+        if saidOut[w.id] == nil, saidOut.count >= WebContent.windowsRemembered,
+           let oldest = saidOut.min(by: { $0.value.heard < $1.value.heard })?.key {
+          saidOut[oldest] = nil
+        }
+        saidOut[w.id] = SaidOut(pid: w.pid, showingSince: askedInView ? records[w.pid]?.writtenAt ?? t : nil, heard: t)
+        return why
+      case .showing:
+        guard var said = saidOut[w.id] else { return nil }
+        let since = said.showingSince ?? t
+        // Another process's window under the same number is another window, and a page that has had its time is
+        // awaited no longer.
+        guard said.pid == w.pid, t - since < WebContent.arrival else { saidOut[w.id] = nil; return nil }
+        said.showingSince = since; said.heard = t
+        saidOut[w.id] = said
+        return .awaited
+      }
+    }
+  }
 
   /// Before a read of `w`, or before an act looks its target up in it. An app that is neither Chromium nor Electron
   /// is left alone. Otherwise the app's flags are read, and one is written when none is on. After a write, this
@@ -278,6 +408,8 @@ public final class WebContentGate<Host: WebContentHost> {
       found = host.page(in: w) == .found
     }
     if found, rests > 0 { pause(WebContent.step) }
+    // A page that is there is awaited no longer, whatever an earlier look said of the window.
+    if found { lock.withLock { saidOut[w.id] = nil } }
     look.page = found
     look.seconds = now() - start
     return look

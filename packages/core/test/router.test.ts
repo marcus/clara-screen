@@ -4116,7 +4116,7 @@ test('a browser window read without its page shows nothing gone: a gone wait goe
 
   // The budget ends on a read without the page: the wait cannot tell, and says why. A page just asked for may come,
   // so the same wait may tell. One in a window that is not showing does not come.
-  for (const [raw, noPage, why] of [[PAGE_ASKED, PAGE_ASKED, /was asked for them again, and the page had not come/], [PAGE_HIDDEN_RAW, PAGE_HIDDEN, /is not showing \(covered by window 12\)/]] as const) {
+  for (const [raw, noPage, why] of [[PAGE_ASKED, PAGE_ASKED, /was asked for them again, or the window is showing after an earlier look found it without its page, and the page had not come/], [PAGE_HIDDEN_RAW, PAGE_HIDDEN, /is not showing \(covered by window 12\)/]] as const) {
     run([{ noPage: raw }])
     await assert.rejects(session.ax(alice, { window: MAIL, exactName: 'Send order', gone: true, waitMs: 0 }), (e: any) => {
       assert.equal(e.code, 'timeout')
@@ -4134,7 +4134,7 @@ test('a browser window read without its page shows nothing gone: a gone wait goe
   run([{ noPage: PAGE_ASKED }])
   await assert.rejects(session.ax(alice, { window: MAIL, exactName: 'Send order', waitMs: 0 }), (e: any) => {
     assert.equal(e.code, 'timeout')
-    assert.equal(e.message, 'No matching element appeared within the AX wait budget. The last read had no page in it: the app had stopped giving its pages to accessibility and was asked for them again, and the page had not come into the tree when the read ended.')
+    assert.equal(e.message, 'No matching element appeared within the AX wait budget. The last read had no page in it: the app had stopped giving its pages to accessibility and was asked for them again, or the window is showing after an earlier look found it without its page, and the page had not come into the tree when the read ended.')
     assert.deepEqual([e.retryable, e.detail.noPage], [true, PAGE_ASKED])
     return true
   })
@@ -4153,7 +4153,7 @@ test('a check on a browser window read without its page is inconclusive for what
   const open = await session.act(alice, { ...press, expect: { ax: { exactName: 'Send order', exists: false }, waitMs: 0 } })
   assert.deepEqual([open.ok, open.error?.code, open.verification?.outcome, open.verification?.checks, open.verification?.reason, open.verification?.matches, open.verification?.noPage],
     [false, 'inconclusive', 'inconclusive', { exists: 'inconclusive' }, 'page_asked', 0, PAGE_ASKED])
-  assert.match(open.error!.message, /^Postcondition not checked: the read had no page in it, so it cannot show that the element is gone, or that it is the only one: the app had stopped giving its pages to accessibility and was asked for them again, and the page had not come into the tree when the read ended\. The press was delivered/)
+  assert.match(open.error!.message, /^Postcondition not checked: the read had no page in it, so it cannot show that the element is gone, or that it is the only one: the app had stopped giving its pages to accessibility and was asked for them again, or the window is showing after an earlier look found it without its page, and the page had not come into the tree when the read ended\. The press was delivered/)
   assert.deepEqual([open.error?.detail?.reason, open.error?.detail?.noPage], ['page_asked', PAGE_ASKED])
   // A check that needs the element to be there is not failed by such a read either.
   const needed = await session.act(alice, { ...press, expect: { ax: { exactName: 'Send order' }, waitMs: 0 } })
@@ -4204,7 +4204,7 @@ test('an act by name on a browser window read without its page is refused with w
   run([{ noPage: PAGE_ASKED }])
   await assert.rejects(press('Send order'), (e: any) => {
     assert.equal(e.code, 'stale_ref')
-    assert.equal(e.message, 'No element is named "Send order" in what was read, and the window\'s page was not in it: the app had stopped giving its pages to accessibility and was asked for them again, and the page had not come into the tree when the read ended. The same call may find it.')
+    assert.equal(e.message, 'No element is named "Send order" in what was read, and the window\'s page was not in it: the app had stopped giving its pages to accessibility and was asked for them again, or the window is showing after an earlier look found it without its page, and the page had not come into the tree when the read ended. The same call may find it.')
     assert.deepEqual([e.retryable, e.sent, e.detail.reason, e.detail.noPage, e.detail.matches, e.detail.window], [true, false, 'page_asked', PAGE_ASKED, 0, MAIL])
     return true
   })

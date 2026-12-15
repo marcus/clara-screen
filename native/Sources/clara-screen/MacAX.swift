@@ -882,12 +882,12 @@ enum AX {
   /// Why the page of `w` is not in its tree now, or may not be, for an act that would send text to wherever the
   /// keyboard is: the answer a whole read of the window gives, from one bounded look through the tree, and where
   /// that look could not see all of the tree a second one for a web area under the middle of the window
-  /// (WebContent.missingBeforeText). The act asked the app before it looked its target up, and `settling` is what
-  /// that ask answered. Nothing is written here and nothing is waited for.
+  /// (WebContentGate.missingBeforeText). What the gate remembers of the window counts as well: a page that a read
+  /// or an act just found out of the tree is awaited here as it is there. The act asked the app before it looked
+  /// its target up, and `settling` is what that ask answered. Nothing is written here and nothing is waited for.
   static func missingPage(_ w: WindowInfo, settling: Bool) -> WebContent.Missing? {
     guard !w.systemChrome, webContent.host.buildsPagesOnRequest(pid: w.pid) else { return nil }
-    return WebContent.missingBeforeText(look: WebContent.Look(applies: true, settling: settling), onscreen: w.onscreen,
-                                        probe: { webContent.host.page(in: w) },
+    return webContent.missingBeforeText(in: w, look: WebContent.Look(applies: true, settling: settling),
                                         middle: { webContent.host.page(in: w, covers: CGPoint(x: w.frame.midX, y: w.frame.midY)) },
                                         covered: { !Windows.occludedBy(w.id, region: w.frame).isEmpty })
   }
