@@ -981,6 +981,15 @@ const calls = new AsyncLocalStorage<Call>()
 /** What a call is told once its client has cancelled it. No other call is. */
 const cancelledCall = (): ScreenRefusal => new ScreenRefusal('stopped', 'The client cancelled this call. It sends no more input', { retryable: true, detail: { reason: 'cancelled' } })
 /**
+ * Whether a refusal's detail counts or marks input of its call that went out before the call ended, by the marks
+ * `leftNothing` reads: characters, key combinations, the click or press that put the keyboard in a field, part of a
+ * pointer gesture, or a way of clicking that was delivered. A call that says so is not one to make again whole.
+ */
+const wentOut = (detail: Record<string, unknown> | undefined): boolean => !!detail && (
+  [detail.typedChars, detail.combosSent].some(count => typeof count === 'number' && count > 0) ||
+  detail.partialDelivery === true || detail.focusClick === true || detail.focusPress === true ||
+  (Array.isArray(detail.tried) && detail.tried.some(way => way?.delivered === true)))
+/**
  * Whether a stop refuses what a class stands for: whatever changes something, and the clipboard, which is the
  * person's to read as well. Reads of windows go on for a caller that is stopped.
  */
@@ -2475,10 +2484,15 @@ export class DesktopSession {
     const ended = leases.flatMap(lease => { const end = lease && this.endings.get(lease); return lease && end ? [{ lease, ...end }] : [] })
     const stopped = ended.find(end => end.reason === 'stopped')
     if (stopped) {
-      // The caller is not stopped now, or `stopOf` had said so. A stop on its agent that ended a lease is over then,
-      // and so is a stop of everything once the helper says it is armed: the lease stays ended, by the stop it was.
+      // The caller is not stopped now, or `stopOf` had said so. While the helper says that everything is stopped,
+      // that is what the caller is told, whichever stop ended the lease: a stop on its agent may have been armed
+      // away and the stop key pressed since, and nothing can be taken again before the person re-arms.
+      const armed = this.registry.helper?.port.state().hello?.armed
+      if (armed === false) return allStopped()
+      // A stop on its agent that ended a lease is over then, and so is a stop of everything once the helper says it
+      // is armed: the lease stays ended, by the stop it was.
       const onAgent = this.agentStops.has(stopped.lease)
-      return onAgent || this.registry.helper?.port.state().hello?.armed === true ? stopIsOver(caller, onAgent) : allStopped()
+      return onAgent || armed === true ? stopIsOver(caller, onAgent) : allStopped()
     }
     const limit = ended.find(end => end.lease.key === 'foreground' && end.reason === 'expired')
     if (!limit) return undefined
@@ -2496,7 +2510,10 @@ export class DesktopSession {
     if (!(error instanceof ScreenRefusal)) return error
     const why = this.endedBy(caller, error, leases)
     if (!why) return error
-    return new ScreenRefusal(why.code, why.message, { ...(why.retryable !== undefined ? { retryable: why.retryable } : {}), detail: { ...error.detail, ...why.detail } })
+    // A call that its client cancelled says of itself that it can be made again. Not once the refusal counts input
+    // of it that went out: the same call would send that input a second time.
+    const retryable = why.retryable === true && wentOut(error.detail) ? false : why.retryable
+    return new ScreenRefusal(why.code, why.message, { ...(retryable !== undefined ? { retryable } : {}), detail: { ...error.detail, ...why.detail } })
   }
   /**
    * What a refusal of input is said as instead, by `explain` and for an intent, which answers with its refusal and
@@ -2729,7 +2746,9 @@ export class DesktopSession {
               (this.announced.get(lease.id) ?? 0) <= this.now()) {
             throw this.whyEnded(caller, [foreground, target]) ?? new ScreenRefusal('not_held', 'The batch lost its foreground or target window lease. Inspect the edit before continuing.')
           }
-          await this.announce(lease)
+          // The helper is told of the lease again, and may refuse: while everything is stopped in its own words, with
+          // no reason. The step says the stop this client has heard of by then, as an act does.
+          try { await this.announce(lease) } catch (error) { throw this.explain(caller, error, foreground, target) }
           this.leases.touch(lease.key)
         }
       }, focus.tookFocus ?? null)
@@ -4115,6 +4134,8 @@ export class DesktopSession {
     if (result.error && why) result.error = { ...why.toJSON(), detail: { ...result.error.detail, ...why.detail } }
     // No route was started, so nothing was sent: the lease this intent took for itself is given back.
     if (!routeRan) await this.giveBack(caller, lease)
+    // As for an act (`explain`): an intent that its client cancelled is not one to make again once a route's input went out.
+    if (result.error?.retryable === true && result.error.detail?.reason === 'cancelled' && wentOut(result.error.detail)) result.error = { ...result.error, retryable: false }
     // An intent writes no `screen.act` line, so its picture is on this one. A look a person approved for one of its routes covers it.
     if (guarded ? approvedAct : routeRan) {
       if (batchShot) batchShot.window = intent.window
