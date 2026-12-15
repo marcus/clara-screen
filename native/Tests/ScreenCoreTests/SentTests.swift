@@ -2,12 +2,113 @@ import CoreGraphics
 import XCTest
 @testable import ScreenCore
 
+/// One thing the fake Mac took in during an act, by kind and in the order it came (FakeMac.inputs).
+enum FakeInput: Equatable {
+  /// A value or a text written through accessibility: a value of either kind, a text put in through the selection,
+  /// an insert.
+  case write
+  /// An accessibility action the app did not refuse outright, by its name.
+  case action(String)
+  /// A selection that was written: the whole of a field's text, a row, a child of a list.
+  case selection
+  /// Any other attribute that was written.
+  case attribute
+  /// An event that was posted, but for a pointer that only moved.
+  case event(InputEvent)
+  /// A menu command that was pressed, by its path.
+  case menu(String)
+  /// A paste that was pressed.
+  case paste
+}
+
+extension FakeMac {
+  /// What this Mac took in since a test last cleared it, by kind. Kept by thread, as `inputSeen` is and for the same
+  /// reason. `sentChecked` holds what a refusal says was not sent to it (SentWords).
+  var inputs: [FakeInput] {
+    get { Thread.current.threadDictionary[FakeMac.inputsKey] as? [FakeInput] ?? [] }
+    set { Thread.current.threadDictionary[FakeMac.inputsKey] = newValue }
+  }
+  private static let inputsKey = "FakeMac.inputs"
+  /// Input reached this Mac: the flag, and what kind it was.
+  func saw(_ kind: FakeInput) { inputs.append(kind); inputSeen = true }
+}
+
+/// What a refusal says was not sent, held against what the fake Mac took in during the act. Each such phrase is a
+/// promise that a caller acts on. After "nothing was sent" it sends the same call again. After "nothing else was
+/// sent", and after the reason `write_ignored`, which the skill and the notes read the same way, it sends the value
+/// another way. After "nothing was typed" it types. So a phrase is listed here with the input that breaks it, and a
+/// refusal that says less than its act sent fails in the first test that reaches it, whichever sentence it is.
+/// A phrase that is not listed promises nothing here: "nothing more was typed" and "the remaining keys were not
+/// sent" say what stopped, after input that the refusal names.
+enum SentWords {
+  /// The broken promises of one refusal, as sentences for a failure; none where it keeps its word. `seen` is the
+  /// fake's own flag that input reached it, of whatever kind.
+  static func broken(by e: ScreenError, after inputs: [FakeInput], seen: Bool = false) -> [String] {
+    let said = e.detail.lowercased()
+    var broken: [String] = []
+    func promise(_ phrases: [String], kept: Bool, _ what: String) {
+      for phrase in phrases where !kept && said.contains(phrase) { broken.append("the refusal says \"\(phrase)\" and \(what)") }
+    }
+    let keys = inputs.compactMap { input -> KeyEventSpec? in
+      if case .event(.key(let key)) = input, key.down { return key }
+      return nil
+    }
+    let pointer = inputs.contains { input in
+      if case .event(.mouse) = input { return true }
+      if case .event(.scroll) = input { return true }
+      return false
+    }
+    let actions = inputs.compactMap { input -> String? in
+      if case .action(let name) = input { return name }
+      return nil
+    }
+    let menus = inputs.compactMap { input -> String? in
+      if case .menu(let path) = input { return path }
+      return nil
+    }
+    func mark(_ key: String) -> Bool { e.extra[key] as? Bool == true || (e.extra[key] as? Int ?? 0) > 0 }
+
+    // Nothing at all: no input of any kind reached the app, and the refusal's own flag says the same.
+    promise(["nothing was sent", "nothing was done", "sent nothing"], kept: !seen && inputs.isEmpty && e.extra["input_sent"] as? Bool != true,
+            "input of the act went")
+
+    // Nothing but the write. The words and the reason say the same, so both are held: no count and no mark of
+    // other input stands beside them, and the fake took in nothing but writes of the value, and the press for a
+    // page's focus where the refusal marks one (`focus_press`).
+    let besides = inputs.filter { input in
+      if input == .write { return false }
+      if input == .action("AXPress"), e.extra["focus_press"] as? Bool == true { return false }
+      return true
+    }
+    let marked = ["combos_sent", "typed_chars", "focus_click", "selection_written"].filter(mark)
+    let alone = besides.isEmpty && marked.isEmpty
+    promise(["nothing else was sent"], kept: alone, "more than the write went: \(besides) \(marked)")
+    if e.extra["reason"] as? String == "write_ignored", !alone {
+      broken.append("the refusal names write_ignored, which says that nothing else was sent, and more than the write went: \(besides) \(marked)")
+    }
+
+    // By kind. A key that goes down with Command held is a shortcut and types nothing.
+    let typed = keys.contains { !$0.flags.contains(.maskCommand) } || inputs.contains(.paste)
+    promise(["nothing was typed"], kept: !typed, "a key that types went, or a paste")
+    promise(["no key was sent"], kept: keys.isEmpty && menus.isEmpty, "a key went, or a menu command in its place")
+    promise(["nothing was written"], kept: !inputs.contains(.write), "a value or a text was written")
+    promise(["nothing was clicked", "none was sent"], kept: !pointer, "a pointer event went")
+    promise(["nothing was pressed"], kept: actions.isEmpty && !pointer && keys.isEmpty, "an action, a pointer event or a key went")
+    promise(["nothing was submitted"], kept: !actions.contains("AXConfirm") && !keys.contains { $0.keyCode == 36 || $0.keyCode == 76 },
+            "the confirm action or a Return went")
+    let selectAll = menus.contains { $0.hasSuffix("Select All") } || keys.contains { $0.keyCode == 0 && $0.flags.contains(.maskCommand) }
+    promise(["none was pressed"], kept: !selectAll, "a Select All went")
+    return broken
+  }
+}
+
 /// Runs one act on the fake Mac and holds the answer to what the fake took in. Every reply and every refusal says
 /// `input_sent`, and input that reached the fake is never answered as not sent. The act helpers of the runner's
 /// tests go through here, so a new way of sending that forgets the mark (Delivery.went) fails in the first test
 /// that uses it.
 func sentChecked(_ runner: Runner<FakeMac>, _ mac: FakeMac, _ a: ActRequest, file: StaticString = #filePath, line: UInt = #line) throws -> JSON {
   mac.inputSeen = false
+  mac.inputs = []
   do {
     let reply = try runner.act(a)
     XCTAssertNotNil(reply["input_sent"] as? Bool, "\(a.op.rawValue): a reply says input_sent", file: file, line: line)
@@ -20,10 +121,10 @@ func sentChecked(_ runner: Runner<FakeMac>, _ mac: FakeMac, _ a: ActRequest, fil
     if mac.inputSeen {
       XCTAssertEqual(e.extra["input_sent"] as? Bool, true, "\(a.op.rawValue): input reached the app and the refusal says none was sent: \(e.detail)", file: file, line: line)
     }
-    // The sentence is held to the same: once input of the act went, no refusal says in words that nothing was sent.
-    if mac.inputSeen || e.extra["input_sent"] as? Bool == true {
-      XCTAssertFalse(e.detail.localizedCaseInsensitiveContains("nothing was sent"),
-                     "\(a.op.rawValue): input of the act went and the refusal's sentence says that nothing was sent: \(e.detail)", file: file, line: line)
+    // The sentence and the reason are held to the same. What a refusal says was not sent is a promise, and what the
+    // fake took in shows whether it is kept: nothing at all, nothing but the write, or nothing of one kind.
+    for promise in SentWords.broken(by: e, after: mac.inputs, seen: mac.inputSeen) {
+      XCTFail("\(a.op.rawValue): \(promise): \(e.detail)", file: file, line: line)
     }
     throw e
   }
