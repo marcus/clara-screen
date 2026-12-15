@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Reaction board</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--
+  A reaction test in one file: a board of 16 by 16 cells, one lit at a time, and a clock of the page's own.
+  It loads nothing and sends nothing, and keeps its state to itself: what is lit can be learned from the board
+  alone. See README.md beside it for the method and for what the log holds.
+
+  The fragment sets a run:  index.html#seed=1&render=dom&mode=serial&seconds=60&by=hand
+    seed     a whole number: the places of the targets, and the blanks of a random run, follow from it
+    render   dom (each cell a button, the lit one named Target) or canvas (the board is pixels only)
+    mode     serial (the next target is lit on the frame after a hit) or random (a blank of 500 to 1500 ms first)
+    seconds  how long a run lasts from its first target; 60 unless given
+    by       what is in the loop, in the runner's own word; it goes into the log
+-->
+<style>
+  body { margin: 0; padding: 12px 16px; font: 14px/1.4 system-ui, sans-serif; color: #1c1c1c; background: #f4f4f1; }
+  h1 { font-size: 16px; line-height: 24px; margin: 0 0 8px; }
+  #layout { display: flex; gap: 16px; align-items: flex-start; }
+  #board { width: 640px; height: 640px; flex: none; background: #fff; touch-action: none; user-select: none; -webkit-user-select: none; }
+  div#board { display: grid; grid-template-columns: repeat(16, 40px); grid-auto-rows: 40px; }
+  canvas#board { display: block; }
+  .cell { box-sizing: border-box; width: 40px; height: 40px; margin: 0; padding: 0; border: 1px solid #d6d6d0; border-width: 0 1px 1px 0; border-radius: 0; background: #fff; appearance: none; -webkit-appearance: none; }
+  /* A ring around the cell that was pressed last would be a mark on the board that is not a target. */
+  .cell:focus { outline: none; }
+  .cell.lit { background: #1e6fff; }
+  #side { width: 260px; }
+  #side p { margin: 0 0 8px; }
+  #side button { font: inherit; padding: 6px 14px; margin: 0 6px 8px 0; }
+  #strip { display: block; margin: 0 0 4px; image-rendering: pixelated; }
+  #counts { font-variant-numeric: tabular-nums; }
+  #log { width: 100%; height: 120px; font: 11px ui-monospace, monospace; box-sizing: border-box; }
+  a { color: #1549b0; }
+</style>
+<h1>Reaction board</h1>
+<div id="layout">
+  <div id="boardSlot"></div>
+  <div id="side">
+    <p id="run"></p>
+    <p><button id="start" type="button">Start</button><button id="stop" type="button" disabled>Stop</button></p>
+    <p id="state" role="status">Ready. Press Start, then press each target as it lights.</p>
+    <canvas id="strip" width="96" height="8" aria-hidden="true"></canvas>
+    <p id="counts">hits 0</p>
+    <p id="other"></p>
+    <div id="results" hidden>
+      <p id="summary"></p>
+      <p><a id="save" download>Save the log</a></p>
+      <textarea id="log" readonly aria-label="Log of the run, as JSON"></textarea>
+    </div>
+  </div>
+</div>
+<script>
+(() => {
+  'use strict'
+  /** The board: cells a side, and the side of a cell in CSS pixels. */
+  const SIZE = 16, CELL = 40, CELLS = SIZE * SIZE
+  /** A random run's blank before each target, in milliseconds: at least BLANK_MIN, at most BLANK_MIN + BLANK_SPAN. */
+  const BLANK_MIN = 500, BLANK_SPAN = 1000
+  /** The format of the log, for the script that reads it. */
+  const LOG_VERSION = 1
+  const LIT = '#1e6fff', UNLIT = '#ffffff', LINE = '#d6d6d0'
+  const byId = id => document.getElementById(id)
+
+  // ---- the run the fragment asks for
+  const asked = new URLSearchParams(location.hash.replace(/^#/, ''))
+  const whole = (key, fallback, least, most) => {
+    const text = asked.get(key)
+    const n = text === null || text.trim() === '' ? NaN : Number(text)
+    return Number.isInteger(n) && n >= least && n <= most ? n : fallback
+  }
+  /** The runner's word for what is in the loop, as a short name: letters, digits and dashes. */
+  const word = text => (text ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40).replace(/^-+|-+$/g, '') || 'unlabelled'
+  const config = {
+    seed: whole('seed', 1, 0, 4294967295),
+    render: asked.get('render') === 'canvas' ? 'canvas' : 'dom',
+    mode: asked.get('mode') === 'random' ? 'random' : 'serial',
+    seconds: whole('seconds', 60, 1, 3600),
+    by: word(asked.get('by')),
+  }
+  const link = change => '#' + new URLSearchParams({ ...config, ...change }).toString()
+  byId('run').textContent = `seed ${config.seed}, ${config.render}, ${config.mode}, ${config.seconds} s, by ${config.by}`
+  /** A link to the same run with one thing changed. */
+  const other = (change, text) => {
+    const a = document.createElement('a')
+    a.href = link(change); a.textContent = text
+    return a
+  }
+  byId('other').append(
+    other({ render: config.render === 'dom' ? 'canvas' : 'dom' }, config.render === 'dom' ? 'canvas' : 'dom'), ' · ',
+    other({ mode: config.mode === 'serial' ? 'random' : 'serial' }, config.mode === 'serial' ? 'random onset' : 'serial'))
+  // Another fragment is another run: the page starts over with it.
+  window.addEventListener('hashchange', () => location.reload())
+
+  // ---- where the targets are, and how long the blanks last: both follow from the seed and nothing else
+  /** Numbers in [0, 1) from the seed and a word that names the stream: a 32-bit xorshift. */
+  const stream = (seed, name) => {
+    let s = ((Math.imul((seed >>> 0) + 1, 2654435761) ^ name) >>> 0) || 1
+    const step = () => { s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0; return s }
+    for (let i = 0; i < 8; i++) step()
+    return () => step() / 4294967296
+  }
+  const places = stream(config.seed, 0x51ed270b), blanks = stream(config.seed, 0x2545f491)
+  let lastPlace = -1
+  /** The next target's cell: never the cell of the one before it, so every target is a change on the board. */
+  const nextPlace = () => {
+    let cell
+    do { cell = Math.floor(places() * CELLS) } while (cell === lastPlace)
+    lastPlace = cell
+    return cell
+  }
+  const nextBlank = () => BLANK_MIN + Math.floor(blanks() * (BLANK_SPAN + 1))
+
+  // ---- the board, in one of two renderings
+  const slot = byId('boardSlot')
+  let cells = [], pen = null
+  if (config.render === 'dom') {
+    const board = document.createElement('div')
+    board.id = 'board'
+    board.setAttribute('role', 'group')
+    board.setAttribute('aria-label', 'Board')
+    for (let i = 0; i < CELLS; i++) {
+      const b = document.createElement('button')
+      b.type = 'button'; b.className = 'cell'; b.dataset.cell = String(i)
+      b.tabIndex = -1   // the Tab key goes to Start, not through the board
+      b.setAttribute('aria-label', 'Cell')
+      board.appendChild(b); cells.push(b)
+    }
+    slot.appendChild(board)
+  } else {
+    const board = document.createElement('canvas')
+    const scale = window.devicePixelRatio || 1
+    board.id = 'board'
+    board.setAttribute('role', 'img')
+    board.setAttribute('aria-label', 'Board')
+    board.width = SIZE * CELL * scale; board.height = SIZE * CELL * scale
+    board.style.width = board.style.height = SIZE * CELL + 'px'
+    slot.appendChild(board)
+    pen = board.getContext('2d')
+    pen.scale(scale, scale)
+  }
+  const board = byId('board')
+  /** Paints one cell of the canvas: its fill, and the lines to its right and below, as the buttons have them. */
+  const paint = (cell, lit) => {
+    const x = (cell % SIZE) * CELL, y = Math.floor(cell / SIZE) * CELL
+    pen.fillStyle = LINE; pen.fillRect(x, y, CELL, CELL)
+    pen.fillStyle = lit ? LIT : UNLIT; pen.fillRect(x, y, CELL - 1, CELL - 1)
+  }
+  if (pen) for (let i = 0; i < CELLS; i++) paint(i, false)
+  const show = (cell, lit) => {
+    if (pen) return paint(cell, lit)
+    cells[cell].classList.toggle('lit', lit)
+    cells[cell].setAttribute('aria-label', lit ? 'Target' : 'Cell')
+  }
+
+  // ---- the run
+  let phase = 'ready'            // ready, running, done
+  let lit = -1, target = -1      // the cell that is lit (-1: none), and the number of the target that is or was last lit
+  let litAt = 0                  // when that target was lit, on the page's clock
+  let dueAt = Infinity           // when the next target is due
+  let blank = null               // the blank before the target that is due, in a random run
+  let beganAt = 0, startedAt = null, endAt = Infinity   // Start was pressed; the first target was lit; the run is over
+  let hits = 0, misses = 0, falseStarts = 0
+  let down = false               // a pointerdown was heard since the last click
+  const events = []
+  const frames = { count: 0, longestMs: 0, perSecond: [] }
+  let frameNo = 0, lastFrame = null   // the number of the frame that ran last (the strip shows its last 12 bits)
+  const stripPen = byId('strip').getContext('2d')
+  const round = n => Math.round(n * 10) / 10
+
+  /** Lights the next target, in the animation frame whose time is `now`: the frame that paints it. */
+  const light = now => {
+    lit = nextPlace(); target += 1
+    show(lit, true)
+    litAt = now
+    if (startedAt === null) { startedAt = now; endAt = now + config.seconds * 1000 }
+    events.push({ type: 'target', t: round(now), frame: frameNo, n: target, cell: lit, ...(blank === null ? {} : { blank }) })
+  }
+  /** Says when the next target is due after the start or a hit at `t`: at once in a serial run, a blank later in a random one. */
+  const next = t => {
+    blank = config.mode === 'random' ? nextBlank() : null
+    dueAt = blank === null ? 0 : t + blank
+  }
+  const finish = (t, why) => {
+    if (phase !== 'running') return
+    phase = 'done'
+    if (lit >= 0) show(lit, false)
+    lit = -1; dueAt = Infinity
+    events.push({ type: 'end', t: round(t), why })
+    byId('stop').disabled = true
+    const ran = startedAt === null ? 0 : (t - startedAt) / 1000
+    const log = {
+      page: 'reaction', version: LOG_VERSION,
+      config: { ...config, size: SIZE, cell: CELL, blankMs: [BLANK_MIN, BLANK_MIN + BLANK_SPAN] },
+      env: { userAgent: navigator.userAgent, devicePixelRatio: window.devicePixelRatio || 1 },
+      startedAt: startedAt === null ? null : round(startedAt), endedAt: round(t), complete: why === 'time',
+      counts: { targets: target + 1, hits, misses, falseStarts },
+      frames: { count: frames.count, longestMs: round(frames.longestMs), perSecond: frames.perSecond },
+      events,
+    }
+    const text = JSON.stringify(log)
+    byId('log').value = text
+    byId('save').href = URL.createObjectURL(new Blob([text], { type: 'application/json' }))
+    byId('save').download = `reaction-${config.render}-${config.mode}-${config.by}-seed${config.seed}.json`
+    const rate = ran > 0 ? round(hits * 60 / ran) : 0
+    byId('summary').textContent = `${hits} hits, ${misses} misses, ${falseStarts} false starts in ${round(ran)} s: ${rate} clicks a minute.`
+    byId('state').textContent = (why === 'time' ? 'Done.' : 'Stopped before its time.') + ' Reload the page for another run.'
+    byId('results').hidden = false
+  }
+  /** One frame: the strip moves on, a run that is over ends, a target that is due is lit, and the cadence is counted. */
+  const frame = () => {
+    const now = performance.now()
+    frameNo += 1
+    for (let bit = 0; bit < 12; bit++) {
+      stripPen.fillStyle = (frameNo >> bit) & 1 ? '#000' : '#fff'
+      stripPen.fillRect(bit * 8, 0, 8, 8)
+    }
+    if (phase === 'running') {
+      if (now >= endAt) finish(endAt, 'time')
+      else {
+        if (lit < 0 && now >= dueAt) light(now)
+        // The cadence is that of the run: from the frame that lit its first target to the last one before its end.
+        if (startedAt !== null) {
+          frames.count += 1
+          if (lastFrame !== null) frames.longestMs = Math.max(frames.longestMs, now - lastFrame)
+          const second = Math.floor((now - startedAt) / 1000)
+          while (frames.perSecond.length <= second) frames.perSecond.push(0)
+          frames.perSecond[second] += 1
+          lastFrame = now
+        }
+      }
+    }
+    requestAnimationFrame(frame)
+  }
+  requestAnimationFrame(frame)
+
+  /** What a press at `t` on `cell` comes to. It goes by the clock: a press made while nothing was lit is a false
+      start in either mode, and so is one made before its target was lit that the page hears only after. */
+  const judge = (t, cell) => {
+    if (phase !== 'running' || t < beganAt || t >= endAt) return 'idle'
+    if (lit < 0 || t < litAt) return 'false_start'
+    return cell === lit ? 'hit' : 'miss'
+  }
+  /** The cell an event is on: the button it reached, or on a canvas the cell under its point; -1 off the board. */
+  const cellOf = (ev, x, y) => {
+    if (!pen) {
+      const b = ev.target instanceof Element ? ev.target.closest('[data-cell]') : null
+      return b ? Number(b.dataset.cell) : -1
+    }
+    if (ev.target !== board || x < 0 || y < 0 || x >= SIZE * CELL || y >= SIZE * CELL) return -1
+    return Math.floor(y / CELL) * SIZE + Math.floor(x / CELL)
+  }
+  /** Every pointerdown and every click is written down. A click that only ends its own pointerdown is not judged
+      again; one that comes alone is a press of its own, as a press through accessibility or the keyboard is. */
+  const heard = ev => {
+    const box = board.getBoundingClientRect()
+    const x = round(ev.clientX - box.left), y = round(ev.clientY - box.top)
+    const cell = cellOf(ev, x, y)
+    // `frame` is the last frame before the page heard the press: what the press changes is painted in the next one.
+    const entry = { type: ev.type, t: round(ev.timeStamp), frame: frameNo, x, y, cell, trusted: ev.isTrusted }
+    const control = ev.target instanceof Element && ev.target.closest('#side') !== null
+    let verdict
+    if (ev.type === 'click') {
+      entry.detail = ev.detail
+      verdict = down && ev.detail > 0 ? 'paired' : control ? 'control' : judge(ev.timeStamp, cell)
+      down = false
+    } else {
+      // Only the main button presses. Another one is written down and left at that: no click follows it.
+      entry.button = ev.button
+      verdict = control ? 'control' : ev.button === 0 ? judge(ev.timeStamp, cell) : 'other_button'
+      if (ev.button === 0) down = true
+    }
+    entry.verdict = verdict
+    if (verdict === 'hit') {
+      entry.n = target
+      hits += 1
+      show(lit, false); lit = -1
+      next(ev.timeStamp)
+      byId('counts').textContent = 'hits ' + hits
+    } else if (verdict === 'miss') misses += 1
+    else if (verdict === 'false_start') falseStarts += 1
+    events.push(entry)
+  }
+  document.addEventListener('pointerdown', heard, true)
+  document.addEventListener('click', heard, true)
+
+  byId('start').addEventListener('click', ev => {
+    if (phase !== 'ready') return
+    phase = 'running'; beganAt = ev.timeStamp
+    byId('start').disabled = true; byId('stop').disabled = false
+    byId('state').textContent = 'Running.'
+    events.push({ type: 'start', t: round(ev.timeStamp), visibility: document.visibilityState, focused: document.hasFocus() })
+    next(ev.timeStamp)
+  })
+  // A press on Stop at or after the end of the run stops nothing: the run was over by the clock.
+  byId('stop').addEventListener('click', ev => ev.timeStamp >= endAt ? finish(endAt, 'time') : finish(ev.timeStamp, 'stopped'))
+
+  // ---- what else the log needs to be read rightly: whether the page was seen, and whether it had the keyboard
+  document.addEventListener('visibilitychange', () => events.push({ type: 'visibility', t: round(performance.now()), state: document.visibilityState }))
+  window.addEventListener('focus', () => events.push({ type: 'focus', t: round(performance.now()) }))
+  window.addEventListener('blur', () => events.push({ type: 'blur', t: round(performance.now()) }))
+})()
+</script>
+</html>
