@@ -13153,6 +13153,430 @@ test('set_field types once at an unchanged caret but stops on an intercepted poi
   }
 })
 
+test('a set_field by a point reads the window before its click: where the text would be held back for the page, the click is not sent either', async () => {
+  const field = { window: MAIL, verb: 'set_field' as const, target: { point: { x: 300, y: 300 } }, text: 'ferry' }
+  // What went to the helper for an intent, in order: its reads of the tree and its acts.
+  const went = (desktop: Desktop) => desktop.calls.filter(c => c.op === 'ax_tree' || c.op === 'act').map(c => c.op === 'act' ? `${c.fields.act}:${c.fields.method}`
+    : c.fields.fresh === true && c.fields.max_depth === 1 && c.fields.ref === undefined && c.fields.query === undefined ? 'read' : 'another read')
+  const fronts = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).length
+
+  // A page that was just asked for and has not come: the text would be held back on every route, so the intent
+  // ends before its click, and the same call may go through. Nobody is asked for the front on the way.
+  for (const strategy of [undefined, 'event', 'foreground'] as const) {
+    const { desktop, session, run } = browserRig()
+    const under = `strategy ${strategy ?? 'auto'}`
+    run([{ noPage: PAGE_ASKED }])
+    const r = await session.intent(alice, { ...field, ...(strategy ? { strategy } : {}) })
+    assert.deepEqual([r.ok, r.sent, r.error?.code, r.error?.retryable, r.error?.detail?.reason, r.error?.detail?.noPage, r.triedBackends],
+      [false, false, 'unavailable', true, 'page_asked', PAGE_ASKED, [strategy === 'foreground' ? 'foreground' : 'window_event']], under)
+    assert.match(r.error!.message, /^Nothing was clicked or typed\. .* A read made before the click had no page in it: .* the page had not come into the tree when the read ended\. The same call may go through\.$/)
+    assert.deepEqual(went(desktop), ['read'], under)
+    if (strategy !== 'foreground') assert.equal(fronts(desktop), 0, under)
+    await session.close()
+  }
+
+  // A window that is not showing gets no page while it stays so. Behind, nothing is sent. The route in front
+  // brings the window forward with its click, so it goes on from there, and the point is clicked once.
+  const covered = browserRig()
+  covered.run([{ noPage: PAGE_HIDDEN_RAW }])
+  const behind = await covered.session.intent(alice, { ...field, strategy: 'event' })
+  assert.deepEqual([behind.ok, behind.sent, behind.error?.code, behind.error?.retryable, behind.error?.detail?.reason, behind.error?.detail?.noPage, behind.triedBackends],
+    [false, false, 'unavailable', false, 'page_hidden', PAGE_HIDDEN, ['window_event']])
+  assert.match(behind.error!.message, /^Nothing was clicked or typed\. .* A read made before the click had no page in it: the window is not showing \(covered by window 12\), .*: show part of the window, or read the page over DevTools\.$/)
+  assert.deepEqual([went(covered.desktop), fronts(covered.desktop)], [['read'], 0])
+  covered.desktop.calls = []
+  const auto = await covered.session.intent(alice, field)
+  assert.deepEqual([auto.ok, auto.sent, auto.backendUsed, auto.triedBackends, auto.attempts[0]!.code], [true, true, 'foreground', ['window_event', 'foreground'], 'unavailable'])
+  assert.deepEqual(went(covered.desktop), ['read', 'read', 'click:foreground', 'type:foreground'], 'the route behind sent nothing, and the one in front started from there')
+  covered.desktop.calls = []
+  const pinned = await covered.session.intent(alice, { ...field, strategy: 'foreground' })
+  assert.deepEqual([pinned.ok, pinned.backendUsed, went(covered.desktop)], [true, 'foreground', ['read', 'click:foreground', 'type:foreground']])
+  await covered.session.close()
+
+  // With the page in the read the point is clicked and typed at as it always was, the read first.
+  const shown = browserRig()
+  shown.run([{ button: true }])
+  const typed = await shown.session.intent(alice, { ...field, strategy: 'event' })
+  assert.deepEqual([typed.ok, typed.sent, went(shown.desktop)], [true, true, ['read', 'click:event', 'type:event']])
+  // A read that fails says nothing of the page: the route goes on, and the click answers for the window.
+  const read = shown.desktop.request.bind(shown.desktop)
+  shown.desktop.request = async (op, fields, timeoutMs) => {
+    if (op === 'ax_tree') throw new ScreenRefusal('no_window', 'Mail exposes no accessibility window for 11')
+    return read(op, fields, timeoutMs)
+  }
+  shown.desktop.calls = []
+  const unread = await shown.session.intent(alice, { ...field, strategy: 'event' })
+  assert.deepEqual([unread.ok, shown.desktop.acts()], [true, ['click:event', 'type:event']])
+  await shown.session.close()
+
+  // The helper holds the text back for the page although the read before the click had the page in it: the page
+  // left the tree in between, or the read could not say what the helper's own look found. The click had gone by
+  // then. The intent ends there and says so, with the mark a click for the keyboard has and without the helper's
+  // words for a click, which are about its own act. No route clicks the point a second time.
+  const heldBack = [
+    ['page_hidden', false, "other windows cover window 11, and Mail does not build a page's accessibility tree while its window is not showing, so the field that has the keyboard cannot be read, and it may be a password field; nothing was clicked or typed. Show part of the window, or act on the page over DevTools"],
+    ['page_asked', true, 'Mail was not giving its pages to accessibility and has been asked for them, and the page of window 11 is not in the tree yet, so the field that has the keyboard cannot be read, and it may be a password field; nothing was clicked or typed. Send it again, when the page may be there, or read the window first'],
+  ] as const
+  const refusesTheText = (reason: string, retryable: boolean, sentence: string) => (f: Record<string, any>): HelperReply => {
+    if (f.act === 'type') throw refusalFromHelper({ ok: false, error: 'failed', detail: sentence, retryable, input_sent: false, reason, no_page: { reason, retryable } })
+    return { method_used: f.method ?? 'auto' }
+  }
+  for (const [reason, retryable, sentence] of heldBack) {
+    for (const strategy of [undefined, 'event'] as const) {
+      const { desktop, session, run } = browserRig()
+      const under = `${reason}, strategy ${strategy ?? 'auto'}`
+      run([{ button: true }])
+      desktop.onAct = refusesTheText(reason, retryable, sentence)
+      const r = await session.intent(alice, { ...field, ...(strategy ? { strategy } : {}) })
+      assert.deepEqual([r.ok, r.sent, r.error?.code, r.error?.retryable, r.error?.detail?.reason, r.error?.detail?.focusClick, r.error?.detail?.noPage, r.triedBackends],
+        [false, true, 'unavailable', false, reason, true, { reason, retryable }, ['window_event']], under)
+      assert.equal(r.error!.message, `The point was clicked, and no text was sent after it: ${reason}: ${sentence.replace('nothing was clicked or typed', 'nothing was typed')}. No other route was tried, since it would click the point again. Read the window first.`)
+      assert.deepEqual([desktop.acts(), fronts(desktop)], [['click:event', 'type:event'], 0], under)
+      await session.close()
+    }
+  }
+  // The same in front, where the route went on from a window that was not showing.
+  const still = browserRig()
+  still.run([{ noPage: PAGE_HIDDEN_RAW }])
+  still.desktop.onAct = refusesTheText(...heldBack[0])
+  const refused = await still.session.intent(alice, field)
+  assert.deepEqual([refused.ok, refused.sent, refused.error?.retryable, refused.error?.detail?.reason, refused.error?.detail?.focusClick, refused.triedBackends, still.desktop.acts()],
+    [false, true, false, 'page_hidden', true, ['window_event', 'foreground'], ['click:foreground', 'type:foreground']])
+  assert.match(refused.error!.message, /^The point was clicked, and no text was sent after it: page_hidden: .*; nothing was typed\. Show part of the window, or act on the page over DevTools\. No other route was tried, since it would click the point again\. Read the window first\.$/)
+  await still.session.close()
+
+  // Under a postcondition the route behind is known to have sent nothing, so the check is not run for it and the
+  // route in front is still tried: the check is made once, after the text went.
+  const checked = setup()
+  const reads = checked.desktop.request.bind(checked.desktop)
+  checked.desktop.request = async (op, fields, timeoutMs) => {
+    const reply = await reads(op, fields, timeoutMs)
+    return op === 'ax_tree' ? { ...reply, no_page: PAGE_HIDDEN_RAW } : reply
+  }
+  let checks = 0
+  const verified = await checked.router.run(field, { verify: async () => { checks++; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } } })
+  assert.deepEqual([verified.ok, verified.backendUsed, checks, checked.desktop.acts()], [true, 'foreground', 1, ['click:foreground', 'type:foreground']])
+})
+
+/**
+ * A helper that answers `keys_reach`, as one since the question does: its hello says so. `held` is what it refuses
+ * the question with while keys sent to the window from behind would not reach it: nothing, and the keys would go.
+ * The question is remembered like every call.
+ */
+function answersKeysReach<T extends { desktop: Desktop }>(made: T, held: () => Record<string, unknown> | undefined = () => undefined): T {
+  made.desktop.hello = { ...made.desktop.hello, capabilities: { ...(made.desktop.hello.capabilities as object), keys_reach: true } }
+  const request = made.desktop.request.bind(made.desktop)
+  made.desktop.request = async (op, fields, timeoutMs) => {
+    const reply = await request(op, fields, timeoutMs)
+    if (op !== 'keys_reach') return reply
+    const refused = held()
+    if (refused) throw refusalFromHelper({ ok: false, ...refused })
+    return { keys_reach: true }
+  }
+  return made
+}
+/** What the helper answers `keys_reach` with, in the words its keys get: another window has the keyboard, one it names, a dialog, and an app that does not say. */
+const DRAFTS = { window: 21, title: 'Drafts', app: 'Mail' }
+const UNSAVED = { window: 21, title: 'Save changes?', app: 'Mail' }
+const KEYS_ELSEWHERE = { error: 'needs_foreground', detail: "Mail's key window is another window, so keys would go there; retry with method foreground", reason: 'key_window' }
+const KEYS_IN_DRAFTS = { error: 'needs_foreground', detail: 'window 21 "Drafts" (Mail) has the keyboard, not window 11, so keys would go there; retry with method foreground, or act in window 21', reason: 'key_window', blocked_by: DRAFTS }
+const KEYS_IN_DIALOG = { error: 'needs_foreground', detail: 'window 21 "Save changes?" (Mail) is a dialog and has the keyboard, so keys would not reach window 11 in front either; act in window 21 instead', retryable: false, reason: 'blocked', blocked_by: UNSAVED }
+const KEYS_UNKNOWN = { error: 'needs_foreground', detail: 'Mail does not say which window has keyboard focus, so keys could go elsewhere; retry with method foreground', reason: 'key_window' }
+/**
+ * A refusal of the question for a reason that is not about which window is key. No helper gives one today: the rule
+ * is for one that does, since a click is not known to change such an answer.
+ */
+const KEYS_NOT_BEHIND = { error: 'needs_foreground', detail: 'Mail takes keys only while it is in front; retry with method foreground', reason: 'front_only' }
+/** The question as it is answered for a window that gets its app's keyboard by a click in it: refused until a click went to the window, then answered. */
+const untilClicked = (desktop: Desktop, held: Record<string, unknown>) => (): Record<string, unknown> | undefined => desktop.acts().some(act => act.startsWith('click:')) ? undefined : held
+/** What went to the helper for a fill at a point, in order: the question about the keys, the read before the click, and the acts. */
+const askedAndSent = (desktop: Desktop): string[] => desktop.calls.flatMap(c => c.op === 'keys_reach' ? ['keys?'] : c.op === 'act' ? [`${c.fields.act}:${c.fields.method}`]
+  : c.op === 'ax_tree' && c.fields.fresh === true && c.fields.max_depth === 1 ? ['read'] : [])
+const frontsAsked = (desktop: Desktop): number => desktop.of('lease_set').filter(l => l.foreground).length
+
+test('a set_field at a point asks before its click whether keys from behind would reach the window, and again after a click that was sent to bring the keyboard there', async () => {
+  const field = { window: MAIL, verb: 'set_field' as const, target: { point: { x: 300, y: 300 } }, text: 'ferry' }
+  const ways = ' Then fill the field by its ref, or send this set_field again with strategy foreground, which clicks the point once more, in front, and types.'
+  const notCome = (helper: string) => `The point was clicked, and no text was sent after it: the click did not bring the keyboard to the window, as far as the app says. ${helper}. No other route was tried, since it would click the point again. Read the window first.${ways}`
+  const refused = (helper: string) => `Nothing was clicked or typed: ${helper}. The text of a fill at a point follows its click as keys, and those keys would not be sent from behind as things stand, so the click was not sent either. A fill by the field's ref, from a read of the window, is written through accessibility first, which needs no keys.`
+
+  // The window has its app's keyboard: the question, the read, one click and the text, all from behind. Nothing
+  // is asked after the click.
+  const key = answersKeysReach(sessionFor())
+  const typed = await key.session.intent(alice, field)
+  assert.deepEqual([typed.ok, typed.sent, typed.backendUsed, askedAndSent(key.desktop), frontsAsked(key.desktop)], [true, true, 'window_event', ['keys?', 'read', 'click:event', 'type:event'], 0])
+  assert.deepEqual(key.desktop.of('keys_reach').map(f => f.window), [MAIL], 'the question names the window and nothing else of the fill')
+  assert.equal(key.desktop.of('keys_reach').some(f => 'text' in f || 'target' in f), false)
+  await key.session.close()
+
+  // The window is not its app's key window. A click in it is how the keyboard gets there without the front, so the
+  // click goes out from behind, as it always did, and the question is asked again. So it is where the helper names
+  // the window that has the keyboard, and for an app that does not say where its keyboard is.
+  const notKey: [string, Record<string, unknown>, string][] = [
+    ['another window has the keyboard', KEYS_ELSEWHERE, "Mail's key window is another window, so keys would go there; retry with strategy foreground"],
+    ['a window that is named has the keyboard', KEYS_IN_DRAFTS, 'window 21 "Drafts" (Mail) has the keyboard, not window 11, so keys would go there; retry with strategy foreground, or act in window 21'],
+    ['the app does not say which window has the keyboard', KEYS_UNKNOWN, 'Mail does not say which window has keyboard focus, so keys could go elsewhere; retry with strategy foreground'],
+  ]
+  for (const [what, held, sentence] of notKey) {
+    for (const strategy of [undefined, 'event'] as const) {
+      const under = `${what}, strategy ${strategy ?? 'auto'}`
+      // The click brought the keyboard: the text follows from behind, and nobody is asked for the front.
+      const comes = sessionFor()
+      answersKeysReach(comes, untilClicked(comes.desktop, held))
+      const behind = await comes.session.intent(alice, { ...field, ...(strategy ? { strategy } : {}) })
+      assert.deepEqual([behind.ok, behind.sent, behind.backendUsed, behind.triedBackends, behind.detail?.focusClick, askedAndSent(comes.desktop), frontsAsked(comes.desktop)],
+        [true, true, 'window_event', ['window_event'], undefined, ['keys?', 'read', 'click:event', 'keys?', 'type:event'], 0], under)
+      await comes.session.close()
+
+      // It did not. No text is sent, and the intent ends there: one click went, the answer says so and what the
+      // click did not do, and nobody clicks the point again or is asked for the front.
+      const stays = answersKeysReach(sessionFor(), () => held)
+      const r = await stays.session.intent(alice, { ...field, ...(strategy ? { strategy } : {}) })
+      assert.deepEqual([r.ok, r.sent, r.error?.code, r.error?.retryable, r.error?.detail?.reason, r.error?.detail?.focusClick, r.error?.detail?.blockedBy, r.triedBackends],
+        [false, true, 'needs_foreground', false, 'key_window', true, held.blocked_by, ['window_event']], under)
+      assert.equal(r.error!.message, notCome(sentence), under)
+      assert.equal(r.attempts.at(-1)!.message, r.error!.message, `${under}: the attempt says the same`)
+      assert.doesNotMatch(r.error!.message, /nothing was (sent|clicked)/i, under)
+      assert.deepEqual([askedAndSent(stays.desktop), frontsAsked(stays.desktop)], [['keys?', 'read', 'click:event', 'keys?'], 0], `${under}: one click, no text, and nobody is asked for the front`)
+      await stays.session.close()
+    }
+  }
+  // The click itself may open a dialog, which has the keyboard then. Asked again, the helper names it, and the
+  // answer is the dialog's, with the click said.
+  const opens = sessionFor()
+  answersKeysReach(opens, () => opens.desktop.acts().length ? KEYS_IN_DIALOG : KEYS_ELSEWHERE)
+  const dialog = await opens.session.intent(alice, field)
+  assert.deepEqual([dialog.ok, dialog.sent, dialog.error?.code, dialog.error?.retryable, dialog.error?.detail?.reason, dialog.error?.detail?.focusClick, dialog.error?.detail?.blockedBy, dialog.triedBackends],
+    [false, true, 'blocked', false, 'blocked', true, UNSAVED, ['window_event']])
+  assert.equal(dialog.error!.message, 'The point was clicked, and no text was sent after it: window 21 "Save changes?" (Mail) is a dialog and has the keyboard, so keys would not reach window 11 in front either; act in window 21 instead. No other route was tried, since it would click the point again. Read the window first.')
+  assert.deepEqual([askedAndSent(opens.desktop), frontsAsked(opens.desktop)], [['keys?', 'read', 'click:event', 'keys?'], 0])
+  await opens.session.close()
+  // With a postcondition the check is run once, since a click went, and the intent still ends there.
+  const ended = answersKeysReach(setup(), () => KEYS_ELSEWHERE)
+  let looks = 0
+  const unverified = await ended.router.run(field, { verify: async () => { looks++; return { outcome: 'failed' as const, reads: 1, waitedMs: 0, checks: {} } } })
+  assert.deepEqual([unverified.ok, unverified.sent, unverified.error?.code, unverified.error?.retryable, unverified.error?.detail?.focusClick, unverified.triedBackends, looks, ended.desktop.acts()],
+    [false, true, 'needs_foreground', false, true, ['window_event'], 1, ['click:event']])
+
+  // A dialog of the app has the keyboard, and keeps it whatever is clicked behind it and in front as well. The
+  // intent ends before its click, by the dialog's own reason, and nobody is asked for the front.
+  for (const strategy of [undefined, 'event'] as const) {
+    const modal = answersKeysReach(sessionFor(), () => KEYS_IN_DIALOG)
+    const held = await modal.session.intent(alice, { ...field, ...(strategy ? { strategy } : {}) })
+    assert.deepEqual([held.ok, held.sent, held.error?.code, held.error?.retryable, held.error?.detail?.reason, held.error?.detail?.blockedBy, held.triedBackends],
+      [false, false, 'blocked', false, 'blocked', UNSAVED, ['window_event']], `strategy ${strategy ?? 'auto'}`)
+    assert.equal(held.error!.message, 'Nothing was clicked or typed: window 21 "Save changes?" (Mail) is a dialog and has the keyboard, so keys would not reach window 11 in front either; act in window 21 instead')
+    assert.deepEqual([askedAndSent(modal.desktop), frontsAsked(modal.desktop)], [['keys?'], 0])
+    await modal.session.close()
+  }
+
+  // A refusal for any other reason is not about which window is key, so a click is not known to change it, and
+  // nothing is sent from behind. Under auto the route in front does the fill: the window comes forward, the point
+  // is clicked once, and the text follows.
+  const other = refused('Mail takes keys only while it is in front; retry with strategy foreground')
+  const passed = answersKeysReach(sessionFor(), () => KEYS_NOT_BEHIND)
+  const auto = await passed.session.intent(alice, field)
+  assert.deepEqual([auto.ok, auto.sent, auto.backendUsed, auto.triedBackends, auto.attempts[0]!.code, auto.attempts[0]!.message],
+    [true, true, 'foreground', ['window_event', 'foreground'], 'needs_foreground', other])
+  assert.deepEqual(askedAndSent(passed.desktop), ['keys?', 'read', 'click:foreground', 'type:foreground'], 'one click, in front')
+  await passed.session.close()
+  // A strategy that stays behind may not take the front: the refusal is the answer, and nothing was sent.
+  const kept = answersKeysReach(sessionFor(), () => KEYS_NOT_BEHIND)
+  const pinned = await kept.session.intent(alice, { ...field, strategy: 'event' })
+  assert.deepEqual([pinned.ok, pinned.sent, pinned.error?.code, pinned.error?.retryable, pinned.error?.detail?.reason, pinned.error?.detail?.focusClick, pinned.error?.message, pinned.triedBackends],
+    [false, false, 'needs_foreground', true, 'front_only', undefined, other, ['window_event']])
+  assert.deepEqual([askedAndSent(kept.desktop), frontsAsked(kept.desktop)], [['keys?'], 0])
+  await kept.session.close()
+  // The person is at work, so the front is not taken: nothing was sent, behind or in front.
+  const busy = answersKeysReach(sessionFor({ userActive: () => true }), () => KEYS_NOT_BEHIND)
+  const idle = await busy.session.intent(alice, field)
+  assert.deepEqual([idle.ok, idle.sent, idle.error?.code, idle.attempts.map(a => a.code), idle.attempts[0]!.message, askedAndSent(busy.desktop)],
+    [false, false, 'user_active', ['needs_foreground', 'user_active'], other, ['keys?']])
+  await busy.session.close()
+  // The person declines the front: the same.
+  const declined = answersKeysReach(sessionFor(), () => KEYS_NOT_BEHIND)
+  denyForeground(declined.desktop)
+  const no = await declined.session.intent(alice, field)
+  assert.deepEqual([no.ok, no.sent, no.error?.code, no.attempts.map(a => a.code), askedAndSent(declined.desktop), frontsAsked(declined.desktop)],
+    [false, false, 'user_denied', ['needs_foreground', 'user_denied'], ['keys?'], 1])
+  await declined.session.close()
+  // Under a postcondition that route is known to have sent nothing, so the check is not run for it and the route
+  // in front is still tried: the check is made once, after the text went.
+  const checked = answersKeysReach(setup(), () => KEYS_NOT_BEHIND)
+  let checks = 0
+  const verified = await checked.router.run(field, { verify: async () => { checks++; return { outcome: 'verified' as const, reads: 1, waitedMs: 0, checks: {} } } })
+  assert.deepEqual([verified.ok, verified.backendUsed, checks, checked.desktop.acts()], [true, 'foreground', 1, ['click:foreground', 'type:foreground']])
+
+  // A helper from before the question is not asked it, before the click or after, and the fill goes as it always did.
+  const older = sessionFor()
+  const unasked = await older.session.intent(alice, { ...field, strategy: 'event' })
+  assert.deepEqual([unasked.ok, askedAndSent(older.desktop), older.desktop.of('keys_reach').length], [true, ['read', 'click:event', 'type:event'], 0])
+  await older.session.close()
+  // A question that fails says nothing of the keys: the route goes on, and the click answers for the window.
+  for (const failed of [{ error: 'failed', detail: 'Mail did not answer' }, { error: 'no_window', detail: 'window 11 is gone' }, { error: 'timeout', detail: 'Mail did not answer in time' }]) {
+    const deaf = answersKeysReach(sessionFor(), () => failed)
+    const wentOn = await deaf.session.intent(alice, { ...field, strategy: 'event' })
+    assert.deepEqual([wentOn.ok, askedAndSent(deaf.desktop)], [true, ['keys?', 'read', 'click:event', 'type:event']], failed.error)
+    await deaf.session.close()
+  }
+  // So does one that fails after the click, where the first was answered: the text is sent, and the helper's own
+  // look at the keyboard decides.
+  const lost = sessionFor()
+  answersKeysReach(lost, () => lost.desktop.acts().length ? { error: 'timeout', detail: 'Mail did not answer in time' } : KEYS_ELSEWHERE)
+  const sentOn = await lost.session.intent(alice, { ...field, strategy: 'event' })
+  assert.deepEqual([sentOn.ok, askedAndSent(lost.desktop)], [true, ['keys?', 'read', 'click:event', 'keys?', 'type:event']])
+  await lost.session.close()
+  // In front the window comes forward for its keys, so nothing is asked. A field named by its ref is not clicked
+  // by the route, so nothing is asked for it either: the helper's own typing decides.
+  const front = answersKeysReach(sessionFor(), () => KEYS_ELSEWHERE)
+  const forward = await front.session.intent(alice, { ...field, strategy: 'foreground' })
+  assert.deepEqual([forward.ok, forward.backendUsed, askedAndSent(front.desktop)], [true, 'foreground', ['read', 'click:foreground', 'type:foreground']])
+  const byRef = await front.session.intent(alice, { window: MAIL, verb: 'set_field', target: { ref: 'e5' }, text: 'ferry', strategy: 'event' })
+  assert.deepEqual([byRef.ok, front.desktop.of('keys_reach').length], [true, 0])
+  await front.session.close()
+})
+
+test('whatever keeps the text back after a click at a point that went, the set_field ends there: one click, and the answer says that it went', async () => {
+  const field = { window: MAIL, verb: 'set_field' as const, target: { point: { x: 300, y: 300 } }, text: 'ferry' }
+  const ways = ' Then fill the field by its ref, or send this set_field again with strategy foreground, which clicks the point once more, in front, and types.'
+  const noText = (said: string, then = ways) => `The point was clicked, and no text was sent after it: ${said}. No other route was tried, since it would click the point again. Read the window first.${then}`
+  const afterIt = (said: string) => `The point was clicked before this: ${said}`
+  const helper = (line: Record<string, unknown>) => (): HelperReply => { throw refusalFromHelper({ ok: false, ...line }) }
+  const lost = 'Clara Screen did not answer act within 30 s. The act may still be running (releasing its lease stops it) or may have taken effect: read the window again before sending it again'
+  // What the act that carries the text is answered with, as the helper or its port says it, and what the intent
+  // makes of it: the refusal's own code and reason, and the sentence. The first six sent none of the text.
+  const kept: { what: string; text: (f: Record<string, any>) => HelperReply; code: string; reason?: string; says: string }[] = [
+    { what: 'another window of the app has the keyboard', code: 'needs_foreground',
+      text: helper({ error: 'needs_foreground', detail: "Mail's key window is another window, so keys would go there; retry with method foreground", retryable: true, input_sent: false }),
+      says: noText("Mail's key window is another window, so keys would go there; retry with strategy foreground") },
+    { what: 'the helper went away before the keys were written', code: 'unavailable', reason: 'not_sent',
+      text: () => { throw new ScreenRefusal('unavailable', 'Clara Screen is not running (connect ENOENT /tmp/ferry.sock) at /tmp/ferry.sock', { retryable: true, detail: { reason: 'not_sent' } }) },
+      says: noText('Clara Screen is not running (connect ENOENT /tmp/ferry.sock) at /tmp/ferry.sock') },
+    { what: 'the person began to use the window', code: 'user_active',
+      text: helper({ error: 'user_active', detail: 'The user is using this window. Try again after 5 seconds without user input', retryable: true, input_sent: false }),
+      says: noText('The user is using this window. Try again after 5 seconds without user input') },
+    { what: 'another window kept the keyboard in front', code: 'unavailable',
+      text: helper({ error: 'failed', detail: 'window 21 of Mail stayed the key window after raising window 11; nothing was sent', retryable: true, input_sent: false }),
+      says: noText('window 21 of Mail stayed the key window after raising window 11; no text was sent') },
+    { what: 'the keyboard is in a password field', code: 'unavailable', reason: 'secure_field',
+      text: helper({ error: 'failed', detail: 'keyboard focus is in a password field, so typing stopped; nothing more was typed. Name the field you mean by its ref to type into it', retryable: false, input_sent: false, reason: 'secure_field' }),
+      says: noText('secure_field: keyboard focus is in a password field, so typing stopped; nothing more was typed. Name the field you mean by its ref to type into it', '') },
+    { what: 'a dialog of the app has the keyboard by then', code: 'blocked', reason: 'blocked',
+      text: helper({ ...KEYS_IN_DIALOG, input_sent: false }),
+      says: noText('window 21 "Save changes?" (Mail) is a dialog and has the keyboard, so keys would not reach window 11 in front either; act in window 21 instead', '') },
+    { what: 'part of the text went', code: 'unavailable', reason: 'focus_changed',
+      text: helper({ error: 'failed', detail: 'keyboard focus left window 11 during input, so no more keys were sent', retryable: false, input_sent: true, reason: 'focus_changed', typed_chars: 3 }),
+      says: afterIt('focus_changed: keyboard focus left window 11 during input, so no more keys were sent') },
+    { what: 'the reply to the keys was lost', code: 'timeout', reason: 'delivery_unknown',
+      text: () => { throw new ScreenRefusal('timeout', lost, { retryable: false, detail: { reason: 'delivery_unknown', op: 'act' } }) },
+      says: afterIt(`${lost}. No other route was tried: the text may have been delivered, and another route would send it a second time.`) },
+    { what: 'a window in front took the keys', code: 'blocked',
+      text: f => ({ method_used: f.method, effect: 'no_effect', blocked_by: DRAFTS }),
+      says: afterIt('a window in front took the input: Drafts') },
+    { what: 'something broke on the way', code: 'failed',
+      text: () => { throw new TypeError('the socket write failed') },
+      says: afterIt('the socket write failed') },
+  ]
+  for (const { what, text, code, reason, says } of kept) {
+    for (const [strategy, method, step] of [[undefined, 'event', 'window_event'], ['event', 'event', 'window_event'], ['foreground', 'foreground', 'foreground']] as const) {
+      const { desktop, session } = answersKeysReach(sessionFor())
+      const under = `${what}, strategy ${strategy ?? 'auto'}`
+      desktop.onAct = f => f.act === 'type' ? text(f) : { method_used: f.method ?? 'auto' }
+      const r = await session.intent(alice, { ...field, ...(strategy ? { strategy } : {}) })
+      assert.deepEqual([r.ok, r.sent, r.error?.code, r.error?.retryable, r.error?.detail?.reason, r.error?.detail?.focusClick, r.triedBackends],
+        [false, true, code, false, reason, true, [step]], under)
+      assert.equal(r.error!.message, says, under)
+      assert.equal(r.attempts.at(-1)!.message, r.error!.message, `${under}: the attempt says the same`)
+      assert.doesNotMatch(r.error!.message, /nothing was (sent|clicked)/i, under)
+      assert.deepEqual(desktop.acts(), [`click:${method}`, `type:${method}`], `${under}: the point was clicked once`)
+      if (strategy !== 'foreground') assert.equal(frontsAsked(desktop), 0, `${under}: nobody is asked for the front after the click`)
+      await session.close()
+    }
+  }
+
+  // The same where the route in front went on from a route behind that was passed over: the click in front is the
+  // one click, and the text that did not follow it ends the intent there.
+  const passed = answersKeysReach(sessionFor(), () => KEYS_NOT_BEHIND)
+  passed.desktop.onAct = f => f.act === 'type' ? kept[3]!.text(f) : { method_used: f.method ?? 'auto' }
+  const inFront = await passed.session.intent(alice, field)
+  assert.deepEqual([inFront.ok, inFront.sent, inFront.error?.retryable, inFront.error?.detail?.focusClick, inFront.attempts.map(a => a.code), inFront.error?.message, askedAndSent(passed.desktop)],
+    [false, true, false, true, ['needs_foreground', 'unavailable'], kept[3]!.says, ['keys?', 'read', 'click:foreground', 'type:foreground']])
+  await passed.session.close()
+
+  // A fill that went through says nothing of its click, as before.
+  const fine = answersKeysReach(sessionFor())
+  const went = await fine.session.intent(alice, { ...field, strategy: 'event' })
+  assert.deepEqual([went.ok, went.sent, went.detail?.focusClick, went.error], [true, true, undefined, undefined])
+  await fine.session.close()
+
+  // With a postcondition the check is run once, since a click went, and the intent still ends there: where the
+  // keys were refused, and where the request for them was never written, which says of itself that it did nothing.
+  for (const refused of [kept[0]!, kept[1]!]) {
+    const checked = answersKeysReach(setup())
+    checked.desktop.onAct = f => f.act === 'type' ? refused.text(f) : { method_used: f.method ?? 'auto' }
+    let checks = 0
+    const verified = await checked.router.run(field, { verify: async () => { checks++; return { outcome: 'failed' as const, reads: 1, waitedMs: 0, checks: {} } } })
+    assert.deepEqual([verified.ok, verified.sent, verified.error?.code, verified.error?.retryable, verified.error?.detail?.focusClick, verified.triedBackends, checks, checked.desktop.acts()],
+      [false, true, refused.code, false, true, ['window_event'], 1, ['click:event', 'type:event']], refused.what)
+  }
+})
+
+test('once a route of a set_field at a point has clicked, or may have, no later route of that intent clicks', async () => {
+  const at = { point: { x: 300, y: 200 } }
+  const passedOver = (by: string, step: string) => `a click for the text already went in this set_field by ${by}, or may have, and ${step} would begin with a second click at the point`
+
+  // Over DevTools the page route clicks the field for the keyboard, and here the page then refuses the text in a
+  // way that ends nothing. The routes after it are not run, since each would begin with a click at the point: by
+  // the point alone, and where the page was told the field by a selector as well.
+  for (const target of [at, { selector: '#note', ...at }]) {
+    const page = fakePage()
+    Object.assign(page.cdp, { insertText: async () => { throw new ScreenRefusal('unavailable', 'the DevTools connection closed', { retryable: true }) } })
+    const { desktop, session } = answersKeysReach(sessionFor({ page: page.cdp }))
+    desktop.tree = `${TREE}\n${WEB_AREA}`
+    const r = await session.intent(alice, { verb: 'set_field', window: MAIL, target, text: 'rye' })
+    const how = 'selector' in target ? 'by a selector and a point' : 'by a point'
+    assert.deepEqual([r.ok, r.sent, r.error?.code, r.error?.message, r.triedBackends], [false, true, 'unavailable', 'the DevTools connection closed', ['cdp']], how)
+    assert.deepEqual(r.skipped.filter(s => s.backend !== 'ax').map(s => [s.backend, s.reason]),
+      [['window_event', passedOver('cdp', 'window_event')], ['foreground', passedOver('cdp', 'foreground')]], how)
+    // The page's click is written here as the page was asked for it: by the selector, or at the point, which is
+    // how a page route that looks before it clicks sends it. Either is the one click, and that it is one is held.
+    const pagesClick = 'selector' in target ? ['focus #note', 'focus 300,120'] : ['focus 300,120']
+    const pageSent = page.log.filter(l => !l.startsWith('locate')).map(l => pagesClick.includes(l) ? 'its click' : l)
+    assert.deepEqual([desktop.acts(), desktop.of('keys_reach').length, frontsAsked(desktop), pageSent],
+      [[], 0, 0, ['its click']], `${how}: one click, the page's, and nothing by the helper`)
+    await session.close()
+  }
+  // A page route that sent nothing is no click: a point over the toolbar is not the page's, and the route behind
+  // clicks it once and types.
+  const bar = fakePage()
+  const over = answersKeysReach(sessionFor({ page: bar.cdp }))
+  over.desktop.tree = `${TREE}\n${WEB_AREA}`
+  const toolbar = await over.session.intent(alice, { verb: 'set_field', window: MAIL, target: { point: { x: 300, y: 40 } }, text: 'rye' })
+  assert.deepEqual([toolbar.ok, toolbar.backendUsed, toolbar.attempts.map(a => [a.backend, a.code ?? 'ok']), over.desktop.acts(), bar.log.filter(l => !l.startsWith('locate'))],
+    [true, 'window_event', [['cdp', 'bad_point'], ['window_event', 'ok']], ['click:event', 'type:event'], []])
+  await over.session.close()
+
+  // By the helper: a click that failed once it was on its way may have landed. A helper from before `input_sent`
+  // says so by a failure that is not marked retryable and names no reason. The route in front does not click the
+  // point either, and nobody is asked for the front.
+  const refusesTheClick = (line: Record<string, unknown>) => (f: Record<string, any>): HelperReply => {
+    if (f.act === 'click' && f.method === 'event') throw refusalFromHelper({ ok: false, ...line })
+    return { method_used: f.method ?? 'auto' }
+  }
+  const maybe = sessionFor()
+  maybe.desktop.onAct = refusesTheClick({ error: 'failed', detail: 'the click did not return in time', retryable: false })
+  const once = await maybe.session.intent(alice, { verb: 'set_field', window: MAIL, target: at, text: 'rye' })
+  assert.deepEqual([once.ok, once.sent, once.error?.code, once.triedBackends, once.skipped.at(-1), maybe.desktop.acts(), frontsAsked(maybe.desktop)],
+    [false, true, 'unavailable', ['window_event'], { backend: 'foreground', reason: passedOver('window_event', 'foreground') }, ['click:event'], 0])
+  await maybe.session.close()
+  // A click that was refused with nothing sent is no click, and the route in front goes on: the point is clicked once.
+  const never = sessionFor()
+  never.desktop.onAct = refusesTheClick({ error: 'failed', detail: 'Notes is in front of that point; nothing was pressed', retryable: true, input_sent: false })
+  const moved = await never.session.intent(alice, { verb: 'set_field', window: MAIL, target: at, text: 'rye' })
+  assert.deepEqual([moved.ok, moved.backendUsed, moved.triedBackends, never.desktop.acts()], [true, 'foreground', ['window_event', 'foreground'], ['click:event', 'click:foreground', 'type:foreground']])
+  await never.session.close()
+})
+
 test('partial typing, a secure field and takeover refusals never fall through to another input route', async () => {
   for (const error of [
     new ScreenRefusal('needs_foreground', 'another key window', { retryable: false, detail: { typedChars: 2 } }),

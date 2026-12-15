@@ -14,6 +14,7 @@ import type { CdpBackend, CdpLocated, CdpQuery, PageFrame } from '../capabilitie
 import type { EventBackend } from '../capabilities/event-backend.ts'
 import { HelperVlaSurface, neverWritten, replyLost } from '../capabilities/helper-port.ts'
 import { withoutPage } from '../capabilities/helper-port.ts'
+import type { NoPage } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry } from '../capabilities/registry.ts'
 import { countingSent } from '../capabilities/sent.ts'
 import { sentBefore } from '../capabilities/helper-port.ts'
@@ -118,10 +119,12 @@ export interface RouterOptions {
 
 /**
  * `titleAtConfirm` is the window's title as a submit's confirm went out, where the helper said it. It is beside the
- * receipt and not in it: the look after a submit goes by it (IntentRouter.submitSeen).
+ * receipt and not in it: the look after a submit goes by it (IntentRouter.submitSeen). `clicked` is on the refusal
+ * of a route that clicked for its text first: that click went, whatever the refusal says of the act that carried
+ * the text.
  */
 type Outcome = { ok: true; detail?: Record<string, unknown>; titleAtConfirm?: string }
-  | { ok: false; code: RouteErrorCode; message: string; terminal?: boolean; retryable?: boolean; detail?: Record<string, unknown>
+  | { ok: false; code: RouteErrorCode; message: string; terminal?: boolean; retryable?: boolean; clicked?: true; detail?: Record<string, unknown>
     /** Nothing was sent anywhere: the target was never resolved, or the route refused before its first act. */
     unsent?: true
     /** The words were looked for in a read of a browser's window that had no page in it (Unresolved). It does not end the intent. */
@@ -363,6 +366,9 @@ function possiblyDelivered(outcome: Outcome): boolean {
   // A name that fits several elements, or none, was never sent anywhere.
   if (!outcome.ok && outcome.unsent) return false
   if (outcome.ok) return true
+  // A route that clicked for its text and was refused the text: the click is input that went, whatever that
+  // refusal says of the act that carried the text (afterClick).
+  if (outcome.clicked) return true
   if (outcome.detail?.pressed === false) return false
   if (outcome.code === 'not_found') return !!outcome.detail
   // A point that could not be placed was never sent.
@@ -1513,6 +1519,105 @@ export class IntentRouter {
     // replace a field's text by keys (`set_value_keys`), and the target is an element. A point has no element to
     // replace the text of.
     const replaces = () => !t.point && r.helper?.port.state().hello?.capabilities?.set_value_keys === true
+    /**
+     * A route that types at a point clicks the point first, as an act of its own, and what it types then goes to
+     * whatever the click gave the keyboard. The helper sends no such text into a window of a browser whose page is
+     * out of the accessibility tree, where it cannot read what has the keyboard, and it finds that out when the
+     * text comes, which is after the click. So the window is read before the click, fresh and one level deep: such
+     * a read says of the page what the helper would say to the text (`noPage`). A read that fails says nothing, and
+     * the route goes on as it always did: the click answers for a window that is gone or locked.
+     */
+    const pageBeforeClick = async (): Promise<NoPage | undefined> => {
+      try { return (await r.ax?.tree({ window, fresh: true, maxDepth: 1, maxBytes: 4096 }))?.noPage } catch { return undefined }
+    }
+    /**
+     * The read before the click had no page in it, so nothing was clicked and nothing typed. A window that is not
+     * showing gets no page while it stays so, and the route in front brings it forward with its click: that route
+     * goes on from here, starting from nothing sent. Any other reason is no better on another route. A page that
+     * was just asked for may be in the tree the next time, so the intent ends and the same call may go through.
+     */
+    const heldBeforeClick = (noPage: NoPage): Outcome => ({
+      ok: false, code: 'unavailable', unsent: true, retryable: noPage.retryable, ...(noPage.reason === 'page_hidden' ? {} : { terminal: true }),
+      detail: { reason: noPage.reason, noPage },
+      message: `Nothing was clicked or typed. Text typed after a click at a point goes to whatever the click gives the keyboard, and that cannot be read while the window's page is out of the accessibility tree: it may be a password field. A read made before the click had no page in it: ${withoutPage(noPage)}.${noPage.retryable ? ' The same call may go through.' : ''}`,
+    })
+    /**
+     * Keys sent from behind go to the app's key window, and the helper asks which window that is when the keys
+     * come, which is after the click at the point. So the route that stays behind asks first, with nothing sent
+     * (EventBackend.keysHeld). The answer is the refusal those keys would get as things stand, and its reason says
+     * whether the click can change it:
+     * - `key_window`: the window is not its app's key window, or the app does not say that it is. A click in the
+     *   window is how the keyboard gets there without the front, so the click goes out as it always did, and the
+     *   question is asked again after it (keysAfterClick).
+     * - `blocked`: a dialog of the app has the keyboard and keeps it, whatever is clicked behind it and in front as
+     *   well. Nothing is sent and the intent ends (heldForModalWindow).
+     * - Any other reason is not about which window is key, so a click is not known to change it. Nothing is sent,
+     *   and the route in front goes on from there. Under a strategy that stays behind the refusal is the answer.
+     * A helper that does not answer the question says nothing, and the route goes on as it always did: what follows
+     * a click that went is in afterClick.
+     */
+    const keysBeforeClick = (held: ScreenRefusal | undefined): Outcome | undefined => {
+      if (!held || held.detail?.reason === 'key_window') return undefined
+      const modal = heldForModalWindow(held)
+      if (modal?.ok === false) return { ...modal, unsent: true, message: `Nothing was clicked or typed: ${modal.message}` }
+      const said = held.message.replaceAll('with method foreground', 'with strategy foreground').replace(/[\s.]*$/, '')
+      return { ok: false, code: held.code, unsent: true, retryable: true, detail: { ...held.detail },
+        message: `Nothing was clicked or typed: ${said}. The text of a fill at a point follows its click as keys, and those keys would not be sent from behind as things stand, so the click was not sent either. A fill by the field's ref, from a read of the window, is written through accessibility first, which needs no keys.` }
+    }
+    /**
+     * A route of this intent that clicks for its text has sent input, or may have: the page route, which begins
+     * with a click on the field, or a route that types at a point, once its click went. That click is input that
+     * went, whatever came of the text after it. Every route that types at a point begins with a click at the point,
+     * and a second click acts a second time on whatever is there, which need not be a field: a row that the first
+     * one selected opens for editing, a checkbox is cleared again, a button is pressed twice. So none of those
+     * routes runs after it (see their `skip`), whatever route sent the first and whatever was answered after it.
+     */
+    let clickedBy: RouteStep | undefined
+    /**
+     * A refusal's sentence about the act that carried the text, in words for the intent. The helper speaks of its
+     * own act, which sends no click, so where it says that nothing was sent that is said of the text: a click went
+     * before that act. And an intent takes no method: its way on is the strategy.
+     */
+    const ofTheText = (sentence: string) => sentence
+      .replace(/nothing was clicked or typed/gi, m => `${m[0]}othing was typed`)
+      .replace(/nothing was sent/gi, m => `${m[0] === 'N' ? 'N' : 'n'}o text was sent`)
+      .replace(/nothing was done/gi, m => `${m[0]}othing more was done`)
+      .replaceAll('with method foreground', 'with strategy foreground')
+    /**
+     * What a route answers once its click at the point has gone and the text did not follow. The click is input
+     * that went, so the answer says so whatever kept the text back: `focusClick`, the mark a click for the keyboard
+     * has, and never retryable, since the same call would click again. The intent ends there, because every later
+     * route begins with a click at the same point. The refusal's own code and reason stay, so a caller still reads
+     * why. `unsent`: the act that carried the text said that none of it went (sentBefore). Then the sentence says
+     * so in words for the intent and names the way on, which starts with a read of the window: what the click did
+     * is the caller's to see first. After the read the field can be filled by its ref, or the same call sent in
+     * front, which clicks once more. Three refusals name a way of their own and keep it: a dialog of the app that
+     * has the keyboard by then (`blocked`) keeps it in front too, a password field is typed into only by its ref
+     * (`secure_field`), and a page that is out of the tree has no ref to fill by (`noPage`). Where some of the text
+     * went or may have, the refusal's sentence is about that already, and it is told only that a click went before.
+     */
+    const afterClick = (outcome: Outcome, unsent: boolean): Outcome => {
+      if (outcome.ok) return outcome
+      const { unsent: _, ...failed } = outcome
+      const detail = { ...failed.detail, focusClick: true }
+      const said = ofTheText(failed.message)
+      if (!unsent) return { ...failed, clicked: true, terminal: true, retryable: false, detail, message: `The point was clicked before this: ${said}` }
+      const own = failed.detail?.reason === 'blocked' || failed.detail?.reason === 'secure_field' || failed.detail?.noPage !== undefined
+      const then = own ? '' : ' Then fill the field by its ref, or send this set_field again with strategy foreground, which clicks the point once more, in front, and types.'
+      return { ...failed, clicked: true, terminal: true, retryable: false, detail,
+        message: `The point was clicked, and no text was sent after it: ${said.replace(/[\s.]*$/, '')}. No other route was tried, since it would click the point again. Read the window first.${then}` }
+    }
+    /**
+     * The window was not its app's key window, the click went out for that, and the helper was asked again once it
+     * had answered the click, which it does when the click has had its settle time. Keys sent from behind would
+     * still not reach the window, so no text is sent, and the intent ends as it does after any click whose text did
+     * not follow (afterClick): the route in front would begin with a second click at the point. The sentence says
+     * what the click did not do, in words that hold as well for an app that does not say where its keyboard is,
+     * and then the helper's own, which name the window that has the keyboard where there is one. A dialog that has
+     * the keyboard by now (`blocked`) is said in the dialog's words alone.
+     */
+    const keysAfterClick = (still: ScreenRefusal): Outcome => afterClick(heldForModalWindow(still)
+      ?? { ok: false, code: still.code, detail: { ...still.detail }, message: `the click did not bring the keyboard to the window, as far as the app says. ${still.message}` }, true)
     const typeRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
       step,
       skip: () => this.noHelper(window, backend, step)
@@ -1522,15 +1627,38 @@ export class IntentRouter {
         ?? (text === '' && !replaces() ? { reason: `${step} types the text, and an empty text types nothing: it cannot empty a field`, code: 'bad_request' as const } : undefined)
         // Not attempted, so nobody is asked for the foreground on the way to a refusal. A helper that replaces by
         // keys types over what the field holds, so there the route is the way on.
-        ?? (ignored && !replaces() ? { reason: `the field holds text, and ${step} types at the caret, which would add to it` } : undefined),
+        ?? (ignored && !replaces() ? { reason: `the field holds text, and ${step} types at the caret, which would add to it` } : undefined)
+        // A route of this intent has clicked for the text, or may have, and this route would begin with another
+        // click at the point (clickedBy). Not attempted, so nobody is asked for the foreground on the way.
+        ?? (t.point && clickedBy ? { reason: `a click for the text already went in this set_field by ${clickedBy}, or may have, and ${step} would begin with a second click at the point` } : undefined),
       run: async () => {
         const hit = t.point ? undefined : await this.axRef(window, t, ctx, { prefer: FIELD_ROLES })
         const target: ActTarget | undefined = t.point ? { point: t.point } : hit ? { ref: hit.ref } : undefined
         if (!target) return noTarget(describeTarget(t) ?? 'the field')
         // A point has no element to clear, so the field is clicked first and what is typed lands at the caret.
         if ('point' in target) {
-          const click = await backend!.click(window, target, ctx.lease ? { lease: ctx.lease } : {})
+          // Behind, the helper is asked whether keys sent from behind would reach the window, and where a click
+          // cannot change its answer the click is not sent either (keysBeforeClick). In front the window comes
+          // forward for its keys, so there is nothing to ask.
+          const held = step === 'window_event' ? await backend!.keysHeld(window) : undefined
+          const keyless = keysBeforeClick(held)
+          if (keyless) return keyless
+          // Where the text would be held back for the page, the click is not sent either (pageBeforeClick). In
+          // front a window that is not showing comes forward with the click, so there the route goes on.
+          const pageless = await pageBeforeClick()
+          if (pageless && !(step === 'foreground' && pageless.reason === 'page_hidden')) return heldBeforeClick(pageless)
+          let click: ActResult
+          try { click = await backend!.click(window, target, ctx.lease ? { lease: ctx.lease } : {}) } catch (thrown) {
+            // A click that was refused after input had left, or whose reply was lost, may have landed.
+            if (sentBefore(thrown)) clickedBy ??= step
+            throw thrown
+          }
+          clickedBy ??= step
           if (click.blockedBy) return this.acted(click)
+          // The window was not its app's key window, and the click is what brings the keyboard there from behind:
+          // asked again. Where the keyboard did not come, no text is sent and the intent ends (keysAfterClick).
+          const still = held ? await backend!.keysHeld(window) : undefined
+          if (still) return keysAfterClick(still)
           // A caret already at this point can leave the pixels unchanged. The helper still checks keyboard focus.
         }
         const options = { ...(intent.submit ? { confirm: true } : {}), ...(ctx.lease ? { lease: ctx.lease } : {}), ...unpasted }
@@ -1576,7 +1704,10 @@ export class IntentRouter {
             return unread(ref, 'The write was refused, and the field could not be read before typing, so it is not known whether it holds the text already. Nothing was typed, and nothing was submitted.')
           }
         }
-        return sent(confirms && ref !== undefined ? backend!.setValue(window, ref, text, options) : backend!.type(window, text, { target, ...options }), async typed => {
+        // Whether the act that carries the text was refused with none of it sent, for what is said after a click.
+        let unsent = false
+        const carried = (act: Promise<ActResult>): Promise<ActResult> => act.catch(thrown => { unsent = !sentBefore(thrown); throw thrown })
+        const went = sent(carried(confirms && ref !== undefined ? backend!.setValue(window, ref, text, options) : backend!.type(window, text, { target, ...options })), async typed => {
           const outcome = this.acted(typed, confirms ? { ref, ...hit?.found } : { ...hit?.found })
           // A submit moves on from the field: its value says nothing then.
           if (!outcome.ok || intent.submit) return outcome
@@ -1594,9 +1725,12 @@ export class IntentRouter {
           if (plain(seen.value) === plain(ignored) && !mirrors(seen.role)) return notShown(outcome)
           return spent(typed.methodUsed, ref, ignored, seen.value, typed.methodUsed === 'ax_menu' || typed.raw.fallback === 'paste')
         })
+        if (!('point' in target)) return went
+        // After a click at a point, text that did not follow ends the intent, whatever kept it back (afterClick).
+        try { return afterClick(await went, unsent) } catch (thrown) { return afterClick(this.fromThrown(thrown), unsent) }
       },
     })
-    return {
+    const routes: Partial<Record<RouteStep, Route>> = {
       ax: {
         step: 'ax',
         skip: () => this.noHelper(window, r.ax, 'ax') ?? (named(t) ? undefined : { reason: 'ax needs a ref, a role or a name', code: 'bad_request' }),
@@ -1718,6 +1852,11 @@ export class IntentRouter {
       window_event: typeRoute('window_event', r.windowEvent),
       foreground: typeRoute('foreground', r.foreground),
     }
+    // The page route clicks for its text as well. What it sends is counted apart from the intent (countingSent), so
+    // the routes after it know that input went by it, whatever it answered or threw (clickedBy).
+    const page = routes.cdp
+    if (page) routes.cdp = { ...page, run: () => countingSent(async said => { try { return await page.run() } finally { if (said()) clickedBy ??= 'cdp' } }) }
+    return routes
   }
 
   // choose: the helper's own verb, in the background and then, where a menu has to open, with the window in front

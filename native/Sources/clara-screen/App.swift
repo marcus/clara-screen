@@ -146,6 +146,10 @@ final class Helper {
                               leased: { [leases] w in leases.holder(ofWindow: w) })
       return ["windows": list]
     case "window_info": return try windowInfo(r)
+    case "keys_reach":
+      // What keys sent to the window from behind would be told, asked before a click that is sent for them.
+      guard AXIsProcessTrusted() else { throw ScreenError(.noGrant, "Accessibility is not granted") }
+      return try runner.keysReach(window: try r.require(r.windowID("window"), "window"), systemChrome: try r.systemChrome())
     case "capture": return try capture(r)
     case "read_text": return try readText(r)
     case "stream_start": return try streams.start(r, leases: leases)
@@ -257,6 +261,8 @@ final class Helper {
             "bundle": Bundle.main.bundleIdentifier ?? "", "grants": ["ax": grants.ax, "screen": grants.screen],
             "displays": Displays.current(offMain: true).displays.map(\.json), "armed": leases.armed, "locked": Session.shared.locked,
             "capabilities": ["skylight_post": slPostToPid != nil, "window_location": setWindowLocation != nil,
+                             // `keys_reach` is answered: whether keys sent to a window from behind would reach it.
+                             "keys_reach": true,
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
                              "set_value_keys": true, "watch_launch": true, "watch_front": true, "watch_front_window": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true, "ax_max_ms": true,
                              "ax_menubar_dialog": true, "open_url": true, "changes": true,

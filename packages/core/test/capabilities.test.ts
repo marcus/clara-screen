@@ -2656,6 +2656,42 @@ test('an event backend can ask for a field\'s text to be replaced, and a refusal
   assert.deepEqual([odd.detail?.landedIn, odd.detail?.focusPress], [undefined, undefined])
 })
 
+test('an event backend asks whether keys from behind would reach a window, only of a helper that answers it, and says what those keys would be told', async () => {
+  const elsewhere = { error: 'needs_foreground', detail: 'window 21 "Drafts" (Mail) has the keyboard, not window 11, so keys would go there; retry with method foreground, or act in window 21', reason: 'key_window', blocked_by: { window: 21, title: 'Drafts', app: 'Mail' } }
+  let answer: () => HelperReply = () => ({ keys_reach: true })
+  const port = new MemoryHelper(op => op === 'keys_reach' ? answer() : {})
+  const client = new HelperClient(port)
+  const behind = new EventBackend(client, 'window'), front = new EventBackend(client, 'foreground')
+  // A helper whose hello does not say that it answers the question is not asked it.
+  assert.equal(await behind.keysHeld(11), undefined)
+  assert.equal(port.of('keys_reach').length, 0)
+  port.hello = { ...port.hello, capabilities: { skylight_post: true, keys_reach: true } }
+  // The keys would go: nothing is held, and the question named the window alone.
+  assert.equal(await behind.keysHeld(11), undefined)
+  assert.deepEqual(port.of('keys_reach'), [{ window: 11 }])
+  // They would not: the answer is the refusal those keys would get, as the helper gave it. It is no act, so it
+  // says nothing of input that went.
+  answer = () => { throw refusalFromHelper({ ok: false, ...elsewhere }) }
+  const held = await behind.keysHeld(11)
+  assert.deepEqual([held?.code, held?.message, held?.retryable, held?.sent, held?.detail?.reason, held?.detail?.blockedBy],
+    ['needs_foreground', elsewhere.detail, undefined, undefined, 'key_window', elsewhere.blocked_by])
+  // In front the window comes forward for its keys, so nothing is asked.
+  assert.equal(await front.keysHeld(11), undefined)
+  assert.equal(port.of('keys_reach').length, 2)
+  // A question that fails says nothing: a window that is gone or locked is answered for by the act that follows.
+  for (const failed of [
+    refusalFromHelper({ ok: false, error: 'no_window', detail: 'window 11 is gone' }),
+    refusalFromHelper({ ok: false, error: 'locked', detail: 'the screen is locked or asleep' }),
+    new ScreenRefusal('timeout', 'Clara Screen did not answer keys_reach within 30 s', { retryable: true }),
+    new ScreenRefusal('needs_foreground', 'a refusal that is not the helper\'s'),
+    new Error('the socket closed'),
+  ]) {
+    answer = () => { throw failed }
+    assert.equal(await behind.keysHeld(11), undefined, failed.message)
+  }
+  assert.equal(port.of('act').length, 0, 'nothing was sent for any of it')
+})
+
 // The watch on the front for an act that goes past the helper
 
 test('a front watch is asked for by the act\'s window, of a helper that watches the process that owns it, and its client says that the act is running until it reads it', async t => {

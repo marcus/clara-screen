@@ -1021,11 +1021,13 @@ final class WebContentActTests: XCTestCase {
   // MARK: text with no element named, while the page is out of the tree
 
   /// The page of window 7 is out of the tree, and the app names the frame around it as its keyboard focus, or
-  /// nothing at all. A password field of the page may have the keyboard: nothing here can see it.
-  private func pageOut(_ why: WebContent.Missing, focus: String? = "frame") {
+  /// nothing at all. A password field of the page may have the keyboard: nothing here can see it. What the app
+  /// names says that it is in `window`, as an element of a window does; nil is one that cannot say.
+  private func pageOut(_ why: WebContent.Missing, focus: String? = "frame", in window: UInt32? = 7) {
     mac.pageMissing = why
     mac.nodes["frame"] = NodeInfo(role: "AXGroup", label: "Ferry notes - Browser", frame: mac.windows[7]!.frame)
     mac.focused = focus
+    if let focus { mac.elementWindows[focus] = window }
   }
 
   func testTextWithNoElementNamedIsNotSentWhileThePageIsOutOfTheTree() {
@@ -1179,5 +1181,136 @@ final class WebContentActTests: XCTestCase {
     mac.posted = []
     _ = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("x") }
     XCTAssertFalse(mac.posted.isEmpty)
+  }
+
+  // MARK: a field of another window, and a window that comes forward
+
+  /// The caller holds the foreground, as an act with method foreground needs.
+  private func holdTheForeground() {
+    try! leases.set(Lease(id: "L", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+  }
+  private var keysDown: Int {
+    mac.posted.filter { if case .key(let k) = $0 { return k.down } else { return false } }.count
+  }
+  private var broughtForward: Bool { mac.log.contains { $0.hasPrefix("raise") || $0.hasPrefix("activate") } }
+  private var addressBar: NodeInfo { NodeInfo(role: "AXTextField", label: "Address and search bar", frame: CGRect(x: 180, y: 130, width: 300, height: 24)) }
+
+  func testAFieldInAnotherWindowOfTheAppLetsNoTextIntoAWindowWithoutItsPage() {
+    // Window 8 is another window of the same app and the key one, and its address bar has the keyboard. Window 7
+    // is covered and its page is out of the tree. What the app names is a field, and it is no field of window 7.
+    pageOut(.hidden(covered: true), focus: "address8", in: 8)
+    mac.windows[8] = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", frame: CGRect(x: 800, y: 100, width: 400, height: 300))
+    mac.nodes["address8"] = addressBar
+    mac.keyWindow = 8
+    // Behind, the refusal is the one for the page. It does not send the caller on to the foreground.
+    let behind = error { try self.act(.type, nil) { $0.text = "hunter2" } }
+    XCTAssertEqual(behind?.code, .failed)
+    XCTAssertEqual(behind?.extra["reason"] as? String, "page_hidden")
+    XCTAssertEqual(behind?.retryable, false)
+    // In front the keys would go to window 7 once it is forward, so the text is refused before the window moves.
+    // Whatever the app would name once window 7 had come forward: the frame around its page, or nothing.
+    holdTheForeground()
+    mac.elementWindows["frame"] = 7
+    for moved in ["frame", nil] as [String?] {
+      mac.focused = "address8"; mac.keyWindow = 8; mac.front = 100; mac.log = []
+      mac.onPause = { [unowned self] in if mac.keyWindow == 7 { mac.focused = moved } }
+      let typed = error { try self.act(.type, nil) { $0.text = "hunter2"; $0.method = .foreground } }
+      XCTAssertEqual(typed?.extra["reason"] as? String, "page_hidden")
+      XCTAssertEqual(typed?.detail, WebContent.Missing.hidden(covered: true).unseenKeyboard(app: "Target", window: 7, held: "nothing was typed"))
+      XCTAssertEqual(typed?.extra["input_sent"] as? Bool, false)
+      let keys = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("x"); $0.method = .foreground } }
+      XCTAssertEqual(keys?.extra["reason"] as? String, "page_hidden")
+      XCTAssertFalse(broughtForward, "a window is not brought forward for text that is not sent")
+    }
+    XCTAssertEqual(keysDown, 0, "no key went")
+    // A password field in the other window is no field of this one either: the text is held back for the page.
+    mac.focused = "address8"; mac.keyWindow = 8; mac.front = 100
+    mac.focusedSecure = { true }
+    XCTAssertEqual(error { try self.act(.type, nil) { $0.text = "hunter2"; $0.method = .foreground } }?.extra["reason"] as? String, "page_hidden")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testAnElementThatDoesNotSayWhichWindowItIsInIsNoFieldOfTheWindow() {
+    // The app names a text field and the field cannot say where it is: it is not known to be in window 7.
+    pageOut(.hidden(covered: true), focus: "address", in: nil)
+    mac.nodes["address"] = addressBar
+    XCTAssertEqual(error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("x") } }?.extra["reason"] as? String, "page_hidden")
+    XCTAssertEqual(error { try self.act(.type, nil) { $0.text = "ferry" } }?.extra["reason"] as? String, "page_hidden")
+    XCTAssertTrue(mac.posted.isEmpty)
+    // Once it says that it is in window 7 the keys go to it.
+    mac.elementWindows["address"] = 7
+    _ = try? act(.keys, nil) { $0.keys = try! Keys.parseSequence("x") }
+    XCTAssertEqual(keysDown, 1)
+  }
+
+  func testTextInFrontIsAskedAgainOnceItsWindowIsInFront() {
+    // Window 7 is behind another app and covered, its page is out of the tree, and its address bar has the
+    // keyboard: the text is let through to be typed there. As the window comes forward the app moves its
+    // keyboard into the page, and names the frame around it or nothing. What has the keyboard cannot be read.
+    let left = "the keyboard was in a field of window 7 and is in none of its fields now that the window is in front, and the window's page was out of the accessibility tree when this began, so what has the keyboard now may not be in the tree yet, and it may be a password field; "
+    let way = ". Send it again, when the page may be there, or read the window first"
+    holdTheForeground()
+    mac.elementWindows["frame"] = 7
+    for moved in ["frame", nil] as [String?] {
+      pageOut(.hidden(covered: true), focus: "address")
+      mac.nodes["address"] = addressBar
+      mac.front = 100; mac.log = []; mac.missingPageAsks = []
+      mac.onPause = { [unowned self] in if mac.log.contains("raise 7") { mac.focused = moved } }
+      let typed = error { try self.act(.type, nil) { $0.text = "hunter2"; $0.method = .foreground } }
+      XCTAssertEqual(typed?.code, .failed)
+      XCTAssertEqual(typed?.extra["reason"] as? String, "page_asked", "a window that shows gets its page built")
+      XCTAssertEqual(typed?.retryable, true, "so the same call may go through")
+      XCTAssertEqual((typed?.extra["no_page"] as? JSON)?["reason"] as? String, "page_asked")
+      XCTAssertEqual((typed?.extra["no_page"] as? JSON)?["retryable"] as? Bool, true)
+      XCTAssertEqual(typed?.extra["input_sent"] as? Bool, false)
+      XCTAssertNil(typed?.extra["typed_chars"])
+      XCTAssertEqual(typed?.detail, left + "nothing was typed" + way)
+      XCTAssertTrue(mac.log.contains("raise 7"), "the window had come forward by then")
+      XCTAssertEqual(mac.missingPageAsks.count, 1, "the page is looked for once, before the window moves")
+      // Keys that make text are held back the same way.
+      mac.focused = "address"; mac.front = 100; mac.log = []
+      let keys = error { try self.act(.keys, nil) { $0.keys = try! Keys.parseSequence("x"); $0.method = .foreground } }
+      XCTAssertEqual(keys?.extra["reason"] as? String, "page_asked")
+      XCTAssertEqual(keys?.detail, left + "no key was sent" + way)
+    }
+    XCTAssertTrue(mac.posted.isEmpty, "no key went")
+    // A password field of another window that takes the keyboard as this one comes forward stops it the same way.
+    pageOut(.hidden(covered: true), focus: "address")
+    mac.front = 100; mac.log = []
+    mac.elementWindows["elsewhere"] = 8
+    mac.onPause = { [unowned self] in if mac.log.contains("raise 7") { mac.focused = "elsewhere"; mac.focusedSecure = { true } } }
+    XCTAssertEqual(error { try self.act(.type, nil) { $0.text = "hunter2"; $0.method = .foreground } }?.extra["reason"] as? String, "page_asked")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testTextInFrontGoesWhereAFieldOfItsWindowKeepsTheKeyboard() throws {
+    // The address bar has the keyboard before the window comes forward and after: what the keys go to is read.
+    pageOut(.hidden(covered: true), focus: "address")
+    mac.nodes["address"] = addressBar
+    holdTheForeground()
+    mac.front = 100
+    let sent = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("x"); $0.method = .foreground }
+    XCTAssertEqual(sent["method_used"] as? String, "foreground")
+    XCTAssertTrue(mac.log.contains("raise 7"))
+    XCTAssertEqual(keysDown, 1)
+    mac.front = 100
+    let typed = error { try self.act(.type, nil) { $0.text = "ferry"; $0.method = .foreground } }
+    XCTAssertNil(typed?.extra["no_page"], "typing there is not refused for the page")
+    // A password field of the window that takes the keyboard as it comes forward is read, and stops the text for
+    // its own reason.
+    mac.front = 100; mac.posted = []; mac.log = []
+    mac.nodes["password"] = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", frame: CGRect(x: 180, y: 200, width: 300, height: 24))
+    mac.elementWindows["password"] = 7
+    mac.onPause = { [unowned self] in if mac.log.contains("raise 7") { mac.focused = "password"; mac.focusedSecure = { true } } }
+    XCTAssertEqual(error { try self.act(.type, nil) { $0.text = "hunter2"; $0.method = .foreground } }?.extra["reason"] as? String, "secure_field")
+    XCTAssertTrue(mac.posted.isEmpty)
+    // With the page in the tree nothing is asked of the keyboard once the window is in front: the text goes as it
+    // always did, whatever the app names.
+    mac.pageMissing = nil
+    mac.focusedSecure = { false }
+    mac.focused = "frame"; mac.front = 100; mac.posted = []
+    mac.onPause = nil
+    _ = try act(.keys, nil) { $0.keys = try! Keys.parseSequence("x"); $0.method = .foreground }
+    XCTAssertEqual(keysDown, 1)
   }
 }

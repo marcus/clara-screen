@@ -946,12 +946,13 @@ public final class Runner<P: Platform> {
     // Text that names no element goes to whatever has the keyboard, and a password field stops it: that is told by
     // reading the element the app names as its keyboard focus. With the page out of the tree the field that has the
     // keyboard is out of it too. The look then finds the frame around the page, or nothing, and a look that cannot
-    // see is not a look that saw no password field. So nothing is sent: no text, no key, and no click that a point
-    // would have put before them. A field of the app's own that has the keyboard (a browser's address bar) is read
-    // as ever, and so is text sent to an element by its ref.
-    if element == nil, Self.sendsTextToTheKeyboard(a), let missing = platform.missingPage(in: w, settling: pageAwaited), !keyboardIsInAField(w) {
-      throw Self.keyboardUnseen(w, missing, a)
-    }
+    // see is not a look that saw no password field. So nothing is sent: no text and no key. A field of this window
+    // that has the keyboard (a browser's address bar) is read as ever, and so is text sent to an element by its
+    // ref. A field in another window of the app is no field of this one: an act in front brings this window forward
+    // first, and its keys go to what has the keyboard in it then. For the same reason an act in front is asked
+    // again once its window is in front (keyboardLeftTheField, below).
+    let unseenPage = element == nil && Self.sendsTextToTheKeyboard(a) ? platform.missingPage(in: w, settling: pageAwaited) : nil
+    if let unseenPage, !keyboardIsInAField(w) { throw Self.keyboardUnseen(w, unseenPage, a) }
     // A disabled control takes nothing: say so plainly rather than an uncertain failure. Scrolling over one still
     // scrolls what contains it. Follows vercel-labs/agent-desktop (Apache-2.0), core/actionability/gates.rs.
     if let info = elementInfo, !info.enabled, a.op != .scroll, case let .ref(r)? = a.target {
@@ -1609,6 +1610,11 @@ public final class Runner<P: Platform> {
       }
       // Activation can put a new overlay over a point that was clear a moment ago.
       try checkCover?()
+      // Text that names no element was let through with the window's page out of the tree, because a field of the
+      // window had the keyboard (above). An app can move its keyboard as its window comes forward, and what has it
+      // then may be in the page, which is not back in the tree at once. So the same is asked again here, of the
+      // window in front and before any key: the text goes on only while a field of the window has the keyboard.
+      if unseenPage != nil, !keyboardIsInAField(w) { throw Self.keyboardLeftTheField(w, a) }
       // A type into a text field gets its focus from the ladder below, which writes nothing to a field the app
       // already names. Everything else keeps the write, and is held to it in front as it is behind: an element that
       // refuses the write, or that the app does not name as its keyboard focus after it, gets no key (keyboardTo).
@@ -4247,11 +4253,14 @@ public final class Runner<P: Platform> {
     }
   }
 
-  /// Whether the app names a field as its keyboard focus: a text control, or a password field. What has the
-  /// keyboard is then read off that element, whether or not the window's page is in the tree.
+  /// Whether the app names a field of this window as its keyboard focus: a text control, or a password field. What
+  /// has the keyboard is then read off that element, whether or not the window's page is in the tree. A field in
+  /// another window of the app does not count, nor an element that does not say which window it is in: the keys of
+  /// an act in front go to this window, to what has the keyboard in it once it is forward.
   private func keyboardIsInAField(_ w: WindowInfo) -> Bool {
+    guard let focused = platform.focusedElement(pid: w.pid), platform.elementWindowIDs(focused).contains(w.id) else { return false }
     if platform.isFocusedSecure(pid: w.pid) { return true }
-    guard let focused = platform.focusedElement(pid: w.pid), let info = platform.info(focused) else { return false }
+    guard let info = platform.info(focused) else { return false }
     return info.secure || AXTree.textRoles.contains(info.role)
   }
 
@@ -4272,6 +4281,19 @@ public final class Runner<P: Platform> {
     let what = keys ? "which holds the page, so keys that make text would reach nothing in it; no key was sent. Click in the page first, or name the element by its ref"
                     : "which holds the page and takes no text, so nothing was typed. Name the field by its ref, or click it first"
     return ScreenError(.failed, "\(w.app) has its keyboard focus on \(called(focus)), \(what)", retryable: false, extra: ["reason": "no_text_focus"])
+  }
+
+  /// The refusal for text, or keys that make text, sent in front with no element named, where the window's page
+  /// was out of the accessibility tree when the act began and a field of the window had the keyboard then, and has
+  /// it no longer now that the window is in front. An app can move its keyboard as one of its windows comes
+  /// forward, and a page that was out of the tree is not back in it at once, so what has the keyboard now may not
+  /// be there to read. Nothing was typed. The reason is `page_asked`, as for a page that was just asked for: a
+  /// window that shows gets its page built, so the same call may go through.
+  static func keyboardLeftTheField(_ w: WindowInfo, _ a: ActRequest) -> ScreenError {
+    let held = a.op == .keys ? "no key was sent" : "nothing was typed"
+    let asked = WebContent.Missing.asked
+    return ScreenError(.failed, "the keyboard was in a field of window \(w.id) and is in none of its fields now that the window is in front, and the window's page was out of the accessibility tree when this began, so what has the keyboard now may not be in the tree yet, and it may be a password field; \(held). Send it again, when the page may be there, or read the window first",
+                       retryable: asked.retryable, extra: ["reason": asked.reason, "no_page": asked.json])
   }
 
   /// Reserve proactive paste for likely replacement triggers and non-ASCII input. Ordinary typing should
@@ -6185,4 +6207,32 @@ public final class Runner<P: Platform> {
 
 private extension Double {
   func sign() -> Double { self > 0 ? 1 : self < 0 ? -1 : 0 }
+}
+
+extension Runner {
+  /// Whether keys sent to a window from behind would reach it as things stand: what a `type` or `keys` act asks of
+  /// the app before any key (checkKeyWindow), asked here with nothing sent. It is for a caller that clicks first
+  /// and types after, as a fill at a point does: the keys are refused when they come, which is after the click, so
+  /// the caller asks before it clicks, and keeps the click where it could not bring the keyboard.
+  ///
+  /// The answer is `keys_reach: true`, or the refusal those keys would get, as they would get it: the same code,
+  /// sentence and flag, the window that has the keyboard in `blocked_by` where the check names one, and `blocked`
+  /// for a dialog of the app, which keeps the keyboard whatever is clicked behind it and in front as well. A
+  /// refusal that names no reason gets `key_window`, as a dropdown's keys and a menu command have it, so a caller
+  /// has a word to go by: the window is not its app's key window, or the app does not say that it is.
+  ///
+  /// It says how things stand and not what a click would change: a click sent to a window can bring its app's
+  /// keyboard to it, and nothing read before the click tells whether this app does that. So a caller that clicks
+  /// for the keyboard asks again when its click was answered.
+  public func keysReach(window id: UInt32, systemChrome: Bool = false) throws -> JSON {
+    guard !platform.isLocked() else { throw ScreenError(.locked) }
+    guard let w = platform.window(id), !w.systemChrome || systemChrome else { throw ScreenError(.noWindow) }
+    guard !w.minimized else { throw ScreenError(.minimized) }
+    guard !platform.isHidden(bundle: w.bundle) else { throw ScreenError(.hiddenApp) }
+    do { try checkKeyWindow(w) } catch var refused as ScreenError {
+      if refused.extra["reason"] == nil { refused.extra["reason"] = "key_window" }
+      throw refused
+    }
+    return ["keys_reach": true]
+  }
 }
