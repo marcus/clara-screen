@@ -85,6 +85,35 @@ final class PasteReadbackTests: XCTestCase {
       if way.foreground { $0.method = .foreground }
     }
   }
+  func testNonblankPasteIntoAnAreaThatStillReadsBlankStopsWithoutReplay() throws {
+    for way in Way.allCases {
+      for before in ["", " ", "  \n"] {
+        window(holding: before, in: "area")
+        mac.onPaste = { _ in "Edit > Paste" }
+        let failure = try XCTUnwrap(error { try self.send(way, self.address, into: "area") })
+        XCTAssertEqual(failure.code, .failed)
+        XCTAssertEqual(failure.retryable, false)
+        XCTAssertEqual(failure.extra["reason"] as? String, "delivery_unknown")
+        XCTAssertEqual(failure.extra["fallback"] as? String, "paste")
+        XCTAssertTrue(failure.detail.contains("still reads as blank"))
+        XCTAssertFalse(failure.detail.contains(address))
+        XCTAssertEqual(pastes.count, 1)
+        XCTAssertTrue(mac.posted.isEmpty)
+        XCTAssertFalse(repaired)
+        XCTAssertFalse(submitted)
+      }
+    }
+    window(holding: " ", in: "area")
+    mac.onPaste = { _ in "Edit > Paste" }
+    let failed = try XCTUnwrap(error { try self.send(.byRef, self.address, into: "area", confirm: true) })
+    XCTAssertTrue(failed.detail.contains("nothing was submitted"))
+    XCTAssertFalse(submitted)
+    window(holding: " ", in: "area")
+    lateApp(takes: 3, in: "area")
+    XCTAssertEqual(try send(.byRef, address, into: "area")["effect"] as? String, "changed")
+    XCTAssertEqual(pastes.count, 1)
+  }
+
   /// An app that is pressed and takes the pasteboard only later: at the `takes`th pause of the act's wait after the
   /// press it takes what the pasteboard holds then, the text while that is still staged and what was on the
   /// pasteboard before once it is put back. Its field shows what it took at the `shows`th pause.

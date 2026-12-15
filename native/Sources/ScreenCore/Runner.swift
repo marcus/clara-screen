@@ -4126,7 +4126,7 @@ public final class Runner<P: Platform> {
   }
 
   /// The text control a `type` goes into, with what it held and what was selected in it before anything was sent.
-  typealias TypeTarget = (element: P.Element, before: String?, selected: String?)
+  typealias TypeTarget = (element: P.Element, role: String, before: String?, selected: String?)
 
   /// Only text controls support paste and readback. Browsers can enable Paste even when a page or canvas
   /// has keyboard focus and expects individual keystrokes.
@@ -4139,7 +4139,7 @@ public final class Runner<P: Platform> {
                                  went: inout NodeInfo?) throws -> TypeTarget? {
     func textControl(_ e: P.Element, _ info: NodeInfo) -> TypeTarget? {
       guard info.enabled, !info.secure, AXTree.textRoles.contains(info.role) else { return nil }
-      return (e, platform.value(e), platform.selectedText(e))
+      return (e, info.role, platform.value(e), platform.selectedText(e))
     }
     if let element, let info { return textControl(element, info) }
     if platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
@@ -4323,9 +4323,10 @@ public final class Runner<P: Platform> {
   /// leave clipboard history alone and avoid bracketed paste in terminals.
   /// Returns `pasted: true` when paste was pressed (the field holds the text, an identical selection was replaced,
   /// the field is unreadable, or a text area does not show it: events must not double-send), or `pasted: false`
-  /// when events should run instead: no paste was pressed. One that was pressed and does not show in a one-line
-  /// field throws, and keys never follow a pressed paste. `changed` is nil where the field's value does not say what
-  /// the paste did. A request that keeps the pasteboard out of the act (`paste: false`) is `pasted: false` too.
+  /// when no paste was pressed and events should run instead. A missing paste in a one-line field or a blank
+  /// text area throws unless a selection already held that text. Keys never follow a pressed paste.
+  /// `changed` is nil where the value cannot show what the paste did.
+  /// A request that keeps the pasteboard out of the act (`paste: false`) is `pasted: false` too.
   ///
   /// A pasted text is read back as a typed one is (pasteRead). `changed` is true only for a field that holds what
   /// it held with the text in it. One that changed to anything else throws `value_mismatch`: the app pasted
@@ -4367,10 +4368,14 @@ public final class Runner<P: Platform> {
       if let before = target.before, TypedReadback.typedOver(before: before, typed: text, selected: target.selected) {
         return (true, true, path, false)
       }
-      // The paste was pressed and the field does not show it. A one-line field would have: the paste went to
-      // whatever has the keyboard, or nowhere. A text area need not show it, so what the paste did there is not
-      // known (no effect is named). Either way no key follows it, since keys sent now would go where the paste went.
-      if mirrorsTyping(target.element, nil) { throw Self.typedNowhere(pasted: true) }
+      // A composer can expose a space as its empty value. If the app acknowledged Paste but still reports
+      // that blank value, stop before a later step can send a message. Never replay a paste on this evidence.
+      if TypedReadback.mirrors(role: target.role) { throw Self.typedNowhere(pasted: true) }
+      if target.role == "AXTextArea", let before = target.before, before.allSatisfy({ $0.isWhitespace }),
+         text.contains(where: { !$0.isWhitespace }) {
+        throw Self.unsubmitted(ScreenError(.failed, "Edit > Paste was pressed but the text area still reads as blank. Some editors hide their contents. Check the window visually before sending anything more.",
+                                           retryable: false, extra: ["reason": "delivery_unknown", "fallback": "paste"]), a)
+      }
       return (true, true, path, nil)
     }
   }
