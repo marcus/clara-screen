@@ -361,8 +361,10 @@ function certainRefusal(detail: Record<string, unknown> | undefined, message: st
 
 /** A retryable transport error may follow a successful socket write. Only a definite miss or an explicit
  * pre-delivery refusal makes another route safe while checking a mutation. A menu path that stopped before its
- * command says so itself (detail.pressed false). */
-function possiblyDelivered(outcome: Outcome): boolean {
+ * command says so itself (detail.pressed false). `nothingWent`: the refusal that the route threw says that none of
+ * its act went out (ScreenRefusal.sent), and the intent has put no input into the app so far, this route included,
+ * by the count of what it sent (capabilities/sent.ts). */
+function possiblyDelivered(outcome: Outcome, nothingWent: boolean): boolean {
   // A name that fits several elements, or none, was never sent anywhere.
   if (!outcome.ok && outcome.unsent) return false
   if (outcome.ok) return true
@@ -390,6 +392,10 @@ function possiblyDelivered(outcome: Outcome): boolean {
   // choose names the refusals after which no option was sent and another route may still choose.
   if (outcome.detail?.helper && CHOOSE_GOES_ON.has(String(outcome.detail.reason))) return false
   if (outcome.detail?.helper && (outcome.retryable === true || certainRefusal(outcome.detail, outcome.message))) return false
+  // The helper's own failure that names no reason is read as input that may have arrived: one from before `sent`
+  // does not say. One that says that none of its act went (`sent: false`) is taken at its word while nothing else of
+  // the intent has gone out: a field that would not take the keyboard for a submit, before its value was written.
+  if (outcome.detail?.helper && outcome.detail.helperCode === 'failed' && outcome.detail.reason === undefined && nothingWent) return false
   // The cover stopped the pointer, but an earlier press or key may already have reached the app.
   if (outcome.detail?.helper && outcome.detail.reason === 'covered') return deliveredWays(outcome.detail).length > 0
   return !TERMINAL.has(outcome.code)
@@ -652,6 +658,8 @@ export class IntentRouter {
       }
       const t0 = this.now()
       let outcome: Outcome
+      // The refusal that the route threw says of its own act that none of it went out (ScreenRefusal.sent).
+      let saysUnsent = false
       let attempted = false
       // Input that was sent and whose reply was lost. A scroll whose connection went names no reason for that.
       let lost = false
@@ -665,6 +673,7 @@ export class IntentRouter {
       } catch (thrown) {
         outcome = this.fromThrown(thrown)
         lost = replyLost(thrown) && !outcome.ok && outcome.retryable === false
+        saysUnsent = thrown instanceof ScreenRefusal && thrown.sent === false
         // The helper names the way out of an act, `method foreground`. An intent takes no method: its way out is the strategy.
         if (!outcome.ok && outcome.detail?.helper) outcome = { ...outcome, message: outcome.message.replaceAll('with method foreground', 'with strategy foreground') }
         blocker ??= blockerFromError(thrown, this.registry.surface)
@@ -681,7 +690,7 @@ export class IntentRouter {
         if (outcome.ok && step === 'ax') await this.markAlready(intent, outcome.detail)
         // Only a known pre-delivery miss can try another backend with a postcondition. A timed-out
         // model, a dropped response or a negative effect probe may all have delivered input.
-        if (ctx.verify && attempted && possiblyDelivered(outcome)) {
+        if (ctx.verify && attempted && possiblyDelivered(outcome, saysUnsent && !said())) {
           // A target found out of view that stayed there is checked there: a read of what is in view cannot see it.
           const stayed = outcome.detail?.offscreen === true && outcome.detail.scrolledIntoView === false
           try {
@@ -1515,6 +1524,42 @@ export class IntentRouter {
       const outcome = await then(result), pasteboard = pasteboardOf(result)
       return outcome.ok || !Object.keys(pasteboard).length ? outcome : { ...outcome, detail: { ...outcome.detail, ...pasteboard } }
     }
+    /**
+     * The helper refused the value outright, with nothing written and no input named beside it: the value is
+     * read-only (`not_settable`), or the element takes no such value (`unsupported_action`: it has none, as a push
+     * button may, or the text is no value for it). The helper types a value into a text field, a text area, a search
+     * field, a combo box and a stepper's field (ValueLadder.takesKeys), and the next route asks it for that: for
+     * these the intent goes on, and for a password field as well. Any other element (a button, a checkbox, a link,
+     * a tab, a pop-up) gets the same write from the helper whatever the method (ValueLadder.ways), so every route
+     * after this one would end in the same refusal, the last of them after asking for the foreground: the intent
+     * ends here, under the helper's refusal, and says what the target is and what to send in its place. The role
+     * is read once, from the element itself.
+     *
+     * `byKeys` is the refusal of the route by keys for one of the same reasons: after a role that could not be
+     * read, or for a password field. The helper gives these reasons for a value write alone, and asked for a value
+     * by keys it writes one only where it sends no key: a password field, a role outside the five, an element it
+     * could not read. So this is the write it refused before, and the route in front would send it once more. The
+     * intent ends before anybody is asked for the foreground, whatever the role.
+     *
+     * Three targets are left to the routes that follow, with nothing read. One that names a point as well: they
+     * click the point and type there, whatever the element found by name is. One in a window with a page attached,
+     * where the page route comes next and finds its field its own way. And one under a pinned strategy, which has
+     * no route after this one: the helper's refusal is the answer as it is. Nothing back means one of these, a
+     * refusal that is not of this kind, or a control that takes typing.
+     */
+    const refusedOutright = async (thrown: unknown, ref: string, byKeys = false): Promise<Outcome | undefined> => {
+      if (!(thrown instanceof ScreenRefusal) || thrown.detail?.helper !== true || sentInput(thrown.detail)) return undefined
+      if (thrown.detail.reason !== 'not_settable' && thrown.detail.reason !== 'unsupported_action') return undefined
+      if (t.point || (intent.strategy ?? 'auto') !== 'auto') return undefined
+      const refused: ScreenRefusal = thrown
+      const ends = (why: string): Outcome => (
+        { ok: false, code: refused.code, terminal: true, retryable: false, detail: refused.detail, message: `${refused.message.replace(/[\s.]*$/, '')}. ${why}` })
+      if (byKeys) return ends('The foreground route was not tried: it sends the same value with the window in front, and the helper refuses it the same way.')
+      if (!this.noCdp(window) && (t.selector || words(t))) return undefined
+      const read = await r.ax?.typingRead(window, ref)
+      if (!read || read.takesTyping) return undefined
+      return ends(`No other route was tried: no route types into an element ${read.role ? `of this role (${read.role})` : 'that names no role'}. ${read.presses ? 'To press it, send a click. ' : ''}If a field was meant, read the window and name it by its ref. If this one takes text once it is clicked, click it and send type with no target, or give set_field its point.`)
+    }
     // Whether the typing routes replace what the field holds, where typing adds to it: the helper says that it can
     // replace a field's text by keys (`set_value_keys`), and the target is an element. A point has no element to
     // replace the text of.
@@ -1673,6 +1718,12 @@ export class IntentRouter {
             // for a text that ends a line. A write that found the field holding the value sent nothing.
             const noEffect = replaced.effect === 'no_effect' && (replaced.methodUsed !== 'ax' || replaced.raw.fallback !== undefined)
             return outcome.ok && !intent.submit && noEffect ? notShown(outcome) : outcome
+          }).catch(async thrown => {
+            // A value sent by keys that the helper refuses outright is a write it refused: the route in front would
+            // send the same write, so nobody is asked for the foreground for it (refusedOutright).
+            const ended = step === 'window_event' ? await refusedOutright(thrown, target.ref, true) : undefined
+            if (ended) return ended
+            throw thrown
           })
         }
         // From here on the text is typed at the caret, beside what the field holds.
@@ -1789,11 +1840,17 @@ export class IntentRouter {
             ignored = seen.value
             return miss(wrote.methodUsed, seen.value, `Nothing was typed, because typing adds to the text a field holds. The helper replaces a field's text only in its app's key window, so bring this window forward (act focus with method foreground) and send this set_field again${unpinned}.`)
           })
-          if (!intent.submit) return write
+          // A value the helper refuses outright ends the intent here where the control takes no typing (refusedOutright).
+          const typedInto = (attempt: Promise<Outcome>): Promise<Outcome> => attempt.catch(async thrown => {
+            const ended = await refusedOutright(thrown, ref)
+            if (ended) return ended
+            throw thrown
+          })
+          if (!intent.submit) return typedInto(write)
           // With submit the helper reads the field itself and refuses to submit one that does not hold the text. It
           // says that in words only, and they do not tell an ignored write from a late one, or from a field that
           // could not be read.
-          return write.catch(async thrown => {
+          return typedInto(write.catch(async thrown => {
             if (!(thrown instanceof ScreenRefusal) || thrown.detail?.helper !== true) throw thrown
             if (!/did not accept the text/.test(thrown.message)) {
               // The value is written and the submit was not sent: the Return needs the keyboard, or the window in front.
@@ -1807,7 +1864,7 @@ export class IntentRouter {
             if (seen.holds) return unsubmitted(ref)
             ignored = seen.value
             return miss('ax', seen.value, `Nothing was typed either, because typing adds to the text a field holds. Send this set_field without submit${unpinned ? ' and without strategy ax' : ''}, which lets the helper replace the text, and then again with submit.`)
-          })
+          }))
         },
       },
       cdp: {

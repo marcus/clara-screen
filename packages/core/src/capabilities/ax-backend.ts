@@ -980,6 +980,26 @@ export class AxBackend implements CapabilityBackend {
     return { value, role: normaliseRole(element.role) }
   }
 
+  /** Roles a set_field goes on to type into: the text roles, a password field under its own role, and a stepper's field. */
+  private static readonly typingRoles: ReadonlySet<string> = new Set([...AxBackend.textRoles, 'securetextfield', 'incrementor'])
+
+  /**
+   * Whether a set_field goes on to type into an element, from one fresh read of it. The helper types a value
+   * into a text field, a text area, a search field, a combo box and a stepper's field, and into nothing else
+   * (ValueLadder.takesKeys), so any other element keeps a value that it would not let be written. A password
+   * field counts here as well, by its mark or by its own role: the next route is still tried for it, and ends
+   * the intent if it is refused the same way. `role` is the element's role as a read prints it, and `presses`
+   * whether it lists the press action, which a click sends. Nothing when this read did not give the element and
+   * another may.
+   */
+  async typingRead(window: number, ref: string): Promise<{ takesTyping: boolean; role: string; presses: boolean } | undefined> {
+    const element = await this.freshElement(window, ref)
+    if (!element || typeof element.role !== 'string') return undefined
+    const bare = element.role.replace(/^AX/, '')
+    return { takesTyping: element.secure === true || AxBackend.typingRoles.has(normaliseRole(element.role)), role: bare.charAt(0).toLowerCase() + bare.slice(1),
+      presses: Array.isArray(element.actions) && element.actions.includes('press') }
+  }
+
   /**
    * The actions an element lists, by the helper's short names (`press`, `confirm`), from one fresh read of that
    * element. Nothing when the read did not give them.
