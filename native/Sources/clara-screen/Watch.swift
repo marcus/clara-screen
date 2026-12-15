@@ -60,6 +60,10 @@ final class InputTap {
   /// Whether a point is on the helper's own foreground prompt: a click on Allow or Deny is a response
   /// to the prompt and should not count as input in the window below.
   var onOwnControls: (_ at: CGPoint) -> Bool = { _ in false }
+  /// Every click, key, scroll and pointer move of the person's, at once and with or without a lease: a menu that
+  /// an act opened is closed at the first three, and looked at again at a move. It runs on the tap's thread, so
+  /// whoever listens only notes it and works elsewhere.
+  var onInput: (_ kind: String) -> Void = { _ in }
   private var lastActivity = Date.distantPast
   var running: Bool { runningLock.withLock { _running } }
 
@@ -99,6 +103,7 @@ final class InputTap {
       onActivity(seen)
     }
     if type != .keyDown, onOwnControls(e.location) { return }
+    onInput(kind)
     if TapClassifier.couldSwitchApps(type, flags: e.flags) {
       let now = Date()
       onSwitchInput(now, type != .keyDown)

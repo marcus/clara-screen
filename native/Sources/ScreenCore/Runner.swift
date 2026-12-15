@@ -900,6 +900,12 @@ public final class Runner<P: Platform> {
       try Keys.refuseBlocked(combo)
     }
     if let element, let info = elementInfo { try checkMenuBarItem(element, info, a, w, foreground: foreground) }
+    // A press that opens a menu of the menu bar is written down before it goes out. The helper closes such a menu
+    // itself when the person stops it or uses the Mac, when the lease ends and when the screen locks (OpenedMenus).
+    // What is on that record is looked at again as this act ends. A press whose menus cannot be written down, since
+    // the app does not say which of them are open, is refused here: nothing of it has gone out.
+    let opening = try menuOpening(element, elementInfo, a, w, lease)
+    defer { menusAfterAct(opening, agent: lease.agent.id, sent: d.left) }
     if a.confirm, !AXTree.confirmRoles.contains(elementInfo?.role ?? "") {
       throw ScreenError(.badRequest, "confirm needs a text field, combo box or stepper")
     }
@@ -2267,6 +2273,8 @@ public final class Runner<P: Platform> {
   /// no stop, no release and no end of a lease takes it.
   private let stepLock = NSLock()
   private var pointerSessions: [String: PointerSession] = [:]   // by lease id
+  /// The menus of the menu bar that acts opened and that may still be up (OpenedMenus).
+  let openedMenus = OpenedMenus<P.Element>()
 
   /// The buttons a lease's live pointer holds, for tests and status.
   public func heldButtons(forLease id: String) -> (left: Bool, right: Bool) {

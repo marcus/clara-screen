@@ -53,6 +53,8 @@ final class Helper {
         changeWatch.unwatchAll(ScreenError(.locked, "the screen is locked or asleep"))
       }
       server.broadcast(["event": locked ? "locked" : "unlocked"])
+      // A menu that an act opened is closed at the lock where its app answers, and asked again at the unlock.
+      runner.menusScreenLocked(locked)
     }
     Session.shared.start()
     Displays.watchVisibleFrames()
@@ -67,6 +69,12 @@ final class Helper {
     tap.onOpenInput = { [unowned self] at in leases.noteOpenInput(now: at) }
     tap.onActivity = { [unowned self] at in leases.noteUserActivity(now: at) }
     tap.onOwnControls = { [unowned self] p in overlay.promptContains(p) }
+    // The person's click, key or scroll closes a menu that an act opened, and a move of the pointer has the record
+    // looked at again. This runs where the tap does: it only notes what came, and the close or the look goes from
+    // a worker (OpenedMenus).
+    tap.onInput = { [unowned self] kind in
+      if kind == "move" { runner.menusPersonMoved() } else { runner.menusPersonActed(kind: kind) }
+    }
     runner.trace = { log($0) }
     _ = opener   // made here, on one thread, before any request can ask for it
     // The watch an act leaves behind names the app that took focus. It is judged by that act's rules.
@@ -77,6 +85,9 @@ final class Helper {
     }
     tap.onUser = { [unowned self] window, pid, kind in
       if leases.noteUserInput(window: window, now: Date(), kind: kind) {
+        // A pointer move counts as the person's input while an agent holds the foreground. Then it closes the menus
+        // that acts opened, as any other input of the person's does.
+        if kind == "move" { runner.menusPersonActed(kind: kind) }
         let affected = leases.all.filter { $0.foreground || $0.window == window }
         for id in Set(affected.map(\.agent.id)) { overlay.hide(agent: id, linger: false) }
         var e: JSON = ["event": "user_input", "kind": kind]
@@ -201,6 +212,7 @@ final class Helper {
       let id = try r.require(r.string("lease"), "lease")
       let held = runner.releasePointer(forLease: id)
       return ["released": held != nil, "left": held?.left ?? false, "right": held?.right ?? false]
+    case "menu_release": return runner.releaseMenus(forLease: try r.require(r.string("lease"), "lease"))
     case "lease_set": return try leaseSet(r, client: client)
     case "lease_clear":
       let id = try r.require(r.string("lease"), "lease")
@@ -259,6 +271,8 @@ final class Helper {
                              "open_url_guard": true,
                              // An act request's `paste: false` is read: such an act never puts text on the pasteboard.
                              "act_no_paste": true,
+                             // The helper closes a menu of the menu bar that an act opened, and `menu_release` asks it to.
+                             "menu_release": true,
                              // An act request's `borrow_focus` is read: a click may send its control's key behind other apps.
                              "borrow_focus": true]]
   }
@@ -932,6 +946,8 @@ final class Helper {
     let gone = leases.stop { server.broadcast(["event": "stop_key", "reason": reason]) }
     overlay.stopped(true)
     runner.foregroundStopped()
+    // After the stop's own work: the menus that acts opened are closed from a worker, so the stop waits for no app.
+    runner.menusStopped()
     streams.stopAll(ScreenError(.stopped, "screen control is stopped"))
     // A stop does not pass through `dropped`: every change log and every observer ends here.
     changeWatch.unwatchAll(ScreenError(.stopped, "screen control is stopped"))
@@ -951,6 +967,8 @@ final class Helper {
     let gone = leases.stop(agent: id) { held in server.broadcast(["event": "agent_stop", "agent": id, "leases": held.map(\.id)]) }
     overlay.hide(agent: id, linger: false)
     runner.revokeForegroundGrant(agent: id)
+    // Before its leases are dropped, so that its menus are closed for the stop and not for a lease that ended.
+    runner.menusStopped(agent: id)
     dropped(gone)
   }
 
@@ -972,6 +990,7 @@ final class Helper {
   private func dropped(_ ls: [Lease]) -> ForegroundHandback {
     var handback = ForegroundHandback()
     for l in ls {
+      runner.menusLeaseEnded(l)
       if l.foreground { overlay.foregroundBorder(nil); handback = runner.foregroundHandback(l) } else { overlay.removeOutline(lease: l.id) }
       trackLock.withLock { tracked[l.id] = nil }
       // The window's change log ends with its lease, unless another lease has taken the window over.
