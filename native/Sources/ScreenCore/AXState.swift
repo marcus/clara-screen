@@ -49,6 +49,24 @@ public extension AXOutcome {
   static func settableUnknown(_ attribute: String, _ code: Int32) -> AXOutcome { .unsupported("macOS did not say whether \(attribute) is settable: AXError \(code)") }
   func isSettableUnknown(_ attribute: String) -> Bool { [AXCode.failure, AXCode.cannotComplete].contains { self == .settableUnknown(attribute, $0) } }
 
+  /// The app answered a write with ok, and what was read back does not show it: a selection that does not cover
+  /// the text it was written for, a container that does not list the element it was told to select. Carried as a
+  /// certain refusal, the way `notSettable` is, so that a caller goes on to its next way as it did. It is input
+  /// all the same: the write went, and what it changed is not known. So whoever counts what an act sent asks
+  /// `sentNothing`, and not whether the outcome is a refusal (Delivery.went).
+  static func answeredNotShown(_ why: String) -> AXOutcome { .unsupported(why + answeredMark) }
+  static let answeredMark = ": the app answered the write"
+  var wasAnswered: Bool {
+    if case .unsupported(let why) = self { return why.hasSuffix(Self.answeredMark) }
+    return false
+  }
+  /// A certain refusal that proves nothing went to the app: the element does not take the write, the attribute is
+  /// read-only. One the app answered is not that. `denied` is not asked here: it is a failure, and has `isDenied`.
+  var sentNothing: Bool {
+    if case .unsupported = self { return !wasAnswered }
+    return false
+  }
+
   /// What the answer to "can this attribute be written" proves about a write: nil when it may be sent. Only macOS
   /// saying no is a statement about the attribute. A question that failed says nothing about it (the element is gone,
   /// the app did not answer), so that outcome is a refusal of its own and never the read-only one. The write is not

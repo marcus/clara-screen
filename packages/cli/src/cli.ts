@@ -215,6 +215,10 @@ Commands
          app the user went to or clicked in, or a window the app opened or the user chose, is left alone on purpose
          sent on the reply, and error.sent on a refusal, say whether any input went into the app: false means the
          same call can go again as it is, and true or no sent means read the window first. An intent says it too
+         false is about input alone: the window may have come forward, the keyboard may have been moved to a
+         field on the way to keys, the caret may have been put at the end of a text, a pointer may have moved
+         with no button held, and a page may have scrolled an element into view. None of those is input, and
+         neither is a read. A write the app answered is input, whether or not the app then shows it
          act dialog --name accept|dismiss [--text s] answers a JavaScript dialog (alert, confirm, prompt, or the
          question before leaving a page) on a page attached over DevTools. An act that went out whole before it
          returns it as dialog, with what it wrote (pressesSent, releasesSent, typedChars, combosSent). One that

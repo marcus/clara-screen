@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
-import { CapabilityRegistry, CdpBackend } from '../src/capabilities/index.ts'
+import { CapabilityRegistry, CdpBackend, countingSent } from '../src/capabilities/index.ts'
 import type { HelperEvent, HelperPort, HelperReply, HelperState, WebSocketLike } from '../src/capabilities/index.ts'
 import { CdpVlaSurface, untilStopped } from '../src/capabilities/cdp-backend.ts'
 import { keyEvents, modifierFlags, parseKeyCombo, parseKeys, typingSteps } from '../src/capabilities/cdp-keys.ts'
@@ -1779,7 +1779,7 @@ test('an answer to a dialog whose reply is lost is not one to send again, says w
 
   // No reply in the time given. The page may have taken the accept and gone on, so the same answer is not sent again.
   const silent = await lost(() => undefined)
-  assert.deepEqual([silent.refused?.code, silent.refused?.retryable, silent.refused?.detail, silent.line], ['timeout', false, detail, [['refused', 'timeout: delivery_unknown']]])
+  assert.deepEqual([silent.refused?.code, silent.refused?.retryable, silent.refused?.sent, silent.refused?.detail, silent.line], ['timeout', false, true, detail, [['refused', 'timeout: delivery_unknown']]])
   assert.match(silent.refused!.message, words)
   // The caller leaves with the dialog still listed. A dismissal now would go against the accept if that never
   // landed, and to whatever the page opened next if it did: nothing more is sent, and the dialog is said as left with why.
@@ -1788,7 +1788,7 @@ test('an answer to a dialog whose reply is lost is not one to send again, says w
 
   // The connection goes while the answer waits.
   const gone = await lost(socket => { socket.close(); return undefined })
-  assert.deepEqual([gone.refused?.code, gone.refused?.retryable, gone.refused?.detail], ['unavailable', false, detail])
+  assert.deepEqual([gone.refused?.code, gone.refused?.retryable, gone.refused?.sent, gone.refused?.detail], ['unavailable', false, true, detail])
   assert.match(gone.refused!.message, words)
 })
 
@@ -1801,7 +1801,8 @@ test('an answer that the browser has no dialog for clears the dialog this connec
   await made.session.ax(agent, { window: made.window })
   socket.event('Page.javascriptDialogOpening', dialog)
   const gone = await made.session.act(agent, { act: 'dialog', window: made.window, name: 'accept' }).then(() => undefined, (error: unknown) => error as ScreenRefusal)
-  assert.deepEqual([gone?.code, gone?.retryable, gone?.detail], ['bad_request', false, { reason: 'no_dialog', dialog }])
+  // The browser's answer is the proof that this one went into nothing: the refusal says that no input was sent.
+  assert.deepEqual([gone?.code, gone?.retryable, gone?.sent, gone?.detail], ['bad_request', false, false, { reason: 'no_dialog', dialog }])
   assert.match(gone!.message, /^the dialog is no longer open: .* Nothing was answered now, and the page is not held by it\. Read the page$/)
   // The page is not held on this connection any more: it is read, and lists no dialog.
   assert.deepEqual([made.page.dialog, await code(made.session.ax(agent, { window: made.window })), (await made.session.windows(agent))[0]?.dialog], [undefined, 'ok', undefined])
@@ -1811,8 +1812,37 @@ test('an answer that the browser has no dialog for clears the dialog this connec
   assert.equal(made.page.dialog, undefined)
   // With no dialog known, the refusal says where one from before the connection is answered.
   const none = await made.session.act(agent, { act: 'dialog', window: made.window, name: 'dismiss' }).then(() => undefined, (error: unknown) => error as ScreenRefusal)
-  assert.deepEqual([none?.code, none?.retryable, none?.detail], ['bad_request', false, { reason: 'no_dialog' }])
+  assert.deepEqual([none?.code, none?.retryable, none?.sent, none?.detail], ['bad_request', false, false, { reason: 'no_dialog' }])
   assert.match(none!.message, /one that was open before this connection is answered in the browser window, or cleared by reloading the page \(cdp Page\.reload\)\./)
+})
+
+test('an answer to a dialog counts as sent for the call it is part of, unless the browser answers that it had no dialog: then only what went before it does', async () => {
+  const dialog = { type: 'confirm', message: 'Cancel the booking?' }
+  // What the call an answer is part of says at its end, beside the reason the answer was refused with.
+  const answered = async (respond: (socket: DialogSocket) => unknown, textBefore = false) => {
+    const socket = new DialogSocket()
+    socket.respond = m => m.method === 'Page.handleJavaScriptDialog' ? respond(socket) : m.method === 'Runtime.evaluate' ? { result: { value: [800, 600, 1] } } : {}
+    const page = new CdpBackend({ wsUrl: 'ws://page/1', bundle: 'com.example.harbor', title: 'Ferry booking', webSocket: () => socket, timeoutMs: 60 })
+    await page.viewport()
+    return countingSent(async said => {
+      if (textBefore) await page.send('Input.insertText', { text: 'Pier 9' })
+      socket.event('Page.javascriptDialogOpening', dialog)
+      const refused = await page.answerDialog(true).then(() => undefined, (error: unknown) => error as ScreenRefusal)
+      return [refused?.code, refused?.detail?.reason, said()]
+    })
+  }
+  const noDialog = { error: { code: -32602, message: 'No dialog is showing' } }
+  // The page took it.
+  assert.deepEqual(await answered(socket => { queueMicrotask(() => socket.event('Page.javascriptDialogClosed', { result: true })); return {} }), [undefined, undefined, true])
+  // The browser had no dialog to give it to. Nothing of this answer went into the page.
+  assert.deepEqual(await answered(() => noDialog), ['bad_request', 'no_dialog', false])
+  // Text that the same call wrote before it stays counted.
+  assert.deepEqual(await answered(() => noDialog, true), ['bad_request', 'no_dialog', true])
+  // An answer whose reply is lost may have landed, in the time given or as the connection goes.
+  assert.deepEqual(await answered(() => undefined), ['timeout', 'delivery_unknown', true])
+  assert.deepEqual(await answered(socket => { socket.close(); return undefined }), ['unavailable', 'delivery_unknown', true])
+  // Any other refusal of the browser's, with the dialog still listed, is not that proof: it counts, as it did.
+  assert.deepEqual(await answered(() => ({ error: { code: -32000, message: 'Could not handle JavaScript dialog' } })), ['bad_request', undefined, true])
 })
 
 test('the audit line of an answer to a dialog says accept or dismiss and the kind of dialog, and nothing the dialog said', async () => {

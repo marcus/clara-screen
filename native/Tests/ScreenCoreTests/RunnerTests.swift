@@ -30,7 +30,7 @@ final class FakeMac: Platform {
   }
   private static let inputSeenKey = "FakeMac.inputSeen"
   private func input(_ r: AXOutcome) -> AXOutcome {
-    if case .unsupported = r { return r }
+    if r.sentNothing { return r }
     if !r.isDenied { inputSeen = true }
     return r
   }

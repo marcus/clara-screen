@@ -8,7 +8,9 @@
  * dialog. A window brought forward is not, and neither is a read.
  *
  * `false` is a promise: nothing was sent. `true` is input that went out, or a request whose reply was lost and may
- * have been carried out. Nothing here changes what a call does: it is what the answer says.
+ * have been carried out. A request that the app or the browser answered with proof that nothing came of it is not
+ * input: an answer to a dialog that the browser no longer had. Nothing here changes what a call does: it is what
+ * the answer says.
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 
@@ -33,4 +35,14 @@ export function countingSent<T>(run: (said: () => boolean) => Promise<T>): Promi
  */
 export function noteSent(): void {
   for (let tally = tallies.getStore(); tally; tally = tally.within) tally.sent = true
+}
+
+/**
+ * Runs `run` and counts the input it sends apart from the call it is part of, which is told nothing by it. For one
+ * request whose answer can prove that nothing came of it: whoever asked waits for `run` to end, and calls `noteSent`
+ * itself unless the answer was that proof. Nothing else may leave the call it is part of before then.
+ */
+export function countingApart<T>(run: (said: () => boolean) => Promise<T>): Promise<T> {
+  const tally: Tally = { sent: false }
+  return tallies.run(tally, () => run(() => tally.sent))
 }

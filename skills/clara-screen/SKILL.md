@@ -17,7 +17,7 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 
 **Use your judgement before a send.** Clara Screen does not ask before one. Check with the person you work for before anything that other people would read or receive, unless that person asked for exactly that.
 
-**Read `sent` first.** An act and an intent say `sent` on their result, a refusal says it as `error.sent`, and each act or intent step of a batch says it for itself. `sent: false` means no input went into the app: the same call can go again as it is, and the reason says whether it would work. `sent: true`, or no `sent` at all, means input went out or it is not known: read the window before sending anything again.
+**Read `sent` first.** An act and an intent say `sent` on their result, a refusal says it as `error.sent`, and each act or intent step of a batch says it for itself. `sent: false` means no input went into the app: the same call can go again as it is, and the reason says whether it would work. `sent: true`, or no `sent` at all, means input went out or it is not known: read the window before sending anything again. `sent: false` is about input alone, and these are not input: the window brought forward, the keyboard moved to a field on the way to keys, the caret put at the end of a text, a pointer that moved with no button held, an element of a page scrolled into view to be found, and any read. So it does not say that the window is behind, or that the keyboard focus and the scroll position are where they were.
 
 **Read a refusal** by what it says went out, then by `error.detail.reason`, then by `error.retryable`. A running helper gives the reason with `unavailable` when it refuses one act, and the message names the way that works:
 

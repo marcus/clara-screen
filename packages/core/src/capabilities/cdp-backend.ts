@@ -10,7 +10,7 @@ import type { AxSurface } from './ax-backend.ts'
 import { identifyBrowser, localProbe, machineProbe } from './cdp-browser.ts'
 import { keyEvents, parseKeys, typedTextLimit, typingSteps } from './cdp-keys.ts'
 import type { BrowserIdentity } from './cdp-browser.ts'
-import { noteSent } from './sent.ts'
+import { countingApart, noteSent } from './sent.ts'
 import { blockerFromPageText, clamp } from './types.ts'
 import type { BackendHealth, BlockerInfo, CapabilityBackend, CaptureRect, MouseButton, MouseState, SurfaceTarget, VlaSurface } from './types.ts'
 
@@ -1313,13 +1313,22 @@ export class CdpBackend implements CapabilityBackend {
     this.answerGoing = dialog
     this.goingOn = true
     try {
-      await this.send('Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) }).catch((error: unknown) => {
+      // Counted apart from the act it is part of: the browser may answer that it had no dialog, and that answer is
+      // the proof that this one went into nothing. Every other end of it counts as input, as it does when written.
+      let written = false
+      try {
+        await countingApart(async said => {
+          try { await this.send('Page.handleJavaScriptDialog', { accept, ...(promptText !== undefined ? { promptText } : {}) }) } finally { written = said() }
+        })
+      } catch (error) {
         // The browser had no dialog for it (receive): this answer answered nothing, and the page is not held by one.
         if (error instanceof ScreenRefusal && error.code === 'bad_request' && this.openDialog !== dialog) {
           throw new ScreenRefusal('bad_request', 'the dialog is no longer open: it was answered before this answer arrived, by an earlier answer whose reply was lost or by a person in the browser window. Nothing was answered now, and the page is not held by it. Read the page', { retryable: false, detail: { reason: 'no_dialog', dialog } })
         }
+        if (written) noteSent()
         throw error
-      })
+      }
+      noteSent()
       await Promise.race([closed, pause(1_000)])
       if (this.openDialog === dialog) this.openDialog = undefined
       // The page goes on from where it stopped. It answers again once it has, or opens its next dialog first.

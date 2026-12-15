@@ -1123,7 +1123,9 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       try hooks.willSend()
       let replaced = platform.replaceTextViaSelection(field, text)
       try checkFilter(replaced)
-      if case .unsupported = replaced {} else { left(); typedInto = (field, before) }
+      // One the app answered and did not show changed a selection at most: it went, and no text is in the field.
+      if !replaced.sentNothing { left() }
+      if case .unsupported = replaced {} else { typedInto = (field, before) }
       if replaced == .ok, settle(300, holdsText) { return written(asTyping: false) }
     }
     // Keys, where they reach this window, and only into a field that is empty. What a field holds is replaced,
@@ -1286,7 +1288,7 @@ final class AXOptionDriver<P: Platform>: OptionDriver {
       let typedField = typedInto?.field
       // A filter typed into a field is taken out again where that needs no key.
       if let typed = typedInto, platform.value(typed.field) != typed.old, (try? hooks.willSend()) != nil {
-        if case .unsupported = platform.replaceTextViaSelection(typed.field, typed.old) {} else { left() }
+        if !platform.replaceTextViaSelection(typed.field, typed.old).sentNothing { left() }
       }
       typedInto = nil
       // A list in the page is closed through the control where it takes that. Else by Escape, and only where the
