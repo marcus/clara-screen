@@ -1070,6 +1070,9 @@ public final class Runner<P: Platform> {
       // never shows what it holds. There the effect is unknown unless the element is seen to have changed.
       targeted = !(wrote.effect == nil && d.typed > 0)
     case .axInsertText:
+      // In a web page what is written can go to the field with the page's focus and not to this one: looked at
+      // before anything is written, and nothing is on a look that failed.
+      if let info = elementInfo { try holdTextFromAnotherField(element!, info, in: w) }
       // Only a certain refusal falls back to replacing the value; an uncertain insert may have landed already.
       // A secure field's value is never read, so it is never rebuilt from it.
       d.left = true
@@ -3147,12 +3150,27 @@ public final class Runner<P: Platform> {
     }
     if let element, let info { return textControl(element, info) }
     if platform.isFocusedSecure(pid: w.pid) { throw secureFocus(d) }
-    guard let focused = platform.focusedElement(pid: w.pid), let info = platform.info(focused) else { return nil }
+    guard let (focused, info) = try keyboardOfUntargetedText(w) else { return nil }
     if info.secure { throw secureFocus(d) }
     let target = textControl(focused, info)
     if target == nil, Self.carriesText(a.text), keyboardIsOnBrowserFrame(focused, info, in: w) { throw Self.noTextFocus(w, info, keys: false) }
     went = info
     return target
+  }
+
+  /// What has the keyboard, for a text that names no element, read before any of it is sent. Only a look that was
+  /// answered can say that no password field has it, and that it is not on the frame around a page. An app that
+  /// answers that nothing has its keyboard is such an answer (nil), and it is typed at as before, since keys reach
+  /// an app like that all the same. A look that failed is not: the app did not say, or what it named does not say
+  /// what it is. Nothing is typed then, and the refusal names the way that needs no such look.
+  private func keyboardOfUntargetedText(_ w: WindowInfo) throws -> (element: P.Element, info: NodeInfo)? {
+    switch platform.focusReading(pid: w.pid) {
+    case .nothing: return nil
+    case .unread: throw Self.keyboardUnread(w)
+    case .named(let focused):
+      guard let info = platform.info(focused) else { throw Self.keyboardUnread(w) }
+      return (focused, info)
+    }
   }
 
   /// The same refusal for keys sent with no target, where one of them makes text: a letter, a digit, a sign or a
@@ -3300,6 +3318,52 @@ public final class Runner<P: Platform> {
     }
   }
 
+  /// What else the app names as its keyboard focus in the window of a field of a web page, before something is
+  /// written to that field: another element of this window, with what it is, or nil. Nil is an answer: the app
+  /// names nothing, the field itself, or an element of another window. A look that failed is none: the app did not
+  /// say, or what it named does not say which window it is in or what it is. A password field with the page's
+  /// focus would take what is written then, so where the write follows that focus (`followsFocus`) nothing is
+  /// written, and the same call may be sent again, since it looks again. `text`: text is written, not a value.
+  private func focusBeside(_ e: P.Element, _ info: NodeInfo, in w: WindowInfo, followsFocus: Bool, text: Bool) throws -> (element: P.Element, info: NodeInfo)? {
+    switch platform.focusReading(pid: w.pid) {
+    case .nothing: return nil
+    case .unread:
+      if followsFocus { throw Self.focusLookFailed(w, info, text: text, named: false) }
+      return nil
+    case .named(let other):
+      if other == e { return nil }
+      let windows = platform.elementWindowIDs(other)
+      // An element of another window is an answer, whatever else it says of itself.
+      if !windows.isEmpty, !windows.contains(w.id) { return nil }
+      guard !windows.isEmpty, let otherInfo = platform.info(other) else {
+        if followsFocus { throw Self.focusLookFailed(w, info, text: text, named: true) }
+        return nil
+      }
+      return (other, otherInfo)
+    }
+  }
+
+  /// The look before text is written through accessibility to a field of a web page (`type` with method ax), and
+  /// before the value that is written in its place where the field does not take the text. A page whose engine
+  /// sends a written value to the field with the page's focus is taken to send written text there too, so this is
+  /// the look a value gets (setValue), with nothing pressed. A password field or another text field of the page
+  /// that has that focus stops it, and so does a look that failed. Text for a password field is a secret: it is
+  /// written only while the page's focus is known to be on that field.
+  private func holdTextFromAnotherField(_ e: P.Element, _ info: NodeInfo, in w: WindowInfo) throws {
+    guard platform.isInsideWebArea(e), !platform.listsAttribute(e, "ChromeAXNodeId") else { return }
+    let other = try focusBeside(e, info, in: w, followsFocus: true, text: true)
+    let onIt = platform.state(e)?.focused == true
+    if info.secure {
+      if !onIt || other != nil { throw Self.secretTextWithoutThePagesFocus(w) }
+      return
+    }
+    guard let other else { return }
+    if other.info.secure { throw Self.textOnPassword(w, info) }
+    if !onIt, AXTree.textRoles.contains(other.info.role), platform.isInsideWebArea(other.element) {
+      throw Self.textOnAnotherField(w, field: info, other: other.info)
+    }
+  }
+
   /// Puts a value into a field by the ways its role and the method allow (ValueLadder.ways), reading the field that
   /// was aimed at after each. The first way that leaves the value there ends it. A field that reads as it did
   /// before, or holds something else, after the last way is a refusal and never ok; with `confirm` the caller's
@@ -3350,27 +3414,27 @@ public final class Runner<P: Platform> {
           if platform.state(e)?.secure == true { throw Self.becamePassword(written: true, clicked: false) }
         }
       }
-      func besideTheField() -> (element: P.Element, info: NodeInfo)? {
-        guard let other = platform.focusedElement(pid: w.pid), other != e, platform.elementWindowIDs(other).contains(w.id),
-              let otherInfo = platform.info(other) else { return nil }
-        return (other, otherInfo)
-      }
       // Chromium writes a value to the element it was written to, and its elements list this attribute. Any other
       // engine is taken to send it to the field with the page's focus, as WebKit does.
       let followsFocus = !platform.listsAttribute(e, "ChromeAXNodeId")
+      // What else the app names as its keyboard focus in this window. A look that failed is not a look that found
+      // nothing there: where the write would follow the page's focus, nothing is written on one (focusBeside).
+      func besideTheField() throws -> (element: P.Element, info: NodeInfo)? {
+        try focusBeside(e, info, in: w, followsFocus: followsFocus, text: false)
+      }
       // Both have to say it: the app names another text field of the page, and the field itself does not say that
       // it has the page's focus. Either can be a moment behind, and one of them alone refuses nothing.
       func wouldTakeTheWrite(_ other: (element: P.Element, info: NodeInfo)) -> Bool {
         followsFocus && !other.info.secure && AXTree.textRoles.contains(other.info.role) && platform.isInsideWebArea(other.element)
           && platform.state(e)?.focused != true
       }
-      var beside = besideTheField()
+      var beside = try besideTheField()
       // A press that was taken can take a moment to show, in what the field says or in what the app names.
       if pressed {
         var looks = 6
         while let other = beside, wouldTakeTheWrite(other), looks > 0 {
           platform.pause(0.05)
-          beside = besideTheField()
+          beside = try besideTheField()
           looks -= 1
         }
       }
