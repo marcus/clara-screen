@@ -584,9 +584,9 @@ final class RunnerTests: XCTestCase {
     mac.nodes["field"]!.subrole = ""
     _ = try act(.setValue, ref("field")) { $0.text = "ordinary" }
     mac.nodes["field"]!.subrole = "AXSearchField"
-    mac.nodes["group"]!.role = "AXWebArea"
+    mac.webArea = ["field"]
     _ = try act(.setValue, ref("field")) { $0.text = "web" }
-    mac.nodes["group"]!.role = "AXGroup"
+    mac.webArea = []
     mac.windows[7]!.bundle = "com.apple.Safari"
     _ = try act(.setValue, ref("field")) { $0.text = "address" }
     XCTAssertFalse(mac.log.contains("focus field"))
@@ -624,11 +624,23 @@ final class RunnerTests: XCTestCase {
     XCTAssertFalse(mac.log.contains("focus field"))
     XCTAssertEqual(mac.values["field"], "")
 
-    // A web search field nested under AXWebArea still keeps direct writes without focusing.
+    // A web search field keeps direct writes without focusing.
     mac.keyWindow = 7
-    mac.nodes["split"]!.role = "AXWebArea"
+    mac.webArea = ["field"]
     mac.log = []
     _ = try act(.setValue, ref("field")) { $0.text = "webq"; $0.method = .ax }
+    XCTAssertFalse(mac.log.contains("focus field"))
+    XCTAssertEqual(mac.values["field"], "webq")
+
+    // An unreadable ancestor walk in the background refuses with front_unknown rather than guessing.
+    mac.webArea = []
+    mac.walkUnread = ["field"]
+    mac.log = []
+    let unread = try? { () throws -> ScreenError? in
+      do { _ = try act(.setValue, ref("field")) { $0.text = "fail"; $0.method = .ax }; return nil }
+      catch let e as ScreenError { return e }
+    }()
+    XCTAssertEqual(unread?.extra["reason"] as? String, "front_unknown")
     XCTAssertFalse(mac.log.contains("focus field"))
     XCTAssertEqual(mac.values["field"], "webq")
   }

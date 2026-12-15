@@ -212,10 +212,9 @@ final class FocusWriteBehindTests: XCTestCase {
     }
   }
 
-  /// A page can have a toolbar of its own, and its search field then reads like the search field of a native
-  /// toolbar, which is given the keyboard before its value so that the value goes through its field editor. In a
-  /// page of a WebKit browser that is not in front that focus is not written either: the value goes the way of any
-  /// field of a page, which is pressed for the page's focus and written.
+  /// A search field inside web content has no native AppKit field editor, even inside an AXToolbar of
+  /// the page. Whether in the background, in front, or on Chromium, no keyboard focus is written before
+  /// the value: it takes the value the way any web field does (press for page focus, then write).
   func testASearchFieldInAToolbarOfAPageGetsItsValueWithNoFocusWrite() throws {
     func toolbar() {
       webKitPage()
@@ -237,18 +236,19 @@ final class FocusWriteBehindTests: XCTestCase {
     XCTAssertEqual(mac.front, 100)
     XCTAssertFalse(mac.log.contains("activate 100"))
     XCTAssertNotEqual(r["took_focus"] as? Bool, true)
-    // With the window in front it is given the keyboard first, as before, and so is the field of a Chromium page
-    // wherever its window is.
+    // In front and on Chromium, a page search field still uses the web field path with no focus write.
     toolbar()
     mac.front = 200
-    _ = try act(.setValue, ref("find")) { $0.text = "north"; $0.method = .ax }
-    XCTAssertEqual(mac.log.filter { $0 == "focus find" }.count, 1, "in front")
+    let inFront = try act(.setValue, ref("find")) { $0.text = "north"; $0.method = .ax }
+    XCTAssertEqual(focusWrites, 0, "in front: web search field skips native focus write")
+    XCTAssertEqual(inFront["focus_press"] as? Bool, true, "in front")
     XCTAssertEqual(mac.values["find"], "north", "in front")
     toolbar()
     mac.stealFocusOnFocus = false
     mac.listed["find"] = ["ChromeAXNodeId"]
-    _ = try act(.setValue, ref("find")) { $0.text = "north"; $0.method = .ax }
-    XCTAssertEqual(mac.log.filter { $0 == "focus find" }.count, 1, "a Chromium page")
+    let chromium = try act(.setValue, ref("find")) { $0.text = "north"; $0.method = .ax }
+    XCTAssertEqual(focusWrites, 0, "a Chromium page: web search field skips native focus write")
+    XCTAssertEqual(chromium["focus_press"] as? Bool, true, "a Chromium page")
     XCTAssertEqual(mac.values["find"], "north", "a Chromium page")
     // A read that failed writes nothing, and the same call reads again.
     toolbar()

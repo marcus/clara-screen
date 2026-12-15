@@ -1274,18 +1274,18 @@ public final class Runner<P: Platform> {
       }
     } else if plan == .axSetValue, !keysOnly, let element, let info = elementInfo,
               stateBefore?.focused != true, stateBefore?.value != a.text,
-              isNativeSearchField(element, info, window: w) {
+              isSearchField(info, window: w) {
       // SwiftUI .searchable accepts AXValue outside an editing session but only updates its binding
-      // through the field editor, whether placed in a toolbar, sidebar, or sheet. Focus the field once
-      // before the write, without submitting the search.
-      // A page can have a toolbar of its own, and its search field then reads like this one. In a page of a WebKit
-      // browser that is not in front the focus is not written (focusWrite): a field of a page has no such editor,
-      // and its value goes the way of any field of a page, below. Where what the write would do could not be
-      // read, nothing is written at all, and the same call reads again.
-      switch focusWrite(to: element, info, in: w, foreground: foreground) {
-      case .held(.frontUnread): throw Self.focusHeld(.frontUnread, w, info, for: .focus)
-      case .there, .held: break
-      case .write:
+      // through the field editor, whether placed in a toolbar, sidebar, or sheet. Focus a native
+      // search field once before the write, without submitting the search.
+      // A search field inside web content has no such editor and takes the value the way any web
+      // field does, below. If the walk to check for web content failed from the background, refuse
+      // without writing rather than guessing on a WebKit page.
+      switch platform.webAreaAbove(element) {
+      case true: break
+      case nil:
+        if !foreground { throw Self.focusHeld(.frontUnread, w, info, for: .focus) }
+      case false:
         if !foreground { try checkKeyWindow(w) }
         try checkCancelled(start, a, foreground)
         d.left = true
@@ -3122,22 +3122,11 @@ public final class Runner<P: Platform> {
     return (entry.element, info, wids)
   }
 
-  /// A native search field (such as SwiftUI `.searchable` in a toolbar, sidebar, or sheet) accepts
-  /// AXValue outside an editing session without running its field editor. Stop at web content
-  /// (web inputs use page focus/press), and skip Safari, whose address field has its own editing
-  /// and confirmation behavior.
-  private func isNativeSearchField(_ e: P.Element, _ info: NodeInfo, window: WindowInfo) -> Bool {
-    guard !info.secure, !window.bundle.lowercased().hasPrefix("com.apple.safari"),
-          info.role == "AXSearchField" || (info.role == "AXTextField" && info.subrole == "AXSearchField") else { return false }
-    var current = e
-    for _ in 0..<Self.walkBound {
-      guard let parent = platform.parent(current) else { return true }
-      guard let role = platform.box(parent)?.role else { return false }
-      if role == "AXWebArea" { return false }
-      if role == "AXWindow" || role == "AXApplication" { return true }
-      current = parent
-    }
-    return false
+  /// Whether `info` is a non-password search field in a non-Safari app. Safari's address field has
+  /// its own editing and confirmation behavior.
+  private func isSearchField(_ info: NodeInfo, window: WindowInfo) -> Bool {
+    !info.secure && !window.bundle.lowercased().hasPrefix("com.apple.safari")
+      && (info.role == "AXSearchField" || (info.role == "AXTextField" && info.subrole == "AXSearchField"))
   }
 
   /// Refuses a click whose point is on a password field: nothing is clicked or typed there blind. The same point
@@ -3797,8 +3786,7 @@ public final class Runner<P: Platform> {
   /// What an act does about a keyboard focus it is about to write. Every write of one asks here first, or asks
   /// focusWriteTakesFront itself where a ladder of its own has looked at the app's focus: the write for keys or
   /// text aimed at a ref, the one for a value or a text that is to be submitted, the one before the Return of a
-  /// `confirm`, a `focus` by ref, a click by point that accessibility answers by focusing a field, and the one a
-  /// native search field gets before its value.
+  /// `confirm`, a `focus` by ref, and a click by point that accessibility answers by focusing a field.
   ///
   /// In a page of a WebKit browser that is not in front the write would bring the browser forward, so from the
   /// background it is not sent there. An element the app already names as its focus has the keyboard (`there`):
