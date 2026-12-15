@@ -360,6 +360,10 @@ class PlatformStub: Platform {
   func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { [] }
   func post(_ e: InputEvent, pid: Int32, window: WindowInfo, foreground: Bool) {}
   func focusedPid() -> Int32? { nil }
+  func systemShortcuts() -> [SystemShortcuts.Entry]? { nil }
+  func menuBarOwner() -> Int32? { nil }
+  func firstMenuBarItem(pid: Int32) -> (item: String?, answered: Bool) { (nil, true) }
+  func element(at global: CGPoint, pid: Int32) -> (element: String?, answered: Bool) { (nil, true) }
   func focusedWindow(pid: Int32) -> UInt32? { nil }
   func activate(pid: Int32) -> Bool { false }
   func raise(window: WindowInfo) -> Bool { false }

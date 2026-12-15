@@ -366,6 +366,35 @@ final class FakeMac: Platform {
   }
   var doneNotes: [(agent: String, reason: String?)] = []
   func notifyForegroundDone(agent: Agent, reason: String?) { doneNotes.append((agent.name, reason)); log.append("done-note \(agent.name)") }
+  /// The Mac's own shortcuts as its list gives them: a Mac with its usual ones switched on, unless a test says
+  /// otherwise. Nil is a list that could not be read. `shortcutReads` counts how often the list was read.
+  var shortcutList: [SystemShortcuts.Entry]? = usualShortcuts
+  var shortcutReads = 0
+  func systemShortcuts() -> [SystemShortcuts.Entry]? { shortcutReads += 1; return shortcutList }
+  /// The process whose menu bar is on screen: the app in front, unless a test names another one. `barOwnerUnread`
+  /// is a look that is not answered.
+  var barOwner: Int32?
+  var barOwnerUnread = false
+  func menuBarOwner() -> Int32? { barOwnerUnread ? nil : barOwner ?? front }
+  /// The first item of an app's menu bar, by the app's pid. An app has none until a test gives it one, as an app
+  /// that names no menu bar has none. `barSilent` are the apps that do not answer for their bar, and `barAsked`
+  /// lists the apps that were asked, in order.
+  var barFirst: [Int32: String] = [:]
+  var barSilent: Set<Int32> = []
+  var barAsked: [Int32] = []
+  func firstMenuBarItem(pid: Int32) -> (item: String?, answered: Bool) {
+    barAsked.append(pid)
+    return barSilent.contains(pid) ? (nil, false) : (barFirst[pid], true)
+  }
+  /// What an app has under a point, by the app's pid: nothing until a test says so. `hitSilent` are the apps that
+  /// do not answer a hit test, and `hitTests` lists the ones that were made.
+  var underPoint: [Int32: (CGPoint) -> String?] = [:]
+  var hitSilent: Set<Int32> = []
+  var hitTests: [(pid: Int32, at: CGPoint)] = []
+  func element(at global: CGPoint, pid: Int32) -> (element: String?, answered: Bool) {
+    hitTests.append((pid, global))
+    return hitSilent.contains(pid) ? (nil, false) : (underPoint[pid]?(global), true)
+  }
 }
 
 final class RunnerTests: XCTestCase {

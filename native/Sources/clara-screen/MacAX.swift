@@ -580,6 +580,22 @@ enum AX {
     return (m as! AXUIElement)
   }
 
+  /// The first item of the bar the app names as its menu bar (AXMenuBar), where macOS puts the Apple menu, and
+  /// whether the app answered. A status item hangs from the app's other bar (AXExtrasMenuBar), which is not asked
+  /// for its items: an app that names that bar as its menu bar too has no Apple menu in it, and no first item
+  /// here. An app too busy to say (cannotComplete), for its bar or for the bar's items, may have a menu bar all the
+  /// same: that is no answer, where an app that names no menu bar has given one.
+  static func firstMenuBarItem(pid: pid_t) -> (item: AXUIElement?, answered: Bool) {
+    let a = app(pid)
+    var v: AnyObject?
+    let err = AXUIElementCopyAttributeValue(a, kAXMenuBarAttribute as CFString, &v)
+    if AXCode.unanswered(err.rawValue) { return (nil, false) }
+    guard err == .success, let bar = v, CFGetTypeID(bar) == AXUIElementGetTypeID() else { return (nil, true) }
+    if let extras = attr(a, "AXExtrasMenuBar"), CFEqual(extras, bar) { return (nil, true) }
+    let items = childrenRead(bar as! AXUIElement)
+    return (items.elements.first, items.answered)
+  }
+
   /// The app's keyboard focus, for marking the one focused element: Open panels report AXFocused on dozens of cells.
   static func focusedElement(pid: pid_t) -> AXUIElement? {
     guard let f = attr(app(pid), kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() else { return nil }
