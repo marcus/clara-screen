@@ -1123,7 +1123,7 @@ public final class Runner<P: Platform> {
       if r.sentEvents, !foreground { methodUsed = "event" }
       for (k, v) in r.extra { extra[k] = v }
     case .axAction where semantic != nil:
-      verbAnswer = try runSemantic(semantic!, element!, elementInfo!, before: stateBefore, window: w, d)
+      verbAnswer = try runSemantic(semantic!, element!, elementInfo!, before: stateBefore, window: w, a, start: start, foreground: foreground, d)
     case .axPress, .axShowMenu, .axAction:
       let raw: String
       if plan == .axPress { raw = "AXPress" } else if plan == .axShowMenu { raw = "AXShowMenu" }
@@ -4242,9 +4242,38 @@ public final class Runner<P: Platform> {
   /// What comes back is the answer still to be read: the caller waits the settle time first, as it does before it
   /// reads what a press did, and then asks. A page can show a box ticked for a moment after a press and put it back
   /// (one that asks a server first does), so what the verb saw while it waited is not yet the state the element is in.
+  /// A verb can send more than one thing: a write and then a press, or up to five steps for a row that will not
+  /// open. Each step waits for the app's answer and then up to half a second for the state to show. That is time
+  /// in which the person can stop screen control, lock the screen or start using the window, and in which a lease
+  /// can run out. So before every step after the first the act asks again what it asked before the first
+  /// (holdTheWrite), and what holds an act there holds the rest of the chain. Such a refusal says that an earlier
+  /// step was sent and did not show, where one was. It names no state, and the caller reads the element first.
   /// Follows vercel-labs/agent-desktop (Apache-2.0): toggle_state.rs, chain_disclosure_steps.rs, select/, scroll_into_view.rs.
-  private func runSemantic(_ verb: Semantic, _ e: P.Element, _ info: NodeInfo, before: AXState?, window w: WindowInfo, _ d: Delivery) throws -> () -> (effect: Effect, extra: JSON) {
+  private func runSemantic(_ verb: Semantic, _ e: P.Element, _ info: NodeInfo, before: AXState?, window w: WindowInfo,
+                           _ a: ActRequest, start: Date, foreground: Bool, _ d: Delivery) throws -> () -> (effect: Effect, extra: JSON) {
     let name = verb.rawValue
+    /// One step of the verb: something the app is sent. The act's own checks stand for the first. Every later one
+    /// comes after the app answered an earlier step and after the looks for its state, so the stop and the lease,
+    /// the person's own input and the lock are asked again before it, in the order an act asks them. Where an
+    /// earlier step went out, the refusal says so and is not one to send again as it stands: the element may be
+    /// in either state. Where every earlier step was refused outright, nothing went. The refusal is then the one
+    /// the first step would have got, and may be sent again where that one may: an act says that from what had
+    /// left the helper (act), and nothing of this chain has.
+    var steps = 0
+    let leftBefore = d.left
+    func step<T>(_ send: () throws -> T) throws -> T {
+      if steps > 0 {
+        do {
+          try holdTheWrite(start, a, foreground, behind: d.sent
+            ? "An earlier step of \(name) was sent before that and the state did not show it, so read the element before sending \(name) again" : nil)
+        } catch var held as ScreenError where !d.sent && held.retryable == nil {
+          held.retryable = !leftBefore
+          throw held
+        }
+      }
+      steps += 1
+      return try send()
+    }
     func effect() -> Effect { Effect.ax(before: before, after: platform.state(e), targeted: true) }
     /// The element does not take the verb. Only where nothing was done: a write or a press the app accepted and
     /// then ignored was sent, and fails without this reason.
@@ -4288,7 +4317,7 @@ public final class Runner<P: Platform> {
     func pressIfStill(_ reached: () -> Bool, _ target: P.Element, _ targetInfo: NodeInfo?) throws -> Bool {
       if reached() { return true }
       guard targetInfo?.actions.contains("AXPress") == true else { return false }
-      try perform(target, "AXPress", d)
+      try step { try perform(target, "AXPress", d) }
       return true
     }
     /// A press whose result code proves nothing about a disclosure: outline rows and their triangles answer -25205
@@ -4296,7 +4325,7 @@ public final class Runner<P: Platform> {
     /// when the press was certainly refused.
     func pressAndJudge(_ target: P.Element, _ reached: () -> Bool) throws -> Bool? {
       d.left = true
-      let r = d.went(platform.perform(target, action: "AXPress", timeout: 2))
+      let r = try step { d.went(platform.perform(target, action: "AXPress", timeout: 2)) }
       try refuseDenied(r)
       switch r {
       case .unsupported: return nil
@@ -4318,7 +4347,7 @@ public final class Runner<P: Platform> {
       d.left = true
       // Chromium reports AXValue settable on a web tab (AXRadioButton, subrole AXTabButton) and crashes when it is
       // written, so a tab is only ever pressed. Follows vercel-labs/agent-desktop (Apache-2.0), toggle_state_radio.rs.
-      let r = info.subrole == "AXTabButton" ? nil : d.went(platform.setAttribute(e, "AXValue", .int(want ? 1 : 0)))
+      let r: AXOutcome? = try info.subrole == "AXTabButton" ? nil : step { d.went(platform.setAttribute(e, "AXValue", .int(want ? 1 : 0))) }
       let wrote = try r.map { try settle($0, reached) } ?? false
       // A box whose value is read-only and that has no press does not take the verb, as an element without
       // AXScrollToVisible does not take scroll_to: nothing was sent, and the same call would be refused again.
@@ -4363,7 +4392,7 @@ public final class Runner<P: Platform> {
       var took = false   // the app accepted an action or a write, whatever came of it
       let verbAction = want ? "AXExpand" : "AXCollapse"
       if info.actions.contains(verbAction) {
-        let r = d.went(platform.perform(e, action: verbAction, timeout: 2))
+        let r = try step { d.went(platform.perform(e, action: verbAction, timeout: 2)) }
         try refuseDenied(r)
         switch r {
         case .unsupported: break
@@ -4374,7 +4403,7 @@ public final class Runner<P: Platform> {
         }
       }
       for attr in ["AXDisclosing", "AXExpanded"] where !done {
-        if try settle(d.went(platform.setAttribute(e, attr, .bool(want))), reached) { took = true; done = waitFor(reached) }
+        if try settle(step { d.went(platform.setAttribute(e, attr, .bool(want))) }, reached) { took = true; done = waitFor(reached) }
       }
       var pressed = false   // a press went through without changing the state: reported as no effect
       if !done, !reached(), info.actions.contains("AXPress") {
@@ -4432,11 +4461,11 @@ public final class Runner<P: Platform> {
       }
       if let row {
         // AppKit NSOutlineView/NSTableView selection lives on the enclosing AXRow, not the AXCell.
-        done = try wrote(d.went(platform.setAttribute(row, "AXSelected", .bool(true))))
+        done = try wrote(step { d.went(platform.setAttribute(row, "AXSelected", .bool(true))) })
         if done { selectedViaRow = true }
       }
-      if !done { done = try wrote(d.went(platform.setAttribute(e, "AXSelected", .bool(true)))) }
-      if !done, let parent = parentEl { done = try wrote(d.went(platform.selectChild(e, in: parent))) }
+      if !done { done = try wrote(step { d.went(platform.setAttribute(e, "AXSelected", .bool(true))) }) }
+      if !done, let parent = parentEl { done = try wrote(step { d.went(platform.selectChild(e, in: parent)) }) }
       if !done {
         guard try pressIfStill(reached, e, info) else {
           let detail = "\(role) cannot be selected"
