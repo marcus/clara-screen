@@ -191,10 +191,17 @@ public struct Blocker: Equatable {
     }
   }
 
-  /// The blocker that holds keyboard focus away from the target: a modal window, or the key window itself.
+  /// The window in front of the target that has the app's keyboard, so that keys meant for the target would go to
+  /// it: the one the app names as its key window. What that window is decides the answer. A modal one keeps the
+  /// keyboard with the target in front too, and any other gives it up. A modal window that only stands in front
+  /// while another window has the keyboard is not what holds the keys: a panel an app floats at the modal-panel
+  /// level, a sheet on another document. Naming it would send the caller to a window that does not have the
+  /// keyboard, and say that bringing the target forward is no use where it is. Only where no key window is named is
+  /// the frontmost modal window taken for it, since a modal window takes all its app's input.
   public static func holdingKeys(_ all: [Blocker], keyWindow: UInt32?) -> Blocker? {
     let blockers = all.filter { !$0.window.systemChrome }
-    return blockers.first(where: \.modal) ?? blockers.first { $0.window.id == keyWindow }
+    guard let keyWindow else { return blockers.first(where: \.modal) }
+    return blockers.first { $0.window.id == keyWindow }
   }
 
   /// The dialog of the app that stands in front of a window, among the windows in front of it, front to back: the

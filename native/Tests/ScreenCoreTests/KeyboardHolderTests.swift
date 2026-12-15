@@ -1,0 +1,159 @@
+import CoreGraphics
+import XCTest
+@testable import ScreenCore
+
+/// Which window holds the keys of an app that says which of its windows has the keyboard.
+///
+/// Keys meant for a window go to the app's key window. Where that is another window, the refusal is about that
+/// window, and what it is decides the answer: a dialog keeps the keyboard with the target in front too, and a second
+/// window gives it up. A window that only stands in front of the target is not asked.
+final class KeyboardHolderTests: XCTestCase {
+  var mac: FakeMac!
+  var leases: LeaseTable!
+  var runner: Runner<FakeMac>!
+  let t0 = Date(timeIntervalSince1970: 2_000_000)
+  /// A dialog of the app.
+  let dialog = WindowInfo(id: 9, pid: 200, bundle: "com.example.target", app: "Target", title: "Save changes?", frame: CGRect(x: 200, y: 200, width: 300, height: 120))
+  /// A second document of the app, beside window 7.
+  let notes = WindowInfo(id: 8, pid: 200, bundle: "com.example.target", app: "Target", title: "Harbour notes", frame: CGRect(x: 800, y: 100, width: 400, height: 300))
+  /// A panel the app floats over its windows at the modal-panel level. It is marked modal and takes no keys.
+  let levels = WindowInfo(id: 11, pid: 200, bundle: "com.example.target", app: "Target", title: "Levels", frame: CGRect(x: 400, y: 120, width: 240, height: 80))
+  let left = "keyboard focus left window 7 during input, so the remaining keys were not sent"
+
+  override func setUp() {
+    mac = FakeMac()
+    mac.windows[7] = WindowInfo(id: 7, pid: 200, bundle: "com.example.target", app: "Target", title: "Timetable", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.nodes["field"] = NodeInfo(role: "AXTextField", value: "", frame: CGRect(x: 150, y: 200, width: 200, height: 24))
+    leases = LeaseTable()
+    runner = Runner(platform: mac, leases: leases, refs: RefTable<String>())
+    runner.now = { [unowned self] in self.t0 }
+    runner.spawn = { _ in }
+    let clara = Agent(name: "clara", colour: "#0a0")
+    try! leases.set(Lease(id: "L", agent: clara, window: 7, expires: t0.addingTimeInterval(600)))
+    // The same agent's foreground lease, for the acts sent with method foreground.
+    try! leases.set(Lease(id: "F", agent: clara, window: nil, expires: t0.addingTimeInterval(600)))
+  }
+
+  private func act(_ op: ActOp, _ target: Target?, _ edit: (inout ActRequest) -> Void = { _ in }) throws -> JSON {
+    var a = ActRequest(op: op, window: 7); a.lease = "L"; a.target = target; edit(&a)
+    return try sentChecked(runner, mac, a)
+  }
+  private func ref(_ e: String) -> Target {
+    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+    return .ref(runner.refs.ref(for: e, window: 7))
+  }
+  private func refusal(_ f: () throws -> Any) -> ScreenError? {
+    do { _ = try f(); return nil } catch { return error as? ScreenError }
+  }
+  private func keys(_ names: String) -> [Keys.Combo] { try! Keys.parseSequence(names) }
+  private var keysDown: Int { mac.posted.filter { if case .key(let k) = $0 { return k.down }; return false }.count }
+  private func blockedBy(_ e: ScreenError?) -> Int? { (e?.extra["blocked_by"] as? JSON)?["window"] as? Int }
+  private func blockedBy(_ reply: JSON) -> Int? { (reply["blocked_by"] as? JSON)?["window"] as? Int }
+  private func sent(_ e: ScreenError?) -> Bool? { e?.extra["input_sent"] as? Bool }
+  private func raised() -> Bool { mac.log.contains("raise 7") }
+
+  /// The windows that stand in front of window 7, front to back, each marked modal or not.
+  private func inFront(_ windows: (WindowInfo, modal: Bool)...) {
+    for (w, _) in windows { mac.windows[w.id] = w }
+    mac.blockerList = windows.map { Blocker(window: $0.0, modal: $0.modal) }
+  }
+  /// Keys and text that name no element, by name.
+  private func keyActs(_ method: InputMethod) -> [(name: String, run: () throws -> Any)] {
+    [
+      ("keys", { try self.act(.keys, nil) { $0.keys = self.keys("return"); $0.method = method } }),
+      ("text with no target", { try self.act(.type, nil) { $0.text = "hi"; $0.method = method } }),
+    ]
+  }
+
+  // MARK: 1. the window that has the keyboard is the one that holds the keys
+
+  /// A window marked modal stands in front of window 7, and the app names another window as its key window: a panel
+  /// floated at the modal-panel level, and a second document that has the keyboard. The second document holds the
+  /// keys and gives the keyboard up when window 7 comes forward. So the refusal is the one a second window gets: it
+  /// sent nothing, and method foreground is the way on. Taken for a dialog, the panel was named as having the
+  /// keyboard, and the caller was told that window 7 gets no keys in front either.
+  func testAModalWindowThatOnlyStandsInFrontDoesNotHoldTheKeysAnotherWindowHas() throws {
+    for c in keyActs(.auto) {
+      // The second document is beside window 7, not in front of it.
+      setUp(); inFront((levels, modal: true)); mac.windows[8] = notes; mac.keyWindow = 8
+      var e = refusal(c.run)
+      XCTAssertEqual(e?.code, .needsForeground, c.name)
+      XCTAssertEqual(e?.retryable, true, c.name)
+      XCTAssertNil(e?.extra["reason"], c.name)
+      XCTAssertNil(e?.extra["blocked_by"], c.name)
+      XCTAssertEqual(e?.detail, "Target's key window is another window, so keys would go there; retry with method foreground", c.name)
+      XCTAssertTrue(mac.posted.isEmpty, c.name)
+      // It stands in front of window 7 as well, behind the panel or before it: it is the window named, with the
+      // way on beside it.
+      for panelFirst in [true, false] {
+        setUp(); mac.keyWindow = 8
+        if panelFirst { inFront((levels, modal: true), (notes, modal: false)) } else { inFront((notes, modal: false), (levels, modal: true)) }
+        e = refusal(c.run)
+        let name = "\(c.name), the panel in front of the document: \(panelFirst)"
+        XCTAssertEqual(e?.code, .needsForeground, name)
+        XCTAssertEqual(e?.retryable, true, name)
+        XCTAssertNil(e?.extra["reason"], name)
+        XCTAssertEqual(blockedBy(e), 8, name)
+        XCTAssertEqual(e?.detail, "window 8 \"Harbour notes\" (Target) has the keyboard, not window 7, so keys would go there; retry with method foreground, or act in window 8", name)
+        XCTAssertTrue(mac.posted.isEmpty, name)
+      }
+    }
+  }
+
+  /// The same windows with method foreground. A window that takes the keyboard when it is raised gets its keys. One
+  /// that does not is told which window kept the keyboard, and that the same call may work the next time: a second
+  /// document may give it up then, which a dialog does not.
+  func testInFrontTheWindowThatKeptTheKeyboardIsNamedPastAModalWindowThatOnlyStandsThere() throws {
+    for c in keyActs(.foreground) {
+      // The raise takes the keyboard: the keys go.
+      setUp(); inFront((levels, modal: true)); mac.windows[8] = notes; mac.keyWindow = 8
+      _ = try c.run()
+      XCTAssertEqual(keysDown, c.name == "keys" ? 1 : 2, c.name)
+      XCTAssertTrue(raised(), "\(c.name): \(mac.log)")
+      // The second document keeps the keyboard, from beside window 7.
+      setUp(); inFront((levels, modal: true)); mac.windows[8] = notes; mac.keyWindow = 8; mac.raiseTakesKey = false
+      var e = refusal(c.run)
+      XCTAssertEqual(e?.code, .failed, c.name)
+      XCTAssertEqual(e?.retryable, true, c.name)
+      XCTAssertNil(e?.extra["reason"], c.name)
+      XCTAssertNil(e?.extra["blocked_by"], c.name)
+      XCTAssertEqual(e?.detail, "window 8 of Target stayed the key window after raising window 7; nothing was sent", c.name)
+      XCTAssertEqual(sent(e), false, c.name)
+      XCTAssertTrue(mac.posted.isEmpty, c.name)
+      // It keeps it from in front of window 7.
+      setUp(); inFront((levels, modal: true), (notes, modal: false)); mac.keyWindow = 8; mac.raiseTakesKey = false
+      e = refusal(c.run)
+      XCTAssertEqual(e?.code, .failed, c.name)
+      XCTAssertEqual(e?.retryable, true, c.name)
+      XCTAssertNil(e?.extra["reason"], c.name)
+      XCTAssertEqual(blockedBy(e), 8, c.name)
+      XCTAssertEqual(e?.detail, "window 8 \"Harbour notes\" (Target) still has the keyboard instead of window 7; nothing was sent. Act in window 8 instead", c.name)
+      XCTAssertTrue(mac.posted.isEmpty, c.name)
+    }
+  }
+
+  /// Of two windows marked modal in front of window 7, the dialog that has the keyboard is the one to act in, behind
+  /// and in front: not the panel that stands before it.
+  func testOfTwoModalWindowsTheOneThatHasTheKeyboardIsNamed() {
+    for c in keyActs(.auto) {
+      setUp(); inFront((levels, modal: true), (dialog, modal: true)); mac.keyWindow = 9
+      let e = refusal(c.run)
+      XCTAssertEqual(e?.code, .needsForeground, c.name)
+      XCTAssertEqual(e?.extra["reason"] as? String, "blocked", c.name)
+      XCTAssertEqual(e?.retryable, false, c.name)
+      XCTAssertEqual(blockedBy(e), 9, c.name)
+      XCTAssertEqual(e?.detail, "window 9 \"Save changes?\" (Target) is a dialog and has the keyboard, so keys would not reach window 7 in front either; act in window 9 instead", c.name)
+      XCTAssertTrue(mac.posted.isEmpty, c.name)
+    }
+    for c in keyActs(.foreground) {
+      setUp(); inFront((levels, modal: true), (dialog, modal: true)); mac.keyWindow = 9; mac.raiseTakesKey = false
+      let e = refusal(c.run)
+      XCTAssertEqual(e?.code, .failed, c.name)
+      XCTAssertEqual(e?.extra["reason"] as? String, "blocked", c.name)
+      XCTAssertEqual(e?.retryable, false, c.name)
+      XCTAssertEqual(blockedBy(e), 9, c.name)
+      XCTAssertEqual(e?.detail, "window 9 \"Save changes?\" (Target) is a dialog and still has the keyboard instead of window 7; nothing was sent. Act in window 9 instead", c.name)
+      XCTAssertTrue(mac.posted.isEmpty, c.name)
+    }
+  }
+}
