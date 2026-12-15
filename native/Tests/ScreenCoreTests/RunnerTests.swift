@@ -343,8 +343,10 @@ final class FakeMac: Platform {
   var focused: String?
   /// The app does not answer when asked for its focused element (a busy app, a timeout): every such read fails.
   var focusUnread = false
+  /// What has happened in the app by the time it is asked what has its keyboard: a write that shows late, for one.
+  var onFocusLook: (() -> Void)?
   func focusedElement(pid: Int32) -> String? { focusUnread ? nil : focused }
-  func focusReading(pid: Int32) -> FocusReading<String> { focusUnread ? .unread : focused.map(FocusReading.named) ?? .nothing }
+  func focusReading(pid: Int32) -> FocusReading<String> { onFocusLook?(); return focusUnread ? .unread : focused.map(FocusReading.named) ?? .nothing }
   /// What an element says is its own although it is not inside it: a combo box's active option, the list that holds it.
   var owned: [String: [String]] = [:]
   func ownedElements(_ e: String) -> [String] { owned[e] ?? [] }

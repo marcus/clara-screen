@@ -414,6 +414,170 @@ final class ValueWriteTests: XCTestCase {
     }
   }
 
+  /// The look before a write knows what the app named then. A page can move its focus while the value is on its
+  /// way, and an app can name a field a moment late. So after a write that the field does not show, the app is
+  /// asked once more, and a text field of the page that it names now and that holds the value ends the act: no
+  /// second write, no selection, no paste and no key follow, and the reply is not ok.
+  func testAFieldTheAppNamesOnlyAfterAWriteThatDidNotShowIsReadForTheValue() {
+    let field = "\(AXTree.shortRole("AXTextField")) \"Cabin note\""
+    let shapes: [(what: String, before: (ValueWriteTests) -> Void, takes: String, called: String)] = [
+      // The press gave the field the page's focus, and the app named the field. By the time the value arrived the
+      // page had moved its focus on to the notes.
+      ("the page moved its focus on after the look", { $0.page(focus: "other") }, "area", "\(AXTree.shortRole("AXTextArea")) \"Notes\""),
+      // The app named nothing, and the press moved nothing that could be seen. The app names the field that had
+      // the page's focus only afterwards.
+      ("the app named nothing before the write", { $0.page(focus: nil, pressMoves: false) }, "other", "\(AXTree.shortRole("AXTextField")) \"Name\""),
+      // The keyboard was in a field outside the page, which is read before and after the write and did not take
+      // the value. The field the app names afterwards is another one.
+      ("the app named a field outside the page before the write", { $0.page(focus: "other", pressMoves: false); $0.mac.webArea.remove("other") },
+       "area", "\(AXTree.shortRole("AXTextArea")) \"Notes\""),
+    ]
+    for shape in shapes {
+      for method in [InputMethod.ax, .auto, .foreground] {
+        setUp()
+        try? foregroundLease()
+        shape.before(self)
+        mac.values = ["field": "", "other": "Ada", "area": "Log"]
+        // The value goes to the field that has the page's focus as it arrives, and the app names that field after it.
+        mac.writesLandIn = { [unowned self] _ in
+          self.mac.states["field"] = AXState()
+          self.mac.states[shape.takes] = AXState(focused: true)
+          self.mac.focused = shape.takes
+          return shape.takes
+        }
+        mac.selectionResult = .ok
+        selectAllInTheMenu()
+        mac.onPaste = { _ in "Edit > Paste" }
+        let what = "\(shape.what), \(method)"
+        let e = error { try self.set("field", "Window seat", method) }
+        XCTAssertEqual(e?.code, .failed, what)
+        XCTAssertEqual(e?.retryable, false, what)
+        XCTAssertEqual(e?.extra["reason"] as? String, "wrong_field", what)
+        XCTAssertEqual(e?.extra["input_sent"] as? Bool, true, what)
+        XCTAssertEqual(e?.extra["focus_press"] as? Bool, true, "\(what): the refusal says the field was pressed")
+        let landed = e?.extra["landed_in"] as? JSON
+        XCTAssertEqual(landed?["label"] as? String, mac.nodes[shape.takes]!.label, what)
+        XCTAssertEqual(landed?["role"] as? String, AXTree.shortRole(mac.nodes[shape.takes]!.role), what)
+        XCTAssertEqual(e?.detail, "\(field) reads as it did before the value was written, and Target now has its keyboard focus on \(shape.called), which holds the value: "
+                         + "it went there, unless \(shape.called) held the same text before. Nothing more was sent. "
+                         + "Read the page and put \(shape.called) right, then click \(field) and send the value again", what)
+        XCTAssertFalse(e?.detail.contains("Window seat") ?? true, "\(what): the text is not in the refusal")
+        XCTAssertFalse(e?.detail.contains("Log") ?? true, "\(what): nor what a field held")
+        XCTAssertFalse(e?.detail.contains("Ada") ?? true, what)
+        XCTAssertEqual(mac.values["field"], "", what)
+        XCTAssertEqual(mac.values[shape.takes], "Window seat", "\(what): the fake's own account of where the value went")
+        // Nothing is sent after it.
+        XCTAssertEqual(writes, ["perform field AXPress", "set field Window seat"], what)
+        XCTAssertTrue(mac.posted.isEmpty, what)
+      }
+    }
+  }
+
+  /// That look refuses only on what it sees: a text field of the same page, in this window, that the look before
+  /// the write did not name, and that holds the value now. Anything less shows nothing, and the act ends as it
+  /// did before: here under method ax, where the write is the one way, as a write the field ignored.
+  func testWhatTheAppNamesAfterAWriteThatDidNotShowRefusesNothingByItself() {
+    let rows: [(what: String, text: String, answered: Bool, make: (ValueWriteTests) -> Void)] = [
+      ("the field it names holds other text", "Window seat", true, { $0.page(focus: nil, pressMoves: false) }),
+      // A field that is empty may have been empty all along.
+      ("an empty value", "", true, { $0.page(focus: nil, pressMoves: false); $0.mac.values["field"] = "old"; $0.mac.values["area"] = "" }),
+      // Chromium writes a value to the element it was written to, so another field that holds it held it before.
+      ("a field of a Chromium page", "Window seat", true,
+       { $0.page(focus: nil, pressMoves: false); $0.mac.listed["field"] = ["ChromeAXNodeId"]; $0.mac.values["area"] = "Window seat" }),
+      // The field the look before the write named was read then: it held the value all along.
+      ("the field that was named before the write and held the value then", "Window seat", true,
+       { $0.page(focus: "area", pressMoves: false); $0.mac.states["field"] = AXState(focused: true); $0.mac.values["area"] = "Window seat" }),
+      ("a text field outside the page", "Window seat", true,
+       { $0.page(focus: nil, pressMoves: false); $0.mac.webArea.remove("area"); $0.mac.values["area"] = "Window seat" }),
+      ("a field of another window of the app", "Window seat", true,
+       { $0.page(focus: nil, pressMoves: false); $0.mac.elementWindows["area"] = 8; $0.mac.values["area"] = "Window seat" }),
+      // What the app names is no text field: a stepper that shows the same number.
+      ("an element that is no text field", "7", true,
+       { $0.page(focus: nil, pressMoves: false); $0.mac.nodes["area"]!.role = "AXIncrementor"; $0.mac.values["area"] = "7" }),
+      // The look after the write is not answered: nothing was seen.
+      ("a look that is not answered", "Window seat", false, { $0.page(focus: nil, pressMoves: false); $0.mac.values["area"] = "Window seat" }),
+    ]
+    for row in rows {
+      setUp()
+      mac.values = ["field": "", "other": "Ada", "area": "Log"]
+      row.make(self)
+      // The write lands nowhere, and the app names the notes after it, or does not answer.
+      mac.writesLandIn = { [unowned self] _ in
+        self.mac.focused = "area"
+        self.mac.focusUnread = !row.answered
+        return nil
+      }
+      let before = mac.values
+      let e = error { try self.set("field", row.text, .ax) }
+      XCTAssertEqual(e?.extra["reason"] as? String, "write_ignored", row.what)
+      XCTAssertNil(e?.extra["landed_in"], row.what)
+      XCTAssertEqual(mac.values, before, row.what)
+    }
+    // A control that is no text field is not one whose write a page sends to the field with its focus. A stepper
+    // that ignores the first kind of value gets the other kind, whatever a text field beside it holds.
+    setUp()
+    page(focus: nil, pressMoves: false)
+    mac.values = ["seats": "3", "area": "7"]
+    mac.writesLandIn = { [unowned self] _ in self.mac.focused = "area"; return nil }
+    XCTAssertEqual((try? set("seats", "7", .ax))?["effect"] as? String, "changed")
+    XCTAssertEqual(mac.values["seats"], "7")
+    // A field that changed and holds other text was reached by the write: a page that rewrites what it is given.
+    // What else holds the value then is not looked for.
+    setUp()
+    page(focus: nil, pressMoves: false)
+    mac.values = ["field": "", "other": "Ada", "area": "Log"]
+    mac.writesLandIn = { [unowned self] _ in
+      self.mac.values["field"] = "WINDOW"
+      self.mac.focused = "area"
+      return "area"
+    }
+    let rewritten = error { try self.set("field", "Window seat", .ax) }
+    XCTAssertEqual(rewritten?.extra["reason"] as? String, "value_mismatch")
+    XCTAssertNil(rewritten?.extra["landed_in"])
+    // A write that shows late: by the time the app is asked, the field it names is the one that was aimed at, and
+    // that field holds the value. Nothing went anywhere else, and the keyboard way finds the value there.
+    setUp()
+    page(focus: "other")
+    mac.values = ["field": "", "other": "Ada", "area": "Log"]
+    mac.writesLandIn = { _ in nil }
+    mac.onFocusLook = { [unowned self] in
+      if self.mac.log.contains("set field Window seat") { self.mac.values["field"] = "Window seat" }
+    }
+    selectAllInTheMenu()
+    let late = try? set("field", "Window seat")
+    XCTAssertEqual(late?["effect"] as? String, "changed", "a field that holds the value after all is not a landing elsewhere")
+    XCTAssertEqual(mac.values, ["field": "Window seat", "other": "Ada", "area": "Log"])
+    XCTAssertTrue(mac.posted.isEmpty, "no key was sent on top of it")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("paste ") || $0.hasPrefix("menu ") })
+  }
+
+  /// A write through the field's selection is a write into the page as well, and is followed by the same look.
+  func testALandingSeenAfterAWriteThroughTheSelectionEndsTheActToo() {
+    page(focus: "other")
+    mac.values = ["field": "", "other": "Ada", "area": "Log"]
+    mac.writesLandIn = { _ in nil }          // the value write is answered and lands nowhere
+    mac.selectionResult = .ok
+    mac.ignoresSelectionWrite = true         // the selection write is answered too, and the field keeps what it held
+    selectAllInTheMenu()
+    mac.onPaste = { _ in "Edit > Paste" }
+    // The page puts what is written through a selection into the notes, which have its focus by then.
+    mac.onPause = { [unowned self] in
+      guard self.mac.log.contains(where: { $0.hasPrefix("replace-selection ") }), self.mac.focused != "area" else { return }
+      self.mac.states["field"] = AXState()
+      self.mac.states["area"] = AXState(focused: true)
+      self.mac.focused = "area"
+      self.mac.values["area"] = "Window seat"
+    }
+    let e = error { try self.set("field", "Window seat") }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertEqual(e?.extra["reason"] as? String, "wrong_field")
+    XCTAssertEqual((e?.extra["landed_in"] as? JSON)?["label"] as? String, "Notes")
+    XCTAssertEqual(writes, ["perform field AXPress", "set field Window seat", "replace-selection field Window seat"], "no paste and no Select All followed")
+    XCTAssertTrue(mac.posted.isEmpty, "no key followed")
+    XCTAssertEqual(mac.values["field"], "")
+  }
+
   func testAWriteAWebFieldDoesNotTakeIsARefusalAndNotNoEffect() {
     page(focus: nil, pressMoves: false)
     mac.writesLandIn = { _ in nil }   // acknowledged, and it lands nowhere

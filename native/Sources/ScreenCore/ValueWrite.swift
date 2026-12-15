@@ -214,6 +214,17 @@ extension Runner {
                        extra: ["reason": "wrong_field", "landed_in": ["role": AXTree.shortRole(other.role), "label": AXTree.clean(AXTree.displayLabel(other), 40)]])
   }
 
+  /// The same refusal for a field that was not seen before the write: the app names it as its keyboard focus only
+  /// afterwards, as it does where a page moved its focus while the value was on its way. The field that was aimed
+  /// at reads as it did before, and the other one holds the value. What that one held before was never read, so
+  /// the sentence says what was seen and what it leaves open, and nothing of what either field holds.
+  static func wroteElsewhereSeenAfter(_ w: WindowInfo, field: NodeInfo, other: NodeInfo) -> ScreenError {
+    let there = called(other), here = called(field)
+    return ScreenError(.failed, "\(here) reads as it did before the value was written, and \(w.app) now has its keyboard focus on \(there), which holds the value: it went there, unless \(there) held the same text before. Nothing more was sent. Read the page and put \(there) right, then click \(here) and send the value again",
+                       retryable: false,
+                       extra: ["reason": "wrong_field", "landed_in": ["role": AXTree.shortRole(other.role), "label": AXTree.clean(AXTree.displayLabel(other), 40)]])
+  }
+
   /// The refusal for a value an accessibility write did not leave in the field, when the keyboard could not take
   /// over: `why` is what stopped the keys before any went. Its code, its reason and whether the same call may be
   /// sent again are `why`'s, since they say what to do next: `needs_foreground` means that with the window in

@@ -3382,6 +3382,9 @@ public final class Runner<P: Platform> {
     }
     /// A write that left this field without the value and put it in the field the app named instead.
     func refuseLanding(_ verdict: ValueVerdict) throws {
+      // The look before the write knows only what the app named then. A field it names after a write that did not
+      // show is read for the value as well.
+      if inWeb { try refuseALandingSeenAfter(verdict, of: text, in: e, info, w, known: rival?.element) }
       guard let rival, WriteLanding.judge(verdict: verdict, wanted: text, rivalBefore: rival.before, rivalAfter: platform.value(rival.element),
                                           rivalRole: rival.info.role) == .elsewhere else { return }
       throw Self.wroteElsewhere(field: info, other: rival.info)
@@ -3500,6 +3503,30 @@ public final class Runner<P: Platform> {
       }
       throw Self.writeIgnored(info, method: a.method, inWeb: inWeb)
     }
+  }
+
+  /// Where a value went that was written to a text field of a web page and left that field reading as it did
+  /// before. The look before the write (setValue) knows what the app named then. A page can move its focus while
+  /// the value is on its way, and an app can name a field a moment after the page gave it the focus, so the app is
+  /// asked once more after such a write, where the page's engine sends a written value to the field with the
+  /// page's focus. Another text field of the page that it names now and that holds the value ends the act: the
+  /// next way would write or type the value a second time, and the reply would say ok for a page in which another
+  /// field has lost what it held.
+  ///
+  /// `known` is the field the look before the write named. It was read before the write and after it, and is
+  /// judged by that (WriteLanding). A field named only now was not read before, so the refusal says that it holds
+  /// the value and not that it was replaced. An empty value shows nothing, since a field that is empty may have
+  /// been empty all along. Whatever else the app names, and a look that failed, leave the act as it was: nothing
+  /// was seen. That goes for a password field too, whose value is never read (Platform.value). A field that changed
+  /// and holds other text was reached by the write, so there is nothing to look for.
+  private func refuseALandingSeenAfter(_ verdict: ValueVerdict, of text: String, in e: P.Element, _ info: NodeInfo, _ w: WindowInfo,
+                                       known: P.Element?) throws {
+    guard verdict == .ignored, !text.isEmpty, AXTree.textRoles.contains(info.role), !platform.listsAttribute(e, "ChromeAXNodeId"),
+          case .named(let other) = platform.focusReading(pid: w.pid), other != e, other != known,
+          platform.elementWindowIDs(other).contains(w.id), platform.isInsideWebArea(other),
+          let otherInfo = platform.info(other), AXTree.textRoles.contains(otherInfo.role),
+          let holds = platform.value(other), ValueMatch.same(holds, text, role: otherInfo.role, subrole: otherInfo.subrole) else { return }
+    throw Self.wroteElsewhereSeenAfter(w, field: info, other: otherInfo)
   }
 
   /// Selects what the app's keyboard focus holds: its Select All menu item, or with the window in front, where no
