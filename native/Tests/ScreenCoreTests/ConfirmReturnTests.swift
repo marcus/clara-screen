@@ -344,6 +344,87 @@ final class ConfirmReturnTests: XCTestCase {
     XCTAssertEqual(returns, 0)
   }
 
+  /// A focus write can take a moment to show, also in an app that named nothing before it. So after the write for
+  /// the Return the app is asked again every 0.05 s, six times at most, whatever it answers: an app that names
+  /// nothing is waited for as one that names another element is. Read off the pauses the scripted desktop was
+  /// asked for.
+  func testAnAppThatNamesTheFieldAMomentAfterTheFocusWriteGetsItsReturn() throws {
+    var at = 0, sentAt: Int?
+    /// The app names nothing, and the field says that it is focused once a focus is written to it. `then` runs at
+    /// the write for the Return, which is the second one: the first is the one before the value.
+    func atTheWriteForTheReturn(_ then: @escaping (String) -> Void) {
+      setUp()
+      (at, sentAt) = (0, nil)
+      var focusWritten = 0
+      mac.onFocus = { [unowned self] e in
+        self.mac.states[e] = AXState(focused: true)
+        focusWritten += 1
+        guard focusWritten == 2 else { return }
+        at = self.mac.paused.count
+        then(e)
+      }
+      mac.onPost = { [unowned self] e in
+        if case .key(let k) = e, k.down, k.keyCode == returnKey { sentAt = self.mac.paused.count }
+      }
+    }
+    /// The app comes to name the field during the pause that is number `late` after that write. Never, for nil.
+    func namedLate(_ late: Int?) {
+      atTheWriteForTheReturn { [unowned self] e in
+        self.mac.onPause = { if let late, self.mac.paused.count - at == late { self.mac.focused = e } }
+      }
+    }
+    /// The pauses between the write for the Return and the Return.
+    func beforeTheReturn() -> [Double] { Array(mac.paused[at..<(sentAt ?? at)]) }
+    /// The pauses of 0.05 s that followed the write for the Return, where no Return went.
+    func beforeTheRefusal() -> Int { mac.paused[at...].prefix { $0 == 0.05 }.count }
+
+    // Named during the third pause: the fourth look finds the keyboard on the field, and the Return goes.
+    namedLate(3)
+    var r = try submit()
+    XCTAssertEqual([returns, focusWrites], [1, 2])
+    XCTAssertEqual(r["confirmed"] as? String, "return")
+    XCTAssertEqual(r["focused_at_confirm"] as? Bool, true)
+    XCTAssertEqual(beforeTheReturn(), [0.05, 0.05, 0.05], "no longer than it took")
+    XCTAssertEqual(mac.values["field"], "Harbour")
+    // Named during the last pause there is: the look after it still counts.
+    namedLate(6)
+    r = try submit()
+    XCTAssertEqual([returns, focusWrites], [1, 2])
+    XCTAssertEqual(r["focused_at_confirm"] as? Bool, true)
+    XCTAssertEqual(beforeTheReturn(), [0.05, 0.05, 0.05, 0.05, 0.05, 0.05])
+    // Never named: refused as an app that names nothing is, after 0.3 s and not a look more.
+    namedLate(nil)
+    let never = error { try self.submit() }
+    XCTAssertEqual(never?.extra["reason"] as? String, "focus_refused")
+    XCTAssertEqual(never?.detail, written + "Target names no element as its keyboard focus" + afterFocus + goes + ". " + click + ", or retry with method foreground")
+    XCTAssertEqual([returns, focusWrites], [0, 2])
+    XCTAssertEqual(beforeTheRefusal(), 6)
+    // With the window in front it is the same wait and the same refusal, which names no further retry.
+    setUp()
+    try foregroundLease()
+    mac.onFocus = { [unowned self] e in self.mac.states[e] = AXState(focused: true); at = self.mac.paused.count }
+    let front = error { try self.submit("Harbour", .foreground) }
+    XCTAssertEqual(front?.code, .failed)
+    XCTAssertEqual(front?.extra["reason"] as? String, "focus_refused")
+    XCTAssertEqual(front?.detail, written + "Target names no element as its keyboard focus" + afterFocus + goes + ". " + click)
+    XCTAssertEqual(returns, 0)
+    XCTAssertEqual(beforeTheRefusal(), 6)
+    // The same wait for an app that names the page the field is in, and comes to name the field.
+    namedLate(2)
+    mac.nodes["web"] = NodeInfo(role: "AXWebArea", label: "Routes", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+    mac.parents = ["field": "web", "other": "web"]
+    mac.focused = "web"
+    r = try submit()
+    XCTAssertEqual([returns, focusWrites], [1, 2])
+    XCTAssertEqual(beforeTheReturn(), [0.05, 0.05])
+    // An app that stops answering once the focus is written is asked once more and no further.
+    atTheWriteForTheReturn { [unowned self] _ in self.mac.focusUnread = true }
+    let silent = error { try self.submit() }
+    XCTAssertEqual(silent?.extra["reason"] as? String, "focus_unknown")
+    XCTAssertEqual([returns, focusWrites], [0, 2])
+    XCTAssertEqual(beforeTheRefusal(), 1, "one more look")
+  }
+
   /// After text that was typed the same call would type it a second time: the refusal says that the text went,
   /// and names the click and the Return alone.
   func testAReturnThatIsNotSentAfterTypedTextSaysThatTheTextWent() {

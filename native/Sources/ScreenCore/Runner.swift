@@ -3306,7 +3306,8 @@ public final class Runner<P: Platform> {
         d.left = true
         let took = platform.setFocused(e)
         wrote = took
-        if took { focus = settledFieldFocus(e, pid: w.pid, &watch) }
+        // Every answer but the field is waited on, an app that names nothing among them (focusAfterWrite).
+        if took { focus = focusAfterWrite(e, pid: w.pid, &watch) }
       }
       guard wrote != false, Self.keyboardIsOn(focus, watch, info) else {
         // A window of this one can take the keyboard while the app is asked: the caller is sent to it.

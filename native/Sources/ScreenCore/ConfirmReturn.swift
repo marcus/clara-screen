@@ -45,6 +45,28 @@ extension Runner {
     focus == .onField && !(watch.inside && !AXTree.textRoles.contains(info.role))
   }
 
+  /// Where the app has its keyboard once a focus was written to `field` for a Return. It is asked at once, and
+  /// then again every 0.05 s, six times at most, for as long as its answer is not the field (FieldFocus.onField).
+  /// A focus write can take a moment to show, whatever the app answered before it, so every other answer is waited
+  /// on alike: another element, what the field is inside, and nothing at all. An app that names nothing when it is
+  /// first asked may not have got to the write yet. Text that is typed goes on a write such an app took
+  /// (FocusStep.next), so the looks before typed text do not wait for that app (settledFieldFocus). A Return does
+  /// not go on the write, and without this wait that app would be refused a Return it names the field for a moment
+  /// later. An app that does not answer is asked once more and no further: a read that times out takes seconds.
+  func focusAfterWrite(_ field: P.Element, pid: Int32, _ watch: inout FieldWatch<P.Element>) -> FieldFocus {
+    var focus = fieldFocus(field, pid: pid, &watch), waits = 0, silent = 0
+    while focus != .onField, waits < 6 {
+      if focus == .unread {
+        silent += 1
+        if silent > 1 { break }
+      }
+      platform.pause(0.05)
+      waits += 1
+      focus = fieldFocus(field, pid: pid, &watch)
+    }
+    return focus
+  }
+
   /// The refusal for the Return of a confirm that was not sent because the keyboard is not on the field. No key
   /// went. It says what went before the Return and that the Return did not, and `input_sent` beside it says the
   /// same.
