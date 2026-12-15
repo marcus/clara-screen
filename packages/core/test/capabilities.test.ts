@@ -761,6 +761,16 @@ test('a refused click names what is over its target, with a ref to click it on p
     ['unavailable', false, 'covered', { ref: 'e9', role: 'link', label: 'Island route' }, false])
   assert.deepEqual(refusalFromHelper({ error: 'failed', reason: 'covered', cover: { role: 'group' } }).detail?.cover, { role: 'group' }, 'an element of another window has no ref here')
   assert.equal('cover' in refusalFromHelper({ error: 'failed', reason: 'covered', cover: 'e9' }).detail!, false)
+  // The name is the label of an element on the screen, of any length, and the helper sends it whole. The refusal
+  // holds it to 512 bytes and says how many bytes that left out, as an act's answer holds the label of what it
+  // acted on. A megabyte of label is not a megabyte of refusal.
+  const cover = (label: string): unknown => refusalFromHelper({ error: 'failed', reason: 'covered', cover: { ref: 'e9', role: 'staticText', label } }).detail?.cover
+  assert.deepEqual(cover('Harbour '.repeat(131_072)), { ref: 'e9', role: 'staticText', label: 'Harbour '.repeat(64), labelLeft: 1_048_576 - 512 })
+  // One that fits is as it came, with no new key, the empty one included, and one byte over is said as one.
+  assert.deepEqual([cover('x'.repeat(512)), cover(''), cover('x'.repeat(513))],
+    [{ ref: 'e9', role: 'staticText', label: 'x'.repeat(512) }, { ref: 'e9', role: 'staticText', label: '' }, { ref: 'e9', role: 'staticText', label: 'x'.repeat(512), labelLeft: 1 }])
+  // The cut is between characters: one of two bytes that would straddle the limit is left out whole.
+  assert.deepEqual(cover(`x${'\u00e9'.repeat(300)}`), { ref: 'e9', role: 'staticText', label: `x${'\u00e9'.repeat(255)}`, labelLeft: 601 - 511 })
 })
 
 test('an act says what its effect verdict rests on, when the helper names it', async () => {
