@@ -20,6 +20,12 @@
  * check by eye. So neither is read. A key of the writer's own is no rule in the file or in a profile, and may be
  * written there as often as its writer likes.
  *
+ * What would be read looser than it was written stops the file too:
+ * - a key in the wrong place: a key of the profile inside `effects`, a class there that is none, and a key of the
+ *   file inside a section. `idleOnlyForeground` inside `effects` restricted nothing, and `defaultProfile` inside
+ *   `callers` was a caller nobody has. A key of the writer's own inside `effects` is passed over, as in a profile,
+ *   and may be written there as often as its writer likes.
+ *
  * Every one of those stops goes through one function (`unreadable` in parsePolicyConfig), so whether such a file
  * stops or loads without the part and with a warning is decided in one place.
  *
@@ -94,10 +100,10 @@ function writtenTwice(text: string, unread: (path: (string | number)[]) => boole
   }
   return undefined
 }
-/** Whether a key stands where the file reads nothing: a key of the writer's own in the file or in a profile, or anything under one. */
+/** Whether a key stands where the file reads nothing: a key of the writer's own in the file, in a profile or in its `effects`, or anything under one. */
 const unreadKey = (path: (string | number)[]): boolean => {
   const own = (name: string | number | undefined): boolean => typeof name === 'string' && ownKey(name)
-  return own(path[0]) || (path[0] === 'profiles' && own(path[2]))
+  return own(path[0]) || (path[0] === 'profiles' && (own(path[2]) || (path[2] === 'effects' && own(path[3]))))
 }
 /** The most keys of the place of a key that a message names: the file's own sections are four deep. */
 const PLACE_KEYS = 4
@@ -140,12 +146,28 @@ export function parsePolicyConfig(input: unknown): ParsedPolicyConfig {
   }
   const migrated = isObject(file.apps) && file.version === undefined
   fileKeys('the policy file', file, FILE_KEYS, unreadable)
+  // A key of the file written inside a section, a brace too late. Read as a name there, it is an app, a caller or a
+  // profile that nobody has, and the key that was meant keeps its default: `defaultProfile` inside `callers` bound
+  // a caller of that name, and the default profile stayed as it was.
+  for (const section of ['bundles', 'apps', 'callers', 'trustTiers', 'profiles']) {
+    const stray = entries(file[section]).map(([key]) => key).find(key => FILE_KEYS.includes(key))
+    if (stray !== undefined) unreadable(`${section} in the policy file holds ${stray}, which is a key of the file: it goes beside ${section}, not in it`)
+  }
 
   const profiles: Record<string, RiskProfile> = {}
   for (const [name, value] of entries(file.profiles)) {
     const builtin = Object.hasOwn(BUILTIN_PROFILES, name)
     if (builtin || !NAME.test(name) || !isObject(value)) { warnings.push(`profile ${name} dropped: ${builtin ? 'built-in profiles cannot be redefined' : 'not a usable profile'}`); continue }
     fileKeys(`profile ${name}`, value, PROFILE_KEYS, unreadable)
+    // `effects` takes the classes and nothing else. A key of the profile written there, a brace too late, was passed
+    // over: `idleOnlyForeground` inside `effects` left the foreground open while the person is active. So was a
+    // class that is none, such as `clipboard.write` beside `clipboard`. A key of the writer's own is still passed
+    // over: no class begins with `$` or `_`, and a class that is there only as a note is a class left out, denied.
+    if (isObject(value.effects)) {
+      const stray = Object.keys(value.effects).find(key => PROFILE_KEYS.includes(key))
+      if (stray !== undefined) unreadable(`effects of profile ${cut(name)} holds ${stray}, which is a key of the profile: it goes beside effects, not in it`)
+      fileKeys(`effects of profile ${cut(name)}`, value.effects, ACTION_CLASSES, unreadable)
+    }
     const effects = {} as Record<ActionClass, Effect>
     for (const c of ACTION_CLASSES) {
       const effect = isObject(value.effects) ? value.effects[c] : undefined

@@ -79,11 +79,44 @@ The preview evaluates rules without requesting approval or acquiring a lease. It
 
 A key the file or one of its profiles does not take, such as a misspelt `defaultProfile`, stops the CLI and the MCP server with `bad_config`. A misspelt rule has no stricter reading to fall to: left unread, it is the default instead of the rule that was meant. The error names the key and the one it plainly meant. A key that begins with `$` or `_`, such as `$schema`, `$comment` or `_comment`, is yours: the file and a profile in it may carry them, and they are passed over.
 
-A key written twice in one object stops them the same way, at any depth: a second `bundles`, an app written twice in one spelling, a caller, a profile, a class in `effects`. JSON keeps the last of two and says nothing, so the first was not read, and an app that it hid was open. The error names the key, the keys it stands under and the lines of the two, and nothing that either holds. A key of your own may be written as often as you like where it is passed over, which is in the file itself and in a profile, with whatever stands under it. Anywhere else a key that begins with `$` or `_` is a key like any other: in `callers` it is a caller, and written twice it stops the file.
+A key written twice in one object stops them the same way, at any depth: a second `bundles`, an app written twice in one spelling, a caller, a profile, a class in `effects`. JSON keeps the last of two and says nothing, so the first was not read, and an app that it hid was open. The error names the key, the keys it stands under and the lines of the two, and nothing that either holds. A key of your own may be written as often as you like where it is passed over, which is in the file itself, in a profile and in its `effects`, with whatever stands under it. Anywhere else a key that begins with `$` or `_` is a key like any other: in `callers` it is a caller, and written twice it stops the file.
 
 The MCP server does not start on an option it does not take, such as a misspelt `--profile`, or on an empty value for one, such as `--policy ""` from a shell variable that is not set. Either would serve under the default instead of the rules that were meant.
 
 With no file named, the default place is looked at, and there is no policy file only where a name on the way to it is not there: the home folder, `.config`, `clara-screen` or `policy.json`. Anything else at that place stops the CLI and the MCP server with `bad_config`: a link that leads to nothing or in a circle, a folder that cannot be searched or is not a folder, a file that cannot be read. Read as no file, such a place ran the session under the default profile with nothing hidden. The error names the path as it was looked up and the reason, never what a link leads to, and says the way on: a file named with `--policy` or `CLARA_SCREEN_POLICY` is the policy, and the default place is then not looked at. A named file that cannot be read stops in the same sentence.
+
+What the file would be read looser than it was written stops the CLI and the MCP server the same way. The table says what each place takes. The error names the key and what its place takes, and never what the key holds. To try a file, as after an update, run `policy show` on it with `--policy`: it prints the stop, or the rules as they were read with any warnings.
+
+A profile of your own goes in `profiles` under its name, with an effect for each class, and is bound like a built-in one.
+
+```json
+{
+  "version": 1,
+  "defaultProfile": "careful",
+  "callers": { "docs-reader": "readonly" },
+  "profiles": {
+    "careful": {
+      "description": "Reads, asks before a picture, and takes the front only while you are idle.",
+      "effects": {
+        "observe.metadata": "allow",
+        "observe.ax": "allow",
+        "observe.pixels": "prompt",
+        "act.background": "allow",
+        "act.foreground": "allow",
+        "act.sensitive": "deny",
+        "clipboard": "deny"
+      },
+      "idleOnlyForeground": true
+    }
+  }
+}
+```
+
+| Place | Takes | Anything else |
+| --- | --- | --- |
+| `effects` of a profile | The classes `observe.metadata`, `observe.ax`, `observe.pixels`, `act.background`, `act.foreground`, `act.sensitive` and `clipboard`, each with `allow`, `prompt` or `deny`, and keys of your own. | Another key stops the file: a key of the profile written a brace too late, such as `idleOnlyForeground`, or a class that is none, such as `clipboard.write`. A class with another word, or one left out, is denied, with a warning. `clipboard` left out is denied without one. |
+| `idleOnlyForeground` of a profile | `true` or `false`, beside `effects` and not in it. | Any other value but `null` is read as `true`, with a warning. `null` is read as left out. |
+| A name in `bundles`, `apps`, `callers`, `trustTiers` or `profiles` | A name that is not a key of the file itself: `version`, `defaultProfile`, `systemChrome`, `bundles`, `callers`, `trustTiers`, `profiles`, `protectedHosts`, `apps`. | Stops the file: such a name is a key of the file written a brace too late. Read as a name, `defaultProfile` inside `callers` would bind a caller that nobody is, and the default would stay as it was. |
 
 ## Apps an agent starts
 

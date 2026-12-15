@@ -802,15 +802,15 @@ test('a key written twice in one object stops the file: the parser kept the last
   assert.deepEqual(read('{"callers":{"Night":"readonly","night":"supervised"}}').callers, { Night: 'readonly', night: 'supervised' })
   assert.equal(read(`{"defaultProfile":"careful","profiles":{"careful":{"description":"{\\"effects\\": 1, \\"effects\\": 2}","effects":${all('deny')}}}}`).profiles.careful?.description, '{"effects": 1, "effects": 2}')
 
-  // A key of the writer's own is no rule where the file passes it over, which is in the file and in a profile.
-  // Written twice there, with whatever stands under it, it stops nothing.
+  // A key of the writer's own is no rule where the file passes it over, which is in the file, in a profile and in
+  // its `effects`. Written twice there, with whatever stands under it, it stops nothing.
   const noted = parsePolicyConfig(`{"_comment":"the night desk","_comment":"reviewed in spring","$schema":"a","$schema":"b","_draft":{"bundles":{},"bundles":{}},"version":1,"defaultProfile":"careful","profiles":{"careful":{"_why":"slow","_why":"slower","_tried":{"effects":1,"effects":2},"effects":${all('deny')}}}}`)
   assert.deepEqual([noted.config.defaultProfile, Object.keys(noted.config.profiles), noted.warnings], ['careful', ['careful'], []])
-  // Anywhere else such a key is a key like any other: a caller, an app, a profile, a class.
+  assert.deepEqual(parsePolicyConfig(`{"profiles":{"careful":{"effects":${all('deny').replace('}', ',"_x":"deny","_x":"allow"}')}}}}`).warnings, [])
+  // Anywhere else such a key is a key like any other: a caller, an app, a profile.
   assert.equal(refused('{"callers":{"_x":"readonly","_x":"unattended"}}').message, `the policy file writes "_x" twice in "callers", on line 1: ${tail}`)
   assert.equal(refused('{"bundles":{"$x":"hidden","$x":"drive"}}').message, `the policy file writes "$x" twice in "bundles", on line 1: ${tail}`)
   assert.equal(refused(`{"profiles":{"_p":{"effects":${all('deny')}},"_p":{"effects":${all('allow')}}}}`).message, `the policy file writes "_p" twice in "profiles", on line 1: ${tail}`)
-  assert.equal(refused('{"profiles":{"careful":{"effects":{"_x":"deny","_x":"allow"}}}}').message, `the policy file writes "_x" twice in "profiles" > "careful" > "effects", on line 1: ${tail}`)
   assert.equal(refused('{"callers":{"night-desk":{"_note":"a","_note":"b"}}}').message, `the policy file writes "_note" twice in "callers" > "night-desk", on line 1: ${tail}`)
   // And beside one that is passed over, a key of the file that is written twice still stops it.
   assert.equal(refused('{"_comment":"a","_comment":"b","version":1,"version":1}').message, `the policy file writes "version" twice, on line 1: ${tail}`)
@@ -826,6 +826,73 @@ test('a key written twice in one object stops the file: the parser kept the last
   // Nothing that a key holds is in a message, a megabyte of it no more than a word.
   const heavy = refused(`{"defaultProfile":"${'v'.repeat(1_000_000)}","defaultProfile":"readonly"}`)
   assert.deepEqual([heavy.message, JSON.stringify(heavy.toJSON()).length < 300], [`the policy file writes "defaultProfile" twice, on line 1: ${tail}`, true])
+})
+
+test('a key in the wrong place stops the file: inside effects a key of the profile restricted nothing, and inside a section a key of the file was a name that nobody has', () => {
+  /** The refusal the file is stopped with. */
+  const refused = (input: unknown): ScreenRefusal => { try { parsePolicyConfig(input) } catch (error) { assert.ok(badConfig(error), String(error)); return error as ScreenRefusal } return assert.fail(`read: ${JSON.stringify(input).slice(0, 200)}`) }
+  const open = BUILTIN_PROFILES.unattended.effects
+  const takes = `It takes ${ACTION_CLASSES.join(', ')}`
+  /** What is decided for an act in front while the person is at work. */
+  const inFront = (config: PolicyConfig): (string | undefined)[] => { const decision = new PolicyEngine(config).evaluate({ caller: agent, actionClass: 'act.foreground', bundle: MAIL, userActive: true }); return [decision.effect, decision.code] }
+
+  // The restriction that keeps the foreground for when the person is idle, written a brace too late. It was passed
+  // over without a word, and an act in front was allowed while the person was at work.
+  const late = { defaultProfile: 'careful', profiles: { careful: { effects: { ...open, idleOnlyForeground: true } } } }
+  assert.deepEqual(refused(late).toJSON(), { code: 'bad_config', message: 'effects of profile careful holds idleOnlyForeground, which is a key of the profile: it goes beside effects, not in it' })
+  // Beside `effects`, where it goes, it is read and it holds.
+  assert.deepEqual(inFront(parsePolicyConfig({ defaultProfile: 'careful', profiles: { careful: { effects: open, idleOnlyForeground: true } } }).config), ['deny', 'user_active'])
+  for (const key of ['name', 'description', 'effects', 'idleOnlyForeground']) {
+    assert.equal(refused({ profiles: { careful: { effects: { ...open, [key]: 'careful' } } } }).message, `effects of profile careful holds ${key}, which is a key of the profile: it goes beside effects, not in it`)
+  }
+
+  // A class that is none. The writer denied something, and the class that does decide it stayed as it was: the
+  // clipboard was allowed whole. A slip of the hand is named with the class it plainly meant.
+  assert.deepEqual(refused({ profiles: { careful: { effects: { ...open, 'clipboard.write': 'deny' } } } }).toJSON(), {
+    code: 'bad_config', message: `effects of profile careful does not take clipboard.write. ${takes}`, detail: { unknown: ['clipboard.write'], suggestions: {} },
+  })
+  assert.deepEqual(refused({ profiles: { careful: { effects: { ...open, 'act.sensative': 'deny', act_foreground: 'deny' } } } }).toJSON(), {
+    code: 'bad_config', message: `effects of profile careful does not take act.sensative (did you mean act.sensitive?), act_foreground (did you mean act.foreground?). ${takes}`,
+    detail: { unknown: ['act.sensative', 'act_foreground'], suggestions: { 'act.sensative': 'act.sensitive', act_foreground: 'act.foreground' } },
+  })
+  // What the key holds is in neither, and a key of any length is cut.
+  const wide = refused({ profiles: { careful: { effects: { ...open, ['k'.repeat(5000)]: 'v'.repeat(5000) } } } })
+  assert.deepEqual([wide.message, wide.detail], [`effects of profile careful does not take ${'k'.repeat(40)}.... ${takes}`, { unknown: [`${'k'.repeat(40)}...`], suggestions: {} }])
+
+  // A key of the writer's own is passed over in `effects`, as in the file and in a profile: no class begins with
+  // `$` or `_`, so a note there is taken for none. Written twice, with whatever stands under it, it stops nothing.
+  const noted = parsePolicyConfig({ defaultProfile: 'careful', profiles: { careful: { effects: { ...open, _why: 'the night desk drives', $comment: 'reviewed in spring', _tried: { clipboard: 'deny' } } } } })
+  assert.deepEqual([noted.config.profiles.careful!.effects, noted.warnings], [open, []])
+  const twice = parsePolicyConfig(`{"profiles":{"careful":{"effects":${JSON.stringify(open).replace('}', ',"_why":"a","_why":"b","$tried":{"clipboard":"allow","clipboard":"deny"}}')}}}}`)
+  assert.deepEqual([twice.config.profiles.careful!.effects, twice.warnings], [open, []])
+  // Under any other key of a profile it is a key like any other.
+  assert.deepEqual(refused(`{"profiles":{"careful":{"description":{"_x":1,"_x":2},"effects":${JSON.stringify(open)}}}}`).detail, { reason: 'key_twice', key: '_x', in: ['profiles', 'careful', 'description'], lines: [1, 1] })
+  // A class that is there only as a note is a class left out, which is denied. Beside a note, a key that is no class
+  // still stops the file, and only the first character makes a key the writer's own.
+  assert.equal(parsePolicyConfig({ profiles: { careful: { effects: { ...open, clipboard: undefined, _clipboard: 'allow' } } } }).config.profiles.careful!.effects.clipboard, undefined)
+  assert.equal(new PolicyEngine(parsePolicyConfig({ defaultProfile: 'careful', profiles: { careful: { effects: { ...open, 'act.sensitive': undefined, '_act.sensitive': 'allow' } } } }).config).evaluate({ caller: agent, actionClass: 'act.sensitive', bundle: MAIL }).effect, 'deny')
+  assert.deepEqual(refused({ profiles: { careful: { effects: { ...open, _why: 'slow', 'clipboard.write': 'deny' } } } }).detail, { unknown: ['clipboard.write'], suggestions: {} })
+  assert.equal(refused({ profiles: { careful: { effects: { ...open, why_: 'slow' } } } }).message, `effects of profile careful does not take why_. ${takes}`)
+
+  // A key of the file inside a section, a brace too late. Read as a name there, it was a caller, a tier, an app or a
+  // profile that nobody has, and the key that was meant kept its default: the default profile here stayed
+  // `concurrent`.
+  assert.deepEqual(refused({ callers: { 'night-desk': 'supervised', defaultProfile: 'readonly' } }).toJSON(), { code: 'bad_config', message: 'callers in the policy file holds defaultProfile, which is a key of the file: it goes beside callers, not in it' })
+  assert.equal(parsePolicyConfig({ callers: { 'night-desk': 'supervised' }, defaultProfile: 'readonly' }).config.defaultProfile, 'readonly')
+  for (const section of ['bundles', 'apps', 'callers', 'trustTiers', 'profiles']) {
+    for (const key of ['version', 'defaultProfile', 'systemChrome', 'bundles', 'callers', 'trustTiers', 'profiles', 'protectedHosts', 'apps']) {
+      assert.equal(refused({ [section]: { 'com.example.till': 'hidden', [key]: 'v'.repeat(5000) } }).message, `${section} in the policy file holds ${key}, which is a key of the file: it goes beside ${section}, not in it`)
+    }
+  }
+  // Another case is another name, as everywhere in the file.
+  assert.deepEqual(parsePolicyConfig({ callers: { Version: 'readonly', profile: 'readonly' } }).config.callers, { Version: 'readonly', profile: 'readonly' })
+
+  // The engine holds the same of a config that is handed to it: a key of `effects` that is no class is never asked
+  // about, so a restriction written under one held nothing.
+  const said = (profile: object): string => { try { new PolicyEngine({ profiles: { careful: profile as RiskProfile } }) } catch (error) { assert.ok(badConfig(error), String(error)); return (error as ScreenRefusal).message } return assert.fail('taken') }
+  assert.equal(said({ name: 'careful', effects: { ...open, idleOnlyForeground: true } }), 'profile careful has an effect for idleOnlyForeground, which is no class')
+  assert.equal(said({ name: 'careful', effects: { ...open, ['k'.repeat(5000)]: 'deny' } }), `profile careful has an effect for ${'k'.repeat(40)}..., which is no class`)
+  assert.doesNotThrow(() => new PolicyEngine({ profiles: { careful: { name: 'careful', effects: open } } }))
 })
 
 // Preferences
