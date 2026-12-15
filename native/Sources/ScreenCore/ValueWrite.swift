@@ -355,4 +355,52 @@ extension Runner {
                        : "the field became a password field when it took the keyboard, so nothing was typed into it"
     return ScreenError(.failed, "\(what). Read the window again, and send this again only if it is meant for a password field", retryable: false, extra: extra)
   }
+
+  /// The refusal for a field that could not be read after the keyboard, or the page's focus, was put on it. A page
+  /// can turn a field into a password field as it takes the focus, and a field that does not answer then is not one
+  /// that is known to be none: a failed look is not a no. So nothing is typed or written on the strength of the
+  /// earlier read. The focus write, the click or the press is all that went. The same call would not look again,
+  /// since the field has the focus by now, so it is not retryable and the window is read first. After a click input
+  /// went and what it did is not known (`delivery_unknown`, with `focus_click`); otherwise the reason is
+  /// `focus_unknown`.
+  static func fieldUnread(_ step: FocusStepTaken) -> ScreenError {
+    var extra: JSON = ["reason": step == .clickedForKeys ? "delivery_unknown" : "focus_unknown"]
+    if step == .clickedForKeys { extra["focus_click"] = true }
+    let what: String
+    switch step {
+    case .pressed: what = "the field could not be read after it was pressed for the page's focus, so nothing was written to it"
+    case .focusedForKeys, .clickedForKeys: what = "the field could not be read after it took the keyboard, so nothing was typed into it"
+    case .focusedForSubmit(let typed): what = "the field could not be read after it took the keyboard, so nothing was \(typed ? "typed into" : "written to") it and nothing was submitted"
+    }
+    return ScreenError(.failed, "\(what): whether it is a password field now is not known. Read the window again before sending this again", retryable: false, extra: extra)
+  }
+
+  /// The refusal for a field that turned into a password field at the focus write that goes before a value, or a
+  /// text, which is submitted. That write is all that went: nothing was written and nothing was submitted.
+  ///
+  /// A field that had the keyboard already gets no focus write (Runner.focusWrite) and is looked at all the same.
+  /// When that one turned is not known, only that it was no password field when it was read for the act, so that is
+  /// what the sentence says of it (`focusWritten` false). Nothing went at all.
+  static func becamePasswordBeforeSubmit(typed: Bool, focusWritten: Bool) -> ScreenError {
+    let when = focusWritten ? "when it took the keyboard" : "after it was read for this"
+    return ScreenError(.failed, "the field became a password field \(when), so nothing was \(typed ? "typed into" : "written to") it and nothing was submitted. Read the window again, and send this again only if it is meant for a password field",
+                       retryable: false, extra: ["reason": "secure_field"])
+  }
+
+  /// The refusal for a value for a password field in a web page whose focus is not known to be on it. Such a page
+  /// sends a written value to the field that has its focus, so the secret would go into that field, which can be
+  /// one that shows what it holds. Nothing is written. The field is called a password field and nothing else, and
+  /// the value is in no part of the refusal.
+  static func passwordWithoutThePagesFocus(_ w: WindowInfo) -> ScreenError {
+    ScreenError(.failed, "the password field does not have the page's focus as far as \(w.app) says, and a value written in this page goes to the field that has it, where it could be seen: nothing was written. Click the password field, then send this again",
+                retryable: false, extra: ["reason": "focus_elsewhere"])
+  }
+}
+
+/// The step that put the keyboard, or the page's focus, on a field before a look at the field failed.
+enum FocusStepTaken: Equatable {
+  case pressed                       // pressed for the page's focus, before a value
+  case focusedForKeys                // a focus write, before keys or a paste
+  case clickedForKeys                // a click, before keys or a paste
+  case focusedForSubmit(typed: Bool) // the focus write before a value, or a text, that is submitted
 }

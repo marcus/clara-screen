@@ -179,6 +179,39 @@ final class FocusWriteBehindTests: XCTestCase {
     XCTAssertNotEqual(byAction["took_focus"] as? Bool, true)
   }
 
+  /// No focus is written for such a field, and it is looked at all the same before its value goes: a field that
+  /// cannot be read gets no text, however it came by the keyboard. One that does not answer is not known to be no
+  /// password field. One that turned into a password field after the act read it is one, and the refusal says that
+  /// much of it and no more: no focus was written, so it did not turn as it took one. Here the field turns, or stops
+  /// answering, while the cursor is on its way to it. Nothing is written, nothing is submitted and nothing was sent.
+  func testAFieldTheAppAlreadyNamesIsLookedAtBeforeItsValueIsWritten() {
+    let cases: [(what: String, unread: Bool, reason: String, detail: String)] = [
+      ("it does not answer", true, "focus_unknown",
+       "the field could not be read after it took the keyboard, so nothing was written to it and nothing was submitted: whether it is a password field now is not known. Read the window again before sending this again"),
+      ("it is a password field by then", false, "secure_field",
+       "the field became a password field after it was read for this, so nothing was written to it and nothing was submitted. Read the window again, and send this again only if it is meant for a password field"),
+    ]
+    for c in cases {
+      for actions in [[String](), ["AXConfirm"]] {
+        webKitPage(focus: "field")
+        mac.nodes["field"]!.actions = actions
+        mac.elapse = { [unowned self] _ in
+          if c.unread { self.mac.unreadableStates = ["field"] } else { self.mac.nodes["field"]!.subrole = "AXSecureTextField" }
+        }
+        let what = "\(c.what), \(actions)"
+        let e = error { try self.act(.setValue, self.ref("field")) { $0.text = "Deck 4"; $0.confirm = true; $0.method = .ax } }
+        XCTAssertEqual(e?.code, .failed, what)
+        XCTAssertEqual(e?.retryable, false, what)
+        XCTAssertEqual(e?.extra["reason"] as? String, c.reason, what)
+        XCTAssertEqual(e?.extra["input_sent"] as? Bool, false, what)
+        XCTAssertEqual(e?.detail, c.detail, what)
+        assertNothingWent(what)
+        XCTAssertEqual(mac.values["field"], "", what)
+        XCTAssertFalse(e?.detail.contains("Cabin note") ?? true, "\(what): it is called the field and nothing else")
+      }
+    }
+  }
+
   /// A page can have a toolbar of its own, and its search field then reads like the search field of a native
   /// toolbar, which is given the keyboard before its value so that the value goes through its field editor. In a
   /// page of a WebKit browser that is not in front that focus is not written either: the value goes the way of any

@@ -1009,12 +1009,24 @@ public final class Runner<P: Platform> {
       // (focusWrite). A field the app already names is in its editing session, so nothing is written for it. For
       // any other the act stops here, before the value: nothing has been sent, and the caller decides whether the
       // window comes forward for it.
+      var focusWritten = false
       switch focusWrite(to: element, elementInfo, in: w, foreground: foreground) {
       case .there: break
       case .held(let why): throw Self.focusHeld(why, w, elementInfo, for: .submission(value: a.op == .setValue))
       case .write:
         d.left = true
         guard platform.setFocused(element) else { throw ScreenError(.failed, "the field refused focus for submission") }
+        focusWritten = true
+      }
+      // A page can turn a field into a password field as it takes the keyboard, and this write is where it takes
+      // it: the field says it has the focus afterwards, so nothing below presses it or looks again. A field that
+      // was read as no password field gets nothing on the strength of that read, and one that does not answer now
+      // is not known to be none. A field that had the keyboard already, so that nothing was written for it, is
+      // looked at the same way: a field that cannot be read gets no text, however it came by the keyboard, and
+      // nothing below looks again. Of that one the refusal says what is known, that it turned after it was read.
+      if elementInfo?.secure == false {
+        guard let focusedField = platform.state(element) else { throw Self.fieldUnread(.focusedForSubmit(typed: plan == .axInsertText)) }
+        if focusedField.secure { throw Self.becamePasswordBeforeSubmit(typed: plan == .axInsertText, focusWritten: focusWritten) }
       }
     } else if plan == .axSetValue, !keysOnly, let element, let info = elementInfo,
               stateBefore?.focused != true, stateBefore?.value != a.text,
@@ -3028,12 +3040,26 @@ public final class Runner<P: Platform> {
         // A page can turn a field into a password field as it takes the focus. It was named as a text field, and
         // text for a password field is never pasted, read back or named in a reply: no key goes on the strength of
         // the earlier read, and its value is not read for the caret below.
-        if wrote != nil || clicked, platform.state(e)?.secure == true { throw Self.becamePassword(written: false, clicked: clicked) }
+        // A field that does not answer then is not known to be no password field: a failed look is not a no.
+        if wrote != nil || clicked {
+          guard let focusedField = platform.state(e) else { throw Self.fieldUnread(clicked ? .clickedForKeys : .focusedForKeys) }
+          if focusedField.secure { throw Self.becamePassword(written: false, clicked: clicked) }
+        }
         // A click for focus leaves the caret where it landed, in the middle of what the field holds, and the text
         // would go in there. It is meant to follow what is there: the caret is put at the end, and the reply says
         // whether it could be. An empty field has no middle. A field whose value cannot be read has no end that can
         // be named, so nothing is written to its caret and the reply says that it was not moved.
         if clicked {
+          // The click went, and the looks after it took their time. The caret is moved in a field the person may be
+          // typing in by now: the stop and the lease, their own input and the lock are asked before it is.
+          do {
+            try checkCancelled(start, a, foreground)
+            if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
+          } catch var held as ScreenError {
+            held.extra["focus_click"] = true
+            held.retryable = false
+            throw held
+          }
           switch platform.value(e) {
           case nil: extra["caret_at_end"] = false
           case let held? where !held.isEmpty: extra["caret_at_end"] = platform.caretToEnd(e)
@@ -3560,6 +3586,25 @@ public final class Runner<P: Platform> {
     // what the other field holds, and that is known before anything is written. A field that says it has the
     // page's focus is written to, since that is where such a value goes, and any other text field the app names
     // is kept and read again after the write.
+    // A password field in a page is not pressed, and its value is not read. Where a written value goes to the
+    // field with the page's focus, it is written only while that focus is known to be on the password field: the
+    // field says so, and the app names no other element of this window. Anything less, a look that failed
+    // included, and the secret could go into a field that shows it.
+    if inWeb, info.secure, !platform.listsAttribute(e, "ChromeAXNodeId") {
+      var onIt = platform.state(e)?.focused == true
+      if onIt {
+        switch platform.focusReading(pid: w.pid) {
+        case .unread: onIt = false
+        case .nothing: break
+        case .named(let other):
+          if other != e {
+            let windows = platform.elementWindowIDs(other)
+            onIt = !windows.isEmpty && !windows.contains(w.id)
+          }
+        }
+      }
+      if !onIt { throw Self.passwordWithoutThePagesFocus(w) }
+    }
     var onPage = !inWeb
     var rival: (element: P.Element, info: NodeInfo, before: String?)?
     if inWeb, !info.secure, AXTree.textRoles.contains(info.role), ways.first != .keys {
@@ -3577,7 +3622,9 @@ public final class Runner<P: Platform> {
           platform.pause(0.03)
           // A page can turn a field into a password field as it takes the focus. Nothing is written to one on the
           // strength of what was read before, and nothing more is read from it.
-          if platform.state(e)?.secure == true { throw Self.becamePassword(written: true, clicked: false) }
+          // A field that does not answer after the press is not known to be no password field.
+          guard let pressedField = platform.state(e) else { throw Self.fieldUnread(.pressed) }
+          if pressedField.secure { throw Self.becamePassword(written: true, clicked: false) }
         }
       }
       func besideTheField() -> (element: P.Element, info: NodeInfo)? {
