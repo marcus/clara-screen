@@ -100,6 +100,20 @@ export interface Runtime {
   changed?: boolean
 }
 
+/**
+ * The id that createRuntime made up for a session's caller, where nobody named the caller: no `--caller`, no
+ * CLARA_SCREEN_CALLER, no caller from the host. Only a caller that still has that id takes the name its client
+ * gives itself at `initialize`, and it takes one name. A name that was given is the one a policy file binds: it
+ * stays, whatever it is.
+ * The mark goes with the first tool call as well (callTool). A lease and a person's stop are kept by the caller's
+ * id. Renamed after a call, a client left its lease with a caller that no call speaks for any more, and went on
+ * sending under its new id after the person had stopped the old one. A client that introduces itself first, as
+ * the protocol has it, is renamed before it calls anything.
+ * This is no field of the runtime. A runtime is a plain object, copied for a rehearsal and put together by hand,
+ * and the mark is true of one thing only, the session that createRuntime made.
+ */
+const MADE_UP_ID = new WeakMap<DesktopSession, string>()
+
 const env = (name: string): string | undefined => process.env[name] || undefined
 const list = (value: string | undefined): string[] => (value ?? '').split(',').map(s => s.trim()).filter(Boolean)
 
@@ -215,7 +229,8 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
 
   const auditPath = options.auditPath ?? env('CLARA_SCREEN_AUDIT')
   const audit: AuditSink | undefined = auditPath ? { record: entry => appendFileSync(auditPath, JSON.stringify(entry) + '\n') } : undefined
-  const id = options.caller ?? env('CLARA_SCREEN_CALLER') ?? `cli-${userInfo().username}`
+  const named = options.caller ?? env('CLARA_SCREEN_CALLER')
+  const id = named ?? `cli-${userInfo().username}`
   const asked = options.colour ?? env('CLARA_SCREEN_COLOUR') ?? env('CLARA_SCREEN_COLOR')
   const colour = hexColour(asked)
   // The helper draws a colour it cannot read in pink and says nothing, so say it here and keep the caller's own.
@@ -237,6 +252,7 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
     ...(ownWindows !== undefined ? { ownWindows } : {}), ...(options.addressProbe ? { addressProbe: options.addressProbe } : {}),
     ...(afterShot ? { afterShot } : {}),
   })
+  if (named === undefined) MADE_UP_ID.set(session, id)
   const copies = options.structuredContent === undefined ? env('CLARA_SCREEN_STRUCTURED_CONTENT') : undefined
   if (copies !== undefined && copies !== 'on' && copies !== 'off') warnings.push(`structured content: CLARA_SCREEN_STRUCTURED_CONTENT is ${JSON.stringify(copies)}, not on or off, and was not used`)
   const structuredContent = options.structuredContent ?? copies !== 'off'
@@ -2110,6 +2126,9 @@ async function orientIn(runtime: Runtime, windows: readonly Listed[], metadata: 
  * nothing, and it says that: a caller reads one field whatever refused the call.
  */
 export async function callTool(runtime: Runtime, name: string, args: Args = {}, cancelled?: AbortSignal, batchShot?: { window?: number }): Promise<unknown> {
+  // This call is served under the id its caller has now, and what it leaves behind is kept by that id: a lease, a
+  // person's stop. So from here on the caller is renamed no more: MADE_UP_ID.
+  MADE_UP_ID.delete(runtime.session)
   if (name !== 'desktop_act' && name !== 'desktop_intent') return answerOf(runtime, name, args, cancelled, batchShot)
   return countingSent(async said => {
     try { return await answerOf(runtime, name, args, cancelled, batchShot) } catch (error) {
@@ -2405,9 +2424,14 @@ export class McpServer {
     switch (method) {
       case 'initialize': {
         const asked = params?.protocolVersion
-        // A client that names itself is the caller, unless the host already said who it is.
+        // A client that names itself is the caller where nobody named the caller and it still has the id that was
+        // made up for it: MADE_UP_ID. A name that the host gave, by an option, the variable or by hand, stays
+        // whatever it is, `cli-` in front included, since that is the name a policy file binds. And no caller is
+        // renamed once a tool call was served under its id: the mark went with that call.
         const client = params?.clientInfo?.name
-        if (typeof client === 'string' && client && !process.env.CLARA_SCREEN_CALLER && this.runtime.caller.id.startsWith('cli-')) {
+        if (typeof client === 'string' && client && !process.env.CLARA_SCREEN_CALLER && MADE_UP_ID.get(this.runtime.session) === this.runtime.caller.id) {
+          // Once. The mark goes with the rename, so whatever caller is on the runtime after it is renamed no more.
+          MADE_UP_ID.delete(this.runtime.session)
           const id = `mcp-${client}-${process.pid}`
           this.runtime.caller = { id, name: client, colour: this.runtime.colour ?? callerColour(id) }
         }

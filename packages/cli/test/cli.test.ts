@@ -2117,6 +2117,88 @@ test('an MCP client that names itself becomes the caller, with the colour for it
   } finally { if (saved !== undefined) process.env.CLARA_SCREEN_CALLER = saved }
 })
 
+test('a server that was started with a caller name keeps it when its client names itself, and with it the profile a policy file binds to that name', async () => {
+  // A policy file of our own. It binds the name a host gave its server to the profile that sends nothing.
+  const bound = join(scratch, 'policy-bound.json')
+  writeFileSync(bound, JSON.stringify({ version: 1, callers: { 'cli-ops': 'readonly' } }))
+  const hello = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-client', version: '1' } } }
+  const start = async (options: object) => {
+    const helper = new MemoryHelper()
+    const rt = await createRuntime({ helper, policyPath: bound, ...options })
+    const server = new McpServer(rt)
+    await server.handle(hello)
+    return { helper, rt, server }
+  }
+  // The caller once the client has named itself, what the server then says of its policy, and what an act comes to.
+  const served = async (options: object) => {
+    const { helper, rt, server } = await start(options)
+    const tool = async (name: string, args: object) => ((await server.handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } }))!.result as { structuredContent: any }).structuredContent
+    const shown = await tool('desktop_policy', { action: 'show' })
+    const act = await tool('desktop_act', { act: 'type', window: 11, text: 'hello' })
+    return { caller: rt.caller, shown: [shown.caller, shown.profile.name, shown.source], act: act.error?.code ?? 'sent', sent: helper.of('act').length }
+  }
+  const saved = process.env.CLARA_SCREEN_CALLER
+  delete process.env.CLARA_SCREEN_CALLER
+  try {
+    const ops = { caller: { id: 'cli-ops', name: 'cli-ops', colour: callerColour('cli-ops') }, shown: ['cli-ops', 'readonly', 'caller'], act: 'policy_denied', sent: 0 }
+    // Named by the option, as a host that embeds the server gives it and as `--caller` on its command line comes to.
+    assert.deepEqual(await served({ caller: 'cli-ops' }), ops)
+    assert.deepEqual(await served(serverOptionsFromArgv(['--caller', 'cli-ops'])), ops)
+    // Named by the variable.
+    process.env.CLARA_SCREEN_CALLER = 'cli-ops'
+    assert.deepEqual(await served({}), ops)
+    delete process.env.CLARA_SCREEN_CALLER
+    // Nobody named this one. It takes its client's name as before, and the file binds nothing to that.
+    const id = `mcp-test-client-${process.pid}`
+    assert.deepEqual(await served({}), { caller: { id, name: 'test-client', colour: callerColour(id) }, shown: [id, 'concurrent', 'default'], act: 'sent', sent: 1 })
+
+    // A name that is given and holds nothing is read as it was: the option with nothing after it is no command
+    // line, an empty variable is no name, and an empty name that a host hands over is the name, and kept.
+    for (const argv of [['--caller', ''], ['--caller=']]) assert.throws(() => serverOptionsFromArgv(argv), (e: unknown) => e instanceof OptionError && e.message === '--caller needs a value', argv.join(' '))
+    process.env.CLARA_SCREEN_CALLER = ''
+    assert.equal((await start({})).rt.caller.id, id)
+    delete process.env.CLARA_SCREEN_CALLER
+    assert.deepEqual((await start({ caller: '' })).rt.caller, { id: '', name: '', colour: callerColour('') })
+  } finally { if (saved === undefined) delete process.env.CLARA_SCREEN_CALLER; else process.env.CLARA_SCREEN_CALLER = saved }
+})
+
+test('a client is named once: introduced again under another name it keeps the first, and no caller that is on the runtime after that is renamed', async () => {
+  const introduce = (server: McpServer, name: string) => server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1' } } })
+  // A server that nobody named, with the caller that was made up for it.
+  const unnamed = async () => { const rt = await createRuntime({ helper: new MemoryHelper(), policyPath: POLICY }); return { rt, server: new McpServer(rt), madeUp: rt.caller } }
+  const saved = process.env.CLARA_SCREEN_CALLER
+  delete process.env.CLARA_SCREEN_CALLER
+  try {
+    // A client whose own name begins as the made-up id does, introduced twice with two names.
+    const { rt, server, madeUp } = await unnamed()
+    const id = `mcp-cli-first-${process.pid}`
+    assert.match(madeUp.id, /^cli-/)
+    await introduce(server, 'cli-first')
+    assert.deepEqual(rt.caller, { id, name: 'cli-first', colour: callerColour(id) })
+    await introduce(server, 'cli-second')
+    assert.deepEqual(rt.caller, { id, name: 'cli-first', colour: callerColour(id) })
+    // The mark went with the rename, and it decides alone: the made-up caller itself, put back on the runtime by
+    // hand, is renamed no more.
+    rt.caller = madeUp
+    await introduce(server, 'cli-third')
+    assert.equal(rt.caller, madeUp)
+
+    // A caller that a host puts on the runtime by hand is one that somebody named, whatever its id begins with: the
+    // second one here begins as the made-up id does, and is no username with `cli-` in front.
+    const late = await unnamed()
+    for (const byHand of [{ id: 'robot', name: 'robot' }, { id: `${late.madeUp.id}-robot`, name: 'robot' }]) {
+      late.rt.caller = byHand
+      await introduce(late.server, 'test-client')
+      assert.equal(late.rt.caller, byHand, byHand.id)
+    }
+    // And a host that sets the variable in its own process after the runtime is made keeps the caller it has, as before.
+    const later = await unnamed()
+    process.env.CLARA_SCREEN_CALLER = 'named-late'
+    await introduce(later.server, 'test-client')
+    assert.equal(later.rt.caller, later.madeUp)
+  } finally { if (saved === undefined) delete process.env.CLARA_SCREEN_CALLER; else process.env.CLARA_SCREEN_CALLER = saved }
+})
+
 test('initialize negotiates a version and names the server; notifications get no reply', async () => {
   const { rt } = await runtime()
   const server = new McpServer(rt)
@@ -2132,9 +2214,12 @@ test('initialize negotiates a version and names the server; notifications get no
   assert.equal((newer!.result as { protocolVersion: string }).protocolVersion, MCP_PROTOCOL_VERSIONS[0])
   // A revision the server speaks is answered with itself, the latest included: a client is not sent back to an older
   // one. One it does not know is answered with the latest.
-  const answered = async (protocolVersion: string) => ((await server.handle({ jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion } }))!.result as { protocolVersion: string }).protocolVersion
+  const answered = async (protocolVersion: unknown) => ((await server.handle({ jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion } }))!.result as { protocolVersion: string }).protocolVersion
   for (const version of ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']) assert.equal(await answered(version), version)
   assert.equal(await answered('2025-11-26'), '2025-11-25')
+  // What is no text names no revision. Left out, or null, a number, a list, an object, true: each is answered with
+  // the latest, and none is handed back as the revision that was agreed.
+  for (const none of [undefined, null, 20251125, ['2025-06-18'], { revision: '2025-06-18' }, true]) assert.equal(await answered(none), '2025-11-25', JSON.stringify(none))
   // 2025-11-25 has tasks, and the server offers none: a call that asks to run as one is run and answered as any other.
   const plain = await server.handle({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'desktop_policy', arguments: { action: 'profiles' }, task: { ttl: 60_000 } } })
   assert.deepEqual([Object.keys(plain!.result as object), (plain!.result as { isError: boolean }).isError], [['content', 'structuredContent', 'isError'], false])
@@ -2633,6 +2718,55 @@ class EventfulHelper extends ScriptedHelper {
   override onEvent(listener: (e: HelperEvent) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   emit(event: HelperEvent): void { for (const l of this.listeners) l(event) }
 }
+
+test('a client that called a tool before it introduced itself keeps the id it called under, so a lease and the person\'s stop stay with one caller', async () => {
+  const hello = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-client', version: '1' } } }
+  // A server that nobody named, with the caller that was made up for it.
+  const start = async () => {
+    const helper = new EventfulHelper()
+    const rt = await createRuntime({ helper, policyPath: POLICY })
+    const server = new McpServer(rt)
+    const tool = async (name: string, args: object = {}) => ((await server.handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } }))!.result as { structuredContent: any }).structuredContent
+    return { helper, rt, server, tool, madeUp: rt.caller }
+  }
+  const type = { act: 'type', window: 11, text: 'hello' }
+  const saved = process.env.CLARA_SCREEN_CALLER
+  delete process.env.CLARA_SCREEN_CALLER
+  try {
+    // Only a tool call is served. Everything else the server answers reads nothing of the caller and asks the helper
+    // nothing, a tool and a method it does not have among it: after all of that the client is still named.
+    const quiet = await start(), asked = quiet.helper.calls.length
+    for (const [method, params] of [
+      ['ping', {}], ['tools/list', {}], ['resources/list', {}], ['resources/templates/list', {}], ['prompts/list', {}], ['completion/complete', {}], ['logging/setLevel', { level: 'info' }],
+      ['tools/call', { name: 'desktop_nothing', arguments: {} }], ['initialize', { protocolVersion: '2025-06-18' }], ['initialize', { protocolVersion: '2025-06-18', clientInfo: { name: '' } }],
+    ] as const) await quiet.server.handle({ jsonrpc: '2.0', id: 3, method, params })
+    for (const method of ['notifications/initialized', 'notifications/cancelled']) await quiet.server.handle({ jsonrpc: '2.0', method, params: { requestId: 3 } })
+    assert.deepEqual([quiet.rt.caller, quiet.helper.calls.length], [quiet.madeUp, asked])
+    await quiet.server.handle(hello)
+    assert.equal(quiet.rt.caller.id, `mcp-test-client-${process.pid}`)
+
+    // A lease taken first, then the client names itself: the caller is the one that holds the lease, and gives it back.
+    const held = await start()
+    assert.equal((await held.tool('desktop_lease', { action: 'hold', window: 11 })).held, true)
+    await held.server.handle(hello)
+    const lease = [held.rt.caller === held.madeUp, (await held.tool('desktop_lease', { action: 'release' })).released, await held.tool('desktop_lease')]
+    // An act, then the person's stop on the agent, then the client names itself: the stop holds, and nothing more is sent.
+    const stopped = await start()
+    assert.equal((await stopped.tool('desktop_act', type)).error, undefined)
+    stopped.helper.emit({ event: 'agent_stop', agent: stopped.madeUp.id, leases: stopped.helper.of('lease_set').map(l => l.lease) })
+    await stopped.server.handle(hello)
+    const again = (await stopped.tool('desktop_act', type)).error
+    const stop = [stopped.rt.caller === stopped.madeUp, again?.code, again?.detail, again?.sent, stopped.helper.of('act').length]
+    assert.deepEqual({ lease, stop }, { lease: [true, 1, { leases: [] }], stop: [true, 'stopped', { reason: 'agent_stopped' }, false, 1] })
+
+    // A client that introduces itself first, as the protocol has it, is named before it calls anything, and stays so.
+    const usual = await start()
+    await usual.server.handle(hello)
+    await usual.tool('desktop_lease', { action: 'hold', window: 11 })
+    await usual.server.handle({ ...hello, params: { ...hello.params, clientInfo: { name: 'other-client', version: '1' } } })
+    assert.deepEqual([usual.rt.caller.id, (await usual.tool('desktop_lease', { action: 'release' })).released], [`mcp-test-client-${process.pid}`, 1])
+  } finally { if (saved === undefined) delete process.env.CLARA_SCREEN_CALLER; else process.env.CLARA_SCREEN_CALLER = saved }
+})
 
 test('an agent the person stopped is told so by every tool that changes something until the helper is re-armed', async () => {
   const helper = new EventfulHelper()
