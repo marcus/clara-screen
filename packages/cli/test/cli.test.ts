@@ -4431,7 +4431,8 @@ type OrientPart = Record<string, any>
 type Oriented = {
   lines: string[]; linesOmitted?: number; waitedMs?: number
   orient: {
-    window?: number; rule?: string; others?: number[]; othersMore?: number; reason?: string; message?: string; blocker?: OrientPart; down: OrientPart
+    window?: number; rule?: string; own?: boolean; held?: boolean; heldBy?: string; others?: { window: number; own?: boolean; held?: boolean; heldBy?: string }[]; othersMore?: number
+    reason?: string; message?: string; blocker?: OrientPart; down: OrientPart
     policy?: { profile: string; may: Record<string, string>; idleOnlyForeground?: boolean }; ax?: OrientPart; look?: OrientPart; warnings?: string[]
   }
 }
@@ -4457,14 +4458,14 @@ test('windows --orient lists the windows and reads the best one in the same call
   const off = await run(...OFF, 'windows', '--app', 'Ferry Desk', '--orient', '--look')
   assert.deepEqual([off.code, off.json?.error?.code, off.err], [1, 'unavailable', ''])
   const help = (await run('help')).out.replace(/\s+/g, ' ')
-  for (const words of ['[--orient [--look]]', 'the one in front when it fits, else the first on screen and not minimized', 'A part that could not be read has error in its place', `The reply is at most ${MAX_ORIENT_REPLY_BYTES} bytes`]) assert.ok(help.includes(words), words)
+  for (const words of ['[--orient [--look]]', 'a window this caller opened itself when one fits (own), else the one in front when it fits, else the first on screen and not minimized', 'rule (own, front or first), own: false when the window is not this caller\'s', 'each with window, own, held or heldBy', 'A part that could not be read has error in its place', `The reply is at most ${MAX_ORIENT_REPLY_BYTES} bytes`]) assert.ok(help.includes(words), words)
   const tool = TOOLS.find(t => t.name === 'desktop_windows')!
   const properties = tool.inputSchema.properties as Record<string, { type: string; description: string }>
   assert.deepEqual([properties.orient?.type, properties.look?.type], ['boolean', 'boolean'])
   // The schema goes to every client on every connection: each option in a line, with the cap where the option is.
   for (const key of ['orient', 'look']) assert.ok(JSON.stringify(properties[key]).length < 140, key)
   assert.ok(properties.orient!.description.includes(`at most ${MAX_ORIENT_REPLY_BYTES} bytes`))
-  assert.match(tool.description, /orient: true with app or titleContains also reads the best window \(the one in front, else the first on screen\)/)
+  assert.match(tool.description, /orient: true with app or titleContains also reads the best window \(yours, else in front, else first on screen\)/)
   assert.deepEqual([MAX_ORIENT_REPLY_BYTES, MAX_ORIENT_OTHERS], [12_288, 8])
 
   const { helper, rt, orient } = await ferry()
@@ -4472,7 +4473,7 @@ test('windows --orient lists the windows and reads the best one in the same call
   assert.deepEqual(reply, {
     lines: ['4800 Ferry Desk "Timetable" @40,38 1440×900 front', '4802 Ferry Desk "Fares" @300,200 800×500'],
     orient: {
-      window: 4800, rule: 'front', others: [4802], down: NOTHING_DOWN_BUT,
+      window: 4800, rule: 'front', own: false, others: [{ window: 4802 }], down: NOTHING_DOWN_BUT,
       policy: { profile: 'concurrent', may: { 'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt', clipboard: 'prompt' }, idleOnlyForeground: true },
       ax: { window: 4800, text: FERRY_TREE, refs: 41, truncated: false, generation: 1 },
     },
@@ -4523,7 +4524,7 @@ test('windows --orient lists the windows and reads the best one in the same call
 test('an orient call reads the window in front when it fits, else the first on screen, an app window before a status item, and names the others that fit', async () => {
   const { helper, rt, orient } = await ferry()
   const at = (window: number, title: string, extra: object = {}) => ({ ...FERRY, window, title, frame: { x: 0, y: 0, width: 400, height: 300 }, ...extra })
-  const picked = async (args?: Record<string, unknown>) => { const { orient: block } = await orient(args); return [block.window, block.rule, block.others, block.othersMore] }
+  const picked = async (args?: Record<string, unknown>) => { const { orient: block } = await orient(args); return [block.window, block.rule, block.others?.map(other => other.window), block.othersMore] }
 
   // The window in front, wherever it stands in the list: a status item of the app is listed ahead of it.
   helper.extraWindows = [at(4810, '', { system_chrome: true }), at(4802, 'Fares'), at(4800, 'Timetable', { front: true })]
@@ -4540,7 +4541,7 @@ test('an orient call reads the window in front when it fits, else the first on s
   // More than eight others: the first eight by number and a count of the rest. Every one of them has its line.
   helper.extraWindows = Array.from({ length: 12 }, (_, i) => at(4800 + i, `Deck ${i}`, i === 3 ? { front: true } : {}))
   const many = await orient()
-  assert.deepEqual([many.orient.window, many.orient.others, many.orient.othersMore, many.lines.length], [4803, [4800, 4801, 4802, 4804, 4805, 4806, 4807, 4808], 3, 12])
+  assert.deepEqual([many.orient.window, many.orient.others!.map(other => other.window), many.orient.othersMore, many.lines.length], [4803, [4800, 4801, 4802, 4804, 4805, 4806, 4807, 4808], 3, 12])
 
   // No window on screen that fits: nothing is read and no picture is taken, and the reply says which it is and what to call.
   helper.extraWindows = [at(4801, 'Crew', { minimized: true, onscreen: false })]
@@ -4557,6 +4558,135 @@ test('an orient call reads the window in front when it fits, else the first on s
   readonly.helper.extraWindows = [at(4801, 'Crew', { minimized: true, onscreen: false })]
   assert.equal((await readonly.orient()).orient.message, 'every window that fits is minimized or off screen, so none was read')
   for (const made of [rt, readonly.rt]) await made.session.close()
+})
+
+/** The start of an orient block: which window was read, by which rule, whose it is and the others that fit. */
+const orientHead = ({ down: _down, policy: _policy, ax: _ax, look: _look, ...head }: Oriented['orient']) => head
+
+test('an orient call reads a window its caller opened itself before the one in front and before the first listed, pictures that one, and asks the helper nothing of the other', async () => {
+  const { helper, rt, orient } = await ferry()
+  const at = (window: number, title: string, extra: object = {}) => ({ ...FERRY, window, title, frame: { x: 0, y: 0, width: 400, height: 300 }, ...extra })
+  // The mark the helper lists on a window this caller opened.
+  const mine = { opened_by: openerMark('tester') }
+  const block = async (args?: Record<string, unknown>) => orientHead((await orient(args)).orient)
+  // What the helper was asked that names a window, in any field.
+  const askedOf = (asked: MemoryHelper, window: number) => asked.calls.filter(c => new RegExp(`\\b${window}\\b`).test(JSON.stringify(c.fields))).map(c => c.op)
+
+  // The person's window is in front and first in the list, the caller's own is behind it. The own one is read and
+  // pictured, and the helper is asked for no tree and no picture of the person's.
+  helper.extraWindows = [at(4800, 'Timetable', { front: true }), at(4802, 'Fares', mine)]
+  helper.calls.length = 0
+  const reply = await orient({ app: 'Ferry', look: true })
+  assert.deepEqual(reply.lines, ['4800 Ferry Desk "Timetable" @0,0 400×300 front', '4802 Ferry Desk "Fares" @0,0 400×300 own'])
+  assert.deepEqual(orientHead(reply.orient), { window: 4802, rule: 'own', others: [{ window: 4800 }] })
+  assert.deepEqual([reply.orient.ax?.window, reply.orient.look?.path, reply.orient.policy?.may['act.background']], [4802, SHOT, 'allow'])
+  assert.deepEqual([helper.of('capture').map(f => [f.target.window, f.annotate]), helper.of('ax_tree').map(f => f.window)], [[[4802, true]], [4802]])
+  assert.deepEqual([askedOf(helper, 4802), askedOf(helper, 4800)], [['capture', 'ax_tree'], []])
+  // Over MCP the picture that is attached is the own window's.
+  helper.calls.length = 0
+  const sent = (await new McpServer(rt).handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'desktop_windows', arguments: { orient: true, app: 'Ferry', look: true } } }))!.result as { content: { type: string }[]; structuredContent: Oriented }
+  assert.deepEqual([sent.content.map(c => c.type), sent.structuredContent.orient.window, helper.of('capture').map(f => f.target.window), askedOf(helper, 4800)], [['text', 'image'], 4802, [4802], []])
+
+  // No window of the app is in front, and the own one is not the first listed: it is read all the same.
+  helper.extraWindows = [at(4800, 'Timetable'), at(4802, 'Fares', mine)]
+  assert.deepEqual(await block(), { window: 4802, rule: 'own', others: [{ window: 4800 }] })
+  assert.equal(helper.of('ax_tree').at(-1)!.window, 4802)
+  // Several of its own: the one in front among them, else the first of them. Those left come first among the others.
+  helper.extraWindows = [at(4800, 'Timetable'), at(4801, 'Crew', mine), at(4802, 'Fares', { ...mine, front: true })]
+  assert.deepEqual(await block(), { window: 4802, rule: 'own', others: [{ window: 4801, own: true }, { window: 4800 }] })
+  helper.extraWindows = [at(4800, 'Timetable', { front: true }), at(4801, 'Crew', mine), at(4802, 'Fares', mine)]
+  assert.deepEqual(await block(), { window: 4801, rule: 'own', others: [{ window: 4802, own: true }, { window: 4800 }] })
+  // A window another caller holds or opened fares as the person's does, in front too: it is never ahead of an own one.
+  helper.extraWindows = [at(4800, 'Timetable', { front: true, held_by: 'agent-7' }), at(4801, 'Crew', { opened_by: openerMark('another') }), at(4802, 'Fares', mine)]
+  helper.calls.length = 0
+  assert.deepEqual(await block({ app: 'Ferry', look: true }), { window: 4802, rule: 'own', others: [{ window: 4800, heldBy: 'agent-7' }, { window: 4801 }] })
+  assert.deepEqual([askedOf(helper, 4802), askedOf(helper, 4800), askedOf(helper, 4801)], [['capture', 'ax_tree'], [], []])
+
+  // The whole way: a page opened with desktop_open is in a window of the caller's own, behind the browser window the
+  // person has in front, and an orient call for that browser reads the own one. To another caller it is not its own.
+  const pages = new PageHelper()
+  pages.extraWindows = [{ window: 4660, pid: 9, bundle: 'com.apple.Safari', app: 'Safari', title: 'Tide tables', frame: { x: 0, y: 0, width: 900, height: 700 }, onscreen: true, front: true }]
+  const launcher = { bundleOf: async () => 'com.apple.Safari', launch: async () => { throw new Error('no app is started here') } }
+  const addressProbe = { addresses: () => ['192.0.2.10'], names: () => ['harbor-mac.local'], resolve: async () => ['198.51.100.7'] }
+  const opener = await createRuntime({ helper: pages, policyPath: POLICY, caller: 'tester', launcher, addressProbe })
+  const opened = await callTool(opener, 'desktop_open', { url: 'https://example.com/a' }) as { window: number }
+  pages.calls.length = 0
+  const own = await callTool(opener, 'desktop_windows', { orient: true, app: 'Safari', look: true }) as Oriented
+  assert.deepEqual([opened.window, orientHead(own.orient), own.orient.ax?.window], [70, { window: 70, rule: 'own', others: [{ window: 4660 }] }, 70])
+  assert.deepEqual([askedOf(pages, 70), askedOf(pages, 4660)], [['capture', 'ax_tree'], []])
+  const visitor = { ...opener, caller: { id: 'visitor', name: 'visitor' } }
+  const theirs = await callTool(visitor, 'desktop_windows', { orient: true, app: 'Safari' }) as Oriented
+  assert.deepEqual(orientHead(theirs.orient), { window: 4660, rule: 'front', own: false, others: [{ window: 70 }] })
+  for (const made of [rt, opener]) await made.session.close()
+})
+
+test('with no window of its own on screen an orient call reads the one in front or the first as before and says that it is not the caller\'s, and the others say which are its own, which it holds and which another caller holds', async () => {
+  const { helper, rt, orient } = await ferry()
+  const at = (window: number, title: string, extra: object = {}) => ({ ...FERRY, window, title, frame: { x: 0, y: 0, width: 400, height: 300 }, ...extra })
+  const mine = { opened_by: openerMark('tester') }
+  const block = async (args?: Record<string, unknown>, as: Runtime = rt) => orientHead((await callTool(as, 'desktop_windows', { orient: true, app: 'Ferry', ...args }) as Oriented).orient)
+
+  // No window of the caller's own: the one in front as before, else the first, and the block says it is not the caller's.
+  helper.extraWindows = [at(4802, 'Fares'), at(4800, 'Timetable', { front: true })]
+  assert.deepEqual(await block(), { window: 4800, rule: 'front', own: false, others: [{ window: 4802 }] })
+  assert.equal(helper.of('ax_tree').at(-1)!.window, 4800)
+  helper.extraWindows = [at(4802, 'Fares'), at(4800, 'Timetable')]
+  assert.deepEqual(await block(), { window: 4802, rule: 'first', own: false, others: [{ window: 4800 }] })
+  assert.deepEqual(await block({ titleContains: 'timetable' }), { window: 4800, rule: 'first', own: false })
+  // One another caller opened is not this caller's own, in front or among the others.
+  helper.extraWindows = [at(4800, 'Timetable', { front: true, opened_by: openerMark('another') }), at(4802, 'Fares', { opened_by: openerMark('a third') })]
+  assert.deepEqual(await block(), { window: 4800, rule: 'front', own: false, others: [{ window: 4802 }] })
+  // Its own window that is minimized or off screen is not read, as no such window is. Its line still says whose it is.
+  helper.extraWindows = [at(4800, 'Timetable', { front: true }), at(4801, 'Crew', { ...mine, minimized: true, onscreen: false }), at(4803, 'Berths', { ...mine, onscreen: false })]
+  const away = await orient()
+  assert.deepEqual(orientHead(away.orient), { window: 4800, rule: 'front', own: false })
+  assert.deepEqual(away.lines.slice(1), ['4801 Ferry Desk "Crew" @0,0 400×300 minimized offscreen own', '4803 Ferry Desk "Berths" @0,0 400×300 offscreen own'])
+
+  // Who holds a window, as the helper's list names a holder: the caller itself, or another caller by that name.
+  helper.extraWindows = [at(4800, 'Timetable', { front: true, held_by: 'tester' }), at(4801, 'Crew', { held_by: 'agent-7' }), at(4802, 'Fares', { held_by: 'tester' }), at(4803, 'Berths')]
+  assert.deepEqual(await block(), { window: 4800, rule: 'front', own: false, held: true, others: [{ window: 4801, heldBy: 'agent-7' }, { window: 4802, held: true }, { window: 4803 }] })
+  // The one that is read says it of itself too: another caller's lease is in the way of an act there.
+  helper.extraWindows = [at(4800, 'Timetable', { front: true, held_by: 'agent-7' }), at(4802, 'Fares')]
+  assert.deepEqual(await block(), { window: 4800, rule: 'front', own: false, heldBy: 'agent-7', others: [{ window: 4802 }] })
+  helper.extraWindows = [at(4800, 'Timetable', { front: true }), at(4802, 'Fares', { ...mine, held_by: 'agent-7' }), at(4803, 'Berths', { ...mine, held_by: 'tester' })]
+  assert.deepEqual(await block(), { window: 4802, rule: 'own', heldBy: 'agent-7', others: [{ window: 4803, own: true, held: true }, { window: 4800 }] })
+
+  // And as the session knows it, where the list names no holder: a lease this caller took, and one that another
+  // caller of the same session took. Each of the two is told its own as held and the other's by name, the name a
+  // list of windows gives a holder (its id), as on the last window, which the list says the second caller holds.
+  helper.extraWindows = [at(4800, 'Timetable', { front: true }), at(4801, 'Crew'), at(4802, 'Fares'), at(4803, 'Berths', { held_by: 'second' })]
+  const second = { ...rt, caller: { id: 'second', name: 'Second caller' } }
+  await callTool(rt, 'desktop_lease', { window: 4801, action: 'hold' })
+  await callTool(second, 'desktop_lease', { window: 4802, action: 'hold' })
+  assert.deepEqual(await block(), { window: 4800, rule: 'front', own: false, others: [{ window: 4801, held: true }, { window: 4802, heldBy: 'second' }, { window: 4803, heldBy: 'second' }] })
+  assert.deepEqual(await block({}, second), { window: 4800, rule: 'front', own: false, others: [{ window: 4801, heldBy: 'tester' }, { window: 4802, held: true }, { window: 4803, held: true }] })
+  // Two callers whose ids a list shows alike: the session tells them apart by the id itself, so neither is told
+  // that it holds what the other does.
+  const alike = (end: string) => ({ ...rt, caller: { id: 'harbour-agent-'.padEnd(40, '0') + end, name: `Harbour agent ${end}` } })
+  const [one, two] = [alike('a'), alike('b')]
+  assert.equal(shown(one.caller.id), shown(two.caller.id))
+  helper.extraWindows = [at(4800, 'Timetable', { front: true, held_by: shown(two.caller.id) }), at(4803, 'Berths', { held_by: shown(one.caller.id) })]
+  await callTool(two, 'desktop_lease', { window: 4800, action: 'hold' })
+  await callTool(one, 'desktop_lease', { window: 4803, action: 'hold' })
+  assert.deepEqual(await block({}, one), { window: 4800, rule: 'front', own: false, heldBy: shown(two.caller.id), others: [{ window: 4803, held: true }] })
+  assert.deepEqual(await block({}, two), { window: 4800, rule: 'front', own: false, held: true, others: [{ window: 4803, heldBy: shown(one.caller.id) }] })
+
+  // More than eight others: the caller's own come first, so the count that cuts the list takes them last.
+  helper.extraWindows = Array.from({ length: 12 }, (_, i) => at(4810 + i, `Deck ${i}`, i === 3 ? { front: true } : i >= 10 ? mine : {}))
+  const many = await orient()
+  assert.deepEqual([many.orient.window, many.orient.rule, many.orient.others, many.orient.othersMore],
+    [4820, 'own', [{ window: 4821, own: true }, ...[4810, 4811, 4812, 4813, 4814, 4815, 4816].map(window => ({ window }))], 3])
+
+  // The skill says what the fields mean, and what to do in a browser window that is not the caller's own.
+  const skill = skillSource.replace(/\s+/g, ' ')
+  for (const words of [
+    'a window you opened yourself when one fits, else the window in front when it fits, else the first on screen',
+    'With `front` or `first` it says `own: false`: you did not open that window. In a browser it is then the person\'s or another caller\'s, and so are the pages in it, so open a page of your own (`desktop_open` with `url`) and work there',
+    '`others` lists the rest that fit, yours first, each with its `window` number and `own: true` on one you opened',
+    '`held: true` means that you hold its lease and `heldBy` names another caller that does',
+    'An orient call for the browser reads a window of yours before the one in front (`rule: "own"`), and where it read another it says `own: false`',
+  ]) assert.ok(skill.includes(words), words)
+  await rt.session.close()
 })
 
 test('an orient call says a blocker in full, the wall of the page in that window too, and its caller counts as told', async () => {

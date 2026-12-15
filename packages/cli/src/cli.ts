@@ -41,9 +41,13 @@ Commands
                                         "App", held by "caller" and own (a browser window this caller opened with
                                         open --url). No bundle id or pid
                                         --orient with --app or --title-contains also reads the best window in the same
-                                        call: the one in front when it fits, else the first on screen and not minimized,
-                                        an app's own window before a status item. The listing is lines, and orient has
-                                        window, rule (front or first), others (the rest on screen that fit), any blocker
+                                        call: a window this caller opened itself when one fits (own), else the one in
+                                        front when it fits, else the first on screen and not minimized, an app's own
+                                        window before a status item. The listing is lines, and orient has window, rule
+                                        (own, front or first), own: false when the window is not this caller's (it and
+                                        what is open in it are the person's or another caller's), held when this caller
+                                        holds its lease or heldBy when another does, others (the rest on screen that
+                                        fit, this caller's first, each with window, own, held or heldBy), any blocker
                                         in full, down (the backends that are not available, each with why), policy (the
                                         profile, and may: allow, prompt or deny for each action class in that app with
                                         the person idle; idleOnlyForeground when the foreground is given only then) and

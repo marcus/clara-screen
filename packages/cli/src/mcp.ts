@@ -260,7 +260,7 @@ export const TOOLS: readonly ToolDef[] = [
   },
   {
     name: 'desktop_windows',
-    description: 'List windows: number, app, bundle, title, frame. Start here. If only attached pages answered, nativeError says why. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive). orient: true with app or titleContains also reads the best window (the one in front, else the first on screen) in this call: orient has window, others that fit, any blocker, down (backends), policy (may: what each action class may do there) and ax, a first desktop_ax read. A part that failed has error in its place.',
+    description: 'List windows: number, app, bundle, title, frame. Start here. If only attached pages answered, nativeError says why. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive). orient: true with app or titleContains also reads the best window (yours, else in front, else first on screen) in this call: orient has window, others that fit, any blocker, down (backends), policy (may: what each action class may do there) and ax, a first desktop_ax read. A part that failed has error in its place.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
       app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' },
       titleContains: { type: 'string', description: 'Only titles containing this, in any case.' },
@@ -1475,9 +1475,14 @@ function mayIn({ session, caller }: Runtime, window: Listed): { profile: string;
  * A desktop_windows call with `orient`: the listing as lines, and `orient`, one block for the best window with what
  * a caller otherwise makes three more calls for before its first act.
  *
- * The best window is the one in front on the desktop when it is among those listed, else the first listed that is on
- * screen and not minimized (the list runs front to back), an app's own window before a status item or other system
- * chrome. `rule` says which, and `others` names the rest of those on screen by number.
+ * The best window is one the caller opened itself (`own` in the list) when one is among those listed and on screen,
+ * the one in front among several. Else it is the one in front on the desktop when it is among those listed, else the
+ * first listed that is on screen and not minimized (the list runs front to back), an app's own window before a
+ * status item or other system chrome. `rule` says which (`own`, `front`, `first`), and with `front` or `first` the
+ * block says `own: false`: the window is the person's or another caller's, and so is what is open in it. `others`
+ * names the rest of those on screen, the caller's own first, each by number with `own` when the caller opened it.
+ * The best window and each of the others say `held` when the caller holds its lease and `heldBy` with the holder
+ * when another caller does.
  *
  * The block is built from calls that exist, each made as a caller makes it: desktop_health for the backends that are
  * down and any blocker, desktop_ax for the first read, desktop_look for the picture. So each passes policy, is
@@ -1493,11 +1498,30 @@ function mayIn({ session, caller }: Runtime, window: Listed): { profile: string;
 async function orientIn(runtime: Runtime, windows: readonly Listed[], metadata: Record<string, unknown>, look: boolean, cancelled?: AbortSignal): Promise<unknown> {
   const { session, registry, caller } = runtime
   const shown = windows.filter(w => w.onScreen !== false && !w.minimized)
-  const best = shown.find(w => w.front) ?? shown.find(w => !w.systemChrome) ?? shown[0]
+  // A window the caller opened itself comes before every other, the one in front among them or else the first. The
+  // window in front on the desktop is the person's, and so is the first of a list that runs front to back: either
+  // is read only where the caller has none of its own on screen, and the block then says that it is not the caller's.
+  const mine = shown.filter(w => w.own)
+  const best = mine.find(w => w.front) ?? mine[0] ?? shown.find(w => w.front) ?? shown.find(w => !w.systemChrome) ?? shown[0]
   let head: Record<string, unknown>
   if (best) {
-    const others = shown.filter(w => w !== best).map(w => w.window)
-    head = { window: best.window, rule: best.front ? 'front' : 'first', ...(others.length ? { others: others.slice(0, MAX_ORIENT_OTHERS) } : {}), ...(others.length > MAX_ORIENT_OTHERS ? { othersMore: others.length - MAX_ORIENT_OTHERS } : {}) }
+    // Whose lease a window is under. The session knows the leases of its own callers by id, and the helper's list
+    // names the holder of every other as it shows one.
+    const me = listedAs(caller)
+    const hold = (w: Listed): { held?: true; heldBy?: string } => {
+      const lease = session.leases.get(w.window)
+      if (lease ? lease.caller.id === caller.id : w.heldBy === me) return { held: true }
+      const other = lease ? listedAs(lease.caller) : w.heldBy
+      return other ? { heldBy: other } : {}
+    }
+    // The rest say which are the caller's own, which it holds and which another caller holds. Its own come first,
+    // so that the count that cuts the list takes them last.
+    const rest = shown.filter(w => w !== best)
+    const others = [...rest.filter(w => w.own), ...rest.filter(w => !w.own)].map(w => ({ window: w.window, ...(w.own ? { own: true } : {}), ...hold(w) }))
+    head = {
+      window: best.window, rule: best.own ? 'own' : best.front ? 'front' : 'first', ...(best.own ? {} : { own: false }), ...hold(best),
+      ...(others.length ? { others: others.slice(0, MAX_ORIENT_OTHERS) } : {}), ...(others.length > MAX_ORIENT_OTHERS ? { othersMore: others.length - MAX_ORIENT_OTHERS } : {}),
+    }
   } else if (!windows.length) {
     head = { reason: 'no_window', message: 'no window fits, so none was read. desktop_open starts an app that is not running' }
   } else {
