@@ -5954,7 +5954,7 @@ public final class Runner<P: Platform> {
   /// answer for both: which window to look at before it sends the rest. A key window that does not stand in front
   /// of `w` is not named, and neither is another app that came forward. The windows in front are read once, and
   /// only for this refusal: a look that finds the keyboard where it was reads nothing more than it did.
-  private func keysWentTo(_ w: WindowInfo, _ elsewhere: (named: Bool, keyWindow: UInt32?, dialog: Blocker?)?) -> Blocker? {
+  private func keysWentTo(_ w: WindowInfo, _ elsewhere: (keyWindow: UInt32?, dialog: Blocker?)?) -> Blocker? {
     if let dialog = elsewhere?.dialog { return dialog }
     guard let k = elsewhere?.keyWindow else { return nil }
     return Blocker.holdingKeys(platform.blockers(w), keyWindow: k)
