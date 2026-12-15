@@ -801,37 +801,61 @@ enum AX {
 
   // MARK: Chromium and Electron expose web content only when asked.
 
-  private static let enabledLock = NSLock()
-
   typealias Kind = AppKind
 
-  private static var kinds: [pid_t: Kind] = [:]
+  /// The kind of every app that was asked about, by process and launch.
+  static let kinds: AppKinds = {
+    let kinds = AppKinds()
+    kinds.trace = { log($0) }
+    return kinds
+  }()
 
-  /// The kind of the app that a process is, by the rules of AppKindRules: its bundle identifier, the keys of its
-  /// Info.plist, and a known web engine among its own frameworks or among those of a helper app it keeps. Cached
-  /// per pid: a bundle is read once for each process.
+  /// The kind that holds for the app that a process is, by the rules of AppKindRules: its bundle identifier, the
+  /// keys of its Info.plist, and a known web engine among its own frameworks or among those of a helper app it
+  /// keeps. The bundle is read once for each launch of a process, on a thread of its own, and the caller waits for
+  /// it no longer than AppKindRules.readCeiling: an app whose bundle has not answered by then is taken by its
+  /// identifier alone until it has. An app that only the rule for a helper app marks is an AppKit app here until a
+  /// read came to a page in one of its windows (`sawPage`).
   static func kind(pid: pid_t) -> Kind {
-    if let k = enabledLock.withLock({ kinds[pid] }) { return k }
-    let k = classify(pid: pid)
-    enabledLock.withLock { kinds[pid] = k }
-    return k
+    kinds.kind(pid: pid, launch: launch(pid)) {
+      guard let app = NSRunningApplication(processIdentifier: pid) else { return AppKinds.Facts(identifier: nil, read: nil) }
+      let identifier = app.bundleIdentifier
+      guard let bundle = app.bundleURL else { return AppKinds.Facts(identifier: identifier, read: nil) }
+      return AppKinds.Facts(identifier: identifier, read: { AX.reading(bundle: bundle, identifier: identifier) })
+    }
   }
 
-  private static func classify(pid: pid_t) -> Kind {
-    guard let app = NSRunningApplication(processIdentifier: pid) else { return .appKit }
-    return kind(bundle: app.bundleURL, identifier: app.bundleIdentifier)
+  /// When a process started, in microseconds: what tells one launch from a later one that got the same process
+  /// id. 0 for a process that is gone.
+  static func launch(_ pid: pid_t) -> UInt64 {
+    var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.stride
+    var name = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    guard sysctl(&name, UInt32(name.count), &info, &size, nil, 0) == 0, size > 0 else { return 0 }
+    let at = info.kp_proc.p_un.__p_starttime
+    return UInt64(bitPattern: Int64(at.tv_sec)) &* 1_000_000 &+ UInt64(bitPattern: Int64(at.tv_usec))
   }
 
-  /// The kind of the app whose bundle lies at `bundle`. What AppKindRules asks for is read off the disk here, each
-  /// path taken from the bundle's root: whether something lies there, and the names in one folder, which is not
-  /// walked. A process with no bundle is told by its identifier alone.
-  static func kind(bundle: URL?, identifier: String?) -> Kind {
-    let fm = FileManager.default
-    return AppKindRules.classify(
+  /// A read of `w` came to a web area. For an app that only the rule for a helper app marks, that is what shows
+  /// that it draws pages itself: from here on it is asked for its pages as any Chromium or Electron app is.
+  static func sawPage(in w: WindowInfo) {
+    guard kinds.sawPage(pid: w.pid, launch: launch(w.pid)) else { return }
+    log("web content: \(w.app) (pid \(w.pid)) keeps a web engine in a helper app and has shown a page; it is asked for its pages from now on")
+  }
+
+  /// The kind that the bundle at `bundle` says, whatever holds for a process that runs from it.
+  static func kind(bundle: URL?, identifier: String?) -> Kind { reading(bundle: bundle, identifier: identifier).kind }
+
+  /// What the bundle at `bundle` says of its app. What AppKindRules asks for is read off the disk here, each path
+  /// taken from the bundle's root: whether a folder lies there, and the folders in one folder, which is not walked
+  /// (BundleDisk, which follows no link out of the bundle). The Info.plist is Foundation's to find and read. A
+  /// process with no bundle is told by its identifier alone.
+  static func reading(bundle: URL?, identifier: String?) -> AppKindRules.Reading {
+    let disk = bundle.map { BundleDisk(root: $0.path) }
+    return AppKindRules.reading(
       identifier: identifier,
-      plist: bundle.flatMap { Bundle(url: $0)?.infoDictionary } ?? [:],
-      exists: { path in bundle.map { fm.fileExists(atPath: $0.appendingPathComponent(path).path) } ?? false },
-      list: { path in bundle.flatMap { try? fm.contentsOfDirectory(atPath: $0.appendingPathComponent(path).path) } ?? [] })
+      plist: { bundle.flatMap { Bundle(url: $0)?.infoDictionary } ?? [:] },
+      exists: { disk?.isFolder($0) ?? false },
+      list: { disk?.folders(in: $0) ?? [] })
   }
 
   /// The live side of WebContent: the application element's two flags, read and written, and a bounded look for a

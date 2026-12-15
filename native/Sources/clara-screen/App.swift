@@ -409,6 +409,7 @@ final class Helper {
       let source = RecordingSource(LiveAX(focused: AX.focusedElement(pid: w.pid)))
       let res = AXTree.render(root: El(e: root), source: source, clip: w.frame, maxBytes: AXTree.byteBudget(r.int("max_bytes")), maxDepth: 40,
                               options: AXTree.Options(inline: true)) { self.refs.ref(for: $0, window: wid, info: source.last($0)) }
+      if res.webAreas > 0 { AX.sawPage(in: w) }
       let targets = res.marks.filter { $0.frame.intersects(shot.frame) }
         .map { (ref: $0.ref, rect: Marks.toPixels($0.frame, frame: shot.frame, scale: shot.scale)) }
       if let marked = Capture.annotate(image, targets: targets, pixelsPerPoint: CGFloat(shot.scale)) { image = marked }
@@ -631,6 +632,8 @@ final class Helper {
                           above: above) {
         self.refs.ref(for: $0, window: wid, info: $1)
       }
+      // A page in the tree is what shows that an app marked only by a web engine in a helper app draws pages itself.
+      if res.webAreas > 0 { AX.sawPage(in: w) }
     }
     let surfaces: [JSON] = res.surfaces.map { s in
       var j: JSON = ["ref": s.ref, "role": s.info.role, "label": AXTree.displayLabel(s.info)]

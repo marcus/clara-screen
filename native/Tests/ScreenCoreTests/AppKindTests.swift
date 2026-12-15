@@ -18,23 +18,38 @@ final class AppKindTests: XCTestCase {
   private var asked: [String] = []
   private var listed: [String] = []
 
+  /// How often the Info.plist was read by the last call of `reading`.
+  private var plistReads = 0
+
+  private func exists(in bundle: FakeBundle) -> (String) -> Bool {
+    { path in
+      self.asked.append(path)
+      return bundle.paths.contains { $0 == path || $0.hasPrefix(path + "/") }
+    }
+  }
+
+  private func list(in bundle: FakeBundle) -> (String) -> [String] {
+    { folder in
+      self.listed.append(folder)
+      var names: [String] = []
+      for path in bundle.paths where path.hasPrefix(folder + "/") {
+        let name = String(path.dropFirst(folder.count + 1).prefix { $0 != "/" })
+        if !names.contains(name) { names.append(name) }
+      }
+      return bundle.listedBackwards ? names.reversed() : names
+    }
+  }
+
   private func kind(_ bundle: FakeBundle) -> AppKind {
     asked = []; listed = []
-    return AppKindRules.classify(
-      identifier: bundle.identifier, plist: bundle.plist,
-      exists: { path in
-        self.asked.append(path)
-        return bundle.paths.contains { $0 == path || $0.hasPrefix(path + "/") }
-      },
-      list: { folder in
-        self.listed.append(folder)
-        var names: [String] = []
-        for path in bundle.paths where path.hasPrefix(folder + "/") {
-          let name = String(path.dropFirst(folder.count + 1).prefix { $0 != "/" })
-          if !names.contains(name) { names.append(name) }
-        }
-        return bundle.listedBackwards ? names.reversed() : names
-      })
+    return AppKindRules.classify(identifier: bundle.identifier, plist: bundle.plist, exists: exists(in: bundle), list: list(in: bundle))
+  }
+
+  /// What the bundle says, with the mark of the rule for a helper app, its Info.plist read only when it is asked for.
+  private func reading(_ bundle: FakeBundle) -> AppKindRules.Reading {
+    asked = []; listed = []; plistReads = 0
+    return AppKindRules.reading(identifier: bundle.identifier, plist: { self.plistReads += 1; return bundle.plist },
+                                exists: exists(in: bundle), list: list(in: bundle))
   }
 
   /// A helper app of the made-up app, with one thing in its own frameworks.
@@ -136,5 +151,67 @@ final class AppKindTests: XCTestCase {
     XCTAssertEqual(kind(FakeBundle()), .appKit)
     XCTAssertEqual(listed, ["Contents/Helpers"])
     XCTAssertEqual(asked.count, 2)
+  }
+
+  // MARK: what the rule for a helper app finds is marked, and the reads are bounded
+
+  func testOnlyTheRuleForAHelperAppMarksWhatItFinds() {
+    typealias Reading = AppKindRules.Reading
+    XCTAssertEqual(reading(FakeBundle(paths: [helper("Ferry Web", holds: embedded)])), Reading(kind: .chromium, byHelperAlone: true))
+    XCTAssertEqual(reading(FakeBundle(paths: [helper("Ferry Web", holds: electron)])), Reading(kind: .electron, byHelperAlone: true))
+    // Every other rule says what the app itself is, with or without such a helper app beside it.
+    let engine = [helper("Ferry Web", holds: embedded)]
+    let told: [(FakeBundle, AppKind)] = [
+      (FakeBundle(identifier: AppKindRules.chromiumPrefixes[0]), .chromium),
+      (FakeBundle(identifier: AppKindRules.chromiumPrefixes[0], paths: engine), .chromium),
+      (FakeBundle(plist: ["NSPrincipalClass": "AtomApplication"], paths: engine), .electron),
+      (FakeBundle(plist: ["ElectronAsarIntegrity": [:] as [String: Any]]), .electron),
+      (FakeBundle(paths: ["Contents/Frameworks/\(embedded)"]), .chromium),
+      (FakeBundle(paths: engine + ["Contents/Frameworks/\(electron)"]), .electron),
+      (FakeBundle(plist: ["UIDeviceFamily": [2]], paths: engine), .catalyst),
+      (FakeBundle(), .appKit),
+      (FakeBundle(paths: [helper("Ferry Charts", holds: "Ferry Charts.framework")]), .appKit),
+    ]
+    for (bundle, expected) in told { XCTAssertEqual(reading(bundle), Reading(kind: expected), "\(bundle.identifier ?? "") \(bundle.paths)") }
+    // The kind alone is what `classify` gives, as before.
+    XCTAssertEqual(kind(FakeBundle(paths: engine)), .chromium)
+  }
+
+  func testABrowserKnownByItsIdentifierCostsNoLookAtItsBundle() {
+    // Everything in this bundle would say something else, were it looked at.
+    let browser = FakeBundle(identifier: AppKindRules.chromiumPrefixes[1] + ".canary", plist: ["UIDeviceFamily": [2]],
+                             paths: ["Contents/Frameworks/\(electron)", helper("Ferry Web", holds: electron)])
+    XCTAssertEqual(reading(browser), AppKindRules.Reading(kind: .chromium))
+    XCTAssertEqual(plistReads, 0, "its Info.plist was not read")
+    XCTAssertEqual(asked, [])
+    XCTAssertEqual(listed, [])
+    // Any other app has its Info.plist read once, whatever rule then fits.
+    for bundle in [FakeBundle(), FakeBundle(plist: ["ElectronAsarIntegrity": [:] as [String: Any]]),
+                   FakeBundle(paths: [helper("Ferry Web", holds: embedded)])] {
+      _ = reading(bundle)
+      XCTAssertEqual(plistReads, 1)
+    }
+  }
+
+  func testAFolderIsNamedOnlyAsFarAsTheMostNamesItMayHold() {
+    XCTAssertEqual(AppKindRules.helperEntries, 256)
+    var pulls = 0
+    /// Gives `count` names and then says that there are no more.
+    func folder(of count: Int) -> () -> String? {
+      pulls = 0
+      return {
+        pulls += 1
+        return pulls > count ? nil : "Helper \(pulls).app"
+      }
+    }
+    XCTAssertEqual(AppKindRules.names(most: 3, next: folder(of: 0)), [])
+    XCTAssertEqual(AppKindRules.names(most: 3, next: folder(of: 3)), ["Helper 1.app", "Helper 2.app", "Helper 3.app"])
+    XCTAssertEqual(pulls, 4, "three names and the end")
+    XCTAssertNil(AppKindRules.names(most: 3, next: folder(of: 4)), "one name too many: the folder is not looked into")
+    XCTAssertEqual(pulls, 4, "found out at the fourth name")
+    XCTAssertNil(AppKindRules.names(most: 3, next: folder(of: 5000)))
+    XCTAssertEqual(pulls, 4, "and not at the folder's end")
+    XCTAssertNil(AppKindRules.names(most: 0, next: folder(of: 1)))
+    XCTAssertEqual(pulls, 1)
   }
 }
