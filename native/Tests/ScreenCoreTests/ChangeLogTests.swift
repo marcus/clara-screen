@@ -318,16 +318,29 @@ final class ChangeLogTests: XCTestCase {
     log.end(window: 7)
     clock.t += 0.02
     log.begin(window: 7, pid: 1)
-    let cursor = try log.read(window: 7, after: nil).seq
+    var told = 0
+    log.onDirty = { _, _, _ in told += 1 }
+    let cursor = try log.read(window: 7, after: nil, client: "a").seq
     clock.t += 0.01
+    // What ended before this log began is not this log's.
     log.append(ChangeNote(kind: .value, first: queued, last: queued), window: 7)
-    log.append(ChangeNote(kind: .selection, count: 2, first: queued, last: clock.t), window: 7)
-    let read = try log.read(window: 7, after: cursor)
+    var read = try log.read(window: 7, after: cursor)
     XCTAssertEqual(read.heard, 0)
     XCTAssertEqual(read.seq, cursor)
     XCTAssertTrue(read.entries.isEmpty)
+    XCTAssertEqual(told, 0)
+    // What began before it and ended in it cannot be split. It is one change at its last time: how often the
+    // element changed before the log is not told, and the change the caller's cursor waits for is not lost.
+    log.append(ChangeNote(kind: .selection, count: 5, first: queued, last: clock.t), window: 7)
+    read = try log.read(window: 7, after: cursor)
+    XCTAssertEqual(read.entries.map(\.kind), [.selection])
+    XCTAssertEqual(read.entries.first?.count, 1)
+    XCTAssertNil(read.entries.first?.json["span_ms"])
+    XCTAssertEqual(read.entries.first?.json["mono_ms"] as? Int, Int((clock.t * 1000).rounded()))
+    XCTAssertEqual(read.heard, 1)
+    XCTAssertEqual(told, 1, "the connection that was answered is told of it")
     log.append(ChangeNote(kind: .value, first: clock.t, last: clock.t), window: 7)
-    XCTAssertEqual(try log.read(window: 7, after: cursor).heard, 1)
+    XCTAssertEqual(try log.read(window: 7, after: cursor).heard, 2)
   }
 
   func testNothingIsLoggedForAWindowWithoutALease() throws {
@@ -800,6 +813,55 @@ final class ChangeLogTests: XCTestCase {
     watch.gone(client: "b", window: 10)
     XCTAssertTrue(watch.log.windows.isEmpty)
     XCTAssertTrue(watch.observed.isEmpty)
+  }
+
+  func testAConnectionThatAsksAsTheLastOtherOneGoesOrIsRefusedKeepsTheLog() throws {
+    let source = FakeSource()
+    let watch = ChangeWatch(log: makeLog(), source: source, own: 99)
+    var told: [String] = []
+    watch.log.onDirty = { clients, _, _ in told += clients }
+    let cursor = try watch.answer(window: 10, pid: 5, after: nil, timeout: 0, client: "a") { true }.seq
+    watch.log.append(note(.value, element: 1), window: 10)
+    XCTAssertEqual(told, ["a"])
+    source.calls = []
+    // "b" asks, and "a", the only one that had asked, goes away in the middle of that call: after the log was
+    // looked up for "b" and before "b" is answered. `held` is asked exactly there, so the test acts from it.
+    var asked = 0
+    let reply = try watch.answer(window: 10, pid: 5, after: cursor, timeout: 0, client: "b") {
+      asked += 1
+      if asked == 2 { watch.gone(client: "a") }
+      return true
+    }
+    XCTAssertEqual(asked, 2)
+    // "b" counted as asking from its request on, so the log was kept for it: it is answered from the log "a"
+    // began, with all of it, and is not told that a window whose lease holds is not watched.
+    XCTAssertFalse(reply.gap)
+    XCTAssertEqual(reply.entries.map(\.kind), [.value])
+    XCTAssertEqual(source.calls, [])
+    XCTAssertEqual(watch.log.windows, [10])
+    XCTAssertEqual(watch.observed, [5])
+    // Counted is not armed: "b" was told nothing before its own answer, and is told once after it.
+    XCTAssertEqual(told, ["a"])
+    watch.log.append(note(.focus, element: 2), window: 10)
+    XCTAssertEqual(told, ["a", "b"])
+    // The same when the other connection is refused for the window in that moment (its rules hide the app).
+    asked = 0
+    let again = try watch.answer(window: 10, pid: 5, after: reply.seq, timeout: 0, client: "c") {
+      asked += 1
+      if asked == 2 { watch.gone(client: "b", window: 10) }
+      return true
+    }
+    XCTAssertEqual(again.entries.map(\.kind), [.focus])
+    XCTAssertEqual(watch.log.windows, [10])
+    XCTAssertEqual(source.calls, [])
+    // With nobody else asking, the one that goes takes the log with it, as before.
+    watch.gone(client: "c")
+    XCTAssertEqual(watch.log.windows, [])
+    XCTAssertEqual(watch.observed, [])
+    XCTAssertEqual(source.calls, ["ignore 10 of 5", "detach 5"])
+    // A window that has no log counts nobody.
+    watch.log.ask(client: "c", window: 10)
+    XCTAssertEqual(watch.log.windows, [])
   }
 
   func testALogEndsWhenTheLastConnectionThatAskedIsGone() throws {
