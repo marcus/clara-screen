@@ -47,6 +47,8 @@ Names that differ only by a number at the end get different colours, twelve in a
 
 Sessions that share a name share a colour and a cursor. To tell two sessions of one client apart, give each its own `--caller`. A policy file that binds a caller by name covers only that name, so bind the new one too. A server started without `--caller` or `CLARA_SCREEN_CALLER` is named after its client and its process number, so it does not keep a colour from one start to the next.
 
+To bind a server to a profile in a policy file, start it with a name, by `--caller` or `CLARA_SCREEN_CALLER`, and bind that name. A server that was started with a name keeps it, whatever the name is and whatever its client calls itself. The name a client gives itself when it connects is that client’s own word: a profile bound to such a name would restrict nothing that the client could not undo by giving another name, and the process number beside it is new at every start. The binding that holds is the name the server is started with.
+
 To choose a colour, add `--colour` with a hex value such as `#2f6fd0` to the arguments, or set `CLARA_SCREEN_COLOUR`. The spellings `--color` and `CLARA_SCREEN_COLOR` work too. A value that is not a hex colour is refused on the command line. From the environment it is ignored, and `desktop_health` and `desktop_policy` list a warning.
 
 ## Results

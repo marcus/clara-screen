@@ -2068,6 +2068,88 @@ test('an MCP client that names itself becomes the caller, with the colour for it
   } finally { if (saved !== undefined) process.env.CLARA_SCREEN_CALLER = saved }
 })
 
+test('a server that was started with a caller name keeps it when its client names itself, and with it the profile a policy file binds to that name', async () => {
+  // A policy file of our own. It binds the name a host gave its server to the profile that sends nothing.
+  const bound = join(scratch, 'policy-bound.json')
+  writeFileSync(bound, JSON.stringify({ version: 1, callers: { 'cli-ops': 'readonly' } }))
+  const hello = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-client', version: '1' } } }
+  const start = async (options: object) => {
+    const helper = new MemoryHelper()
+    const rt = await createRuntime({ helper, policyPath: bound, ...options })
+    const server = new McpServer(rt)
+    await server.handle(hello)
+    return { helper, rt, server }
+  }
+  // The caller once the client has named itself, what the server then says of its policy, and what an act comes to.
+  const served = async (options: object) => {
+    const { helper, rt, server } = await start(options)
+    const tool = async (name: string, args: object) => ((await server.handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } }))!.result as { structuredContent: any }).structuredContent
+    const shown = await tool('desktop_policy', { action: 'show' })
+    const act = await tool('desktop_act', { act: 'type', window: 11, text: 'hello' })
+    return { caller: rt.caller, shown: [shown.caller, shown.profile.name, shown.source], act: act.error?.code ?? 'sent', sent: helper.of('act').length }
+  }
+  const saved = process.env.CLARA_SCREEN_CALLER
+  delete process.env.CLARA_SCREEN_CALLER
+  try {
+    const ops = { caller: { id: 'cli-ops', name: 'cli-ops', colour: callerColour('cli-ops') }, shown: ['cli-ops', 'readonly', 'caller'], act: 'policy_denied', sent: 0 }
+    // Named by the option, as a host that embeds the server gives it and as `--caller` on its command line comes to.
+    assert.deepEqual(await served({ caller: 'cli-ops' }), ops)
+    assert.deepEqual(await served(serverOptionsFromArgv(['--caller', 'cli-ops'])), ops)
+    // Named by the variable.
+    process.env.CLARA_SCREEN_CALLER = 'cli-ops'
+    assert.deepEqual(await served({}), ops)
+    delete process.env.CLARA_SCREEN_CALLER
+    // Nobody named this one. It takes its client's name as before, and the file binds nothing to that.
+    const id = `mcp-test-client-${process.pid}`
+    assert.deepEqual(await served({}), { caller: { id, name: 'test-client', colour: callerColour(id) }, shown: [id, 'concurrent', 'default'], act: 'sent', sent: 1 })
+
+    // A name that is given and holds nothing is read as it was: the option with nothing after it is no command
+    // line, an empty variable is no name, and an empty name that a host hands over is the name, and kept.
+    for (const argv of [['--caller', ''], ['--caller=']]) assert.throws(() => serverOptionsFromArgv(argv), (e: unknown) => e instanceof OptionError && e.message === '--caller needs a value', argv.join(' '))
+    process.env.CLARA_SCREEN_CALLER = ''
+    assert.equal((await start({})).rt.caller.id, id)
+    delete process.env.CLARA_SCREEN_CALLER
+    assert.deepEqual((await start({ caller: '' })).rt.caller, { id: '', name: '', colour: callerColour('') })
+  } finally { if (saved === undefined) delete process.env.CLARA_SCREEN_CALLER; else process.env.CLARA_SCREEN_CALLER = saved }
+})
+
+test('a client is named once: introduced again under another name it keeps the first, and no caller that is on the runtime after that is renamed', async () => {
+  const introduce = (server: McpServer, name: string) => server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1' } } })
+  // A server that nobody named, with the caller that was made up for it.
+  const unnamed = async () => { const rt = await createRuntime({ helper: new MemoryHelper(), policyPath: POLICY }); return { rt, server: new McpServer(rt), madeUp: rt.caller } }
+  const saved = process.env.CLARA_SCREEN_CALLER
+  delete process.env.CLARA_SCREEN_CALLER
+  try {
+    // A client whose own name begins as the made-up id does, introduced twice with two names.
+    const { rt, server, madeUp } = await unnamed()
+    const id = `mcp-cli-first-${process.pid}`
+    assert.match(madeUp.id, /^cli-/)
+    await introduce(server, 'cli-first')
+    assert.deepEqual(rt.caller, { id, name: 'cli-first', colour: callerColour(id) })
+    await introduce(server, 'cli-second')
+    assert.deepEqual(rt.caller, { id, name: 'cli-first', colour: callerColour(id) })
+    // The mark went with the rename, and it decides alone: the made-up caller itself, put back on the runtime by
+    // hand, is renamed no more.
+    rt.caller = madeUp
+    await introduce(server, 'cli-third')
+    assert.equal(rt.caller, madeUp)
+
+    // A caller that a host puts on the runtime by hand is one that somebody named, whatever its id begins with: the
+    // second one here begins as the made-up id does, and is no username with `cli-` in front.
+    const late = await unnamed()
+    for (const byHand of [{ id: 'robot', name: 'robot' }, { id: `${late.madeUp.id}-robot`, name: 'robot' }]) {
+      late.rt.caller = byHand
+      await introduce(late.server, 'test-client')
+      assert.equal(late.rt.caller, byHand, byHand.id)
+    }
+    // And a host that sets the variable in its own process after the runtime is made keeps the caller it has, as before.
+    const later = await unnamed()
+    process.env.CLARA_SCREEN_CALLER = 'named-late'
+    await introduce(later.server, 'test-client')
+    assert.equal(later.rt.caller, later.madeUp)
+  } finally { if (saved === undefined) delete process.env.CLARA_SCREEN_CALLER; else process.env.CLARA_SCREEN_CALLER = saved }
+})
+
 test('initialize negotiates a version and names the server; notifications get no reply', async () => {
   const { rt } = await runtime()
   const server = new McpServer(rt)
