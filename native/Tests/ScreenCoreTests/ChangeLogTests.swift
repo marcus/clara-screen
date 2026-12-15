@@ -790,6 +790,18 @@ final class ChangeLogTests: XCTestCase {
     XCTAssertFalse(try watch.answer(window: 11, pid: 5, after: stale.seq, timeout: 0, client: "a") { true }.gap)
   }
 
+  func testHiddenWindowStopsObservingWhenItsLastListenerIsRemoved() throws {
+    let watch = ChangeWatch(log: makeLog(), source: FakeSource(), own: 99)
+    for client in ["a", "b"] {
+      _ = try watch.answer(window: 10, pid: 5, after: nil, timeout: 0, client: client) { true }
+    }
+    watch.gone(client: "a", window: 10)
+    XCTAssertEqual(watch.log.windows, [10])
+    watch.gone(client: "b", window: 10)
+    XCTAssertTrue(watch.log.windows.isEmpty)
+    XCTAssertTrue(watch.observed.isEmpty)
+  }
+
   func testALogEndsWhenTheLastConnectionThatAskedIsGone() throws {
     let source = FakeSource()
     let watch = ChangeWatch(log: makeLog(), source: source, own: 99)

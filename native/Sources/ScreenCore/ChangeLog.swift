@@ -351,8 +351,12 @@ public final class ChangeLog: @unchecked Sendable {
   }
 
   /// A connection that may not see the window (its request was refused) is not told of it.
-  public func forget(client: String, window: UInt32) {
-    state.withLock { if let log = logs[window] { log.listeners[client] = nil } }
+  @discardableResult
+  public func forget(client: String, window: UInt32) -> Bool {
+    state.withLock {
+      guard let log = logs[window] else { return false }
+      return log.listeners.removeValue(forKey: client) != nil && log.listeners.isEmpty
+    }
   }
 
   // MARK: writing
@@ -560,6 +564,11 @@ public final class ChangeWatch: @unchecked Sendable {
     guard held() else { throw ChangeLog.notWatched(window) }
     watch(window: window, pid: pid, held: held)
     return try log.wait(window: window, after: after, timeout: timeout, client: client)
+  }
+
+  /// A hidden window loses this connection only, leaving its other listeners in place.
+  public func gone(client: String, window: UInt32) {
+    if log.forget(client: client, window: window) { unwatch(window: window) }
   }
 
   /// A connection ended. It is told nothing more, and a window it was the last to ask about is observed no longer:

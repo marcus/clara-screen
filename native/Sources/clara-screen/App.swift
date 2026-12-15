@@ -481,7 +481,7 @@ final class Helper {
     let asked = try r.changesOptions()
     guard let w = Windows.info(asked.window, systemChrome: try r.systemChrome()) else { throw ScreenError(.noWindow, "window \(asked.window) is gone") }
     if hiddenApps.contains(w.bundle) {
-      if let client { changes.forget(client: client, window: asked.window) }
+      if let client { changeWatch.gone(client: client, window: asked.window) }
       throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents")
     }
     axWatch.refresh(pid: w.pid)
