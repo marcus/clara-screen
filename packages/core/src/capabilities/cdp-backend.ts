@@ -485,6 +485,24 @@ const ROLE_TAGS = `{ button: 'button,[role=button],input[type=button],input[type
  * inside the label is a cover as before (a link, a button, another control, anything the page made focusable or
  * gave a pressable role), and so is the label of another element.
  *
+ * Three more things at the middle of `el` are no cover of it, since a press on them is a press on `el`'s own
+ * control or on what a press on `el` reaches anyway. `el` is then something that takes no press of its own (a
+ * text, an icon), or a label.
+ * - The control `el` is part of, and plain content of that control. The control is the nearest element around
+ *   `el` that takes a press, and it counts where a press on it means one thing wherever it lands (`controls` in
+ *   the script: a link, a button, the heading of a `details`, an element with the role of a button, link,
+ *   checkbox, radio button, switch, tab or menu item, and a label that has a control). So the layer a button lays
+ *   over its own text is the button.
+ * - The control that `el` labels: the field or the box of the label that `el` is, or is plain content of.
+ * - An element around `el`, where `el` takes no pointer events: the page hands every press on `el` to what is
+ *   around it, as a button does that is to hear all its own clicks and has its text take none. Only what is
+ *   around `el` counts. Anything else that shows through `el` there is a cover and is named, as before.
+ * In each case nothing that takes a press itself may lie between: a press that would pass over the link `el` is
+ * in, or land on a button inside `el`'s control, goes to something else and is a cover as before. So is what is
+ * around an element whose middle is simply not on it, as with a text that wraps onto two lines, unless that is
+ * its control. What a page script cannot see is a listener that a page added by script, so an element that only
+ * such a listener makes pressable passes for plain here.
+ *
  * `away`: the page has nothing at the point because the point is outside the viewport, where a press reaches
  * nothing the page shows. Nothing at a point inside it (a scroll bar of the page) says nothing, as before.
  */
@@ -502,6 +520,26 @@ const LOOK = `(secret => {
     const label = typeof top.closest === 'function' ? top.closest('label') : null;
     if (!label || label.control !== el) return false;
     for (let e = top; e && e !== label; e = e.parentElement) if (typeof e.matches !== 'function' || e.matches(takes)) return false;
+    return true;
+  };
+  const controls = 'a[href],button,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=switch],[role=tab],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio]';
+  const labels = e => /^label$/i.test(e.tagName || '') && !!e.control;
+  const control = e => e.matches(controls) || labels(e);
+  const plain = e => !!e && typeof e.matches === 'function' && !e.matches(takes) && !control(e);
+  const ownPart = (top, el) => {
+    if (typeof el.matches !== 'function') return false;
+    if (labels(el)) return el.control === top;
+    if (!plain(el)) return false;
+    let near = el.parentElement;
+    for (let i = 0; near !== top && plain(near) && i < 64; i++) near = near.parentElement;
+    if (!near || typeof near.matches !== 'function') return false;
+    if (near === top) {
+      if (control(top)) return true;
+      try { return getComputedStyle(el).pointerEvents === 'none'; } catch (_) { return false; }
+    }
+    if (!control(near)) return false;
+    if (labels(near) && near.control === top) return true;
+    for (let e = top, i = 0; e !== near; e = e.parentElement, i++) if (i >= 64 || !plain(e)) return false;
     return true;
   };
   return (x, y, el) => {
@@ -525,7 +563,7 @@ const LOOK = `(secret => {
     if (!top) {
       if (!(x < 0 || y < 0 || x >= innerWidth || y >= innerHeight)) return out;
       out.away = true;
-    } else if (el && el !== top && !el.contains(top) && !(deep === top && ownLabel(top, el))) {
+    } else if (el && el !== top && !el.contains(top) && !(deep === top && (ownLabel(top, el) || ownPart(top, el)))) {
       out.covered = true;
       if (hidden(deep) || hidden(top)) out.secure = true; else out.cover = said(deep);
     } else if (deep !== el && hidden(deep)) out.secure = true;
