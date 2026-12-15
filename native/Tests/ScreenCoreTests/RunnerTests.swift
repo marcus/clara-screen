@@ -63,7 +63,7 @@ final class FakeMac: Platform {
     let r = performResults[action] ?? axResult
     if r == .ok, action == "AXPress" { onPress?(e) }
     if r == .ok, action == "AXCancel", (openMenuElement == e && menuCancelCloses) || parents[e] == openMenuElement { openMenuElement = nil }
-    return input(r)
+    return input(r, .action(action))
   }
   var onPress: ((String) -> Void)?
   var setResult: AXOutcome = .ok
@@ -72,7 +72,7 @@ final class FakeMac: Platform {
   func setValue(_ e: String, _ s: String) -> AXOutcome {
     log.append("set \(e) \(s)")
     if setResult == .ok && !ignoreSetValue { values[e] = storesNewlines ? Runner<FakeMac>.normalizeLineEnds(s) : s }
-    return input(setResult)
+    return input(setResult, .write)
   }
   /// What a control holds after the first kind of value is written to it, where that is not the value: "" for a
   /// web number input, which a number empties. Such a control takes the other kind as written, unless
@@ -85,18 +85,18 @@ final class FakeMac: Platform {
     if let left = firstKindLeaves[e] {
       log.append("\(otherKind ? "set-other" : "set") \(e) \(s)")
       values[e] = otherKind ? (otherKindLeaves[e] ?? s) : left
-      return input(.ok)
+      return input(.ok, .write)
     }
     if otherKind {
       log.append("set-other \(e) \(s)")
       guard ValueCoercion.numberRoles.contains(nodes[e]?.role ?? "") else { return .unsupported("one kind of value") }
       if setResult == .ok && !ignoreSetValue { values[e] = s }
-      return input(setResult)
+      return input(setResult, .write)
     }
     if let landing = writesLandIn {
       log.append("set \(e) \(s)")
       if setResult == .ok, let there = landing(e) { values[there] = s }
-      return input(setResult)
+      return input(setResult, .write)
     }
     return setValue(e, s)
   }
@@ -115,11 +115,11 @@ final class FakeMac: Platform {
   func selectWholeText(_ e: String) -> Bool {
     log.append("select-whole \(e)")
     let took = onSelectWhole?(e) ?? false
-    if took { wholeSelected.insert(e); inputSeen = true }
+    if took { wholeSelected.insert(e); saw(.selection) }
     return took
   }
   func insertText(_ e: String, _ s: String) -> AXOutcome {
-    log.append("insert \(e) \(s)"); if insertResult == .ok { values[e, default: ""] += s }; return input(insertResult)
+    log.append("insert \(e) \(s)"); if insertResult == .ok { values[e, default: ""] += s }; return input(insertResult, .write)
   }
   /// Attribute writes: a result per attribute name (default ok), and whether the app takes an ok write.
   var attrResults: [String: AXOutcome] = [:]
@@ -140,7 +140,7 @@ final class FakeMac: Platform {
       }
       states[e] = s
     }
-    return input(r)
+    return input(r, name == "AXValue" ? .write : .attribute)
   }
   var landsWhenUncertain = false
   var headers: [String: ColumnHeaderState<String>] = [:]
@@ -176,7 +176,7 @@ final class FakeMac: Platform {
   func selectChild(_ child: String, in parent: String) -> AXOutcome {
     log.append("select-child \(child) in \(parent)")
     if selectChildResult == .ok { states[child, default: AXState()].selected = true }
-    return input(selectChildResult)
+    return input(selectChildResult, .selection)
   }
   var openMenuElement: String?
   /// Called each time the open menu is asked for, before the answer: a test opens one from here that no act opened.
@@ -194,7 +194,7 @@ final class FakeMac: Platform {
     if takesFocus.contains(e) { focused = e }
     onFocus?(e); if stealFocusOnFocus { front = 200 }; return true
   }
-  func setSelected(_ e: String) -> Bool { log.append("select \(e)"); inputSeen = true; return true }
+  func setSelected(_ e: String) -> Bool { log.append("select \(e)"); saw(.selection); return true }
   func value(_ e: String) -> String? { nodes[e]?.secure == true ? nil : values[e] }
   /// The text selected in a field. A field the test says nothing about cannot be read, as before this was asked.
   var selections: [String: String] = [:]
@@ -216,7 +216,7 @@ final class FakeMac: Platform {
   func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { candidates }
   func post(_ e: InputEvent, pid: Int32, window: WindowInfo, foreground: Bool) {
     posted.append(e); log.append(foreground ? "fg-event" : "event")
-    if case .mouse(.move, _, _, _, _, _) = e {} else { inputSeen = true }   // a move with no button held presses nothing
+    if case .mouse(.move, _, _, _, _, _) = e {} else { saw(.event(e)) }   // a move with no button held presses nothing
     if case .key(let k) = e, k.down { allSelected = k.flags.contains(.maskCommand) ? (k.keyCode == 0 || allSelected) : false }
     onPost?(e)
     // After the test's own look at the key: a key that goes into a text ends a selection written to a field.
@@ -320,7 +320,7 @@ final class FakeMac: Platform {
     log.append("menu \(hit.1)")
     if hit.1.hasSuffix("Select All") { allSelected = true }
     onMenuPress?(hit.1)
-    inputSeen = true
+    saw(.menu(hit.1))
     return hit.1
   }
   /// Whether the app's focused element is a password field, asked after each Tab or Return too.
@@ -355,7 +355,7 @@ final class FakeMac: Platform {
       do { try press() } catch { pastesPutBack += 1; throw error }
     }
     let pressed = onPaste?(text)
-    if pressed != nil { allSelected = false; wholeSelected = []; inputSeen = true }
+    if pressed != nil { allSelected = false; wholeSelected = []; saw(.paste) }
     return pressed
   }
   /// What a paste says became of the pasteboard afterwards, pressed or held; a test that sets none hears nothing.
@@ -373,7 +373,7 @@ final class FakeMac: Platform {
   func replaceTextViaSelection(_ e: String, _ s: String) -> AXOutcome {
     log.append("replace-selection \(e) \(s)")
     if selectionResult == .ok, !ignoresSelectionWrite { values[e] = storesNewlines ? Runner<FakeMac>.normalizeLineEnds(s) : s }
-    return input(selectionResult)
+    return input(selectionResult, .write)
   }
   /// The window each element says it is in; absent means it cannot say.
   var elementWindows: [String: UInt32] = [:]
@@ -452,6 +452,19 @@ final class FakeMac: Platform {
     onBarLook?()
     hitTests.append((pid, global))
     return hitSilent.contains(pid) ? (nil, false) : (underPoint[pid]?(global), true)
+  }
+}
+
+extension FakeMac {
+  /// `input`, with the kind of what went in noted where the app took it (FakeMac.inputs). What counts as taken is
+  /// `input`'s to say, so it is asked: the flag is put down for the one answer and raised again after it.
+  fileprivate func input(_ r: AXOutcome, _ kind: FakeInput) -> AXOutcome {
+    let before = inputSeen
+    inputSeen = false
+    let answered = input(r)
+    if inputSeen { noted(kind) }
+    inputSeen = inputSeen || before
+    return answered
   }
 }
 

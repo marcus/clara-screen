@@ -458,6 +458,14 @@ final class Delivery {
   /// `focus` by ref, a click that accessibility answers by focusing, the focus a `choose` opens a list with.
   /// Raised by `went` alone. Whatever sends something new for an act calls it, or the reply says nothing was sent.
   private(set) var sent = false
+  /// The act writes a whole value (`set_value`): sent again, it leaves what one such act leaves. Any other act that
+  /// sent input would send it a second time. A refusal that comes after input of the act went reads this to say
+  /// whether the same call can go again (bringForward).
+  var rewrites = false
+  /// What a refusal says of what the act sent, where it stopped before the next thing went. "Nothing was sent" is a
+  /// promise, and it is kept only while no input of the act has gone: after that the refusal says that the rest was
+  /// not sent, and `input_sent` beside it says the same.
+  var nothingSent: String { sent ? "the rest of this act was not sent, and what it sent before that stays" : "nothing was sent" }
   /// An event was posted or a menu command was pressed: input went out.
   func went() { left = true; sent = true }
   /// An accessibility action or write, by what the app answered. An answer that proves it did not happen (the element
@@ -480,6 +488,12 @@ final class Delivery {
   /// name (`acted`) as the reply to a `type` with no target does.
   var keyboard: NodeInfo?
   var combosSent = 0
+  /// The whole of a field's text was written to that field as its selection, for the keys of a `set_value` where the
+  /// app has no Select All to press (Runner.selectOwnText). A refusal after it says so (`selection_written`). A
+  /// Select All has its count, and a click for the keyboard its mark: without this one a refusal after the write
+  /// would name nothing the act sent besides its value, while what the field holds may still be selected, so that
+  /// the next key into it replaces it.
+  var selectionWritten = false
   var typed = 0   // characters whose key went down
   /// One look at the app's keyboard focus while text goes into a text field named by ref: what the app names, by
   /// role and label, when that is another element than the field. Set once the keyboard is on the field.
@@ -727,6 +741,7 @@ public final class Runner<P: Platform> {
   /// the keyboard was moved to a field, or the window came forward, and then the act stopped.
   public func act(_ a: ActRequest) throws -> JSON {
     let d = Delivery()
+    d.rewrites = a.op == .setValue
     do {
       var reply = try run(a, d)
       if let status = d.restoration { reply["restoration"] = status }
@@ -748,6 +763,7 @@ public final class Runner<P: Platform> {
       if d.combosSent > 0 { e.extra["combos_sent"] = d.combosSent }
       if e.retryable == nil { e.retryable = !d.left }
       if d.typed > 0, e.extra["typed_chars"] == nil { e.extra["typed_chars"] = d.typed }
+      if d.selectionWritten { e.extra["selection_written"] = true }
       if d.pasteWithheld { e = Self.keptFromPasting(e) }
       e.extra["input_sent"] = d.sent
       throw e
@@ -1501,7 +1517,8 @@ public final class Runner<P: Platform> {
       if axEffect == .noEffect || (a.op == .setValue && !info.secure && !Self.sameValue(platform.value(element) ?? "", a.text ?? "", role: info.role)) {
         throw Self.notSubmitted(info, before: stateBefore?.value, now: info.secure ? nil : platform.value(element), wanted: a.text ?? "",
                                 keysWent: d.typed > 0 || pastedType || extra["fallback"] as? String == "paste",
-                                pressed: extra["focus_press"] != nil, clicked: extra["focus_click"] != nil)
+                                pressed: extra["focus_press"] != nil, clicked: extra["focus_click"] != nil,
+                                combos: d.combosSent, selected: d.selectionWritten)
       }
       // The window's title as the confirm goes out (`title_at_confirm`). A caller that looks for a new title after a
       // submit compares with this one and not with a title from before the act: the write can change a title too, as
@@ -1775,13 +1792,25 @@ public final class Runner<P: Platform> {
   /// Activates the target's process and raises its window, then waits up to a second for it to come forward: focus on
   /// its pid and, for keyboard input, the window key (a sibling left key would take the keys); for an Open or Save
   /// panel, nothing covering it and, for keyboard input, its process owning the keyboard. True when focus moved to the
-  /// target's app; false when it was in front already. Throws, before any input, when it never came forward. An app
-  /// that does not say which window is key is taken at its pid: foreground is the way into apps with little
-  /// accessibility.
+  /// target's app; false when it was in front already. Throws, before the input it was asked forward for, when it
+  /// never came forward. An app that does not say which window is key is taken at its pid: foreground is the way
+  /// into apps with little accessibility.
+  ///
+  /// A window can be asked forward after input of the same act went: for the Return of a `confirm`, once the value
+  /// is written or the text typed, and for the keys that follow a write the field did not take. That input stays,
+  /// so the refusal does not say that nothing was sent. It says that the rest was not, and it is one to send again
+  /// only for an act that writes a whole value, which leaves the same value however often it is sent. Any other act
+  /// would send its input a second time: its refusal is not retryable, and where it has no reason of its own it
+  /// names the one a caller reads the window for, the keyboard having left the window midway (`focus_changed`).
   private func bringForward(_ w: WindowInfo, keyboard: Bool, _ d: Delivery, agent: String, since start: Date) throws -> Bool {
     // An app that came forward by its own doing since the hold began is not where the person was (claimOwedFront).
     claimOwedFront(agent: agent)
     if isFront(w, keyboard: keyboard) { return false }
+    let nothing = d.nothingSent
+    func held(_ detail: String, retryable: Bool = true, extra: JSON = [:]) -> ScreenError {
+      guard d.sent, !d.rewrites else { return ScreenError(.failed, detail, retryable: retryable, extra: extra) }
+      return ScreenError(.failed, detail, retryable: false, extra: extra.merging(["reason": "focus_changed"]) { own, _ in own })
+    }
     let panel = w.bundle == Stacking.openSavePanelBundle
     let before = platform.focusedPid()
     let keyBefore = otherKeyWindow(w)   // the window of this app that has the keyboard now, when it is another one
@@ -1799,20 +1828,20 @@ public final class Runner<P: Platform> {
     }
     if panel {
       guard platform.overlapping(w, behind: false).isEmpty else {
-        throw ScreenError(.failed, "the \(w.app) window \(w.id) is still covered; nothing was sent", retryable: true)
+        throw held("the \(w.app) window \(w.id) is still covered; \(nothing)")
       }
       if keyboard, platform.keyboardFocusPid() == w.pid, let sibling = otherKeyWindow(w) {
         // The keys would go to another window of the panel's process: the reason a caller reads for that.
-        throw ScreenError(.failed, "window \(sibling) still has the keyboard instead of panel \(w.id). Nothing was sent", retryable: true,
-                          extra: ["reason": "key_window"])
+        throw held("window \(sibling) still has the keyboard instead of panel \(w.id). \(nothing.prefix(1).uppercased())\(nothing.dropFirst())",
+                   extra: ["reason": "key_window"])
       }
       guard isFront(w, keyboard: keyboard) else {
-        throw ScreenError(.failed, "the \(w.app) window \(w.id) does not have the keyboard (another app does); nothing was sent. Click in it with method foreground first", retryable: true)
+        throw held("the \(w.app) window \(w.id) does not have the keyboard (another app does); \(nothing). Click in it with method foreground first")
       }
       return false
     }
     guard platform.focusedPid() == w.pid else {
-      throw ScreenError(.failed, "\(w.app) (pid \(w.pid)) did not come forward; nothing was sent", retryable: true)
+      throw held("\(w.app) (pid \(w.pid)) did not come forward; \(nothing)")
     }
     // Even a failed keyboard raise may already have activated the process. Record it before the key-window check.
     if before != w.pid { noteForegroundTook(agent: agent, brought: w.pid, over: before, since: start) }
@@ -1823,13 +1852,13 @@ public final class Runner<P: Platform> {
         // the same way, so it is not one to send again, and it names the reason a caller acts on (checkKeyWindow).
         // Any other window that kept it may give it up the next time.
         if b.modal {
-          throw ScreenError(.failed, "\(b.phrase) is a dialog and still has the keyboard instead of window \(w.id); nothing was sent. Act in window \(b.window.id) instead",
-                            retryable: false, extra: ["reason": "blocked", "blocked_by": b.json])
+          throw held("\(b.phrase) is a dialog and still has the keyboard instead of window \(w.id); \(nothing). Act in window \(b.window.id) instead",
+                     retryable: false, extra: ["reason": "blocked", "blocked_by": b.json])
         }
-        throw ScreenError(.failed, "\(b.phrase) still has the keyboard instead of window \(w.id); nothing was sent. Act in window \(b.window.id) instead",
-                          retryable: true, extra: ["blocked_by": b.json])
+        throw held("\(b.phrase) still has the keyboard instead of window \(w.id); \(nothing). Act in window \(b.window.id) instead",
+                   extra: ["blocked_by": b.json])
       }
-      throw ScreenError(.failed, "window \(k) of \(w.app) stayed the key window after raising window \(w.id); nothing was sent", retryable: true)
+      throw held("window \(k) of \(w.app) stayed the key window after raising window \(w.id); \(nothing)")
     }
     return before != w.pid
   }
@@ -3217,8 +3246,10 @@ public final class Runner<P: Platform> {
   /// landed, and says so as a reason: the same text sent another way, as keys, would be there twice. `instead` is
   /// what the refusal for a read-only value names in place of the write. The default is for text that was to be
   /// added or cleared, which keys do; a set_value replaces what a control holds and names its own way
-  /// (ValueLadder.insteadOfWrite).
-  private func write(_ r: AXOutcome, _ what: String, instead: String = "Send key events instead: type or keys") throws {
+  /// (ValueLadder.insteadOfWrite). `after` is the act's delivery where this write can follow input of the same act
+  /// (a press for a page's focus, an earlier way of writing a value): a write that was not asked then does not say
+  /// that nothing was sent.
+  private func write(_ r: AXOutcome, _ what: String, instead: String = "Send key events instead: type or keys", after d: Delivery? = nil) throws {
     try refuseDenied(r)
     switch r {
     case .ok, .stillRunning: return
@@ -3228,10 +3259,11 @@ public final class Runner<P: Platform> {
     case .unsupported(let why) where r.isNotSettable("AXValue"):
       throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written. \(instead)",
                         retryable: false, extra: ["reason": "not_settable"])
-    // Not asked: the app did not answer whether the attribute can be written. Nothing is known about it and nothing
-    // was sent, and the app may answer the next time, so this one may be sent again.
+    // Not asked: the app did not answer whether the attribute can be written. Nothing is known about it and this
+    // write was not sent, and the app may answer the next time, so this one may be sent again. What the act sent
+    // before it stays, and the sentence says which of the two it is (Delivery.nothingSent).
     case .unsupported(let why) where r.isSettableUnknown("AXValue"):
-      throw ScreenError(.failed, "\(what) was not written (\(why)); nothing was sent", retryable: true, extra: ["reason": "settable_unknown"])
+      throw ScreenError(.failed, "\(what) was not written (\(why)); \(d?.nothingSent ?? "nothing was sent")", retryable: true, extra: ["reason": "settable_unknown"])
     // Any other certain refusal: the element does not take this write, and would not the next time.
     case .unsupported(let why):
       throw ScreenError(.failed, "the element refused \(what) (\(why)); nothing was written. Use another target or value, or key events",
@@ -3681,7 +3713,7 @@ public final class Runner<P: Platform> {
         } else if case .unsupported = r, foreground, ways.contains(.keys) {
           continue   // not settable: with the window in front the keys carry it
         } else {
-          try write(r, "the value", instead: ValueLadder.insteadOfWrite(role: info.role, subrole: info.subrole, actions: info.actions, secure: info.secure))
+          try write(r, "the value", instead: ValueLadder.insteadOfWrite(role: info.role, subrole: info.subrole, actions: info.actions, secure: info.secure), after: d)
         }
         last = readValue(e, info, wanted: text, since: was, looks: 5)
         try refuseLanding(last)
@@ -3752,6 +3784,10 @@ public final class Runner<P: Platform> {
           keysRefused = refused
           break ladder
         }
+        // What the field held is selected by now, and the looks that followed took a moment. A stop, a lock, the
+        // person's own input or a lease that ran out holds the text that was to replace it, and the refusal says
+        // what the act leaves behind: the selection, which the next key replaces.
+        if let selected { try holdTheWrite(start, a, foreground, behind: Self.selectedNotReplaced(selected)) }
         let r = try replaceByKeys(a, w, e, info, held: held, selected: selected, at: point, start: start, d, &extra, repair: repair)
         method = r.method
         last = r.verdict
@@ -3761,14 +3797,34 @@ public final class Runner<P: Platform> {
       if last == .other, AXTree.textRoles.contains(info.role) { break }
     }
 
-    // With confirm the caller's check has the last word, before anything is submitted.
-    if a.confirm { return (method, nil) }
+    // With confirm the caller's check has the last word, before anything is submitted. That check knows of the
+    // writes alone, and says of a field that reads as it did before them that nothing else was sent. So where the
+    // keys that repair the writes were refused after input of their own (a Select All that was pressed, a click for
+    // the keyboard, the field's own selection written), that refusal is the answer, as it is without confirm, and
+    // it says first that nothing was submitted.
+    //
+    // The field is looked at once before that refusal. A write can show late: after the looks of the way that
+    // made it, while the keys were at work. A field that holds the text by now took the write, so "did not take
+    // the accessibility write" would be untrue of it. The caller's check compares the same way (sameValue), finds
+    // the value there and submits, as it did before the keys' refusal was the answer.
+    let repairSent = Self.sentBesidesTheWrite(d, extra)
+    if a.confirm {
+      if let keysRefused, repairSent {
+        let now = platform.value(e)
+        let holdsIt = now.map { Self.sameValue($0, text, role: info.role) } ?? false
+        if !holdsIt {
+          let refused = Self.notTyped(info, verdict: last, expected: text, actual: now, why: keysRefused, sent: true)
+          throw ScreenError(refused.code, "nothing was submitted: \(refused.detail)", retryable: refused.retryable, extra: refused.extra)
+        }
+      }
+      return (method, nil)
+    }
     switch last {
     case .holds: return (method, already || !d.left ? .noEffect : .changed)
     case .unreadable: return (method, nil)
     case .ignored, .other:
       let now = platform.value(e)
-      if let keysRefused { throw Self.notTyped(info, verdict: last, expected: text, actual: now, why: keysRefused) }
+      if let keysRefused { throw Self.notTyped(info, verdict: last, expected: text, actual: now, why: keysRefused, sent: repairSent) }
       if last == .other, let now {
         throw AXTree.textRoles.contains(info.role) ? Self.valueMismatch(expected: text, actual: now) : Self.holdsAnother(info, empty: now.isEmpty)
       }
@@ -3910,6 +3966,8 @@ public final class Runner<P: Platform> {
     // A selection that is written is input: the text it covers is what the next key replaces. The write answers yes
     // or no, and a no does not say that nothing happened, so it counts as sent either way.
     d.went()
+    // A refusal after it names it (`selection_written`), as one after a Select All carries its count.
+    d.selectionWritten = true
     guard platform.selectWholeText(e) else { return false }
     // An app can report a selection a moment after it took the write.
     var shown = false

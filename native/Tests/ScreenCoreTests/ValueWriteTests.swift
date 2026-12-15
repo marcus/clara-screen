@@ -945,7 +945,7 @@ final class ValueWriteTests: XCTestCase {
     mac.focused = nil
     let unnamed = error { try self.set("seats", "15", .event) }
     XCTAssertEqual(unnamed?.extra["reason"] as? String, "selection_unconfirmed")
-    XCTAssertEqual(unnamed?.detail, "Target does not say that \(stepper) has the keyboard, and \(stepper) did not show its text selected after Select All, so nothing was typed over it; click \(stepper) and send the value again")
+    XCTAssertEqual(unnamed?.detail, "Target does not say that \(stepper) has the keyboard, and \(stepper) did not show its text selected after Select All, so nothing was typed over it; read the window, then click \(stepper) and send the value again")
     XCTAssertTrue(mac.posted.isEmpty)
     XCTAssertEqual(mac.values["seats"], "3")
   }

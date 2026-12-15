@@ -224,19 +224,49 @@ extension Runner {
   /// sent again are `why`'s, since they say what to do next: `needs_foreground` means that with the window in
   /// front the keys can go, and a refusal that would be the same every time (the field refuses focus, it reports
   /// no selection) stays one. Where `why` names no reason it is `write_ignored`. Lengths only.
-  static func notTyped(_ info: NodeInfo, verdict: ValueVerdict, expected: String, actual: String?, why: ScreenError) -> ScreenError {
+  ///
+  /// `sent`: the keys sent input of their own before `why` stopped them (sentBesidesTheWrite). `write_ignored` says
+  /// that nothing went besides the write, so it is not the reason then. A `why` that names none after such input
+  /// is a window that stopped being the app's key window once the field was clicked: what the click did is not
+  /// known, which is `delivery_unknown`. The same call is not one to send again, and the sentence says to read the
+  /// window, after `why`'s own words, which were written for a call that had sent nothing.
+  static func notTyped(_ info: NodeInfo, verdict: ValueVerdict, expected: String, actual: String?, why: ScreenError, sent: Bool = false) -> ScreenError {
     var extra = why.extra
+    var again = why.retryable ?? (why.code == .needsForeground)
+    var first = ""
     let what: String
     if verdict == .other, let actual {
       extra["expected_length"] = normalizeLineEnds(expected).count
       extra["actual_length"] = normalizeLineEnds(actual).count
       what = "does not hold the value after the accessibility write"
     } else {
-      if extra["reason"] == nil { extra["reason"] = "write_ignored" }
+      if extra["reason"] == nil {
+        extra["reason"] = sent ? "delivery_unknown" : "write_ignored"
+        if sent { again = false; first = "; input went for the keyboard before that, so read the window before sending anything more" }
+      }
       what = "did not take the accessibility write"
     }
-    return ScreenError(why.code, "\(called(info)) \(what), and it could not be typed instead: \(why.detail)",
-                       retryable: why.retryable ?? (why.code == .needsForeground), extra: extra)
+    return ScreenError(why.code, "\(called(info)) \(what), and it could not be typed instead: \(why.detail)\(first)", retryable: again, extra: extra)
+  }
+
+  /// Whether a `set_value` sent input besides its accessibility writes and before any of its text: a Select All
+  /// (or the Delete of an empty value) that went as a key or by its menu item, a click for the keyboard, the
+  /// field's own selection written. Each is on the refusal as a count or a mark (`combos_sent`, `focus_click`,
+  /// `selection_written`). The reason `write_ignored` and the words "nothing else was sent" are never said beside
+  /// one of them: a caller reads both as leave to send the value another way, and after any of these something is
+  /// selected, or the keyboard is somewhere new.
+  static func sentBesidesTheWrite(_ d: Delivery, _ extra: JSON) -> Bool {
+    d.combosSent > 0 || extra["focus_click"] != nil || d.selectionWritten
+  }
+
+  /// What a refusal that comes between the selection of what a field holds and the text that was to replace it
+  /// says the act has left behind (Runner.holdTheWrite): the selection. A Select All selected whatever has the
+  /// keyboard, so the window is read. A selection written to the field is in that field alone.
+  static func selectedNotReplaced(_ how: FieldSelection) -> String {
+    switch how {
+    case .selectAll: return "Select All was pressed before that and no text followed, so what it selected is still selected: read the window before sending anything more"
+    case .ownRange: return "What the field holds was selected through the field itself before that and no text followed, so it may still be selected: read the field before typing into it"
+    }
   }
 
   /// The refusal for a field whose text could not be shown to be selected, so that keys would replace it and
@@ -268,7 +298,7 @@ extension Runner {
     case .unshown where appNamesIt:
       what = "\(w.app) names \(field) as its keyboard focus, and \(field) did not show its text selected after Select All, so nothing was typed over it; read the window, then \(ValueLadder.hint(role: info.role, subrole: info.subrole, actions: info.actions, method: .auto))"
     case .unshown:
-      what = "\(w.app) does not say that \(field) has the keyboard, and \(field) did not show its text selected after Select All, so nothing was typed over it; click \(field) and send the value again"
+      what = "\(w.app) does not say that \(field) has the keyboard, and \(field) did not show its text selected after Select All, so nothing was typed over it; read the window, then click \(field) and send the value again"
     case .unnamed:
       what = "\(w.app) named \(field) as its keyboard focus before Select All and does not after it, so nothing was typed; read the window, then click \(field) and send the value again"
     case .wentElsewhere(let other):
@@ -298,12 +328,27 @@ extension Runner {
   /// text there. A field that changed and holds something else names no reason, as before: the write arrived in
   /// some form, or shows late, and the window is read first. A press for the page's focus or a click for the
   /// keyboard that went on the way is named too. The first words are the ones an older host reads.
-  static func notSubmitted(_ info: NodeInfo, before: String?, now: String?, wanted: String, keysWent: Bool, pressed: Bool, clicked: Bool) -> ScreenError {
+  ///
+  /// `write_ignored` and its sentence are for the write alone, so they are decided from all that the act sent, and
+  /// the act passes all of it in. Key combinations are keys (`combos`: the Select All and the Delete that carry an
+  /// empty text, as keys or by their menu items), and with them the reason is `delivery_unknown`, as after typed
+  /// keys or a paste: a field can read empty for a moment after the Delete and hold its text again by the time of
+  /// this check, with no write sent at all under method event. A click for the keyboard, or the field's own
+  /// selection written (`selected`), with no key after it is named in the sentence, with no reason, and the window
+  /// is read first. The keys that repair a write answer for themselves where they were refused after input of
+  /// their own (Runner.setValue), so that refusal does not get here.
+  static func notSubmitted(_ info: NodeInfo, before: String?, now: String?, wanted: String, keysWent: Bool, pressed: Bool, clicked: Bool,
+                           combos: Int = 0, selected: Bool = false) -> ScreenError {
     var extra: JSON = [:]
     var known = ""
-    if keysWent {
+    if keysWent || combos > 0 {
       extra["reason"] = "delivery_unknown"
       known = ": keys or a paste were sent for it and do not show, so read the window before sending anything more"
+    } else if clicked || selected {
+      var went: [String] = []
+      if clicked { went.append("the field was clicked for the keyboard") }
+      if selected { went.append("the field's text was selected through the field itself") }
+      known = ": \(went.joined(separator: ", ")), and no key followed, so read the window before sending anything more"
     } else if ValueVerdict.judge(before: before, after: now, wanted: wanted, role: info.role, subrole: info.subrole) == .ignored {
       extra["reason"] = "write_ignored"
       known = ": \(called(info)) reads as it did before the write, and nothing else was sent"
