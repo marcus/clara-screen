@@ -1067,6 +1067,7 @@ export class IntentRouter {
             candidates,
             ...(options.decisionThreshold !== undefined ? { threshold: options.decisionThreshold } : {}),
             annotate: true,
+            allowOcr: false,
           })
           if (pick?.ref) {
             const matched = candidates.find(c => c.ref === pick.ref)
@@ -2056,22 +2057,10 @@ export class IntentRouter {
           ?? ((intent.hint ?? describeTarget(t)) ? undefined : { reason: 'decision needs words, a description, or a hint', code: 'bad_request' as const }),
         run: async () => {
           const description = intent.hint ?? describeTarget(t)!
-          const picked = await this.pickDecisionTarget(window, description, ctx, { prefer: FIELD_ROLES, threshold: intent.decisionThreshold, emptyWhat: description })
+          const picked = await this.pickDecisionTarget(window, description, ctx, { prefer: FIELD_ROLES, threshold: intent.decisionThreshold, emptyWhat: description, allowOcr: false })
           if (!picked.ok) return picked.outcome
           const pick = picked.pick
           const dispatchStart = this.now()
-          if (pick.source === 'ocr' && pick.point) {
-            if (!r.windowEvent) {
-              return { ok: false, code: 'unavailable', message: 'typing into an OCR candidate needs window_event support', unsent: true, detail: { decision: pick } }
-            }
-            return sent(r.windowEvent.click(window, { point: pick.point }, ctx.lease ? { lease: ctx.lease } : {}).then(async clicked => {
-              if (clicked.blockedBy) return clicked
-              return r.windowEvent!.type(window, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...unpasted })
-            }), result => {
-              const decision: DecisionPick = { ...pick, timings: { ...pick.timings, dispatchMs: Math.max(0, this.now() - dispatchStart) } }
-              return this.acted(result, { point: pick.point, ocrRef: pick.ref, decision })
-            })
-          }
           return sent(r.ax!.setValue(window, pick.ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...unpasted }), result => {
             const decision: DecisionPick = { ...pick, timings: { ...pick.timings, dispatchMs: Math.max(0, this.now() - dispatchStart) } }
             return this.acted(result, { ref: pick.ref, decision })
@@ -2394,12 +2383,12 @@ export class IntentRouter {
         skip: async () => await this.decisionSkip()
           ?? (ctx.decideScroll ? undefined : { reason: 'no decision scroll checker is wired on this session', code: 'decision_unavailable' as const })
           ?? (visual || intent.hint || targetText ? undefined : { reason: 'scroll_until needs visual, hint, or targetText', code: 'bad_request' as const })
-          ?? (r.cdpFor(window) || (this.helperWindow(window) && (r.windowEvent || r.foreground)) ? undefined : { reason: `nothing can scroll window ${window}` }),
+          ?? (r.cdpFor(window) || (this.helperWindow(window) && r.windowEvent) ? undefined : { reason: `nothing can background-scroll window ${window}` }),
         run: async () => {
           const description = visual ?? intent.hint ?? targetText!
           const threshold = intent.decisionThreshold ?? 0.8
           const cdp = r.cdpFor(window)
-          const scroller = r.windowEvent ?? r.foreground
+          const scroller = r.windowEvent
           let point: ActTarget | undefined
           let pane: string | undefined
           if (!cdp) {
@@ -2413,6 +2402,7 @@ export class IntentRouter {
           let lastFrameHash: string | undefined
           let unchangedFrames = 0
           let decisionCalls = 0
+          let lastDir = sign
           let lastDecision: Record<string, unknown> | undefined
           for (let steps = 0; steps <= maxSteps; steps++) {
             // OS predicate first: if targetText is also supplied, confirm via AX or CDP before spending a decision call.
@@ -2478,6 +2468,7 @@ export class IntentRouter {
               const dir = check.choice === 'scroll_up' && confident ? -1
                 : check.choice === 'scroll_down' && confident ? 1
                   : sign
+              lastDir = dir
               if (cdp) {
                 const state = await cdp.textState(targetText ?? '', container?.selector)
                 await sent(cdp.wheel(state.x, state.y, 0, dir * (intent.step ?? 4) * 100))
@@ -2492,9 +2483,9 @@ export class IntentRouter {
             if (steps === maxSteps) break
             if (cdp) {
               const state = await cdp.textState(targetText ?? '', container?.selector)
-              await sent(cdp.wheel(state.x, state.y, 0, sign * (intent.step ?? 4) * 100))
+              await sent(cdp.wheel(state.x, state.y, 0, lastDir * (intent.step ?? 4) * 100))
             } else {
-              const result = await sent(scroller!.scroll(window, point!, 0, sign * (intent.step ?? 5), lease))
+              const result = await sent(scroller!.scroll(window, point!, 0, lastDir * (intent.step ?? 5), lease))
               if (result.blockedBy) return this.acted(result)
             }
             ctx.scrolled?.()

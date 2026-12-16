@@ -4221,6 +4221,12 @@ export class DesktopSession {
     }
     try {
       const reply = await this.registry.helper.readText({ window: info.window, agent: caller })
+      this.record('screen.read_text', caller, {
+        actionClass: 'observe.pixels',
+        ...(info.bundle ? { bundle: info.bundle } : {}),
+        effect: 'ok',
+        detail: { window: info.window, lines: reply.lines.length, source: 'sparse_ax_ocr' },
+      })
       if (frameHash) {
         this.ocrCache.delete(key)
         this.ocrCache.set(key, { frameHash, ...(info.generation !== undefined ? { generation: info.generation } : {}), lines: reply.lines })
@@ -4469,6 +4475,7 @@ export class DesktopSession {
       model?: string
       localOnly?: boolean
       timeoutMs?: number
+      signal?: AbortSignal
     },
   ): Promise<BatchGuardCheck> {
     const decision = this.registry.decision
@@ -4483,7 +4490,6 @@ export class DesktopSession {
     await this.authorize(caller, 'observe.ax', info)
     if (options.visual === true) await this.authorize(caller, 'observe.pixels', info)
 
-    const fenceBefore = this.decisionFenceOf(info.window)
     const observeStart = this.now()
     let axText = ''
     let lookResult: LookResult | undefined
@@ -4499,6 +4505,9 @@ export class DesktopSession {
     }
     await Promise.all(tasks)
     const observeMs = Math.max(0, this.now() - observeStart)
+    // Snapshot the fence right after observation so late window_changed events from the step that just finished
+    // do not falsely abort the batch, while changes arriving while inference is in flight still trip the fence.
+    const fenceBefore = this.decisionFenceOf(info.window)
 
     let axDiff: { added: string[]; removed: string[]; unchanged: boolean } | undefined
     if (options.previousAx !== undefined) {
@@ -4532,7 +4541,7 @@ export class DesktopSession {
         },
       },
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-    }, { localOnly: this.isLocalOnlyDecision(info, options.localOnly) })
+    }, { localOnly: this.isLocalOnlyDecision(info, options.localOnly), ...(options.signal ? { signal: options.signal } : {}) })
 
     const fenceStale = this.decisionFenceOf(info.window) !== fenceBefore
     const stepDone = res.answers.step_done?.noul
@@ -4653,11 +4662,13 @@ export class DesktopSession {
     let lastFrameHash: string | undefined
     let noProgressCount = 0
 
+    let audited = false
     const finish = (
       outcome: DriveResult['outcome'],
       escalationReason?: DriveEscalationReason,
       escalationDetail?: Record<string, unknown>,
     ): DriveResult => {
+      audited = true
       const totalMs = Math.max(0, this.now() - started)
       const usage: DecisionUsage | undefined = sawUsage ? { inputTokens, ...(outputTokens > 0 ? { outputTokens } : {}) } : undefined
       this.record('screen.drive', caller, {
@@ -4697,7 +4708,6 @@ export class DesktopSession {
         const stopped = stopHeard(false)
         if (stopped) return finish('escalated', 'blocker', { code: stopped.code, message: stopped.message })
 
-        const fenceBefore = this.decisionFenceOf(info.window)
         const observeStart = this.now()
         let axText = ''
         let image: DecisionImage | undefined
@@ -4721,7 +4731,7 @@ export class DesktopSession {
         let ocrFallback = false
         let ocrCached: boolean | undefined
         const candidates: { ref: string; line: string }[] = [...axCandidates]
-        if (axCandidates.length < SPARSE_AX_THRESHOLD && pixelsAllowed && info.window >= 0) {
+        if (options.includeShot !== false && axCandidates.length < SPARSE_AX_THRESHOLD && pixelsAllowed && info.window >= 0) {
           if (!frameHash) {
             try {
               const look = await this.takeLook(caller, { window: info.window }, undefined, { approved, trackFrameHash: false })
@@ -4741,6 +4751,7 @@ export class DesktopSession {
         }
         const observeMs = Math.max(0, this.now() - observeStart)
         totalObserveMs += observeMs
+        const fenceBefore = this.decisionFenceOf(info.window)
 
         if (step > 0) {
           const stateUnchanged = axText === lastAx && (frameHash === undefined || frameHash === lastFrameHash)
@@ -4925,6 +4936,18 @@ export class DesktopSession {
         }
       }
       return finish('max_steps')
+    } catch (error) {
+      if (options.signal?.aborted) return finish('cancelled')
+      if (!audited) {
+        this.record('screen.drive', caller, {
+          actionClass: this.actClass(info, false),
+          ...(info.bundle ? { bundle: info.bundle } : {}),
+          effect: 'refused',
+          reason: error instanceof ScreenRefusal ? error.code : 'failed',
+          detail: { window: info.window, stepsExecuted, totalMs: Math.max(0, this.now() - started), totalObserveMs, totalDecideMs, totalActMs },
+        })
+      }
+      throw error
     } finally {
       if (stepsExecuted === 0) await this.giveBack(caller, lease)
     }

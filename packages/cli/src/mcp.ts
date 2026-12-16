@@ -1135,6 +1135,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
               ...(guard.model ? { model: guard.model } : {}),
               ...(guard.localOnly !== undefined ? { localOnly: guard.localOnly } : {}),
               ...(guard.timeoutMs !== undefined ? { timeoutMs: guard.timeoutMs } : {}),
+              ...(cancelled ? { signal: cancelled } : {}),
             })
             if (checked.axText !== undefined) guardAxByWindow.set(guardWin, checked.axText)
             const { axText: _axText, ...record } = checked

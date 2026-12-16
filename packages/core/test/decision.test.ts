@@ -760,3 +760,111 @@ test('Phase 2: sparse-AX auto-OCR with frame-hash cache, visual scroll_until, mi
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('Phase 2 review invariants: no foreground scroll leak, OCR audit, --no-shot pixel opt-out, allowOcr guards, and mid-batch guard failure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cs-decision-p2-inv-'))
+  const shotPath = join(dir, 'frame.png')
+  writeFileSync(shotPath, PNG_A)
+  const helper = new FakeHelper(shotPath)
+  helper.treeText = 'e1 AXWindow "Canvas"'
+  helper.ocrLines = [['Secret Label', 50, 60, 100, 24]]
+
+  let failGuard = false
+  const mock = await withMockHttp(req => {
+    const body = JSON.parse(req.body) as { questions: Record<string, { type: string; criteria?: Record<string, string> }> }
+    if (body.questions.plan_stale) {
+      if (failGuard) return { status: 503, body: { error: { message: 'guard backend down' } } }
+      return { body: { model: 'systemone-gemini-2', answers: { step_done: { noul: 0.9 }, plan_stale: { noul: 0.1 } } } }
+    }
+    if (body.questions.target_ref) {
+      const keys = Object.keys(body.questions.target_ref.criteria ?? {})
+      const choice = keys.includes('e3') ? 'e3' : keys.includes('ocr_1') ? 'ocr_1' : 'none'
+      return { body: { model: 'systemone-gemini-2', answers: { target_ref: { choice, probabilities: { [choice]: 0.95 }, confidence: 0.95 } } } }
+    }
+    if (body.questions.scroll_state) {
+      return { body: { model: 'systemone-gemini-2', answers: { scroll_state: { choice: 'scroll_down', probabilities: { scroll_down: 0.95 }, confidence: 0.95 } } } }
+    }
+    if (body.questions.status) {
+      return { body: { model: 'systemone-gemini-2', answers: { status: { choice: 'done', probabilities: { done: 0.96 }, confidence: 0.96 }, action: { choice: 'none', probabilities: { none: 0.96 }, confidence: 0.96 } } } }
+    }
+    return { body: { model: 'systemone-gemini-2', answers: {} } }
+  })
+
+  try {
+    const decision = new DecisionBackend({ endpoint: { url: `${mock.url}/v1/systemone`, model: 'systemone-gemini-2' } })
+    const auditEvents: AuditEntry[] = []
+    const audit: AuditSink = { record(entry) { auditEvents.push(entry) } }
+    const reg = new CapabilityRegistry({ helper, decision })
+    const session = new DesktopSession({ registry: reg, audit })
+
+    // 1. Sparse-AX OCR emits screen.read_text audit (count only, never text) on cache miss and not on cache hit.
+    helper.readTextCalls = 0
+    const ocrClick1 = await session.intent(ALICE, { verb: 'click', window: 11, strategy: 'decision', target: { description: 'Secret Label' } })
+    assert.equal(ocrClick1.ok, true)
+    const ocrAudits1 = auditEvents.filter(e => e.event === 'screen.read_text')
+    assert.equal(ocrAudits1.length, 1)
+    assert.equal(ocrAudits1[0]?.detail?.lines, 1)
+    assert.equal(JSON.stringify(ocrAudits1[0]).includes('Secret Label'), false)
+
+    const ocrClick2 = await session.intent(ALICE, { verb: 'click', window: 11, strategy: 'decision', target: { description: 'Secret Label' } })
+    assert.equal(ocrClick2.ok, true)
+    assert.equal(auditEvents.filter(e => e.event === 'screen.read_text').length, 1, 'cache hit must not duplicate screen.read_text audit')
+
+    // 2. drive({ includeShot: false }) skips both captures and OCR even on sparse AX (< 5 elements).
+    helper.captureCalls = 0
+    helper.readTextCalls = 0
+    const noShotDrive = await session.drive(ALICE, { window: 11, goal: 'Check window', includeShot: false, settleMs: 0 })
+    assert.equal(noShotDrive.ok, true)
+    assert.equal(helper.captureCalls, 0)
+    assert.equal(helper.readTextCalls, 0)
+
+    // 3. set_field with strategy: 'decision' does NOT use OCR boxes (never clicks a text label and types blindly).
+    helper.readTextCalls = 0
+    helper.acts = []
+    const noOcrField = await session.intent(ALICE, { verb: 'set_field', window: 11, strategy: 'decision', target: { description: 'Secret Label' }, text: 'hello' })
+    assert.equal(noOcrField.ok, false)
+    assert.equal(helper.readTextCalls, 0)
+    assert.equal(helper.acts.length, 0)
+
+    // 4. Phase 1 target_ambiguous disambiguation passes allowOcr: false (0 OCR calls even with 2 AX candidates).
+    helper.treeText = 'e1 AXWindow "Settings"\n  e2 AXButton "More" (10,10 60x24)\n  e3 AXButton "More" (10,50 60x24)'
+    helper.readTextCalls = 0
+    const disambig = await session.intent(ALICE, { verb: 'click', window: 11, target: 'More' })
+    assert.equal(disambig.ok, true)
+    assert.equal(helper.readTextCalls, 0)
+    assert.equal(disambig.detail?.decision?.ref, 'e3')
+
+    // 5. Visual scroll_until skips decision route when windowEvent is unavailable (never uses foreground under background gate).
+    const noBgReg = new CapabilityRegistry({ helper, decision })
+    Object.defineProperty(noBgReg, 'windowEvent', { value: undefined })
+    const noBgSession = new DesktopSession({ registry: noBgReg })
+    helper.acts = []
+    const noBgScroll = await noBgSession.intent(ALICE, { verb: 'scroll_until', window: 11, visual: 'Bottom item', strategy: 'decision' })
+    assert.equal(noBgScroll.ok, false)
+    assert.equal(helper.acts.length, 0)
+    assert.ok(noBgScroll.skipped.some(s => s.backend === 'decision' && s.reason.includes('background-scroll')))
+    await noBgSession.close()
+
+    // 6. Mid-batch guard backend failure (503) aborts remaining steps cleanly.
+    const rt = await createRuntime({ helper, decisionBackend: decision, shotsPath: 'off' })
+    failGuard = true
+    helper.acts = []
+    const guardFailBatch = await callTool(rt, 'desktop_batch', {
+      guard: { goal: 'Two presses' },
+      steps: [
+        { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e2' } },
+        { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' } },
+      ],
+    }) as { ok: boolean; stopped?: boolean; results: unknown[]; error?: { code?: string } }
+    assert.equal(guardFailBatch.ok, false)
+    assert.equal(guardFailBatch.stopped, true)
+    assert.equal(guardFailBatch.results.length, 1)
+    assert.equal(guardFailBatch.error?.code, 'decision_unavailable')
+    assert.equal(helper.acts.length, 1)
+    await rt.session.close()
+    await session.close()
+  } finally {
+    await mock.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
