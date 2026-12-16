@@ -7,7 +7,7 @@
  *
  * The router holds no policy. A host passes a RouteContext whose gate runs before every attempt.
  */
-import { AX_CANDIDATES, AX_CHOICE_ROLES, awayFromView, axLine, choiceTarget, parseAxText } from '../capabilities/ax-backend.ts'
+import { AX_CANDIDATES, AX_CHOICE_ROLES, awayFromView, axLine, choiceTarget, normaliseAxScope, parseAxText } from '../capabilities/ax-backend.ts'
 import type { AxReveal } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, clickRefusal, controlRefusal, keyboardElsewhere, keyboardOnControl, noFieldWords, pagePoint, replyTaken, sentPartWay } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpLocated, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
@@ -185,8 +185,8 @@ type Lookup = { menubar?: boolean; prefer?: readonly string[]; dropdown?: boolea
 type Looked = { ref: string; line?: string; offscreen?: true; decision?: DecisionPick }
 /** What a title bar button's line is kept under (IntentRouter.holders): the window it was read in, and the sentence a route says of the words it holds the letters of when it does not find them. */
 const heldUnder = (window: number, sentence: string): string => JSON.stringify([window, sentence])
-/** One lookup of a name: the same window, words, role and way of looking are the same question. */
-const lookupKey = (window: number, t: TargetSpec, options: Lookup): string => JSON.stringify([window, t.exactName ?? null, t.role ?? null, words(t) ?? null, options.prefer ?? null, options.menubar === true, options.dropdown === true, options.in ?? null, options.decisionThreshold ?? null])
+/** One lookup of a name: the same window, words, role, scope and way of looking are the same question. */
+const lookupKey = (window: number, t: TargetSpec, options: Lookup): string => JSON.stringify([window, t.exactName ?? null, t.role ?? null, words(t) ?? null, normaliseAxScope(t.within) ?? null, options.prefer ?? null, options.menubar === true, options.dropdown === true, options.in ?? null, options.decisionThreshold ?? null])
 /** What an exact name may stand beside. A second aim would be read by some routes and not by others. */
 const EXACT_NAME_ALONE = 'exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree'
 /** A pointer model is given the hint and never the name, so the two together would act on whatever the hint finds. */
@@ -236,7 +236,10 @@ export function describeTarget(target: TargetInput): string | undefined {
   const label = words(t)
   if (!label) return undefined
   const role = t.role?.replace(/^AX/, '').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase()
-  return role ? `the "${label}" ${role}` : `"${label}"`
+  const base = role ? `the "${label}" ${role}` : `"${label}"`
+  const scope = normaliseAxScope(t.within)
+  if (scope?.text) return `${base} within "${scope.text}"`
+  return base
 }
 
 /** Evidence that is not at the click's target: a window above the app layer, and the picture of the window away from the point. */
@@ -608,7 +611,7 @@ export class IntentRouter {
       })
     }
 
-    const routes = this.routes(intent, ctx)
+    let routes = this.routes(intent, ctx)
     this.holders.delete(ctx)
     // A submit the caller gave no expect for is looked at here (see submitSeen).
     const submit = intent.verb === 'set_field' && intent.submit === true && !ctx.verify ? intent : undefined
@@ -617,6 +620,8 @@ export class IntentRouter {
     let error: RouteError | undefined
     let skipError: RouteError | undefined
     let looked = false
+    // Track at most one safe stale-ref auto-re-resolve for this intent when nothing was sent.
+    let reResolved: { from: string; to: string; role: string; label: string } | undefined
     // What a name was answered with by a read of the window that had no page in it (Unresolved, `pageless`).
     let pageless: RouteError | undefined
     // Ways of clicking that an earlier route's refusal lists as delivered. A route that would send the same thing
@@ -624,7 +629,8 @@ export class IntentRouter {
     const delivered = new Set<string>()
     // The route before this one found the helper away and wrote nothing (see neverWritten).
     let away = false
-    for (const step of plan) {
+    for (let planIndex = 0; planIndex < plan.length; planIndex++) {
+      const step = plan[planIndex]!
       const route = routes[step]
       if (!route) continue
       const way = WAY_OF[step]
@@ -673,6 +679,7 @@ export class IntentRouter {
       let outcome: Outcome
       // The refusal that the route threw says of its own act that none of it went out (ScreenRefusal.sent).
       let saysUnsent = false
+      let thrownError: unknown
       let attempted = false
       // Input that was sent and whose reply was lost. A scroll whose connection went names no reason for that.
       let lost = false
@@ -684,6 +691,7 @@ export class IntentRouter {
         attempted = true
         outcome = await route.run()
       } catch (thrown) {
+        thrownError = thrown
         outcome = this.fromThrown(thrown)
         lost = replyLost(thrown) && !outcome.ok && outcome.retryable === false
         saysUnsent = thrown instanceof ScreenRefusal && thrown.sent === false
@@ -693,6 +701,22 @@ export class IntentRouter {
       } finally {
         // What was looked up ahead serves the first route that is asked for. The window may have changed since.
         this.settled.delete(ctx)
+      }
+      // Safe stale-ref auto-re-resolve: when an explicit ref went stale after a DOM re-render and ZERO input was sent,
+      // recover automatically once if the target re-resolves to a unique fresh in-view match by role and label.
+      if (!outcome.ok && outcome.code === 'stale_ref' && !sentBefore(thrownError) && !said() && !reResolved && ctx.reResolveRef
+          && 'target' in intent && typeof intent.target === 'object' && intent.target !== null && typeof intent.target.ref === 'string') {
+        const oldRef = intent.target.ref
+        const recovered = await ctx.reResolveRef({ window: intent.window, ref: oldRef, error: thrownError }).catch(() => undefined)
+        if (recovered && recovered.ref !== oldRef) {
+          try { await after?.(outcome) } catch { /* ignore cleanup error before retry */ }
+          reResolved = { from: oldRef, to: recovered.ref, role: recovered.role, label: recovered.label }
+          ctx.onReResolved?.(recovered.ref)
+          intent = { ...intent, target: { ...spec(intent.target), ref: recovered.ref } } as Intent
+          routes = this.routes(intent, ctx)
+          planIndex--
+          continue
+        }
       }
       // Both a returned timeout and a thrown refusal can carry an interrupted drag. Input whose sender says that it may
       // have landed (a press the app did not confirm, a reply that was lost) is not sent again by another route either.
@@ -729,6 +753,7 @@ export class IntentRouter {
         try { await after?.(outcome) } catch { /* a cleanup must not hide the outcome */ }
       }
       if (outcome.ok) {
+        if (reResolved) outcome = { ...outcome, detail: { ...outcome.detail, reResolved } }
         attempts.push({ backend: step, ok: true, ms: this.now() - t0 })
         // Once input of the intent went it is not one to make again, whatever cut its check short: the same intent
         // would send that input a second time.
@@ -778,8 +803,16 @@ export class IntentRouter {
     for (const key of ['target', 'from', 'to', 'container'] as const) {
       const aim = (intent as { [K in typeof key]?: TargetInput })[key]
       const s: Record<string, unknown> = aim === undefined ? {} : { ...spec(aim) }
+      if (s.within !== undefined) {
+        const sc = s.within
+        const validScope = typeof sc === 'string' ? sc.trim() !== ''
+          : sc && typeof sc === 'object' && !Array.isArray(sc)
+            && Object.keys(sc as Record<string, unknown>).every(k => ['ref', 'role', 'name', 'text'].includes(k))
+            && normaliseAxScope(sc as TargetSpec['within']) !== undefined
+        if (!validScope) return `${key}.within must be a non-empty string or { ref?, role?, name?, text? }`
+      }
       if (s.exactName === undefined) continue
-      if (!filled(s.exactName) || (s.role !== undefined && !filled(s.role)) || Object.keys(s).some(k => k !== 'exactName' && k !== 'role' && s[k] !== undefined)) return `${key}: ${EXACT_NAME_ALONE}`
+      if (!filled(s.exactName) || (s.role !== undefined && !filled(s.role)) || Object.keys(s).some(k => k !== 'exactName' && k !== 'role' && k !== 'within' && s[k] !== undefined)) return `${key}: ${EXACT_NAME_ALONE}`
       if (intent.hint && HINTED_VERBS.has(intent.verb)) return `${key}: ${EXACT_NAME_OR_HINT}`
     }
     if (intent.verb === 'click' && empty(intent.target) && !intent.hint) return 'click needs a target: a ref, a name, text, a selector, a point, or a hint for a pointer model'
@@ -1031,9 +1064,10 @@ export class IntentRouter {
   /** The reading half of axRef: the one element a named target stands for, and whether it is out of view. Nothing is sent. */
   private async lookUp(window: number, t: TargetSpec, options: Lookup, ctx: RouteContext): Promise<Looked | undefined> {
     const ax = this.registry.ax!
-    const look = (scope: { in?: 'web' }) => t.exactName
-      ? ax.named(window, t.exactName, t.role, { offscreen: true, ...scope })
-      : ax.only(window, { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }, { menubar: options.menubar, prefer: options.prefer, fresh: options.dropdown, offscreen: true, ...scope })
+    const scope = t.within !== undefined ? { within: t.within } : {}
+    const look = (where: { in?: 'web' }) => t.exactName
+      ? ax.named(window, t.exactName, t.role, { offscreen: true, ...where, ...scope })
+      : ax.only(window, { ...(t.role ? { role: t.role } : {}), ...(words(t) ? { name: words(t)! } : {}) }, { menubar: options.menubar, prefer: options.prefer, fresh: options.dropdown || t.within !== undefined, offscreen: true, ...where, ...scope })
     let found: Awaited<ReturnType<typeof look>>
     try {
       found = await look(options.in ? { in: options.in } : {})

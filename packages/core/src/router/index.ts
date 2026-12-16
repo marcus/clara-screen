@@ -1,6 +1,6 @@
 export type {
   AfterShot, Changed, ChangedLines, ChooseIntent, ClickIntent, DecisionPick, DecisionScrollCheck, DecisionScrollChoice, DecisionTimings, DragIntent, Intent, IntentResult, IntentVerb, MenuIntent, OpenedWindow, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
-  ScrollUntilIntent, SetFieldIntent, Strategy, TargetInput, TargetSpec, VlaControls,
+  ScrollUntilIntent, SetFieldIntent, Strategy, TargetInput, TargetScope, TargetSpec, VlaControls,
 } from './types.ts'
 export { AUTO_ROUTES, INTENT_VERBS, STRATEGIES } from './types.ts'
 export type { RouterOptions } from './router.ts'

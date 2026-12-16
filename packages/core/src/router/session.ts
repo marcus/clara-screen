@@ -12,16 +12,16 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
-import { axLine, countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
+import { axLine, countCutTexts, normaliseAxScope, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, clickRefusal, dialogChanged, pagePoint, replyTaken, sentPartWay, untilStopped } from '../capabilities/cdp-backend.ts'
 import { modifierFlags, parseKeys, typedTextLimit } from '../capabilities/cdp-keys.ts'
 import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
-import type { AxTreeOptions, AxTreeReply, FrontTaken, HelperReadTextReply, OpenUrlReply, TextRow } from '../capabilities/helper-port.ts'
+import type { AxTreeOptions, AxTreeReply, FrontTaken, HelperReadTextReply, OpenTabInfo, OpenUrlReply, TextRow } from '../capabilities/helper-port.ts'
 import { showsElement } from '../capabilities/helper-port.ts'
 import type { NoPage } from '../capabilities/helper-port.ts'
 import { withoutPage } from '../capabilities/helper-port.ts'
-import { CONNECTION_LOST, HelperVlaSurface, bounded, heldRole, windowFromHelper } from '../capabilities/helper-port.ts'
+import { CONNECTION_LOST, HelperVlaSurface, bounded, heldRole, sentBefore, windowFromHelper } from '../capabilities/helper-port.ts'
 import { awayFromView, exactAxTarget, leftOutOfView } from '../capabilities/ax-backend.ts'
 import { CapabilityRegistry, type HealthReport } from '../capabilities/registry.ts'
 import { countingSent, sentSoFar } from '../capabilities/sent.ts'
@@ -47,7 +47,7 @@ import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIn
 import { refuseNamedHost, refuseWrittenHost, shownHost, webAddress, type AddressProbe } from './web-address.ts'
 import { keptName, keptPath, keptSentence } from './act-audit.ts'
 import type { CheckedRoute } from './router.ts'
-import type { AfterShot, Changed, ChangedLines, DecisionPick, DecisionScrollCheck, DecisionScrollChoice, DecisionTimings, Intent, IntentResult, OpenedWindow, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
+import type { AfterShot, Changed, ChangedLines, DecisionPick, DecisionScrollCheck, DecisionScrollChoice, DecisionTimings, Intent, IntentResult, OpenedWindow, RouteStep, TargetInput, TargetScope, TargetSpec, VlaControls } from './types.ts'
 import { diffOutlines, fitChanged, topLines, type OutlineRead } from './outline-diff.ts'
 
 export interface SessionOptions {
@@ -143,8 +143,10 @@ export interface VisualExpectation {
 }
 
 export interface Expectation {
-  ax?: { exactName?: string; role?: string; value?: string | number | boolean; valueChanged?: boolean; selected?: boolean; focused?: boolean; exists?: boolean }
-  window?: { opened?: boolean; closed?: boolean; titleContains?: string; titleChanged?: boolean }
+  ax?: { exactName?: string; nameContains?: string; role?: string; value?: string | number | boolean; valueChanged?: boolean; selected?: boolean; focused?: boolean; exists?: boolean }
+  window?: { opened?: boolean; closed?: boolean; titleContains?: string; titleChanged?: boolean; urlContains?: string; dialog?: boolean | string }
+  /** Wait for a visible heading whose text contains this substring (case-insensitive). */
+  heading?: string
   visual?: VisualExpectation
   waitMs?: number
 }
@@ -225,23 +227,33 @@ export function waitBudget(value: unknown = 1000): number {
 
 export function validateExpectation(value: unknown): asserts value is Expectation {
   const invalid = (message: string): never => { throw new ScreenRefusal('bad_request', 'expect ' + message) }
-  if (!isObject(value) || Object.keys(value).some(k => !['ax', 'window', 'visual', 'waitMs'].includes(k))
-      || (value.ax === undefined && value.window === undefined && value.visual === undefined)) return invalid('needs ax, window or visual and optional waitMs')
+  if (!isObject(value) || Object.keys(value).some(k => !['ax', 'window', 'heading', 'visual', 'waitMs'].includes(k))
+      || (value.ax === undefined && value.window === undefined && value.heading === undefined && value.visual === undefined)) {
+    return invalid('needs ax, window, heading or visual and optional waitMs')
+  }
   waitBudget(value.waitMs)
-  for (const [section, keys] of [['ax', ['exactName', 'role', 'value', 'valueChanged', 'selected', 'focused', 'exists']],
-    ['window', ['opened', 'closed', 'titleContains', 'titleChanged']]] as const) {
+  if (value.heading !== undefined && (typeof value.heading !== 'string' || !value.heading.trim())) {
+    invalid('heading must be a nonempty string')
+  }
+  for (const [section, keys] of [['ax', ['exactName', 'nameContains', 'role', 'value', 'valueChanged', 'selected', 'focused', 'exists']],
+    ['window', ['opened', 'closed', 'titleContains', 'titleChanged', 'urlContains', 'dialog']]] as const) {
     const obj = value[section]
     if (obj === undefined) continue
     if (!isObject(obj) || !Object.keys(obj).length) return invalid(section + ' must be a nonempty object')
     for (const [key, field] of Object.entries(obj)) {
       if (!(keys as readonly string[]).includes(key)) invalid('does not support ' + section + '.' + key)
-      if (['exactName', 'role', 'titleContains'].includes(key)) {
+      if (['exactName', 'nameContains', 'role', 'titleContains', 'urlContains'].includes(key)) {
         if (typeof field !== 'string' || !field.trim()) invalid(key + ' must be a nonempty string')
+      } else if (key === 'dialog') {
+        if (typeof field !== 'boolean' && (typeof field !== 'string' || !field.trim())) invalid('dialog must be a boolean or nonempty string')
       } else if (key === 'value') {
         if (typeof field !== 'string' && typeof field !== 'boolean' && !Number.isFinite(field)) invalid('value must be text, a number or a boolean')
       } else if (typeof field !== 'boolean') invalid(key + ' must be a boolean')
     }
-    if (obj.exists === false && Object.keys(obj).some(k => !['exactName', 'role', 'exists'].includes(k))) invalid('cannot test the state of an absent element')
+    if (section === 'ax' && obj.exactName !== undefined && obj.nameContains !== undefined) {
+      invalid('ax takes exactName or nameContains, not both')
+    }
+    if (obj.exists === false && Object.keys(obj).some(k => !['exactName', 'nameContains', 'role', 'exists'].includes(k))) invalid('cannot test the state of an absent element')
   }
   if (value.visual !== undefined) {
     const vis = value.visual
@@ -415,16 +427,16 @@ export const PAGE_GENERATION_ERROR = 'an act on a page over DevTools (method cdp
  * `in: "web"` looks inside the window's web page alone, and not among the browser's own controls.
  */
 export type NamedActTarget =
-  | { name: string; text?: never; role?: string; in?: 'web' }
-  | { text: string; name?: never; role?: string; in?: 'web' }
-  | { role: string; name?: never; text?: never; in?: 'web' }
+  | { name: string; text?: never; role?: string; in?: 'web'; within?: TargetScope }
+  | { text: string; name?: never; role?: string; in?: 'web'; within?: TargetScope }
+  | { role: string; name?: never; text?: never; in?: 'web'; within?: TargetScope }
 
 export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method' | 'paste'> {
   /**
    * A named target must resolve to one live AX ref in a fresh read. `exactName` is the whole label in the same case.
    * A NamedActTarget is the one element an intent's target of those words stands for.
    */
-  target?: PointInput | { exactName: string; role?: string; in?: 'web' } | NamedActTarget
+  target?: PointInput | { exactName: string; role?: string; in?: 'web'; within?: TargetScope } | NamedActTarget
   to?: PointInput
   path?: PointInput[]
   /** `cdp` sends the act to the page attached to the window. */
@@ -512,6 +524,8 @@ export interface SessionActResult extends ActResult {
    */
   mayHaveScrolled?: true
   incidentalChange?: true
+  /** Set when a stale ref was safely auto-re-resolved to a unique fresh in-view match before any input was sent. */
+  reResolved?: { from: string; to: string; role: string; label: string }
   verification?: Verification
   /**
    * An act on an element that reported `no_effect` and had nothing to do: a press or click on one that is already
@@ -884,7 +898,10 @@ export interface AxResult {
    * names no window. So the read is where a caller that presses by ref learns of the dialog, and where to act
    * first. A helper up to 0.2.3 names none.
    */
+  /** The dialog a read of the menu bar names: a caller that presses a command by its ref has it from here. */
   blockedBy?: BlockedBy
+  /** Sanitized active web area URL when reading a browser window. */
+  url?: string
 }
 export interface WindowsFilter {
   systemChrome?: boolean
@@ -926,10 +943,16 @@ export interface OpenRequest {
   url?: string
   /** With `url`: whether the page may go into the newest window the caller opened in that browser before. Default true; false always asks for a new window. */
   reuse?: boolean
+  /** With `url`: open the page in a new tab of an existing browser window instead of spawning a new window. */
+  newTab?: boolean
+  /** With `url` and `newTab: true`: explicit existing browser window ID to open the new tab in. */
+  window?: number
   /** Bring it forward. Default: it opens behind whatever is in front. */
   activate?: boolean
   /** How long to wait for a window of it to be listed. */
   timeoutMs?: number
+  /** Optional destination postcondition to wait for after opening or navigating (e.g. URL, heading, dialog, title, or AX element). */
+  expect?: Expectation
 }
 export interface OpenResult {
   app: string; bundle: string
@@ -961,6 +984,12 @@ export interface OpenResult {
   url?: string
   /** With `url`: whether the page went into a window the caller had opened before. */
   reused?: boolean
+  /** With `url` and `newTab: true`: true when a new tab was opened in an existing window. */
+  newTab?: true
+  /** With `newTab: true`: verified selected tab details. */
+  tab?: OpenTabInfo
+  /** Destination postcondition verification result when `expect` was passed to `open`. */
+  verification?: Verification
   /** With `url`: the browser was not running and was started for the page. The windows it showed by itself are not the caller's. */
   started?: true
   /**
@@ -1676,7 +1705,7 @@ function noteVlaHandback(results: VlaRunResult[], handback: HandbackFields | und
  */
 function unconfirmedOpen(error: unknown): unknown {
   if (!(error instanceof ScreenRefusal)) return error
-  if (error.detail?.reason === 'open_url_unconfirmed') return new ScreenRefusal('inconclusive', error.message, { retryable: false, detail: error.detail })
+  if (error.detail?.reason === 'open_url_unconfirmed' || error.detail?.reason === 'new_tab_unconfirmed') return new ScreenRefusal('inconclusive', error.message, { retryable: false, detail: error.detail })
   if (error.detail?.reason === 'foreground_held') return new ScreenRefusal('busy', error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: error.detail })
   return error
 }
@@ -1922,6 +1951,11 @@ export class DesktopSession {
    * nothing gives it back), and when the caller ends. It is in memory only.
    */
   private outlines = new Map<string, Map<number, KeptOutline>>()
+  /**
+   * Last authorized AX ref identities shown to each caller per window, keyed by `${callerId}\n${window}`.
+   * Used strictly for safe stale-ref auto-re-resolve when the first action was definitely unsent.
+   */
+  private seenRefs = new Map<string, Map<string, { role: string; label: string; titleBar?: boolean; secure?: boolean }>>()
   private unsubscribeOutlines: (() => void)[]
   /** Callers inside `withForegroundHold`: how deep, the pictures taken meanwhile, and whether the hold took the foreground lease and so gives it back. */
   private foregroundHolds = new Map<string, ForegroundHold>()
@@ -2834,8 +2868,11 @@ export class DesktopSession {
    * caller that holds the foreground itself gets `retryable: false`: it starts the app with `activate`.
    */
   async open(caller: Caller, request: OpenRequest): Promise<OpenResult> {
+    if (request.expect !== undefined) validateExpectation(request.expect)
     if (request.url !== undefined) return this.openPage(caller, request)
     if (request.reuse !== undefined) throw new ScreenRefusal('bad_request', 'reuse goes with url: it says whether a page may go into a window the caller has already')
+    if (request.newTab !== undefined) throw new ScreenRefusal('bad_request', 'newTab goes with url: it opens a web page in a new tab of an existing browser window')
+    if (request.window !== undefined) throw new ScreenRefusal('bad_request', 'window goes with url and newTab: true')
     const app = this.appNamed(request.app, 'open', 'Numbers')
     if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `apps cannot be opened on the ${this.registry.surface} surface from here`)
     const launcher = this.options.launcher ?? macLauncher
@@ -2891,11 +2928,16 @@ export class DesktopSession {
       ...(!activate && (front || restored !== undefined) ? { unexpectedActivation: true as const } : {}),
       ...(restored !== undefined ? { tookFocus: true, focusRestored: restored } : {}),
     }
+    let verification: Verification | undefined
+    if (request.expect !== undefined && windows.length) {
+      verification = await this.verifyOpenExpectation(caller, windows[0]!, request.expect)
+    }
     this.record('screen.open', caller, { actionClass, bundle, effect: 'ok', detail: { app, activate, windows: windows.map(w => w.window), ...activation } })
     return {
       app, bundle, activated: activate, ...activation, windows, waitedMs: this.now() - started,
       ...(windows.length ? {} : { timedOut: true }), ...(running !== undefined ? { running } : {}),
       ...(changed ? { settled: true } : {}), ...(settling ? { settling: true as const } : {}),
+      ...(verification ? { verification } : {}),
     }
   }
 
@@ -2950,34 +2992,51 @@ export class DesktopSession {
     // Read first, with nothing looked up: what is no address a browser opens asks nothing of anyone.
     const address = webAddress(request.url)
     if (request.reuse !== undefined && typeof request.reuse !== 'boolean') throw new ScreenRefusal('bad_request', 'reuse must be a boolean')
-    const app = this.appNamed(request.app ?? DEFAULT_BROWSER, 'open', DEFAULT_BROWSER)
-    if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `a page cannot be opened in a browser on the ${this.registry.surface} surface from here`)
+    if (request.newTab !== undefined && typeof request.newTab !== 'boolean') throw new ScreenRefusal('bad_request', 'newTab must be a boolean')
+    if (request.window !== undefined && (!Number.isInteger(request.window) || request.window < 0)) throw new ScreenRefusal('bad_request', 'window must be a non-negative window number')
+    const newTab = request.newTab === true
+    if (newTab && request.reuse === false) throw new ScreenRefusal('bad_request', 'newTab opens in an existing window and cannot be combined with reuse: false')
+    if (request.window !== undefined && !newTab) throw new ScreenRefusal('bad_request', 'window goes with newTab: true')
+    if (request.expect !== undefined) validateExpectation(request.expect)
     const helper = this.registry.helper
     if (!helper) throw new ScreenRefusal('unavailable', 'a page is opened through the Clara Screen helper, and this session has none', { retryable: false, detail: { reason: 'open_url_unsupported' } })
+    if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `a page cannot be opened in a browser on the ${this.registry.surface} surface from here`)
     const launcher = this.options.launcher ?? macLauncher
     const activate = request.activate === true
     const actionClass: ActionClass = activate ? 'act.foreground' : 'act.background'
+    await this.launchStop(caller)
+    // A helper that cannot open a page (or a new tab) says so before anything is looked up for one.
+    if (newTab) await helper.requireOpenUrlTab()
+    else await helper.requireOpenUrl()
+    await this.authorize(caller, 'observe.metadata')
+    // When newTab targets an explicit window and no browser name was passed, infer the browser from that window.
+    let targetWindowInfo: WindowInfo | undefined
+    if (newTab && request.window !== undefined) {
+      targetWindowInfo = await this.windowInfo(request.window)
+    }
+    const app = request.app !== undefined
+      ? this.appNamed(request.app, 'open', DEFAULT_BROWSER)
+      : targetWindowInfo?.app ?? targetWindowInfo?.bundle ?? DEFAULT_BROWSER
     // What a person who is asked and the audit trail are told of the address: its host. A long one is shown by
     // its two ends in the sentence, and is held to AUDIT_HOST_BYTES on a line of the trail.
-    const what = `open ${shownHost(address.host)} in ${app}`
+    const what = `${newTab ? 'open new tab for' : 'open'} ${shownHost(address.host)} in ${app}`
     const host = auditHost(address.host)
-    await this.launchStop(caller)
-    // A helper that cannot open a page says so before anything is looked up for one.
-    await helper.requireOpenUrl()
-    await this.authorize(caller, 'observe.metadata')
     this.refuseWhateverApp(caller, actionClass, what)
     const protectedBy = (name: string, addresses: readonly string[]): string | undefined => this.policy.protectedHost(name, addresses)
     // A host that is not opened is on the audit trail, with the host alone.
     const unopened = (error: unknown): unknown => {
-      this.record('screen.open', caller, { actionClass, effect: 'refused', reason: refusalAudit(error), detail: { app, ...host, activate } })
+      this.record('screen.open', caller, { actionClass, effect: 'refused', reason: refusalAudit(error), detail: { app, ...host, activate, ...(newTab ? { newTab: true } : {}) } })
       return error
     }
     // The host as it is written: nothing is looked up for it, and nothing about the browser has been yet.
     try { refuseWrittenHost(address, protectedBy, this.options.addressProbe) } catch (error) { throw unopened(error) }
-    const bundle = await launcher.bundleOf(app)
+    const bundle = request.app === undefined && targetWindowInfo?.bundle ? targetWindowInfo.bundle : await launcher.bundleOf(app)
     if (!bundle) throw await this.noSuchApp(launcher, app)
+    if (targetWindowInfo?.bundle && targetWindowInfo.bundle.toLowerCase() !== bundle.toLowerCase()) {
+      throw new ScreenRefusal('bad_request', `window ${request.window} belongs to ${targetWindowInfo.app ?? targetWindowInfo.bundle}, not ${app}`)
+    }
     const decided = this.actionClassFor(actionClass, bundle)
-    const target: WindowInfo = { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }
+    const target: WindowInfo = targetWindowInfo ?? { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }
     // An app policy keeps this caller out of is refused as any act on it is, before the helper is asked what it is.
     // So is a call that needs a person's yes where nothing is set up to ask, as under the stock command line and
     // server: nobody can approve it, so it is certain to be refused. Authorizing either asks nobody.
@@ -2989,6 +3048,15 @@ export class DesktopSession {
     try { await refuseNamedHost(address, protectedBy, this.options.addressProbe) } catch (error) { throw unopened(error) }
     // Whether it is a browser a page can be opened in comes before anybody is asked to approve it.
     const browser = await helper.browserInfo(bundle)
+    if (newTab && !browser.running) {
+      throw new ScreenRefusal('no_window', `${app} is not running and has no open window for a new tab. Nothing was sent: open without newTab to create a window, or open ${app} first`, {
+        retryable: false, detail: { reason: 'no_target_window', app },
+      })
+    }
+    // Pre-authorize any observe classes needed by `expect` before opening the page.
+    if (request.expect !== undefined) {
+      await this.authorizeExpect(caller, target, request.expect)
+    }
     // So does an agent that holds the foreground and holds the page back. A person's yes is not kept from one
     // call to the next, so a page that the helper refused for the hold after they said yes would have them asked
     // again at each retry, for nothing. Where policy says to ask, the helper is asked about the hold first, and
@@ -3000,10 +3068,10 @@ export class DesktopSession {
         // whatever the family, and a Chromium-family browser is not started while the person is using the Mac.
         // Nobody is asked to approve a page in a browser that would not be started for it.
         if (!activate && !browser.running) await helper.launchGuard(bundle, caller, { app, page: true })
-        await helper.openUrlGuard({ bundle, app, agent: caller, reuse: request.reuse !== false, activate })
+        await helper.openUrlGuard({ bundle, app, agent: caller, reuse: request.reuse !== false, ...(newTab ? { newTab: true } : {}), ...(request.window !== undefined ? { window: request.window } : {}), activate })
       } catch (error) {
         const refusal = unconfirmedOpen(error)
-        this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: refusalAudit(refusal), detail: { app, ...host, activate } })
+        this.record('screen.open', caller, { actionClass, bundle, effect: 'refused', reason: refusalAudit(refusal), detail: { app, ...host, activate, ...(newTab ? { newTab: true } : {}) } })
         throw refusal
       }
     }
@@ -3015,19 +3083,17 @@ export class DesktopSession {
     using watch = activate ? undefined : await helper.watchLaunch(bundle, caller)
     // Whether the helper was asked for the page. From then on the browser may have come forward, whatever the answer.
     let handed = false
-    /**
-     * The helper is asked for the page. One that was just started may not be ready to be asked: nothing was sent,
-     * and it is asked again. The watch that was armed above is over by the time a browser that had to be started,
-     * or one that is slow, makes its window, so the helper is given its token and arms it anew right before it asks
-     * the browser for anything that may bring the browser forward.
-     */
     const ask = async (): Promise<OpenUrlReply> => {
       const deadline = this.now() + limit
       for (;;) {
         await this.launchStop(caller)
         try {
           handed = true
-          return await helper.openUrl({ bundle, url: address.href, agent: caller, cap, reuse: request.reuse !== false, activate, ...(watch ? { launch: watch.token } : {}) })
+          return await helper.openUrl({
+            bundle, url: address.href, agent: caller, cap, reuse: request.reuse !== false,
+            ...(newTab ? { newTab: true } : {}), ...(request.window !== undefined ? { window: request.window } : {}),
+            activate, ...(watch ? { launch: watch.token } : {}),
+          })
         } catch (error) {
           const early = !browser.running && error instanceof ScreenRefusal && NOT_READY.includes(error.detail?.reason) && this.now() < deadline
           if (!early) throw error
@@ -3045,13 +3111,7 @@ export class DesktopSession {
       // before a browser is started or sent anything.
       await this.launchStop(caller)
       if (!browser.running) {
-        // What would refuse the window is asked before the browser is started for it, so that a refusal which says
-        // that nothing was sent is true of the start too: an agent that holds the foreground, under which nothing
-        // watches for an app that comes forward, and for a Chromium-family browser the person using the Mac. With
-        // `activate` the lease taken above settles it.
         if (!activate) await helper.launchGuard(bundle, caller, { app, page: true })
-        // Started as any app is. What it shows by itself (a start page, the windows it had last time) is given the
-        // time `open` gives a first window, so that the page's window is not taken for one of them.
         await launcher.launch(app, { activate })
         launched = true
         const hosts = new Map<string, boolean>()
@@ -3076,30 +3136,25 @@ export class DesktopSession {
         await launcher.launch(app, { activate: true })
       }
     } catch (error) {
-      // Before the helper was asked there is nothing for the watch to see. Once it was, the browser may have come
-      // forward whatever the answer: the watch is looked at and left to run, so that the front goes back to the
-      // person's app, and what it saw is said with the refusal.
       const seen = handed ? await watch?.check().catch(() => undefined) : undefined
       if (!handed) await watch?.cancel()
       const refusal = afterStart(withFront(unconfirmedOpen(error), seen), launched ? app : undefined)
       const unknown = refusal instanceof ScreenRefusal && (refusal.code === 'inconclusive' || refusal.detail?.reason === 'delivery_unknown')
-      // A refusal that names a window says one of this caller's is there, with or without the page.
       const named = refusal instanceof ScreenRefusal && typeof refusal.detail?.window === 'number' ? { window: refusal.detail.window } : {}
       const pageSent = refusal instanceof ScreenRefusal ? refusal.detail?.pageSent : undefined
       this.record('screen.open', caller, {
         actionClass, bundle, effect: pageSent === true ? 'partial' : unknown ? 'unknown' : 'refused', reason: refusalAudit(refusal),
-        detail: { app, ...host, activate, ...(launched ? { started: true } : {}), ...named, ...(typeof pageSent === 'boolean' ? { pageSent } : {}), ...(seen !== undefined ? { tookFocus: true, focusRestored: seen } : {}) },
+        detail: { app, ...host, activate, ...(newTab ? { newTab: true } : {}), ...(launched ? { started: true } : {}), ...named, ...(typeof pageSent === 'boolean' ? { pageSent } : {}), ...(seen !== undefined ? { tookFocus: true, focusRestored: seen } : {}) },
       })
       throw refusal
     } finally { await leave?.() }
     const restored = await watch?.check()
     // After the browser came forward the window is read again: what the helper said of it was said before.
     const now = activate ? await this.helperWindow(opened.window.window).catch(() => undefined) : undefined
-    const window: WindowInfo = { ...(now ?? opened.window), own: true }
+    const baseWindow = now ?? opened.window
+    const window: WindowInfo = newTab && !helper.opened(baseWindow.window, caller.id) ? baseWindow : { ...baseWindow, own: true }
     const activation = {
       ...(typeof window.front === 'boolean' ? { front: window.front } : {}),
-      // The watch saw the browser come forward. Under an agent's hold the watch stands down and says nothing:
-      // there the helper says itself that the browser is in front once the window is made and was behind before.
       ...(!activate && (restored !== undefined || opened.cameForward === true) ? { unexpectedActivation: true as const } : {}),
       ...(restored !== undefined ? { tookFocus: true, focusRestored: restored } : {}),
     }
@@ -3107,16 +3162,53 @@ export class DesktopSession {
       occluded: true as const, occludedBy: opened.occludedBy ?? [],
       ...((opened.family ?? browser.family) === 'chromium' ? { note: COVERED_CHROMIUM } : {}),
     } : {}
+    let verification: Verification | undefined
+    if (request.expect !== undefined) {
+      verification = await this.verifyOpenExpectation(caller, window, request.expect, { url: address.href })
+    }
     this.record('screen.open', caller, {
       actionClass, bundle, effect: 'ok',
-      detail: { app, ...host, activate, window: window.window, reused: opened.reused, ...(browser.running ? {} : { started: true }), ...(opened.occluded && !activate ? { occluded: true } : {}), ...activation },
+      detail: { app, ...host, activate, window: window.window, reused: opened.reused, ...(opened.newTab ? { newTab: true } : {}), ...(browser.running ? {} : { started: true }), ...(opened.occluded && !activate ? { occluded: true } : {}), ...activation },
     })
     return {
       app, bundle, activated: activate, ...activation, windows: [window], waitedMs: this.now() - started,
       window: window.window, url: address.href, reused: opened.reused,
+      ...(opened.newTab ? { newTab: true as const } : {}),
+      ...(opened.tab ? { tab: opened.tab } : {}),
+      ...(verification ? { verification } : {}),
       ...(browser.running ? {} : { started: true as const }),
       ...(opened.frontRestored === false ? { frontRestored: false as const } : {}),
       ...covered,
+    }
+  }
+
+  /** Authorizes the observation classes an `expect` needs before an open sends anything. */
+  private async authorizeExpect(caller: Caller, info: WindowInfo, expect: Expectation, approvedEarlier?: Set<ActionClass>): Promise<void> {
+    if (expect.ax || expect.heading || expect.window?.urlContains || expect.window?.dialog !== undefined || expect.visual?.includeAx) {
+      await this.authorize(caller, 'observe.ax', info, undefined, undefined, approvedEarlier)
+    }
+    if (expect.window) await this.authorize(caller, 'observe.metadata', info, undefined, undefined, approvedEarlier)
+    if (expect.visual) await this.authorize(caller, 'observe.pixels', info, undefined, undefined, approvedEarlier)
+  }
+
+  /** Polls `expect` against the window produced by `open` (defaulting `waitMs` to 5000 ms for slow page loads). */
+  private async verifyOpenExpectation(caller: Caller, info: WindowInfo, expect: Expectation, meta: { url?: string } = {}): Promise<Verification> {
+    const withBudget: Expectation = expect.waitMs === undefined ? { ...expect, waitMs: 5000 } : expect
+    const hadLease = this.leases.holds(info.window, caller.id)
+    const lease = hadLease ? undefined : await this.lease(caller, info.window)
+    try {
+      const verify = await this.prepareVerification(caller, info, withBudget, undefined)
+      const verification = await verify()
+      if (verification.outcome !== 'verified') {
+        const refusal = IntentRouter.notVerified(verification, { what: 'open', how: meta.url ? 'open_url' : 'open' })
+        throw new ScreenRefusal(refusal.code, refusal.message, {
+          retryable: false,
+          detail: { ...refusal.detail, window: info.window, ...(meta.url ? { url: meta.url } : {}), verification },
+        })
+      }
+      return verification
+    } finally {
+      if (lease) await this.giveBack(caller, lease)
     }
   }
 
@@ -5084,6 +5176,7 @@ export class DesktopSession {
       await this.authorize(caller, 'observe.ax', await this.windowInfo(query.window))
       const read = await this.readAx(readQuery)
       this.noteOutline(caller, readQuery, read)
+      this.recordSeenRefs(caller, query.window, read.text)
       return read
     }
     waitBudget(waitMs)
@@ -5135,7 +5228,10 @@ export class DesktopSession {
       })
       // Open surface headers, truncation notices and omitted rows can all produce text with no matches.
       const matched = result !== undefined && (outline ? result.text.trim() !== '' : result.refs > 0)
-      if (!gone && result && matched && !result.cached) return { ...result, reads, waitedMs: elapsed() }
+      if (!gone && result && matched && !result.cached) {
+        this.recordSeenRefs(caller, query.window, result.text)
+        return { ...result, reads, waitedMs: elapsed() }
+      }
       seen ||= matched
       // Gone is said only by a read that could have found the element: fresh, not cut by bytes, nodes or time, and
       // with the window's page in it. A browser's window read without its page (`noPage`) lists nothing of the page,
@@ -5233,7 +5329,78 @@ export class DesktopSession {
       ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.uniqueRef ? { uniqueRef: reply.uniqueRef } : {}),
       // The dialog a read of the menu bar names: a caller that presses a command by its ref has it from here.
       ...(reply.blockedBy ? { blockedBy: reply.blockedBy } : {}),
+      ...(reply.url ? { url: reply.url } : {}),
     }
+  }
+
+  /**
+   * Records the authorized AX ref identities this caller just observed in `window`, bounded per caller/window.
+   * Only refs the caller was legitimately shown are kept, so auto-re-resolve never leaks unseen tree text.
+   */
+  private recordSeenRefs(caller: Caller, window: number, text: string): void {
+    if (!text) return
+    const key = `${caller.id}\n${window}`
+    let map = this.seenRefs.get(key)
+    if (!map) {
+      map = new Map()
+      this.seenRefs.set(key, map)
+      if (this.seenRefs.size > 200) {
+        const oldest = this.seenRefs.keys().next().value
+        if (oldest !== undefined) this.seenRefs.delete(oldest)
+      }
+    }
+    for (const node of parseAxText(text)) {
+      if (!node.ref || !node.role) continue
+      const secure = normaliseRole(node.role) === 'securetextfield'
+      map.set(node.ref, {
+        role: node.role,
+        label: node.label,
+        ...(node.titleBar ? { titleBar: true } : {}),
+        ...(secure ? { secure: true } : {}),
+      })
+      if (map.size > 600) {
+        const first = map.keys().next().value
+        if (first !== undefined) map.delete(first)
+      }
+    }
+  }
+
+  /**
+   * Safe stale-ref auto-re-resolve after a DOM re-render: recovers ONLY when the first action was definitely unsent,
+   * the ref did not suffer identity drift, no explicit generation fence or target policy applies, the caller may
+   * read AX without prompting, and a fresh whole in-view read finds one unique new ref matching `(role, label)`.
+   */
+  private async tryReResolveStaleRef(
+    caller: Caller,
+    info: WindowInfo,
+    oldRef: string,
+    error: unknown,
+    options: { pinnedGeneration?: boolean; hint?: { role?: string; label?: string } } = {},
+  ): Promise<{ ref: string; role: string; label: string } | undefined> {
+    if (options.pinnedGeneration || this.policy.requiresFacts) return undefined
+    if (!(error instanceof ScreenRefusal) || error.code !== 'stale_ref') return undefined
+    if (sentBefore(error)) return undefined
+    // Never silently re-resolve when the element itself mutated its role or label in place.
+    if (/changed since it was read|was .* and is now /i.test(error.message)) return undefined
+    const ax = this.registry.ax
+    if (!ax || info.window < 0) return undefined
+    const verdict = this.policy.evaluate({
+      caller, actionClass: 'observe.ax', bundle: info.bundle, ...unidentified(info),
+      ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false,
+    })
+    if (verdict.effect !== 'allow') return undefined
+    const seen = this.seenRefs.get(`${caller.id}\n${info.window}`)?.get(oldRef)
+    const role = seen?.role ?? options.hint?.role
+    const label = seen?.label ?? options.hint?.label
+    if (!role || !label || !label.trim()) return undefined
+    if (seen?.titleBar || seen?.secure || normaliseRole(role) === 'securetextfield') return undefined
+    let hit: { ref: string } | { gone: true } | undefined
+    try {
+      hit = await ax.again(info.window, role, label, { inViewOnly: true })
+    } catch { return undefined }
+    if (!hit || !('ref' in hit) || hit.ref === oldRef) return undefined
+    this.seenRefs.get(`${caller.id}\n${info.window}`)?.set(hit.ref, { role, label })
+    return { ref: hit.ref, role, label }
   }
 
   /** A read as the comparison of two outlines takes it (outline-diff.ts). */
@@ -5551,8 +5718,12 @@ export class DesktopSession {
   private async observeAx(info: WindowInfo, query: NonNullable<Expectation['ax']>, ref?: string, beyond = false): Promise<AxLook> {
     const ax = this.registry.ax
     if (!ax || info.window < 0) return { unread: 'not_native' }
-    const { exactName, role } = query
-    const read = (past: boolean) => ax.tree({ window: info.window, fresh: true, exactName, role, ref, maxBytes: 65536, ...(past ? { offscreen: true } : {}) })
+    const { exactName, nameContains, role } = query
+    const read = (past: boolean) => ax.tree({
+      window: info.window, fresh: true, exactName,
+      ...(nameContains ? { query: nameContains } : {}),
+      role, ref, maxBytes: 65536, ...(past ? { offscreen: true } : {}),
+    })
     const unread = (tree: AxTreeReply): AxLook | undefined => {
       // A sheet's controls are listed in its parent window: its own read is empty, and marked cut so that it proves nothing.
       const sheet = tree.raw.sheet_in_parent_window
@@ -5577,11 +5748,14 @@ export class DesktopSession {
       ...(tree.truncated ? { cut: 'truncated' as const } : omitted ? { cut: 'omitted' as const } : {}), ...(omitted ? { omitted } : {}),
       ...(tree.noPage ? { noPage: tree.noPage } : {}),
     }
-    const unique = ref ?? tree.uniqueRef
+    const unique = ref ?? (nameContains ? undefined : tree.uniqueRef)
+    const needle = nameContains?.trim().toLowerCase()
     const matches = nodes.filter(n => unique ? n.ref === unique :
-      (!role || normaliseRole(n.role) === normaliseRole(role)) && (!exactName || n.label === exactName))
+      (!role || normaliseRole(n.role) === normaliseRole(role))
+      && (!exactName || n.label === exactName)
+      && (!needle || n.label.toLowerCase().includes(needle) || (n.value !== undefined && n.value.toLowerCase().includes(needle))))
     // The native exact-name filter also matches folded punctuation and AX subroles.
-    if (!matches.length && (tree.refs || ref)) return { unread: ref ? 'unreadable' : 'inexact_match' }
+    if (!matches.length && !needle && (tree.refs || ref)) return { unread: ref ? 'unreadable' : 'inexact_match' }
     // Found, and all of it outside the visible part of the window: said beside the verdict, which holds either way.
     const away = matches.length > 0 && matches.every(n => n.offscreen) ? { offscreen: true as const } : {}
     // A cut text may have lost another match: the one it kept is there, and is not known to be the one meant. Nor is
@@ -5618,33 +5792,123 @@ export class DesktopSession {
     return { matches: 1, ref: node.ref, generation: tree.generation, value, focused, selected, ...partial, ...away }
   }
 
+  /** Reads the active URL of a browser window: from CDP when attached, else from AXWebArea/address bar. */
+  private async observeWindowUrl(info: WindowInfo): Promise<string | undefined> {
+    const page = this.registry.cdpFor(info.window)
+    if (page) {
+      try {
+        const pi = await page.pageInfo()
+        if (pi.url) return pi.url
+      } catch { /* fall through to AX */ }
+    }
+    const ax = this.registry.ax
+    if (!ax || info.window < 0) return undefined
+    try {
+      const reply = await ax.tree({ window: info.window, fresh: true, role: 'AXWebArea', maxBytes: 8192 })
+      if (reply.url) return reply.url
+      // Fallback for older helpers or mock helpers: inspect address bar textfield or webarea value/label if URL-like.
+      const bar = await ax.tree({ window: info.window, fresh: true, role: 'AXTextField', maxBytes: 8192 })
+      if (bar.url) return bar.url
+      for (const node of parseAxText(bar.text)) {
+        const candidate = node.value ?? node.label
+        if (candidate && (/^https?:\/\//i.test(candidate) || /address|url|location/i.test(node.label))) {
+          if (node.value) return node.value
+        }
+      }
+    } catch { /* unavailable */ }
+    return undefined
+  }
+
+  /** Checks whether an open dialog/sheet/popover/JS dialog is visible (and optionally contains `want` text). */
+  private async observeWindowDialog(info: WindowInfo, before: OwnerSnapshot | undefined, after: WindowInfo[] | undefined, want: boolean | string): Promise<{ verdict: Verdict; reason?: string }> {
+    const needle = typeof want === 'string' ? want.trim().toLowerCase() : undefined
+    const page = this.registry.cdpFor(info.window)
+    const jsDialog = page?.dialog
+    let foundAny = false
+    let matchedText = false
+    if (jsDialog) {
+      foundAny = true
+      if (!needle || (jsDialog.message && jsDialog.message.toLowerCase().includes(needle))) matchedText = true
+    }
+    if (before && after) {
+      for (const w of openedSince(before, after)) {
+        foundAny = true
+        if (!needle || (w.title && w.title.toLowerCase().includes(needle))) matchedText = true
+      }
+    }
+    const ax = this.registry.ax
+    let incomplete = false
+    if (ax && info.window >= 0) {
+      try {
+        const reply = await ax.tree({ window: info.window, fresh: true, maxBytes: 32768 })
+        if (reply.truncated || reply.raw.timed_out || reply.raw.cached) incomplete = true
+        const nodes = parseAxText(reply.text)
+        const dialogRoles = new Set(['dialog', 'sheet', 'systemdialog', 'alert', 'popover'])
+        const dialogNodes = nodes.filter(n => dialogRoles.has(normaliseRole(n.role)) || n.surface === 'dialog' || n.surface === 'sheet' || n.surface === 'popover')
+        if (dialogNodes.length) {
+          foundAny = true
+          if (!needle || dialogNodes.some(n => n.label.toLowerCase().includes(needle) || (n.value?.toLowerCase().includes(needle) ?? false))) {
+            matchedText = true
+          }
+        }
+      } catch { incomplete = true }
+    }
+    if (typeof want === 'string') return { verdict: matchedText ? 'verified' : 'failed' }
+    if (want === true) return { verdict: foundAny ? 'verified' : 'failed' }
+    // want === false: absence requires a complete read.
+    if (foundAny) return { verdict: 'failed' }
+    return incomplete ? { verdict: 'inconclusive', reason: 'truncated' } : { verdict: 'verified' }
+  }
+
+  /** Checks whether a visible heading matching `heading` (case-insensitive substring) is present. */
+  private async observeHeading(info: WindowInfo, heading: string): Promise<{ verdict: Verdict; matches?: number; ref?: string; reason?: string }> {
+    const needle = heading.trim().toLowerCase()
+    const page = this.registry.cdpFor(info.window)
+    if (page && (info.window < 0 || !this.registry.ax)) {
+      const read = await page.outline({ query: heading, role: 'heading', maxBytes: 16384 })
+      const hit = read.text.toLowerCase().includes(needle)
+      return { verdict: hit ? 'verified' : 'failed', matches: hit ? read.shown : 0 }
+    }
+    const ax = this.registry.ax
+    if (!ax || info.window < 0) return { verdict: 'inconclusive', reason: 'not_native' }
+    const reply = await ax.tree({ window: info.window, fresh: true, role: 'AXHeading', query: heading, maxBytes: 32768 })
+    if (reply.raw.cached) return { verdict: 'inconclusive', reason: 'cached' }
+    if (reply.raw.timed_out) return { verdict: 'inconclusive', reason: 'timed_out' }
+    const nodes = parseAxText(reply.text).filter(n => normaliseRole(n.role) === 'heading'
+      && (n.label.toLowerCase().includes(needle) || (n.value?.toLowerCase().includes(needle) ?? false)))
+    if (nodes.length > 0) return { verdict: 'verified', matches: nodes.length, ref: nodes[0]!.ref }
+    return { verdict: 'failed', matches: 0 }
+  }
+
   /**
    * The check after an act, prepared before it. `beyond`, or `found.offscreen` when the check is run, has its AX
    * reads look past the visible part of the window: the act's target was found there and was not brought into view,
    * so a read of what is in view could not see it and would call a delivered act a failure.
    */
-  private async prepareVerification(caller: Caller, info: WindowInfo, expect: Expectation, target: unknown, approvedEarlier?: Set<ActionClass>, beyond = false): Promise<(found?: { offscreen?: boolean }) => Promise<Verification>> {
+  private async prepareVerification(caller: Caller, info: WindowInfo, expect: Expectation, target: unknown, approvedEarlier?: Set<ActionClass>, beyond = false, refHolder?: { ref?: string }): Promise<(found?: { offscreen?: boolean }) => Promise<Verification>> {
     validateExpectation(expect)
     const win = expect.window
     const vis = expect.visual
+    const heading = expect.heading
     let ax = expect.ax
     let ref: string | undefined
-    if (ax && !ax.exactName && !ax.role) {
+    if (ax && !ax.exactName && !ax.nameContains && !ax.role) {
       const spec = isObject(target) ? target : {}
       const name = typeof target === 'string' ? target : spec.exactName ?? spec.name
       if (typeof spec.ref === 'string' && spec.ref) ref = spec.ref
       else if (typeof name === 'string' && name.trim()) ax = { ...ax, exactName: name, ...(typeof spec.role === 'string' ? { role: spec.role } : {}) }
-      else throw new ScreenRefusal('bad_request', 'expect.ax needs an exactName or role when the action has no named or ref target.')
+      else throw new ScreenRefusal('bad_request', 'expect.ax needs an exactName, nameContains or role when the action has no named or ref target.')
     }
-    if (ax || vis?.includeAx) await this.authorize(caller, 'observe.ax', info, undefined, undefined, approvedEarlier)
+    if (ax || heading || win?.urlContains || win?.dialog !== undefined || vis?.includeAx) await this.authorize(caller, 'observe.ax', info, undefined, undefined, approvedEarlier)
     if (win) await this.authorize(caller, 'observe.metadata', info, undefined, undefined, approvedEarlier)
     if (vis) await this.authorize(caller, 'observe.pixels', info, undefined, undefined, approvedEarlier)
     const before = win ? await this.snapshot(info) : undefined
-    const prior = ax?.valueChanged !== undefined ? await this.observeAx(info, ax, ref, beyond) : undefined
+    const prior = ax?.valueChanged !== undefined ? await this.observeAx(info, ax, refHolder?.ref ?? ref, beyond) : undefined
     let lastVisualHash: string | undefined
     let lastVisualOutcome: { verdict: Verdict; detail?: VerificationVisual; reason?: string } | undefined
     return async found => {
       const past = beyond || found?.offscreen === true
+      const currentRef = refHolder?.ref ?? ref
       // `final`: no later read can say anything else (the read was refused, or the window has gone), so a wait ends here.
       const read = async (): Promise<Omit<Verification, 'reads' | 'waitedMs'> & { final?: true }> => {
         const checks: Verification['checks'] = {}
@@ -5668,6 +5932,33 @@ export class DesktopSession {
             if (!current) evidence.closed = true
             // A title is not read off a window that has gone, or off one that gives none.
             if (checks.titleContains === 'inconclusive' || checks.titleChanged === 'inconclusive') reason ??= current ? 'no_title' : 'window_closed'
+            if (win.urlContains !== undefined) {
+              if (!current) {
+                settle('urlContains', 'inconclusive', 'window_closed')
+              } else {
+                const url = await this.observeWindowUrl(info)
+                const want = win.urlContains.trim().toLowerCase()
+                settle('urlContains', url === undefined ? 'failed' : url.toLowerCase().includes(want) ? 'verified' : 'failed', 'read_failed')
+              }
+            }
+            if (win.dialog !== undefined) {
+              if (!current) {
+                settle('dialog', win.dialog === false ? 'verified' : 'inconclusive', 'window_closed')
+              } else {
+                const dlg = await this.observeWindowDialog(info, before, after, win.dialog)
+                settle('dialog', dlg.verdict, dlg.reason ?? 'read_failed')
+              }
+            }
+          }
+          if (heading !== undefined) {
+            if (evidence.closed) {
+              settle('heading', 'inconclusive', 'window_closed')
+            } else {
+              const h = await this.observeHeading(info, heading)
+              if (h.matches !== undefined) evidence.matches = h.matches
+              if (h.ref !== undefined) evidence.ref = h.ref
+              settle('heading', h.verdict, h.reason ?? 'read_failed')
+            }
           }
           if (ax) {
             let look: AxLook | undefined
@@ -5675,7 +5966,7 @@ export class DesktopSession {
               try {
                 const current = await this.helperWindow(info.window) ?? await this.windowInfo(info.window)
                 if (!sameOwner(current, info)) throw new ScreenRefusal('no_window', 'Window ownership changed.')
-                look = await this.observeAx(info, ax, ref, past)
+                look = await this.observeAx(info, ax, currentRef, past)
               } catch (error) {
                 if (!(error instanceof ScreenRefusal) || error.code !== 'no_window') throw error
                 // The helper refuses a window that has gone, asked for the window or for its tree. It refuses one
@@ -6090,26 +6381,42 @@ export class DesktopSession {
       // read as the helper reads it, whatever its spelling.
       const itself = showsElement(request)
       if (isObject(target) && 'exactName' in target) {
+        const withinScope = 'within' in target ? target.within as TargetScope | undefined : undefined
+        const badWithin = withinScope !== undefined && (
+          typeof withinScope === 'string' ? !withinScope.trim()
+            : !isObject(withinScope) || Object.keys(withinScope).some(k => !['ref', 'role', 'name', 'text'].includes(k)) || normaliseAxScope(withinScope) === undefined
+        )
         if (method === 'cdp' || request.window < 0 || typeof target.exactName !== 'string' || !target.exactName.trim()
-            || Object.keys(target).some(k => k !== 'exactName' && k !== 'role' && k !== 'in')
+            || Object.keys(target).some(k => k !== 'exactName' && k !== 'role' && k !== 'in' && k !== 'within')
             || (target.role !== undefined && (typeof target.role !== 'string' || !target.role.trim()))
-            || (target.in !== undefined && target.in !== 'web')) {
+            || (target.in !== undefined && target.in !== 'web')
+            || badWithin) {
           throw new ScreenRefusal('bad_request', 'an AX target needs an exactName and optional role')
         }
-        const lookup = { window: info.window, exactName: target.exactName, role: target.role, fresh: true, ...(target.in ? { in: target.in } : {}) }
-        let tree = guarded ? await this.readAx({ ...lookup, agent: caller }) : await this.ax(caller, lookup)
-        withheld = undefined
-        // Nothing in view has that name, and the read left elements outside the visible part of the window: look
-        // there once. Only a whole first read counts, and what is in view is never outvoted by what is not.
-        const beyond = leftOutOfView(tree, info.window)
-        if (beyond) tree = await this.readAx({ ...lookup, offscreen: true, agent: caller })
-        // One element or none: which it is, and the lines of the ones it could be, are the router's answer too.
-        // Several out of view are refused like several in view: the first of them would be a guess.
-        const named = exactAxTarget(tree, lookup)
+        let named: Awaited<ReturnType<NonNullable<CapabilityRegistry['ax']>['named']>>
+        let beyond = false
+        if (withinScope !== undefined) {
+          const ax = this.registry.ax
+          if (!ax) throw new ScreenRefusal('unavailable', 'no ax backend is registered')
+          if (!guarded) await this.authorize(caller, 'observe.ax', current)
+          withheld = undefined
+          named = await ax.named(info.window, target.exactName, target.role, { offscreen: true, ...(target.in ? { in: target.in } : {}), within: withinScope })
+          beyond = 'ref' in named && named.offscreen === true
+        } else {
+          const lookup = { window: info.window, exactName: target.exactName, role: target.role, fresh: true, ...(target.in ? { in: target.in } : {}) }
+          let tree = guarded ? await this.readAx({ ...lookup, agent: caller }) : await this.ax(caller, lookup)
+          withheld = undefined
+          // Nothing in view has that name, and the read left elements outside the visible part of the window: look
+          // there once. Only a whole first read counts, and what is in view is never outvoted by what is not.
+          beyond = leftOutOfView(tree, info.window)
+          if (beyond) tree = await this.readAx({ ...lookup, offscreen: true, agent: caller })
+          named = exactAxTarget(tree, lookup)
+          if ('ref' in named) rest.generation ??= tree.generation
+        }
         if (!('ref' in named)) throw new ScreenRefusal('stale_ref', named.message, { retryable: named.retryable, detail: { window: info.window, ...named.detail, ...(beyond ? { offscreen: true } : {}) } })
         one = { ref: named.ref, ...(named.line ? { line: named.line } : {}) }
+        if (named.line) this.recordSeenRefs(caller, info.window, named.line)
         resolved = { ref: named.ref }
-        rest.generation ??= tree.generation
         // Found out of view: bring it into view first, where it can scroll itself there. Under a target policy every
         // helper act is approved on its own, so none is added and the act goes to the element where it is.
         if (beyond && named.offscreen && itself) found = { offscreen: true, scrolledIntoView: false }
@@ -6128,15 +6435,19 @@ export class DesktopSession {
       } else if (isObject(target) && !pointAim(target) && ('name' in target || 'text' in target || 'role' in target)) {
         // The words of an intent's target, looked up as an intent looks them up: one element, or its candidates.
         // Beside a ref, a point or a shot they are not the aim: that target is taken as it always was, below.
-        const { name, text, role, in: within, ...other } = target as Record<string, unknown>
+        const { name, text, role, in: within, within: withinScope, ...other } = target as Record<string, unknown>
         const given = (value: unknown): value is string => typeof value === 'string' && value.trim() !== ''
         const words = name ?? text
+        const badWithin = withinScope !== undefined && (
+          typeof withinScope === 'string' ? !withinScope.trim()
+            : !isObject(withinScope) || Object.keys(withinScope).some(k => !['ref', 'role', 'name', 'text'].includes(k)) || normaliseAxScope(withinScope as TargetScope) === undefined
+        )
         if (method === 'cdp' || request.window < 0) {
           throw new ScreenRefusal('bad_request', 'a target by name is looked up in the accessibility tree of a window, and an act on a page over DevTools (method cdp, or a headless page) has none: aim at a point, or give the name to desktop_intent')
         }
         if (Object.keys(other).length || (name !== undefined && text !== undefined) || [words, role].some(value => value !== undefined && !given(value))
-            || (!given(words) && !given(role)) || (within !== undefined && within !== 'web')) {
-          throw new ScreenRefusal('bad_request', 'an AX target by name needs a name or a text, a role, or both, and takes in: "web"')
+            || (!given(words) && !given(role)) || (within !== undefined && within !== 'web') || badWithin) {
+          throw new ScreenRefusal('bad_request', 'an AX target by name needs a name or a text, a role, or both, and takes in: "web" and optional within')
         }
         const ax = this.registry.ax
         if (!ax) throw new ScreenRefusal('unavailable', 'no ax backend is registered')
@@ -6144,7 +6455,10 @@ export class DesktopSession {
         // no other route to the element, so a read that fell short with no match is said to be that, and not none.
         if (!guarded) await this.authorize(caller, 'observe.ax', current)
         withheld = undefined
-        const hit = await ax.only(info.window, { ...(given(role) ? { role } : {}), ...(given(words) ? { name: words } : {}) }, { fresh: true, offscreen: true, unsure: true, ...(within === 'web' ? { in: 'web' as const } : {}) })
+        const hit = await ax.only(info.window, { ...(given(role) ? { role } : {}), ...(given(words) ? { name: words } : {}) }, {
+          fresh: true, offscreen: true, unsure: true, ...(within === 'web' ? { in: 'web' as const } : {}),
+          ...(withinScope !== undefined ? { within: withinScope as TargetScope } : {}),
+        })
         if (!hit) {
           const what = given(words) ? `matches ${JSON.stringify(words)}${given(role) ? ` with role ${role}` : ''}` : `has role ${role}`
           throw new ScreenRefusal('stale_ref', `No element ${what}.${given(words) ? ' A name fits a label or a value that holds it, in any case.' : ''} Read the window for what is there.`,
@@ -6152,6 +6466,7 @@ export class DesktopSession {
         }
         if (!('ref' in hit)) throw new ScreenRefusal('stale_ref', hit.message, { retryable: hit.retryable, detail: { window: info.window, ...hit.detail } })
         one = { ref: hit.ref, ...(hit.line ? { line: hit.line } : {}) }
+        if (hit.line) this.recordSeenRefs(caller, info.window, hit.line)
         resolved = { ref: hit.ref }
         // Read as a name, the words would be the whole label in the same case: another question than the one they
         // answered here, and a role alone no name at all. The check is of the element that was acted on.
@@ -6184,7 +6499,8 @@ export class DesktopSession {
         ...(to ? { to: this.target(to, current, caller) } : {}),
         ...(path ? { path: path.map(p => this.target(p, current, caller)) } : {}),
       }
-      const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, checkOf, undefined, found?.scrolledIntoView === false)
+      const verifyRef: { ref?: string } = {}
+      const verify = expect === undefined ? undefined : await this.prepareVerification(caller, info, expect, checkOf, undefined, found?.scrolledIntoView === false, verifyRef)
       if (expect?.ax) withheld = undefined
       if (foreground && !guarded) {
         const taken = !this.leases.holds('foreground', caller.id)
@@ -6217,11 +6533,33 @@ export class DesktopSession {
       if (other) throw other
       // A scroll, or an accessibility action that scrolls (scroll_to brings an element into view), moves what the window's pictures show.
       const scrolls = request.act === 'scroll' || (request.act === 'action' && /scroll/i.test(rest.name ?? ''))
+      let reResolved: { from: string; to: string; role: string; label: string } | undefined
       handed = true
       try {
-        result = method === 'cdp' || (page && request.window < 0) || request.act === 'dialog'
-          ? await this.keepingFront(caller, info, () => untilStopped(() => this.pageInputEnded(caller, lease), () => this.actOnPage(caller, info, { ...rest, ...points }, answering)), (done, taken) => { Object.assign(done, taken) })
-          : await (checked ?? this.requireHelper()).act({ ...rest, ...points, lease: lease.id, ...(method ? { method } : {}), ...(request.act === 'type' || request.act === 'set_value' ? this.pasteRule(caller) : {}) })
+        if (method === 'cdp' || (page && request.window < 0) || request.act === 'dialog') {
+          result = await this.keepingFront(caller, info, () => untilStopped(() => this.pageInputEnded(caller, lease), () => this.actOnPage(caller, info, { ...rest, ...points }, answering)), (done, taken) => { Object.assign(done, taken) })
+        } else {
+          const nativeMethod = method
+          const dispatchNative = (p: typeof points) => (checked ?? this.requireHelper()).act({
+            ...rest, ...p, lease: lease.id, ...(nativeMethod ? { method: nativeMethod } : {}),
+            ...(request.act === 'type' || request.act === 'set_value' ? this.pasteRule(caller) : {}),
+          })
+          try {
+            result = await dispatchNative(points)
+          } catch (actError) {
+            // Safe stale-ref auto-re-resolve: only when the first action was definitely unsent, single-ref target,
+            // no explicit generation pin, and a fresh whole in-view read finds one unique new ref by role and label.
+            const oldRef = resolved && 'ref' in resolved && !to && !path ? resolved.ref : undefined
+            const recovered = oldRef && !sentSoFar()
+              ? await this.tryReResolveStaleRef(caller, info, oldRef, actError, { pinnedGeneration: rest.generation !== undefined }).catch(() => undefined)
+              : undefined
+            if (!oldRef || !recovered) throw actError
+            reResolved = { from: oldRef, to: recovered.ref, role: recovered.role, label: recovered.label }
+            resolved = { ref: recovered.ref }
+            verifyRef.ref = recovered.ref
+            result = await dispatchNative({ ...points, target: resolved })
+          }
+        }
       } catch (error) {
         // A lost reply is not proof of non-delivery, even when the transport permits reconnecting.
         const lost = deliveryUnknown(error)
@@ -6250,6 +6588,7 @@ export class DesktopSession {
       }
 
       if (one) result.found = one
+      if (reResolved) result.reResolved = reResolved
       if ((request.act === 'click' || request.act === 'press') && !request.mods?.some(m => ['ctrl', 'control'].includes(m))) {
         result = clickEvidence(result, request.button, info.systemChrome)
       }
@@ -6607,6 +6946,7 @@ export class DesktopSession {
     let lease: Lease
     let routed: Intent
     let verify: CheckedRoute['verify']
+    let intentVerifyRef: { ref?: string } | undefined
     let leased: Lease | undefined
     // The window once it was looked up: a refusal before that has no window to say whose page it would read.
     let lookedUp: WindowInfo | undefined
@@ -6632,7 +6972,9 @@ export class DesktopSession {
       if (verdicts.every(v => v.effect === 'deny')) await this.authorize(caller, classes[0]!, info)
       routed = this.withPoints(intent, info, caller)
       lease = leased = await this.lease(caller, intent.window)
-      if (intent.expect !== undefined) verify = await this.prepareVerification(caller, info, intent.expect, 'target' in intent ? intent.target : undefined, approved)
+      const verifyRef: { ref?: string } = {}
+      if (intent.expect !== undefined) verify = await this.prepareVerification(caller, info, intent.expect, 'target' in intent ? intent.target : undefined, approved, false, verifyRef)
+      intentVerifyRef = verifyRef
     } catch (error) {
       // Refused before a route was looked at: nothing was sent.
       if (leased) await this.giveBack(caller, leased)
@@ -6680,6 +7022,8 @@ export class DesktopSession {
       ...(guarded ? {} : { blocker: () => this.blockerNow(caller, intent.window, info) }),
       pageFrame: () => this.pageFrame(caller, info),
       scrolled: () => { this.bumpDecisionFence(intent.window); for (const id of this.shots.noteScroll(intent.window, caller.id)) own.add(id) },
+      reResolveRef: ({ ref, error }) => this.tryReResolveStaleRef(caller, info, ref, error),
+      onReResolved: ref => { if (intentVerifyRef) intentVerifyRef.ref = ref },
       ...(this.registry.decision?.configured ? {
         decideTarget: input => this.decideTargetFor(caller, info, input, approved),
         decideScroll: input => this.decideScrollFor(caller, info, input, approved),

@@ -70,8 +70,9 @@ Commands
                                         a close with ok: false left the window open, usually asking about unsaved
                                         changes: windows is what its app opened instead. Read that with ax and answer it
                                         a minimized window refuses reads and input until --action restore
-  open --app "Numbers" [--activate] [--timeout-ms n]
+  open --app "Numbers" [--activate] [--timeout-ms n] [--expect '{...}']
   open --url https://example.com/page [--app "Safari"] [--no-reuse] [--activate]
+  open --url https://example.com/page [--app "Safari"] --new-tab [--window N] [--activate] [--expect '{...}']
                                         start an app behind what is in front and wait for its window; a splash
                                         screen is waited out. activated is what was asked, front what happened
                                         settling: true means its windows were still changing when the wait for them to
@@ -121,7 +122,7 @@ Commands
                                         Latin and Cyrillic are read. --languages names what else to expect,
                                         most likely first (ja-JP, zh-Hans, ko-KR, th-TH, ar-SA): with it each
                                         line is read in the script it is detected as, which takes longer
-  ax --window N [--query text] [--role r] [--exact-name s] [--menubar] [--ref e12] [--skeleton] [--full] [--offscreen] [--in web]
+  ax --window N [--query text] [--role r] [--exact-name s] [--within text] [--within-role r] [--menubar] [--ref e12] [--skeleton] [--full] [--offscreen] [--in web]
      [--fresh] [--max-bytes n] [--wait-ms n] [--gone]
                                         --menubar reads the left-side main menu (File, Edit) of an app window.
                                         blockedBy in its answer names the dialog of the app that holds the menu
@@ -393,7 +394,7 @@ A value follows its option or is joined to it with =. The name of an option the 
 joined, as in --query=--offscreen: after a space it is that option, and the one before it is refused for want of a value.
 `
 
-const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'orient', 'look', 'no-reuse', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground', 'borrow-focus', 'shot', 'no-shot', 'no-ax', 'local-only'])
+const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'orient', 'look', 'no-reuse', 'new-tab', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground', 'borrow-focus', 'shot', 'no-shot', 'no-ax', 'local-only'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
 const EVERYWHERE = [...RUNTIME_OPTIONS, 'pretty', 'compact', 'help']
@@ -414,11 +415,11 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: ['structured-content'],
   health: ['force'], policy: ['class', 'window', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
   windows: ['app', 'title-contains', 'on-screen-only', 'wait-ms', 'gone', 'lines', 'no-system-chrome', 'orient', 'look'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
-  open: ['app', 'url', 'no-reuse', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
+  open: ['app', 'url', 'no-reuse', 'new-tab', 'window', 'activate', 'timeout-ms', 'expect'], quit: ['app', 'timeout-ms'],
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
-  ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone'],
-  intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'visual', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'decision-threshold', 'expect', ...POINTER_MODEL],
-  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dialog', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms', 'borrow-focus'],
+  ax: ['window', 'query', 'role', 'exact-name', 'within', 'within-role', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone'],
+  intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'visual', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'decision-threshold', 'expect', 'within', ...POINTER_MODEL],
+  act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dialog', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms', 'borrow-focus', 'within'],
   vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
   decide: ['window', 'questions', 'shot', 'annotate', 'no-ax', 'crop', 'context', 'model', 'local-only', 'timeout-ms'],
   drive: ['window', 'goal', 'max-steps', 'threshold', 'shot', 'no-shot', 'settle-ms', 'model', 'local-only', 'timeout-ms'],
@@ -611,14 +612,22 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       if (flags.languages !== undefined && !languages?.length) throw new UsageError('--languages needs language names such as ja-JP,ko-KR')
       return { name: 'desktop_read_text', args: defined({ window, crop: crop === undefined ? undefined : usage(() => cropOf(crop.startsWith('{') ? json(crop, 'crop') : crop)), languages }) }
     }
-    case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), menubar: flags.menubar, skeleton: flags.skeleton, full: flags.full, offscreen: flags.offscreen, in: text(flags, 'in'), gone: flags.gone, fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
+    case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), within: text(flags, 'within'), withinRole: text(flags, 'within-role'), menubar: flags.menubar, skeleton: flags.skeleton, full: flags.full, offscreen: flags.offscreen, in: text(flags, 'in'), gone: flags.gone, fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
     case 'intent': {
       if (!sub) throw new UsageError('intent needs a verb: click, drag, set_field, menu, scroll_until or choose')
       const path = text(flags, 'path')
+      const rawWithin = text(flags, 'within')
+      const withinScope = rawWithin === undefined ? undefined : rawWithin.startsWith('{') ? json(rawWithin, 'within') : rawWithin
+      let intentTarget = target(text(flags, 'target'), 'target')
+      if (withinScope !== undefined) {
+        if (intentTarget === undefined) throw new UsageError('--within goes with --target')
+        const base = typeof intentTarget === 'string' ? { name: intentTarget } : (intentTarget as Record<string, unknown>)
+        intentTarget = usage(() => intentTargetOf({ ...base, within: withinScope }, 'target'))
+      }
       return {
         name: 'desktop_intent',
         args: defined({
-          ...vlaFlags(flags), verb: sub.replace(/-/g, '_'), window, expect, target: target(text(flags, 'target'), 'target'), from: target(text(flags, 'from'), 'from'), to: target(text(flags, 'to'), 'to'),
+          ...vlaFlags(flags), verb: sub.replace(/-/g, '_'), window, expect, target: intentTarget, from: target(text(flags, 'from'), 'from'), to: target(text(flags, 'to'), 'to'),
           text: text(flags, 'text'), path: path === undefined ? undefined : path.startsWith('[') ? json(path, 'path') : menuPathOf(path),
           targetText: text(flags, 'target-text'), visual: text(flags, 'visual'), container: target(text(flags, 'container'), 'container'), strategy: text(flags, 'strategy'), hint: text(flags, 'hint'),
           button: text(flags, 'button'), count: number(flags, 'count'), submit: flags.submit, direction: text(flags, 'direction'), maxSteps: number(flags, 'max-steps'), step: number(flags, 'step'), timeoutMs: number(flags, 'timeout-ms'), decisionThreshold: number(flags, 'decision-threshold'),
@@ -629,11 +638,19 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       if (!sub) throw new UsageError('act needs a kind: press, action, click, drag, scroll, type, keys, set_value, focus or dialog')
       if (text(flags, 'target') !== undefined && text(flags, 'from') !== undefined) throw new UsageError('act takes --target or --from, another name for it, not both')
       if (text(flags, 'from') !== undefined && sub !== 'drag') throw new UsageError(`act ${sub} does not take --from, the start of a drag. Aim with --target`)
+      const rawWithin = text(flags, 'within')
+      const withinScope = rawWithin === undefined ? undefined : rawWithin.startsWith('{') ? json(rawWithin, 'within') : rawWithin
+      const aimKey = text(flags, 'target') !== undefined ? 'target' : 'from'
+      let actAim = actTarget(text(flags, 'target') ?? text(flags, 'from'), aimKey)
+      if (withinScope !== undefined) {
+        if (actAim === undefined) throw new UsageError('--within goes with --target')
+        actAim = usage(() => actTargetOf({ ...(actAim as Record<string, unknown>), within: withinScope }, aimKey))
+      }
       return {
         name: 'desktop_act',
         args: defined({
           // `--from` is what intent drag calls the start, so act takes it too.
-          act: sub.replace(/-/g, '_'), window, expect, target: actTarget(text(flags, 'target') ?? text(flags, 'from'), text(flags, 'target') !== undefined ? 'target' : 'from'), to: actTarget(text(flags, 'to'), 'to'), method: text(flags, 'method'),
+          act: sub.replace(/-/g, '_'), window, expect, target: actAim, to: actTarget(text(flags, 'to'), 'to'), method: text(flags, 'method'),
           text: text(flags, 'text'), keys: keySequence(text(flags, 'keys')), name: text(flags, 'name'), dialog: text(flags, 'dialog'), dx: number(flags, 'dx'), dy: number(flags, 'dy'),
           unit: text(flags, 'unit'), button: text(flags, 'button'), count: number(flags, 'count'), confirm: flags.confirm, sensitive: flags.sensitive, borrowFocus: flags['borrow-focus'],
           mods: text(flags, 'mods')?.split(',').map(s => s.trim()).filter(Boolean),
@@ -684,7 +701,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         }),
       }
     }
-    case 'open': return { name: 'desktop_open', args: defined({ app: text(flags, 'app') ?? sub, url: text(flags, 'url'), reuse: flags['no-reuse'] ? false : undefined, activate: flags.activate, timeoutMs: number(flags, 'timeout-ms') }) }
+    case 'open': return { name: 'desktop_open', args: defined({ app: text(flags, 'app') ?? sub, url: text(flags, 'url'), reuse: flags['no-reuse'] ? false : undefined, newTab: flags['new-tab'] ? true : undefined, window: number(flags, 'window'), activate: flags.activate, timeoutMs: number(flags, 'timeout-ms'), expect }) }
     case 'quit': return { name: 'desktop_quit', args: defined({ app: text(flags, 'app') ?? sub, timeoutMs: number(flags, 'timeout-ms') }) }
     case 'batch': {
       const given = text(flags, 'steps')

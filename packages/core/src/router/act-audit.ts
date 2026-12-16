@@ -389,7 +389,7 @@ function quotable(request: SessionActRequest): string[] {
 const OWN_WORDS: ReadonlyMap<string, true | readonly RegExp[]> = new Map<string, true | readonly RegExp[]>([
   ['bad_request', [
     /^an AX target needs an exactName and optional role$/,
-    /^an AX target by name needs a name or a text, a role, or both, and takes in: "web"$/,
+    /^an AX target by name needs a name or a text, a role, or both, and takes in: "web"(?: and optional within)?$/,
     /^a target by name is looked up in the accessibility tree of a window, and an act on a page over DevTools /,
     /^a target is \{ref\}, \{point: \{x, y\}\} or \{shot, x, y\}$/,
     /^waitMs must be an integer from 0 to 30000$/,

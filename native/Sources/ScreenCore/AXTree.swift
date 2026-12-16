@@ -87,6 +87,8 @@ public protocol AXSource {
   /// Nil where the source cannot count.
   func countRows(_ e: Element) -> Int?
   func countSelectedRows(_ e: Element) -> Int?
+  /// The element's URL (e.g. AXURL on an AXWebArea), when available.
+  func url(_ e: Element) -> String?
 }
 
 /// Sources that read every child at once (test fakes, menus) leave these out; collections are then read whole.
@@ -96,6 +98,7 @@ public extension AXSource {
   func canOpen(_ e: Element) -> Bool { false }
   func countRows(_ e: Element) -> Int? { nil }
   func countSelectedRows(_ e: Element) -> Int? { nil }
+  func url(_ e: Element) -> String? { nil }
   func children(_ e: Element, from index: Int, maxCount: Int) -> [Element]? { nil }
   func visibleRows(_ e: Element) -> [Element]? { nil }
   func visibleRowPage(_ e: Element) -> AXRowPage<Element>? {
@@ -223,6 +226,8 @@ public enum AXTree {
     /// Web areas the walk came to, in view or not. Zero does not say the window has no page: a skeleton does not
     /// count them, and a walk that a limit stopped, or one kept to a few levels, may not have come to it.
     public var webAreas: Int = 0
+    /// Sanitized URL of the first web area visited during the walk, when available (userinfo stripped).
+    public var pageURL: String? = nil
     /// The ref of the menu bar item a read with `Options.collapseAppleMenu` kept shut as the Apple menu, by its
     /// title or by standing first in the bar: the one its listing or its closing line tells the caller to read by
     /// ref. A caller that follows a path of names holds that item to be the Apple menu whatever it is titled. Nil
@@ -244,6 +249,10 @@ public enum AXTree {
     public var role: String?
     /// An element's whole label (punctuation folded), in any role unless `role` is set too.
     public var exactName: String?
+    /// Scope the search to a row, card, or dialog matching this text (container label or an anchor element inside it).
+    public var within: String?
+    /// Optional role filter for `within` (e.g. "dialog", "row", "group").
+    public var withinRole: String?
     /// List the root itself (a ref-scoped read).
     public var includeRoot = false
     /// Cap one table, outline or list at `collectionShare` of the bytes so toolbars and tabs after it still appear.
@@ -294,9 +303,10 @@ public enum AXTree {
     public init(allowZeroFrame: Bool = false, query: String? = nil, role: String? = nil, exactName: String? = nil, includeRoot: Bool = false,
                 capCollections: Bool = true, inline: Bool = false, windowFrame: CGRect? = nil, skeleton: Bool = false,
                 breadcrumbs: Bool = false, collapseAppleMenu: Bool = false, full: Bool = false, excerpt: Bool = false,
-                webOnly: Bool = false, offscreen: Bool = false, deadline: Date? = nil, now: @escaping () -> Date = Date.init) {
+                webOnly: Bool = false, offscreen: Bool = false, within: String? = nil, withinRole: String? = nil,
+                deadline: Date? = nil, now: @escaping () -> Date = Date.init) {
       self.allowZeroFrame = allowZeroFrame; self.query = query; self.role = role; self.includeRoot = includeRoot
-      self.exactName = exactName
+      self.exactName = exactName; self.within = within; self.withinRole = withinRole
       self.capCollections = capCollections
       self.inline = inline
       self.windowFrame = windowFrame; self.skeleton = skeleton; self.breadcrumbs = breadcrumbs
@@ -371,7 +381,21 @@ public enum AXTree {
   }
 
   /// Controls a static text inside them can name, when nothing of their own does.
-  public static let childNamedRoles: Set<String> = ["AXRadioButton", "AXCheckBox", "AXButton", "AXMenuButton", "AXPopUpButton", "AXDisclosureTriangle"]
+  public static let childNamedRoles: Set<String> = ["AXRadioButton", "AXCheckBox", "AXButton", "AXMenuButton", "AXPopUpButton", "AXDisclosureTriangle", "AXHeading"]
+
+  /// Strips credentials (userinfo) and control characters from a page URL reported by AXWebArea.
+  public static func sanitizePageURL(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed.utf8.count <= 2048 else { return nil }
+    guard var comps = URLComponents(string: trimmed), let scheme = comps.scheme?.lowercased(), !scheme.isEmpty else {
+      return nil
+    }
+    comps.user = nil
+    comps.password = nil
+    guard let clean = comps.string, clean.utf8.count <= 2048 else { return nil }
+    return clean
+  }
 
   /// Text as typed on a keyboard, for comparing a query with what an app shows: curly quotes straight, the
   /// non-breaking and typographic hyphens a plain "-", no-break and thin spaces a plain space. System Settings
@@ -1032,6 +1056,13 @@ public enum AXTree {
       res.surfaces = surfaceList
       return res
     }
+    if !(options.within ?? "").isEmpty || !(options.withinRole ?? "").isEmpty {
+      var res = renderScoped(root: root, source: source, clip: clip, maxBytes: max(0, maxBytes - head.utf8.count), maxDepth: maxDepth,
+                             options: options, surface: surface, above: above, ref: ref)
+      res.text = head + res.text
+      res.surfaces = surfaceList
+      return res
+    }
     let unansweredBefore = source.unanswered
     var out = "", refs = 0, visited = 0, nodeLimit = maxNodes
     // `stopped` ends the walk (node limit, deadline, an incomplete exact-name search); `counting` follows the byte
@@ -1056,6 +1087,7 @@ public enum AXTree {
     var rowsOutside = 0    // rows of a paged collection left unread for lying outside it; counted in `omitted` too
     var inWeb = false      // under a web area
     var webAreas = 0
+    var pageURL: String? = nil
     var appleMenuPassed: String?   // a search passed the Apple menu by: its ref, for the line that says so
     var applePlace: S.Element?     // the first item of the menu bar the read starts at: the Apple menu, whatever its title
     var appleMenu: String?         // the ref of the item kept shut as the Apple menu, for `Result.appleMenu`
@@ -1288,7 +1320,11 @@ public enum AXTree {
       defer { inDialog = outerDialog }
       // What is under a web area is the page. The web area's own line is not: it carries the page's name.
       let outerWeb = inWeb
-      if info.role == "AXWebArea" { inWeb = true; webAreas += 1 }
+      if info.role == "AXWebArea" {
+        inWeb = true
+        webAreas += 1
+        if pageURL == nil { pageURL = sanitizePageURL(source.url(e)) }
+      }
       defer { inWeb = outerWeb }
       // The Apple menu is not gone into from above it, listing or searching (see `collapseAppleMenu`). A listing says
       // so under its line. A search says so after its matches, with the ref to read it by, listed or not.
@@ -1546,7 +1582,260 @@ public enum AXTree {
     return Result(text: end.text, refs: refs, truncated: truncated || menuTruncated || capNoted, visited: visited + menuVisited, uniqueRef: uniqueRef,
                   marks: marks, omitted: omitted + menuOmitted, omittedAtLeast: atLeast || capNoted, timedOut: timedOut, surfaces: surfaceList,
                   clipped: end.clipped, soleRef: end.sole ? lastRef : nil, offscreen: outsideTotal, unanswered: unanswered,
-                  webAreas: webAreas, appleMenu: appleMenu)
+                  webAreas: webAreas, pageURL: pageURL, appleMenu: appleMenu)
+  }
+
+  /// Roles that represent the whole window, page, or a multi-item collection rather than a single card/row/dialog.
+  private static let pageLevelContainers: Set<String> = [
+    "AXWindow", "AXApplication", "AXWebArea", "AXScrollArea", "AXList", "AXTable", "AXOutline", "AXGrid", "AXBrowser", "AXSplitGroup",
+  ]
+  /// Explicit structural container boundaries for a single dialog, sheet, popover, row, or cell.
+  private static let explicitScopeBoundaries: Set<String> = dialogRoles.union(["AXPopover", "AXRow", "AXCell"])
+  /// Container roles that can directly satisfy a `within` query when they have children.
+  private static let directScopeRoles: Set<String> = explicitScopeBoundaries.union(["AXGroup", "AXList", "AXTable", "AXOutline", "AXTabGroup", "AXToolbar", "AXWebArea"])
+
+  private struct ScopedNode<E> {
+    let element: E
+    let info: NodeInfo
+    let parent: Int?
+    var children: [Int]
+    let away: Bool
+    let inWeb: Bool
+    let context: String?
+  }
+
+  /// Walks the tree and returns elements matching `options` inside containers matching `options.within` / `options.withinRole`.
+  /// When `within` matches an anchor inside an unnamed card or row (such as a product title link), climbs to the innermost
+  /// enclosing container that also holds a target match, refusing to climb across a multi-card wrapper whose sibling branch
+  /// has its own heading or link.
+  private static func renderScoped<S: AXSource>(root: S.Element, source: S, clip: CGRect?, maxBytes: Int, maxDepth: Int,
+                                                options: Options, surface: S.Element?, above: [Above],
+                                                ref: (S.Element, NodeInfo) -> String) -> Result {
+    let unansweredBefore = source.unanswered
+    var nodes: [ScopedNode<S.Element>] = []
+    var seen = Set<S.Element>()
+    var visited = 0
+    var truncated = false
+    var stopped = false
+    var timedOut = false
+    var outside = 0
+    var webAreas = 0
+    var pageURL: String? = nil
+    var under: [Above] = []
+    var curClip = clip
+
+    func isAway(_ info: NodeInfo) -> Bool {
+      guard let c = curClip else { return false }
+      let parents = sequence(state: 0) { (i: inout Int) -> Above? in
+        defer { i += 1 }
+        if i < under.count { return under[under.count - 1 - i] }
+        return i - under.count < above.count ? above[i - under.count] : nil
+      }
+      return inView(info.frame, viewport: c, above: parents) == false
+    }
+
+    func collect(_ e: S.Element, _ info: NodeInfo, parent: Int?, depth: Int, raw: Int, inWeb: Bool, context: String?) {
+      if stopped { return }
+      visited += 1
+      if visited > maxNodes { truncated = true; stopped = true; return }
+      if options.expired() { truncated = true; stopped = true; timedOut = true; return }
+      if depth > maxDepth || raw > maxRawDepth { return }
+      let away = isAway(info)
+      let empty = info.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false
+      if away, !empty, !options.offscreen {
+        let page = info.role == "AXWebArea"
+        if page { webAreas += 1 }
+        if !options.webOnly || inWeb || page { outside += 1 }
+        return
+      }
+      if isSeparator(info) { return }
+      let nextInWeb = inWeb || info.role == "AXWebArea"
+      if info.role == "AXWebArea" {
+        webAreas += 1
+        if pageURL == nil { pageURL = sanitizePageURL(source.url(e)) }
+      }
+      let idx = nodes.count
+      nodes.append(ScopedNode(element: e, info: info, parent: parent, children: [], away: away, inWeb: inWeb, context: context))
+      if let parent { nodes[parent].children.append(idx) }
+
+      under.append(Above(info))
+      defer { under.removeLast() }
+      let savedClip = curClip
+      curClip = childClip(info, in: savedClip)
+      defer { curClip = savedClip }
+
+      let childDepth = depth + (raw > 0 && isTransparentWrapper(info) ? 0 : 1)
+      if childDepth > maxDepth || raw + 1 > maxRawDepth { return }
+      let childContext = contextName(info) ?? context
+      let kids = orderWithInfo(source.children(e), parent: info, source: source)
+      for (c, ci) in kids where seen.insert(c).inserted {
+        collect(c, ci, parent: idx, depth: childDepth, raw: raw + 1, inWeb: nextInWeb, context: childContext)
+        if stopped { return }
+      }
+    }
+
+    if seen.insert(root).inserted {
+      collect(root, source.info(root), parent: nil, depth: 0, raw: 0, inWeb: false, context: nil)
+    }
+    if let surface, !stopped, seen.insert(surface).inserted {
+      let saved = curClip
+      curClip = nil
+      collect(surface, source.info(surface), parent: nil, depth: 0, raw: 0, inWeb: false, context: "Menu")
+      curClip = saved
+    }
+
+    let filtering = options.filtering
+    let withinRoleNorm = options.withinRole.map(normalRole)
+    func allowedByWeb(_ idx: Int) -> Bool { !options.webOnly || nodes[idx].inWeb }
+    func isTarget(_ idx: Int) -> Bool {
+      guard allowedByWeb(idx) else { return false }
+      let info = nodes[idx].info
+      let empty = info.frame.map { $0.width <= 0 || $0.height <= 0 } ?? false
+      if !options.allowZeroFrame && empty { return false }
+      return filtering ? options.matches(info) : listedInTree(info, parentLabel: nil)
+    }
+    func isScopeMatch(_ idx: Int) -> Bool {
+      guard allowedByWeb(idx) else { return false }
+      return matches(nodes[idx].info, query: options.within, role: options.withinRole)
+    }
+
+    // Precompute subtree target indices for every node (bottom-up).
+    var subTargets: [[Int]] = Array(repeating: [], count: nodes.count)
+    var subHasItemAnchor: [Bool] = Array(repeating: false, count: nodes.count)
+    func isItemAnchor(_ info: NodeInfo) -> Bool {
+      (info.role == "AXHeading" || info.role == "AXLink") && !displayLabel(info).isEmpty
+    }
+    for i in stride(from: nodes.count - 1, through: 0, by: -1) {
+      var list: [Int] = isTarget(i) ? [i] : []
+      var hasAnchor = isItemAnchor(nodes[i].info)
+      for c in nodes[i].children {
+        list.append(contentsOf: subTargets[c])
+        if subHasItemAnchor[c] { hasAnchor = true }
+      }
+      subTargets[i] = list
+      subHasItemAnchor[i] = hasAnchor
+    }
+
+    /// Whether `branch` contains a heading or link distinct from `targets`.
+    func hasOtherItemAnchor(_ branch: Int, excluding targets: Set<Int>) -> Bool {
+      var stack = [branch]
+      while let cur = stack.popLast() {
+        if !targets.contains(cur), isItemAnchor(nodes[cur].info) { return true }
+        stack.append(contentsOf: nodes[cur].children)
+      }
+      return false
+    }
+
+    /// Direct child of `ancestor` that contains `descendant`.
+    func directBranch(of ancestor: Int, containing descendant: Int) -> Int? {
+      var cur: Int? = descendant
+      while let c = cur {
+        if nodes[c].parent == ancestor { return c }
+        cur = nodes[c].parent
+      }
+      return nil
+    }
+
+    var selectedScopes: [Int] = []
+    var scopeSeen = Set<Int>()
+    func addScope(_ idx: Int) {
+      if scopeSeen.insert(idx).inserted { selectedScopes.append(idx) }
+    }
+
+    for s in 0..<nodes.count where isScopeMatch(s) {
+      let info = nodes[s].info
+      let isDirectContainer = !nodes[s].children.isEmpty && (withinRoleNorm != nil || directScopeRoles.contains(info.role) || dialogRoles.contains(info.subrole))
+      if isDirectContainer && (!filtering || !subTargets[s].isEmpty) {
+        addScope(s)
+        continue
+      }
+      // If withinRole was explicitly specified and this node matched it, do not climb to a different role.
+      if withinRoleNorm != nil { continue }
+      var cur = nodes[s].parent
+      while let c = cur {
+        let cRole = nodes[c].info.role
+        let cSub = nodes[c].info.subrole
+        if pageLevelContainers.contains(cRole) { break }
+        let targets = subTargets[c].filter { $0 != s || !filtering }
+        let isExplicit = explicitScopeBoundaries.contains(cRole) || dialogRoles.contains(cSub)
+        if !targets.isEmpty {
+          if !isExplicit, let sBranch = directBranch(of: c, containing: s), subHasItemAnchor[sBranch] {
+            let targetSet = Set(targets)
+            let crossesCard = targets.contains { t in
+              guard let tBranch = directBranch(of: c, containing: t), tBranch != sBranch else { return false }
+              return hasOtherItemAnchor(tBranch, excluding: targetSet)
+            }
+            if crossesCard { break }
+          }
+          addScope(c)
+          break
+        }
+        if isExplicit { break }
+        cur = nodes[c].parent
+      }
+    }
+
+    var out = ""
+    var refs = 0
+    var marks: [(ref: String, frame: CGRect)] = []
+    var omitted = 0
+    var matchRef: String?
+    var emitted = Set<Int>()
+
+    if filtering {
+      var hits: [(idx: Int, scopeContext: String?)] = []
+      for sc in selectedScopes {
+        let scLabel = contextName(nodes[sc].info) ?? (options.within.map { "Scope \"" + clean($0, 40) + "\"" } ?? nodes[sc].context)
+        for t in subTargets[sc] where emitted.insert(t).inserted {
+          hits.append((t, nodes[t].context ?? scLabel))
+        }
+      }
+      hits.sort { $0.idx < $1.idx }
+      for hit in hits {
+        let node = nodes[hit.idx]
+        let r = ref(node.element, node.info)
+        let l = line(r, node.info, indent: 0, window: options.windowFrame, context: options.breadcrumbs ? hit.scopeContext : nil, offscreen: node.away)
+        if out.utf8.count + l.text.utf8.count > maxBytes {
+          truncated = true
+          omitted += 1
+          continue
+        }
+        out += l.text
+        refs += 1
+        if refs == 1 { matchRef = r } else { matchRef = nil }
+        if let f = node.info.frame { marks.append((r, f)) }
+      }
+    } else {
+      // No target query/role: emit the matched scope subtrees indented so callers can inspect a card or dialog directly.
+      func emitTree(_ idx: Int, indent: Int) {
+        guard emitted.insert(idx).inserted else { return }
+        let node = nodes[idx]
+        let show = indent == 0 || isTarget(idx)
+        var nextIndent = indent
+        if show {
+          let r = ref(node.element, node.info)
+          let l = line(r, node.info, indent: indent, window: options.windowFrame, offscreen: node.away)
+          if out.utf8.count + l.text.utf8.count > maxBytes {
+            truncated = true
+            omitted += 1
+            return
+          }
+          out += l.text
+          refs += 1
+          if let f = node.info.frame { marks.append((r, f)) }
+          nextIndent += 1
+        }
+        for c in node.children { emitTree(c, indent: nextIndent) }
+      }
+      for sc in selectedScopes { emitTree(sc, indent: 0) }
+    }
+
+    let unanswered = source.unanswered - unansweredBefore
+    if unanswered > 0 { truncated = true }
+    let uniqueRef = filtering && refs == 1 && !truncated && !timedOut ? matchRef : nil
+    return Result(text: out, refs: refs, truncated: truncated, visited: visited, uniqueRef: uniqueRef,
+                  marks: marks, omitted: omitted, timedOut: timedOut, clipped: 0, soleRef: nil,
+                  offscreen: outside, unanswered: unanswered, webAreas: webAreas, pageURL: pageURL)
   }
 
   /// Whether a read is kept to the web page in its window, from the request's `in` field: only `web` is a scope.

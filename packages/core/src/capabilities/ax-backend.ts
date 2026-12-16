@@ -23,6 +23,7 @@ export interface AxNode {
   /** One of the title bar's own buttons. The helper names them `close`, `minimize`, `zoom` and `full screen`. */
   titleBar?: boolean
 }
+export type AxScope = string | { ref?: string; role?: string; name?: string; text?: string }
 export interface AxQuery { ref?: string; role?: string; name?: string; text?: string }
 export interface AxMatchOptions {
   /** Put what is in an open surface first. Off for a menu-bar read, where every item is in a menu. Default true. */
@@ -45,6 +46,8 @@ export interface AxFindOptions {
   titleBar?: false
   /** `web`: look only inside the window's web page, and not among the browser's own controls. */
   in?: 'web'
+  /** Restrict matches to controls inside a specific card, row, or dialog (by ref, text/label, or role). */
+  within?: AxScope
   /**
    * For `only`: say when no match is not known to be none. With it, a search that matched nothing in a read that
    * was cut short or ran out of time answers as unresolved (`target_unknown`), and not as nothing. For a caller
@@ -234,6 +237,149 @@ export function bestAxNodes(nodes: readonly AxNode[], query: AxQuery, options: A
     if (biggest.length === 1 && sizes.every(size => size !== undefined)) return biggest
   }
   return found
+}
+
+export function normaliseAxScope(within: AxScope | undefined): { ref?: string; role?: string; text?: string } | undefined {
+  if (within === undefined) return undefined
+  if (typeof within === 'string') {
+    const trimmed = within.trim()
+    return trimmed ? { text: trimmed } : undefined
+  }
+  const ref = typeof within.ref === 'string' && within.ref.trim() ? within.ref.trim() : undefined
+  const role = typeof within.role === 'string' && within.role.trim() ? within.role.trim() : undefined
+  const rawText = within.name ?? within.text
+  const text = typeof rawText === 'string' && rawText.trim() ? rawText.trim() : undefined
+  if (!ref && !role && !text) return undefined
+  return { ...(ref ? { ref } : {}), ...(role ? { role } : {}), ...(text ? { text } : {}) }
+}
+
+const PAGE_LEVEL_ROLES: ReadonlySet<string> = new Set([
+  'window', 'application', 'webarea', 'scrollarea', 'list', 'table', 'outline', 'grid', 'browser', 'splitgroup',
+])
+const EXPLICIT_BOUNDARY_ROLES: ReadonlySet<string> = new Set([
+  'dialog', 'sheet', 'systemdialog', 'alert', 'popover', 'row', 'cell',
+])
+const DIRECT_SCOPE_ROLES: ReadonlySet<string> = new Set([
+  ...EXPLICIT_BOUNDARY_ROLES, 'group', 'list', 'table', 'outline', 'tabgroup', 'toolbar', 'webarea',
+])
+
+/**
+ * Filters parsed indented AX nodes down to descendants belonging to cards, rows, or dialogs matching `scope`.
+ * Used as a fallback when the running helper predates native `ax_within` or in mock-helper tests.
+ */
+export function scopeAxNodes(nodes: readonly AxNode[], scope: { role?: string; text?: string }, target?: AxQuery): AxNode[] {
+  const n = nodes.length
+  if (!n) return []
+  const parent: (number | undefined)[] = Array(n).fill(undefined)
+  const children: number[][] = Array.from({ length: n }, () => [])
+  const stack: number[] = []
+  for (let i = 0; i < n; i++) {
+    const d = nodes[i]!.depth
+    while (stack.length && nodes[stack.at(-1)!]!.depth >= d) stack.pop()
+    const p = stack.at(-1)
+    if (p !== undefined) { parent[i] = p; children[p]!.push(i) }
+    stack.push(i)
+  }
+
+  const scopeRole = scope.role ? normaliseRole(scope.role) : undefined
+  const scopeWant = scope.text ? fold(scope.text) : ''
+  const matchesScope = (i: number): boolean => {
+    const node = nodes[i]!
+    if (scopeRole && normaliseRole(node.role) !== scopeRole) return false
+    if (!scopeWant) return true
+    return has(node, s => s.includes(scopeWant))
+  }
+
+  const targetWant = target ? fold(target.name ?? target.text ?? '') : ''
+  const targetRole = target?.role ? normaliseRole(target.role) : undefined
+  const matchesTarget = (i: number): boolean => {
+    if (!target) return true
+    const node = nodes[i]!
+    if (targetRole && normaliseRole(node.role) !== targetRole) return false
+    if (!targetWant) return Boolean(targetRole)
+    return has(node, s => s.includes(targetWant))
+  }
+  const isItemAnchor = (i: number): boolean => {
+    const r = normaliseRole(nodes[i]!.role)
+    return (r === 'heading' || r === 'link') && Boolean(nodes[i]!.label)
+  }
+
+  const subTargets: number[][] = Array.from({ length: n }, () => [])
+  const subHasAnchor: boolean[] = Array(n).fill(false)
+  for (let i = n - 1; i >= 0; i--) {
+    const list = matchesTarget(i) ? [i] : []
+    let anchor = isItemAnchor(i)
+    for (const c of children[i]!) {
+      list.push(...subTargets[c]!)
+      if (subHasAnchor[c]) anchor = true
+    }
+    subTargets[i] = list
+    subHasAnchor[i] = anchor
+  }
+
+  const directBranch = (ancestor: number, desc: number): number | undefined => {
+    let cur: number | undefined = desc
+    while (cur !== undefined) {
+      if (parent[cur] === ancestor) return cur
+      cur = parent[cur]
+    }
+    return undefined
+  }
+  const hasOtherAnchor = (branch: number, excluding: ReadonlySet<number>): boolean => {
+    const st = [branch]
+    while (st.length) {
+      const cur = st.pop()!
+      if (!excluding.has(cur) && isItemAnchor(cur)) return true
+      st.push(...children[cur]!)
+    }
+    return false
+  }
+
+  const selected = new Set<number>()
+  for (let s = 0; s < n; s++) {
+    if (!matchesScope(s)) continue
+    const role = normaliseRole(nodes[s]!.role)
+    const isDirect = children[s]!.length > 0 && (scopeRole !== undefined || DIRECT_SCOPE_ROLES.has(role))
+    if (isDirect && (!target || subTargets[s]!.length > 0)) {
+      selected.add(s)
+      continue
+    }
+    if (scopeRole !== undefined) continue
+    let cur = parent[s]
+    while (cur !== undefined) {
+      const cRole = normaliseRole(nodes[cur]!.role)
+      if (PAGE_LEVEL_ROLES.has(cRole)) break
+      const targets = subTargets[cur]!.filter(t => t !== s || !target)
+      const isExplicit = EXPLICIT_BOUNDARY_ROLES.has(cRole)
+      if (targets.length) {
+        if (!isExplicit) {
+          const sBranch = directBranch(cur, s)
+          if (sBranch !== undefined && subHasAnchor[sBranch]) {
+            const tSet = new Set(targets)
+            const crosses = targets.some(t => {
+              const tBranch = directBranch(cur!, t)
+              return tBranch !== undefined && tBranch !== sBranch && hasOtherAnchor(tBranch, tSet)
+            })
+            if (crosses) break
+          }
+        }
+        selected.add(cur)
+        break
+      }
+      if (isExplicit) break
+      cur = parent[cur]
+    }
+  }
+
+  const outIdx = new Set<number>()
+  const collectDesc = (idx: number) => {
+    for (const c of children[idx]!) { outIdx.add(c); collectDesc(c) }
+  }
+  for (const sc of selected) {
+    if (!target) outIdx.add(sc)
+    collectDesc(sc)
+  }
+  return [...outIdx].sort((a, b) => a - b).map(i => nodes[i]!)
 }
 
 /** The element a name stands for, with its line where the read has one. `offscreen`: it lies outside the visible part of the window. */
@@ -692,16 +838,37 @@ export class AxBackend implements CapabilityBackend {
   private async search(window: number, query: AxQuery, options: AxFindOptions & Pick<AxMatchOptions, 'prefer'>): Promise<AxSearch & { past?: () => Promise<AxSearch> }> {
     const words = query.name ?? query.text
     if (!words && !query.role) return { found: [], held: [], truncated: false, timedOut: false }
-    const read = (offscreen: boolean) => this.helper.axTree({
-      window, ...(words ? { query: words } : {}), ...(query.role ? { role: query.role } : {}),
-      ...(options.menubar ? { menubar: true } : {}), ...(options.fresh ? { fresh: true } : {}), ...(offscreen ? { offscreen: true } : {}),
-      ...(options.in ? { in: options.in } : {}), maxBytes: LOOKUP_BYTES,
-    })
+    const scope = normaliseAxScope(options.within)
+    const nativeWithin = scope && !scope.ref && this.helper.port.state().hello?.capabilities?.ax_within === true
+    const read = (offscreen: boolean) => {
+      if (scope?.ref) {
+        return this.helper.axTree({
+          window, ref: scope.ref, ...(words ? { query: words } : {}), ...(query.role ? { role: query.role } : {}),
+          fresh: true, ...(offscreen ? { offscreen: true } : {}), maxBytes: LOOKUP_BYTES,
+        })
+      }
+      if (scope && !nativeWithin) {
+        // Older helper or mock helper without ax_within: read the full indented tree and scope in TypeScript.
+        return this.helper.axTree({
+          window, ...(options.menubar ? { menubar: true } : {}), fresh: true, ...(offscreen ? { offscreen: true } : {}),
+          ...(options.in ? { in: options.in } : {}), maxBytes: LOOKUP_BYTES,
+        })
+      }
+      return this.helper.axTree({
+        window, ...(words ? { query: words } : {}), ...(query.role ? { role: query.role } : {}),
+        ...(nativeWithin && scope?.text ? { within: scope.text } : {}),
+        ...(nativeWithin && scope?.role ? { withinRole: scope.role } : {}),
+        ...(options.menubar ? { menubar: true } : {}), ...(options.fresh ? { fresh: true } : {}), ...(offscreen ? { offscreen: true } : {}),
+        ...(options.in ? { in: options.in } : {}), maxBytes: LOOKUP_BYTES,
+      })
+    }
     // What a write prefers is told to the order here too: it leaves out what only holds the words beside an exact
     // match, and the title bar's button must not be that exact match where a field holds them.
     const how: AxMatchOptions = { ...(options.menubar ? { surfaces: false } : {}), ...(options.prefer ? { prefer: options.prefer } : {}), ...(options.titleBar === false ? { titleBar: false as const } : {}) }
     const match = (reply: AxTreeReply): AxSearch => {
-      const nodes = parseAxText(reply.text)
+      let nodes = parseAxText(reply.text)
+      if (scope?.ref) nodes = nodes.filter(n => n.ref !== scope.ref)
+      else if (scope && !nativeWithin) nodes = scopeAxNodes(nodes, scope, query)
       return { ...(reply.noPage ? { noPage: reply.noPage } : {}), found: matchAxNodes(nodes, query, how), held: titleBarHolders(nodes, query), truncated: reply.truncated || reply.raw.timed_out === true, timedOut: reply.raw.timed_out === true }
     }
     const reply = await read(false)
@@ -731,10 +898,40 @@ export class AxBackend implements CapabilityBackend {
    * `offscreen`, a name that nothing in view has is looked for once past the visible part of the window, by the same
    * rule: one element there is found and marked `offscreen`, several are not one element.
    */
-  async named(window: number, exactName: string, role?: string, options: Pick<AxFindOptions, 'offscreen' | 'in'> = {}): Promise<AxFound | AxUnresolved> {
+  async named(window: number, exactName: string, role?: string, options: Pick<AxFindOptions, 'offscreen' | 'in' | 'within'> = {}): Promise<AxFound | AxUnresolved> {
     const query = { window, exactName, ...(role ? { role } : {}) }
+    const scope = normaliseAxScope(options.within)
+    const nativeWithin = scope && !scope.ref && this.helper.port.state().hello?.capabilities?.ax_within === true
     const read = async (offscreen: boolean): Promise<AxNamedRead> => {
-      const reply = await this.helper.axTree({ ...query, fresh: true, ...(offscreen ? { offscreen: true } : {}), ...(options.in ? { in: options.in } : {}) })
+      if (scope?.ref) {
+        const reply = await this.helper.axTree({
+          window, ref: scope.ref, query: exactName, ...(role ? { role } : {}), fresh: true,
+          ...(offscreen ? { offscreen: true } : {}), maxBytes: LOOKUP_BYTES,
+        })
+        const nodes = parseAxText(reply.text).filter(n => n.ref !== scope.ref && (!role || normaliseRole(n.role) === normaliseRole(role)) && n.label === exactName)
+        return {
+          ...reply, text: nodes.map(axLine).join('\n'), refs: nodes.length,
+          ...(nodes.length === 1 && !reply.truncated ? { uniqueRef: nodes[0]!.ref } : { uniqueRef: undefined }),
+          cached: reply.raw.cached === true, timedOut: reply.raw.timed_out === true,
+        }
+      }
+      if (scope && !nativeWithin) {
+        const reply = await this.helper.axTree({
+          window, fresh: true, ...(offscreen ? { offscreen: true } : {}), ...(options.in ? { in: options.in } : {}), maxBytes: LOOKUP_BYTES,
+        })
+        const scoped = scopeAxNodes(parseAxText(reply.text), scope, { name: exactName, ...(role ? { role } : {}) })
+        const nodes = scoped.filter(n => (!role || normaliseRole(n.role) === normaliseRole(role)) && n.label === exactName)
+        return {
+          ...reply, text: nodes.map(axLine).join('\n'), refs: nodes.length,
+          ...(nodes.length === 1 && !reply.truncated ? { uniqueRef: nodes[0]!.ref } : { uniqueRef: undefined }),
+          cached: reply.raw.cached === true, timedOut: reply.raw.timed_out === true,
+        }
+      }
+      const reply = await this.helper.axTree({
+        ...query, fresh: true, ...(offscreen ? { offscreen: true } : {}), ...(options.in ? { in: options.in } : {}),
+        ...(nativeWithin && scope?.text ? { within: scope.text } : {}),
+        ...(nativeWithin && scope?.role ? { withinRole: scope.role } : {}),
+      })
       return { ...reply, cached: reply.raw.cached === true, timedOut: reply.raw.timed_out === true }
     }
     const inView = await read(false)
@@ -871,7 +1068,7 @@ export class AxBackend implements CapabilityBackend {
    * cache, of another window, with rows it did not list, or of a browser's window without its page: `noPage`, where
    * the element may be in the page that the read does not hold).
    */
-  async again(window: number, role: string, label: string): Promise<{ ref: string } | { gone: true } | undefined> {
+  async again(window: number, role: string, label: string, options: { inViewOnly?: boolean } = {}): Promise<{ ref: string } | { gone: true } | undefined> {
     const like = normaliseRole(role)
     const read = async (offscreen: boolean): Promise<{ refs: string[]; outside: boolean } | undefined> => {
       const reply = await this.helper.axTree({ window, role, ...(label ? { exactName: label } : {}), fresh: true, maxBytes: 65536, ...(offscreen ? { offscreen: true } : {}) })
@@ -884,7 +1081,7 @@ export class AxBackend implements CapabilityBackend {
       return { refs: nodes.filter(n => normaliseRole(n.role) === like && (label !== '' || n.label === '')).map(n => n.ref), outside: Boolean(reply.offscreen) }
     }
     let seen = await read(false)
-    if (seen && !seen.refs.length && seen.outside) seen = await read(true)
+    if (!options.inViewOnly && seen && !seen.refs.length && seen.outside) seen = await read(true)
     if (!seen || seen.refs.length > 1) return undefined
     if (seen.refs.length) return { ref: seen.refs[0]! }
     return !seen.outside && this.helper.port.state().hello?.capabilities?.ax_offscreen === true ? { gone: true } : undefined

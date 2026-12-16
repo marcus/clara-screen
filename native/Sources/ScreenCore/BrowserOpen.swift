@@ -113,12 +113,26 @@ public enum ScriptFailure: Error, Equatable {
   var undelivered: Bool { self == .denied || self == .gone }
 }
 
+/// A browser tab as read back after creating or selecting one.
+public struct TabInfo: Equatable {
+  public let index: Int
+  public let count: Int?
+  public let url: String?
+  public let title: String?
+  public let selected: Bool
+  public init(index: Int, count: Int? = nil, url: String? = nil, title: String? = nil, selected: Bool = true) {
+    self.index = index; self.count = count; self.url = url; self.title = title; self.selected = selected
+  }
+}
+
 /// What is asked of a browser. Every request goes to one process, by pid. A request throws `ScriptFailure`.
 public protocol BrowserScripting {
   /// Asked without sending the browser anything. Waits up to `wait` for a person who is being asked.
   func permission(pid: Int32, wait: TimeInterval) -> AutomationPermission
   /// The browser's own id of its front window, nil when it has no window.
   func frontWindow(pid: Int32) throws -> ScriptingID?
+  /// All open window ids the browser knows of, front to back.
+  func windowIDs(pid: Int32) throws -> [ScriptingID]
   /// Safari family: a new document on `url`, which opens in a window of its own.
   func makeDocument(pid: Int32, url: String) throws
   /// Chromium family: a new window with no page asked for. Answers with the browser's own id of it.
@@ -127,10 +141,24 @@ public protocol BrowserScripting {
   func bounds(pid: Int32, window: ScriptingID) throws -> CGRect
   /// Sends a window the browser names to `url`: its document in the Safari family, its active tab in the Chromium family.
   func navigate(pid: Int32, family: BrowserFamily, window: ScriptingID, url: String) throws
+  /// Opens a new tab at the end of `window` with `url` and selects it. Returns info about the created tab when available.
+  func makeTab(pid: Int32, family: BrowserFamily, window: ScriptingID, url: String) throws -> TabInfo?
+  /// Reads the currently selected/active tab of `window`.
+  func selectedTab(pid: Int32, family: BrowserFamily, window: ScriptingID) throws -> TabInfo?
   /// Puts a window in front of the browser's other windows. The ordering is the system's own, and a note in the
   /// Chromium source says it lays that window over the windows of every app as well, so the opener asks for it
   /// only in a browser that is the app in front, or one that is to come forward.
   func bringToFront(pid: Int32, window: ScriptingID) throws
+}
+
+public extension BrowserScripting {
+  func windowIDs(pid: Int32) throws -> [ScriptingID] {
+    try frontWindow(pid: pid).map { [$0] } ?? []
+  }
+  func makeTab(pid: Int32, family: BrowserFamily, window: ScriptingID, url: String) throws -> TabInfo? {
+    throw ScriptFailure.refused(code: -1708, message: "new tab scripting is not implemented")
+  }
+  func selectedTab(pid: Int32, family: BrowserFamily, window: ScriptingID) throws -> TabInfo? { nil }
 }
 
 /// One window of a process, as the window server lists it.
@@ -167,15 +195,21 @@ public final class BrowserOpener {
     public init(pid: Int32, bundle: String, name: String, family: BrowserFamily) { self.pid = pid; self.bundle = bundle; self.name = name; self.family = family }
   }
   public struct Request: Equatable {
-    public let agent: String, url: String, cap: Int, reuse: Bool, activate: Bool
-    public init(agent: String, url: String, cap: Int = WindowLedger.defaultCap, reuse: Bool = true, activate: Bool = false) {
+    public let agent: String, url: String, cap: Int, reuse: Bool, activate: Bool, newTab: Bool, window: UInt32?
+    public init(agent: String, url: String, cap: Int = WindowLedger.defaultCap, reuse: Bool = true, activate: Bool = false,
+                newTab: Bool = false, window: UInt32? = nil) {
       self.agent = agent; self.url = url; self.cap = cap; self.reuse = reuse; self.activate = activate
+      self.newTab = newTab; self.window = window
     }
   }
   public struct Opened: Equatable {
     public let window: UInt32
     /// The page went into a window the agent had already.
     public let reused: Bool
+    /// The page opened in a new tab of an existing window.
+    public let newTab: Bool
+    /// The verified selected tab when `newTab` is true.
+    public let tab: TabInfo?
     /// Whether the window that was the browser's front one is its front one again. Nil when there was none to put
     /// back, the page went into a window the agent had, or the browser was to come forward. False when it is
     /// not: the browser was not the app in front when it was asked for the window, or is not any more, so its
@@ -188,8 +222,8 @@ public final class BrowserOpener {
     /// in that moment. Nothing was put back. Never true for a browser that was to come forward, and never while
     /// nobody holds the foreground: whoever watches the front says it then (`watchFront`).
     public let cameForward: Bool
-    public init(window: UInt32, reused: Bool, frontRestored: Bool? = nil, cameForward: Bool = false) {
-      self.window = window; self.reused = reused; self.frontRestored = frontRestored; self.cameForward = cameForward
+    public init(window: UInt32, reused: Bool, newTab: Bool = false, tab: TabInfo? = nil, frontRestored: Bool? = nil, cameForward: Bool = false) {
+      self.window = window; self.reused = reused; self.newTab = newTab; self.tab = tab; self.frontRestored = frontRestored; self.cameForward = cameForward
     }
   }
 
@@ -345,6 +379,29 @@ public final class BrowserOpener {
     ScreenError(.failed, "\(t.name) was asked to take the page in window \(window), which is this caller's, and did not say whether it did (\(Self.said(f))). Read the window before asking again",
                 retryable: false, extra: ["reason": "delivery_unknown", "window": Int(window), "app": t.name])
   }
+  /// No existing browser window was available to open a new tab in. Nothing was sent.
+  static func noTabWindow(_ t: Target, window: UInt32?) -> ScreenError {
+    let what = window.map { "\(t.name) has no open window \($0) for a new tab" }
+      ?? "\(t.name) has no open window for a new tab"
+    let next = window == nil ? "open a URL without newTab to create a window, or open \(t.name) first" : "list the windows of \(t.name) and pass an open window id"
+    return ScreenError(.noWindow, "\(what). \(nothingSent): \(next)", retryable: false,
+                       extra: ["reason": "no_target_window", "app": t.name])
+  }
+  /// The browser refused creating a tab in `window`.
+  static func refusedTab(_ t: Target, window: UInt32, _ f: ScriptFailure) -> ScreenError {
+    ScreenError(.failed, "\(t.name) refused to open a new tab in window \(window) (\(Self.said(f))). The window is as it was", retryable: false,
+                extra: ["reason": "browser_refused", "window": Int(window), "app": t.name])
+  }
+  /// A request for a new tab in `window` went out and got no clear reply.
+  static func unknownTab(_ t: Target, window: UInt32, _ f: ScriptFailure) -> ScreenError {
+    ScreenError(.failed, "\(t.name) was asked for a new tab in window \(window) and did not say whether it opened (\(Self.said(f))). Read the window before asking again",
+                retryable: false, extra: ["reason": "delivery_unknown", "window": Int(window), "app": t.name])
+  }
+  /// A new tab was requested in `window`, but the selected tab could not be verified.
+  static func unconfirmedTab(_ t: Target, window: UInt32) -> ScreenError {
+    ScreenError(.failed, "\(t.name) was asked for a new tab in window \(window), and the selected tab could not be confirmed. Read the window before opening another tab",
+                retryable: false, extra: ["reason": "new_tab_unconfirmed", "window": Int(window), "app": t.name])
+  }
 
   private static func said(_ f: ScriptFailure) -> String {
     switch f {
@@ -409,6 +466,7 @@ public final class BrowserOpener {
     if let stop = halted() { throw stop }
     // A browser that is to come forward is asked for nothing while another agent has the foreground.
     if let held = underHold(r, t, foreground, window: false) { throw held }
+    if r.newTab { return try openNewTab(r, in: t, halted: halted, foreground: foreground) }
     if r.reuse, let own = try reuse(r, in: t, halted: halted, foreground: foreground, gone: &gone) { return own }
     // A page that goes into a window the agent has brings nothing up, so only a new window is held back.
     if let person = inTheWay(r, t) { throw person }
@@ -457,6 +515,8 @@ public final class BrowserOpener {
     guard let holder = foreground() else { return nil }
     // A browser that is to come forward is asked for nothing while another agent has the foreground.
     if r.activate { return underHold(r, t, { holder }, window: false) }
+    // A new tab goes into an existing window and spawns no new window, so it does not come forward without activate.
+    if r.newTab { return nil }
     guard running else { return underHold(r, t, { holder }, window: true, look: .another) }
     // A page that goes into a window the agent has brings nothing up, so only a new window is held back.
     if r.reuse {
@@ -579,6 +639,150 @@ public final class BrowserOpener {
       }
     }
     return nil
+  }
+
+  /// Opens `r.url` in a new tab of an existing window (either `r.window`, the caller's newest usable own window,
+  /// or the browser's frontmost usable onscreen window), selects it, and verifies the selected tab.
+  private func openNewTab(_ r: Request, in t: Target, halted: () -> ScreenError?, foreground: () -> Agent?) throws -> Opened {
+    let all = desk.windows(pid: t.pid)
+    let real = all.filter(\.real)
+    let inUse = !r.activate && desk.userActive() && front(of: t) != .another ? all.first(where: \.onscreen)?.id : nil
+    let targetDesk: DeskWindow
+    var scriptingID: ScriptingID?
+
+    if let wanted = r.window {
+      guard let found = real.first(where: { $0.id == wanted }) else { throw Self.noTabWindow(t, window: wanted) }
+      if let holder = heldBy(found.id), holder != r.agent {
+        throw ScreenError(.notLeased, "window \(found.id) is held by another caller. \(Self.nothingSent)", retryable: true,
+                          extra: ["reason": "other_client", "window": Int(found.id), "app": t.name])
+      }
+      if found.id == inUse { throw Self.userActive(t) }
+      targetDesk = found
+      scriptingID = ledger.all.first(where: { $0.window == found.id && $0.pid == t.pid })?.scripting
+    } else {
+      let listed = Set(real.map(\.id))
+      var picked: (DeskWindow, ScriptingID?)?
+      for own in ledger.windows(of: r.agent).reversed() where own.pid == t.pid {
+        guard listed.contains(own.window) else { ledger.forget(own.window); continue }
+        guard usable(own, by: r, inUse: inUse), let dw = real.first(where: { $0.id == own.window }) else { continue }
+        picked = (dw, own.scripting)
+        break
+      }
+      if let picked {
+        targetDesk = picked.0
+        scriptingID = picked.1
+      } else {
+        let candidates = real.filter { $0.onscreen } + real.filter { !$0.onscreen }
+        guard !candidates.isEmpty else { throw Self.noTabWindow(t, window: nil) }
+        var found: DeskWindow?
+        var blockedByUser = false
+        for dw in candidates {
+          if let holder = heldBy(dw.id), holder != r.agent { continue }
+          if dw.id == inUse { blockedByUser = true; continue }
+          found = dw
+          break
+        }
+        if let found {
+          targetDesk = found
+          scriptingID = ledger.all.first(where: { $0.window == found.id && $0.pid == t.pid })?.scripting
+        } else if blockedByUser {
+          throw Self.userActive(t)
+        } else {
+          throw ScreenError(.notLeased, "every open window of \(t.name) is held by another caller. \(Self.nothingSent)", retryable: true,
+                            extra: ["reason": "other_client", "app": t.name])
+        }
+      }
+    }
+
+    let resolvedID: ScriptingID
+    if let scriptingID {
+      resolvedID = scriptingID
+    } else {
+      switch t.family {
+      case .safari:
+        resolvedID = .number(Int32(truncatingIfNeeded: targetDesk.id))
+      case .chromium:
+        let ids: [ScriptingID]
+        do { ids = try scripting.windowIDs(pid: t.pid) } catch let f as ScriptFailure {
+          switch f {
+          case .denied: throw Self.noAutomation(t)
+          case .gone: throw Self.notRunning(t)
+          case .unknown: throw Self.unresponsive(t, f)
+          case .unreadable: throw Self.unreadable(t, f)
+          case .refused: throw Self.noTabWindow(t, window: targetDesk.id)
+          }
+        }
+        var matches: [ScriptingID] = []
+        for sid in ids {
+          if let b = try? scripting.bounds(pid: t.pid, window: sid), Self.same(b, targetDesk.frame) {
+            matches.append(sid)
+          }
+        }
+        guard matches.count == 1 else {
+          throw ScreenError(.failed, "\(t.name) window \(targetDesk.id) could not be uniquely matched to a scripting window (\(matches.count) matches). \(Self.nothingSent)",
+                            retryable: false, extra: ["reason": "window_unmatched", "window": Int(targetDesk.id), "app": t.name])
+        }
+        resolvedID = matches[0]
+      }
+    }
+
+    if let stop = halted() { throw stop }
+    if let held = underHold(r, t, foreground, window: false) { throw held }
+    let beforeTab = try? scripting.selectedTab(pid: t.pid, family: t.family, window: resolvedID)
+    let created: TabInfo?
+    do {
+      created = try scripting.makeTab(pid: t.pid, family: t.family, window: resolvedID, url: r.url)
+    } catch let f as ScriptFailure {
+      switch f {
+      case .denied: throw Self.noAutomation(t)
+      case .gone: throw Self.notRunning(t)
+      case .refused: throw Self.refusedTab(t, window: targetDesk.id, f)
+      case .unknown, .unreadable: throw Self.unknownTab(t, window: targetDesk.id, f)
+      }
+    }
+
+    let verified = verifySelectedTab(pid: t.pid, family: t.family, window: resolvedID, requestedURL: r.url, before: beforeTab, created: created)
+    guard let verified else { throw Self.unconfirmedTab(t, window: targetDesk.id) }
+
+    if r.activate {
+      if let stop = halted() ?? underHold(r, t, foreground, window: false) {
+        var extra = stop.extra
+        extra["window"] = Int(targetDesk.id)
+        extra["app"] = t.name
+        extra["page_sent"] = true
+        let said = extra["reason"] as? String == "foreground_held"
+          ? "Another agent took the foreground" : (stop.detail.isEmpty ? stop.code.rawValue : stop.detail)
+        throw ScreenError(stop.code, "\(said). The new tab was opened in window \(targetDesk.id) before the interruption. The window was not raised. Check it before opening the page again",
+                          retryable: false, extra: extra)
+      }
+      try? scripting.bringToFront(pid: t.pid, window: resolvedID)
+    }
+    return Opened(window: targetDesk.id, reused: true, newTab: true, tab: verified)
+  }
+
+  private func verifySelectedTab(pid: Int32, family: BrowserFamily, window: ScriptingID, requestedURL: String,
+                                 before: TabInfo?, created: TabInfo?) -> TabInfo? {
+    let deadline = desk.now().addingTimeInterval(restoreWait)
+    let wantHost = URL(string: requestedURL)?.host?.lowercased()
+    func urlMatches(_ actual: String?) -> Bool {
+      guard let actual, !actual.isEmpty else { return false }
+      if actual.lowercased().hasPrefix(requestedURL.lowercased()) { return true }
+      if let wantHost, let gotHost = URL(string: actual)?.host?.lowercased(), gotHost == wantHost || gotHost.hasSuffix("." + wantHost) { return true }
+      return false
+    }
+    while true {
+      if let current = try? scripting.selectedTab(pid: pid, family: family, window: window), current.selected {
+        let indexMatched = created.map { current.index == $0.index } ?? false
+        let grew = before?.count.map { (current.count ?? 0) > $0 && (current.count == nil || current.index == current.count) } ?? false
+        let urlMatched = urlMatches(current.url)
+        if indexMatched || grew || urlMatched {
+          return TabInfo(index: current.index, count: current.count ?? created?.count, url: current.url ?? created?.url,
+                         title: current.title ?? created?.title, selected: true)
+        }
+      }
+      if desk.now() >= deadline { return nil }
+      desk.pause(poll)
+    }
   }
 
   /// Everything the window server has for a process once two looks in a row show the same windows of its own

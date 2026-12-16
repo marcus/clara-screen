@@ -71,6 +71,9 @@ export const AUTO_ROUTES: Readonly<Record<IntentVerb, readonly RouteStep[]>> = {
   choose: ['ax', 'foreground'],
 }
 
+/** A container scope for narrowing a target to a specific card, row, or dialog. */
+export type TargetScope = string | { ref?: string; role?: string; name?: string; text?: string }
+
 /**
  * What to act on. Give whatever is known: an AX ref, a role and name, visible text, a CSS selector, a point in the
  * window's own coordinates, or a point in a shot. Each backend uses the parts it understands.
@@ -82,6 +85,8 @@ export interface TargetSpec {
   /** The whole label of one element in the accessibility tree, in the same case, as on a named act. Only `role` goes with it. */
   exactName?: string
   text?: string
+  /** Restrict lookup to a specific card, row, or dialog (by ref, text/label, or role). */
+  within?: TargetScope
   selector?: string
   point?: Point
   shotPoint?: ShotPoint
@@ -290,4 +295,11 @@ export interface RouteContext {
    * view is stuck. Short-circuits with `unchanged: true` when `frameHash` matches `lastFrameHash`.
    */
   decideScroll?(input: { window: number; description: string; step: number; direction?: 'down' | 'up'; lastFrameHash?: string; threshold?: number }): Promise<DecisionScrollCheck | undefined>
+  /**
+   * Attempt a single safe stale-ref recovery after a DOM re-render when the first action was definitely unsent.
+   * Returns a unique fresh in-view match `{ ref, role, label }` (with `ref !== input.ref`), or undefined.
+   */
+  reResolveRef?(input: { window: number; ref: string; error: unknown }): Promise<{ ref: string; role: string; label: string } | undefined>
+  /** Notified when a stale ref was safely re-resolved so post-action `expect` checks the new ref. */
+  onReResolved?(ref: string): void
 }

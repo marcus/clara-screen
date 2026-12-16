@@ -12,18 +12,20 @@ private func code(_ s: String) -> UInt32 { s.utf8.reduce(0) { ($0 << 8) | UInt32
 
 /// The terms of the browsers' scripting dictionaries that are used here, and of the Apple Event Manager.
 private enum Term {
-  static let core = code("core"), get = code("getd"), set = code("setd"), make = code("crel")
+  static let core = code("core"), get = code("getd"), set = code("setd"), make = code("crel"), count = code("cnte")
   static let direct = code("----"), data = code("data"), kind = code("kocl"), properties = code("prdt")
+  static let insertionLoc = code("insh"), insertionLocType = code("insl"), insertObj = code("kobj"), insertPos = code("kpos"), insertEnd = code("end ")
   static let errorNumber = code("errn"), errorText = code("errs")
   static let want = code("want"), form = code("form"), key = code("seld"), from = code("from")
-  static let property = code("prop"), byID = code("ID  "), byIndex = code("indx")
+  static let property = code("prop"), byID = code("ID  "), byIndex = code("indx"), all = code("all ")
   static let specifier = code("obj "), record = code("reco"), list = code("list"), rectangle = code("qdrt")
   static let integer = code("long"), real = code("doub"), any = code("****")
   static let texts: Set<UInt32> = [code("utxt"), code("TEXT"), code("utf8"), code("ut16")]
   static let window = code("cwin"), document = code("docu")
-  static let id = code("ID  "), index = code("pidx"), bounds = code("pbnd")
-  /// A document's address in the Safari family; a tab's address and a window's active tab in the Chromium family.
-  static let safariURL = code("pURL"), chromiumURL = code("URL "), activeTab = code("acTa")
+  static let id = code("ID  "), index = code("pidx"), bounds = code("pbnd"), nameProp = code("pnam")
+  /// A document/tab's address and tab terms in the Safari and Chromium families.
+  static let safariURL = code("pURL"), safariTab = code("bTab"), safariCurrentTab = code("cTab")
+  static let chromiumURL = code("URL "), chromiumTab = code("CrTb"), activeTab = code("acTa"), activeTabIndex = code("acTI")
 
   static func name(_ c: UInt32) -> String {
     String(decoding: [24, 16, 8, 0].map { UInt8((c >> $0) & 0xff) }.map { (0x20...0x7e).contains($0) ? $0 : 0x3f }, as: UTF8.self)
@@ -192,6 +194,21 @@ final class MacBrowserScripting: BrowserScripting {
     }
   }
 
+  func windowIDs(pid: Int32) throws -> [ScriptingID] {
+    let every = try specifier(want: Term.window, form: Term.byIndex, key: NSAppleEventDescriptor(enumCode: Term.all))
+    let wanted = try property(Term.id, of: every)
+    do {
+      guard let d = try send(Term.get, to: pid, timeout: 3, { $0.setParam(wanted, forKeyword: Term.direct) }) else { return [] }
+      if d.descriptorType == Term.list {
+        guard d.numberOfItems > 0 else { return [] }
+        return try (1...d.numberOfItems).map { try Self.id(d.atIndex($0)) }
+      }
+      return [try Self.id(d)]
+    } catch ScriptFailure.refused(let n, _) where n == Status.noSuchObject || n == Status.illegalIndex {
+      return []
+    }
+  }
+
   func makeDocument(pid: Int32, url: String) throws {
     let properties = NSAppleEventDescriptor.record()
     properties.setDescriptor(NSAppleEventDescriptor(string: url), forKeyword: Term.safariURL)
@@ -245,6 +262,89 @@ final class MacBrowserScripting: BrowserScripting {
       $0.setParam(address, forKeyword: Term.direct)
       $0.setParam(NSAppleEventDescriptor(string: url), forKeyword: Term.data)
     }
+  }
+
+  private func tabCount(pid: Int32, family: BrowserFamily, window: NSAppleEventDescriptor) throws -> Int? {
+    let tabClass = family == .safari ? Term.safariTab : Term.chromiumTab
+    guard let d = try send(Term.count, to: pid, timeout: 3, {
+      $0.setParam(window, forKeyword: Term.direct)
+      $0.setParam(NSAppleEventDescriptor(typeCode: tabClass), forKeyword: Term.kind)
+    }) else { return nil }
+    guard let n = d.coerce(toDescriptorType: Term.integer) else { return nil }
+    return Int(n.int32Value)
+  }
+
+  private func insertionAtEnd(of container: NSAppleEventDescriptor) throws -> NSAppleEventDescriptor {
+    let r = NSAppleEventDescriptor.record()
+    r.setDescriptor(container, forKeyword: Term.insertObj)
+    r.setDescriptor(NSAppleEventDescriptor(enumCode: Term.insertEnd), forKeyword: Term.insertPos)
+    guard let loc = r.coerce(toDescriptorType: Term.insertionLocType) else {
+      throw ScriptFailure.refused(code: Status.coercionFailed, message: "the insertion location could not be built")
+    }
+    return loc
+  }
+
+  func makeTab(pid: Int32, family: BrowserFamily, window: ScriptingID, url: String) throws -> TabInfo? {
+    let w = try self.window(window)
+    let tabClass = family == .safari ? Term.safariTab : Term.chromiumTab
+    let urlProp = family == .safari ? Term.safariURL : Term.chromiumURL
+    let atEnd = try insertionAtEnd(of: w)
+    let properties = NSAppleEventDescriptor.record()
+    properties.setDescriptor(NSAppleEventDescriptor(string: url), forKeyword: urlProp)
+    let made = try send(Term.make, to: pid, timeout: 8) {
+      $0.setParam(NSAppleEventDescriptor(typeCode: tabClass), forKeyword: Term.kind)
+      $0.setParam(atEnd, forKeyword: Term.insertionLoc)
+      $0.setParam(properties, forKeyword: Term.properties)
+    }
+    let count = try? tabCount(pid: pid, family: family, window: w)
+    var madeIndex: Int?
+    if let made {
+      if family == .safari {
+        // Safari creates the new tab behind the current one unless current tab is updated to it.
+        let current = try property(Term.safariCurrentTab, of: w)
+        _ = try send(Term.set, to: pid, timeout: 4) {
+          $0.setParam(current, forKeyword: Term.direct)
+          $0.setParam(made, forKeyword: Term.data)
+        }
+        if let idxProp = try? property(Term.index, of: made),
+           let got = try? send(Term.get, to: pid, timeout: 3, { $0.setParam(idxProp, forKeyword: Term.direct) }),
+           let n = got.coerce(toDescriptorType: Term.integer) {
+          madeIndex = Int(n.int32Value)
+        }
+      } else {
+        if let count, count > 0 {
+          let activeIdx = try property(Term.activeTabIndex, of: w)
+          _ = try? send(Term.set, to: pid, timeout: 3) {
+            $0.setParam(activeIdx, forKeyword: Term.direct)
+            $0.setParam(NSAppleEventDescriptor(int32: Int32(count)), forKeyword: Term.data)
+          }
+          madeIndex = count
+        }
+      }
+    }
+    if let idx = madeIndex ?? count, idx > 0 {
+      return TabInfo(index: idx, count: count, url: url, title: nil, selected: true)
+    }
+    return nil
+  }
+
+  func selectedTab(pid: Int32, family: BrowserFamily, window: ScriptingID) throws -> TabInfo? {
+    let w = try self.window(window)
+    let tabProp = family == .safari ? Term.safariCurrentTab : Term.activeTab
+    let urlProp = family == .safari ? Term.safariURL : Term.chromiumURL
+    let current = try property(tabProp, of: w)
+    let idxSpec: NSAppleEventDescriptor
+    switch family {
+    case .safari: idxSpec = try property(Term.index, of: current)
+    case .chromium: idxSpec = try property(Term.activeTabIndex, of: w)
+    }
+    guard let idxDesc = try send(Term.get, to: pid, timeout: 3, { $0.setParam(idxSpec, forKeyword: Term.direct) }),
+          let idxNum = idxDesc.coerce(toDescriptorType: Term.integer) else { return nil }
+    let idx = Int(idxNum.int32Value)
+    let count = try? tabCount(pid: pid, family: family, window: w)
+    let url = (try? send(Term.get, to: pid, timeout: 3) { $0.setParam(try property(urlProp, of: current), forKeyword: Term.direct) })?.stringValue
+    let title = (try? send(Term.get, to: pid, timeout: 3) { $0.setParam(try property(Term.nameProp, of: current), forKeyword: Term.direct) })?.stringValue
+    return TabInfo(index: idx, count: count, url: url, title: title, selected: true)
   }
 
   func bringToFront(pid: Int32, window: ScriptingID) throws {

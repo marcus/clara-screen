@@ -318,7 +318,7 @@ const STATUS_ITEMS = 'For right-side status items (NSStatusItem or tray icons), 
 const MENUBAR = 'On an app window, menubar: true reads the left-side main menu bar (File, Edit). ' + STATUS_ITEMS
 const WINDOW = { type: 'integer', description: 'Window number from desktop_windows. Pages attached over CDP have numbers below zero.' }
 const TARGET = {
-  description: 'What to act on: a name as a string ("Save"), or "ref:e12", "point:120,40" (window points), "shot:<id>:x,y" (pixels of a desktop_look image), "selector:#save", "text:Save", "role:button"; or an object with any of ref, role, name, exactName, text, selector, point {x,y}, shotPoint {shot,x,y}, description.',
+  description: 'What to act on: a name as a string ("Save"), or "ref:e12", "point:120,40" (window points), "shot:<id>:x,y" (pixels of a desktop_look image), "selector:#save", "text:Save", "role:button"; or an object with any of ref, role, name, exactName, text, within (card/row/dialog scope string or {ref?, role?, name?, text?}), selector, point {x,y}, shotPoint {shot,x,y}, description.',
   anyOf: [{ type: 'string' }, { type: 'object' }],
 }
 const POINT_TARGET = {
@@ -374,15 +374,16 @@ const VLA_CONTROLS = {
   },
 }
 const EXPECT = {
-  type: 'object', additionalProperties: false, anyOf: [{ required: ['ax'] }, { required: ['window'] }, { required: ['visual'] }],
-  description: 'Verify all requested conditions before continuing: give ax, window, visual, or a combination. Returns verification.outcome verified, failed or inconclusive. Verification never replays input. Default waitMs 1000.',
+  type: 'object', additionalProperties: false, anyOf: [{ required: ['ax'] }, { required: ['window'] }, { required: ['heading'] }, { required: ['visual'] }],
+  description: 'Verify all requested conditions before continuing: give ax, window, heading, visual, or a combination. Returns verification.outcome verified, failed or inconclusive. Verification never replays input. Default waitMs 1000 (5000 on desktop_open).',
   properties: {
     waitMs: WAIT,
-    ax: { type: 'object', additionalProperties: false, minProperties: 1, description: 'Give exactName or role, or use the named or ref target of the action.',
-      properties: { exactName: { type: 'string' }, role: { type: 'string' }, value: { type: ['string', 'number', 'boolean'], description: 'The value as text. A number is taken as its text, and true or false for a checkbox or switch that reads 1 or 0.' },
+    heading: { type: 'string', description: 'Wait for a visible heading whose text contains this substring (case-insensitive).' },
+    ax: { type: 'object', additionalProperties: false, minProperties: 1, description: 'Give exactName, nameContains or role, or use the named or ref target of the action.',
+      properties: { exactName: { type: 'string' }, nameContains: { type: 'string' }, role: { type: 'string' }, value: { type: ['string', 'number', 'boolean'], description: 'The value as text. A number is taken as its text, and true or false for a checkbox or switch that reads 1 or 0.' },
         valueChanged: BOOL, focused: BOOL, selected: BOOL, exists: BOOL } },
     window: { type: 'object', additionalProperties: false, minProperties: 1,
-      properties: { opened: BOOL, closed: BOOL, titleContains: { type: 'string' }, titleChanged: BOOL } },
+      properties: { opened: BOOL, closed: BOOL, titleContains: { type: 'string' }, titleChanged: BOOL, urlContains: { type: 'string' }, dialog: { anyOf: [BOOL, { type: 'string' }], description: 'true/false for an open dialog, or text the dialog contains.' } } },
     visual: { type: 'object', additionalProperties: false, required: ['condition'],
       properties: { condition: { type: 'string' }, threshold: { type: 'number', minimum: 0.01, maximum: 1 }, includeAx: BOOL, model: { type: 'string' }, localOnly: BOOL } },
   },
@@ -485,7 +486,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   {
     name: 'desktop_ax',
     description: 'Read a window as text with element refs. A line says the state the app reports: selected, checked (a menu item), expanded or collapsed, level=N (an outline row), running (a Dock item). titlebar marks the close, minimize, zoom and full screen buttons of the window itself. A line cuts a long label or value, and clipped counts those: read one by ref (element has its label and value whole, line breaks and quotes kept), or pass full to fit as much of each as maxBytes leaves (no element is dropped; a text still cut is followed by its size, valueBytes=N). Only the visible part of the window is read, and offscreen counts what lies outside it (a page below the fold, rows scrolled away): offscreen: true reads and searches there too, each such line marked offscreen, within maxBytes. in: "web" keeps a read to the page in a browser window, without its toolbar and tabs. ' + MENUBAR + ' A menubar read names in blockedBy the dialog of the app that holds its menu commands back from the window, while one is open: act in that window first. If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. A page attached over DevTools is read as an outline that takes query, role, exactName and maxBytes, in waits too. Its lines have no ref (refs counts them) and say offscreen outside the viewport. When it leaves elements out, truncated is true, omitted counts them and its last line says how many. ms is the helper\'s time and visited the elements it walked; a cached read has neither.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, full: { type: 'boolean' }, offscreen: { type: 'boolean' }, in: { type: 'string', enum: ['web'] }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, within: { type: 'string', description: 'Scope results to a card, row, or dialog matching this text.' }, withinRole: { type: 'string' }, within_role: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, full: { type: 'boolean' }, offscreen: { type: 'boolean' }, in: { type: 'string', enum: ['web'] }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' },
       gone: { type: 'boolean', description: 'With waitMs: wait until a fresh, complete read of what is in view has no match, or the window closes. neverSeen: no look matched. offscreen, omitted: elements and rows out of view that were not read, so what went may only have moved there.' } } },
   },
   {
@@ -516,7 +517,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   {
     name: 'desktop_open',
     description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled); settling: the windows were still changing. unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. While an agent holds the foreground an app that is not running is started only with activate (busy with reason foreground_held): nothing watches a start under a hold. An app that policy hides or makes look-only is refused before it starts. With url it opens a web page in a browser window of your own instead: app is then the browser (Safari when left out; Safari Technology Preview, Chrome, Chromium, Edge and Brave also work, and another is refused with reason browser_unsupported). Without activate the browser is not asked to come forward. A new window can bring it forward all the same (by its source a Chromium-family browser does), so the call is refused user_active while the person is using that browser, or the Mac at all when the browser is of the Chromium family: send it again after five idle seconds. While an agent holds the foreground a new window is held back the same way (busy with reason foreground_held; in a Chromium-family browser in any case, in the Safari family while that browser is in front): send it again once the foreground is free, or with activate when the hold is your own. A browser that is not running is not started under a hold, nor a Chromium-family one while the person is active; error.detail.started says that a refused call had started the browser. unexpectedActivation says that the browser did come forward, and focusRestored, when it is there, whether the person\'s app has the front again. frontRestored: false: your window is in front of the browser\'s other windows; front says whether the browser is in front. The reply has window (desktop_windows marks it own), url as the browser was given it, and reused when the page went into a window you opened there before (reuse: false asks for a new one; 3 of your own at most unless the host set another number, then reason window_cap until one is closed). occluded: the window is wholly covered, and note says what that means for reading it. Only http and https addresses with no user name in them are opened (reason url_scheme_refused); this Mac, link-local addresses and the policy file\'s protectedHosts are refused (reason url_host_refused). The first page in a browser makes macOS ask a person whether Clara Screen may control it; until they allow it the call is no_grant with reason no_automation. inconclusive with reason open_url_unconfirmed: a window may have opened and is not yours. Do not open the page again: list the windows.',
-    inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", its bundle id or the full path of its bundle. With url: the browser, Safari when left out.' }, url: { type: 'string', description: 'An http or https address to open in a browser window of your own, such as https://example.com/page.' }, reuse: { type: 'boolean', description: 'With url: false always opens a new window. Default: the page goes into the newest window you opened in that browser, when you have one.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' } } },
+    inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", its bundle id or the full path of its bundle. With url: the browser, Safari when left out.' }, url: { type: 'string', description: 'An http or https address to open in a browser window of your own, such as https://example.com/page.' }, reuse: { type: 'boolean', description: 'With url: false always opens a new window. Default: the page goes into the newest window you opened in that browser, when you have one.' }, newTab: { type: 'boolean', description: 'With url: open the page in a new tab of an existing browser window instead of spawning a new window, and verify the selected tab.' }, window: { type: 'integer', minimum: 0, description: 'With url and newTab: explicit existing browser window number to open the new tab in.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' }, expect: EXPECT } },
   },
   {
     name: 'desktop_quit',
@@ -697,7 +698,7 @@ export interface BatchResult {
 
 function axArgs(input: Args, at = ''): Args {
   const args = { ...input }
-  for (const [alias, name] of [['exact_name', 'exactName'], ['wait_ms', 'waitMs'], ['max_bytes', 'maxBytes']]) {
+  for (const [alias, name] of [['exact_name', 'exactName'], ['within_role', 'withinRole'], ['wait_ms', 'waitMs'], ['max_bytes', 'maxBytes']]) {
     if (args[alias] === undefined) continue
     if (args[name] !== undefined && args[name] !== args[alias]) throw bad(`conflicting ${alias} and ${name}`)
     args[name] = args[alias]
@@ -1826,13 +1827,13 @@ const pointOf = (value: unknown, what: string): { x: number; y: number } => {
 // The keys an object takes in each place one is read. The schemas say them in prose: listing them there too would
 // cost every client the bytes on every connection.
 const POINT_AIM = ['ref', 'point', 'shot', 'x', 'y', 'shotPoint']
-const ACT_TARGET = [...POINT_AIM, 'exactName', 'name', 'text', 'role', 'in']
+const ACT_TARGET = [...POINT_AIM, 'exactName', 'name', 'text', 'role', 'in', 'within']
 /**
  * The keys of each way to aim an act, in the order actTargetOf reads them: the first a target has is its aim. A
  * role alone is an aim only where nothing else is, so it comes last.
  */
-const ACT_AIMS = [['exactName', 'role', 'in'], ['name', 'role', 'in'], ['text', 'role', 'in'], ['ref'], ['point'], ['shotPoint'], ['shot', 'x', 'y'], ['x', 'y'], ['role', 'in']]
-const INTENT_TARGET = ['ref', 'role', 'name', 'exactName', 'text', 'selector', 'point', 'shotPoint', 'description', 'shot', 'x', 'y']
+const ACT_AIMS = [['exactName', 'role', 'in', 'within'], ['name', 'role', 'in', 'within'], ['text', 'role', 'in', 'within'], ['ref'], ['point'], ['shotPoint'], ['shot', 'x', 'y'], ['x', 'y'], ['role', 'in', 'within']]
+const INTENT_TARGET = ['ref', 'role', 'name', 'exactName', 'text', 'within', 'selector', 'point', 'shotPoint', 'description', 'shot', 'x', 'y']
 const REGION = ['x', 'y', 'width', 'height', 'w', 'h']
 const CROP = [...REGION, 'shot']
 const NO_PROGRESS = Object.keys(VLA_CONTROLS.noProgress.properties)
@@ -1860,13 +1861,31 @@ function targetKeys(value: unknown, what: string, accepted: readonly string[]): 
  * holds them. Either takes `in: "web"`. So the string `name:` is the exact name on an act and the words on an
  * intent: that spelling is older than the object, and what it presses is left as it was.
  */
+function checkWithin(value: unknown, what: string): void {
+  if (value === undefined) return
+  if (typeof value === 'string') {
+    if (!value.trim()) throw bad(`${what}.within must be a nonempty string or {ref?, role?, name?, text?}`)
+    return
+  }
+  if (!isObject(value)) throw bad(`${what}.within must be a nonempty string or {ref?, role?, name?, text?}`)
+  refuseUnknownKeys(`${what}.within`, value, ['ref', 'role', 'name', 'text'])
+  const nonEmpty = (v: unknown) => typeof v === 'string' && v.trim() !== ''
+  for (const k of ['ref', 'role', 'name', 'text'] as const) {
+    if (value[k] !== undefined && !nonEmpty(value[k])) throw bad(`${what}.within.${k} must be a nonempty string`)
+  }
+  if (!nonEmpty(value.ref) && !nonEmpty(value.role) && !nonEmpty(value.name) && !nonEmpty(value.text)) {
+    throw bad(`${what}.within needs at least one of ref, role, name or text`)
+  }
+}
+
 export function actTargetOf(value: unknown, what = 'target'): Record<string, unknown> {
   const wrong = (): ScreenRefusal => bad(`${what} is {ref}, {point: {x, y}} or {shot, x, y}, or a string: "ref:e12", "point:120,40", "shot:<id>:x,y"`)
   targetKeys(value, what, what === 'target' ? ACT_TARGET : POINT_AIM)
   if (what === 'target' && (typeof value === 'string' && value.startsWith('name:') || isObject(value) && 'exactName' in value)) {
     const named = typeof value === 'string' ? { exactName: value.slice(5).trim() } : value
-    if (typeof named.exactName !== 'string' || !named.exactName.trim() || Object.keys(named).some(k => k !== 'exactName' && k !== 'role' && k !== 'in')) throw wrong()
+    if (typeof named.exactName !== 'string' || !named.exactName.trim() || Object.keys(named).some(k => k !== 'exactName' && k !== 'role' && k !== 'in' && k !== 'within')) throw wrong()
     if (isObject(value) && value.in !== undefined && value.in !== 'web') throw bad(`${what}.in takes "web": only what is inside the window's web page`)
+    if (isObject(value)) checkWithin(value.within, what)
     return named
   }
   // The first aim a target has is its aim (ACT_AIMS): a role beside a ref or a point is not a name, as it never was.
@@ -1877,9 +1896,11 @@ export function actTargetOf(value: unknown, what = 'target'): Record<string, unk
     const { name, text, role } = value
     if ([name, text, role].some(v => v !== undefined && (typeof v !== 'string' || !v.trim()))) throw bad(`${what}: name, text and role are each a nonempty string`)
     if (value.in !== undefined && value.in !== 'web') throw bad(`${what}.in takes "web": only what is inside the window's web page`)
-    return Object.fromEntries(Object.entries({ name, text, role, in: value.in }).filter(([, v]) => v !== undefined))
+    checkWithin(value.within, what)
+    return Object.fromEntries(Object.entries({ name, text, role, in: value.in, within: value.within }).filter(([, v]) => v !== undefined))
   }
   if (isObject(value) && value.in !== undefined) throw bad(`${what}.in narrows where a name is looked for: it goes with exactName, name, text or role`)
+  if (isObject(value) && value.within !== undefined) throw bad(`${what}.within narrows where a name is looked for: it goes with exactName, name, text or role`)
   if (typeof value === 'string') {
     const text = value.trim()
     // An intent's spelling, in any case. Any other string here is a ref, and this one would be sent to the helper as one.
@@ -1930,9 +1951,10 @@ export function intentTargetOf(value: unknown, what = 'target'): unknown {
     if (m[1] === 'exactName') { if (!words(m[2])) throw alone(); return { exactName: m[2]!.trim() } }
     return { [m[1]!]: m[2] }
   }
-  if (!isObject(value)) throw bad(`${what} is a name, or an object with any of ref, role, name, exactName, text, selector, point, shotPoint, description`)
+  if (!isObject(value)) throw bad(`${what} is a name, or an object with any of ref, role, name, exactName, text, within, selector, point, shotPoint, description`)
   targetKeys(value, what, INTENT_TARGET)
-  if (value.exactName !== undefined && (!words(value.exactName) || (value.role !== undefined && !words(value.role)) || Object.keys(value).some(k => k !== 'exactName' && k !== 'role' && value[k] !== undefined))) throw alone()
+  checkWithin(value.within, what)
+  if (value.exactName !== undefined && (!words(value.exactName) || (value.role !== undefined && !words(value.role)) || Object.keys(value).some(k => k !== 'exactName' && k !== 'role' && k !== 'within' && value[k] !== undefined))) throw alone()
   const { shot, x, y, ...rest } = value
   const out: Record<string, unknown> = typeof shot === 'string' ? { ...rest, shotPoint: { shot, x, y } } : finite(x) && finite(y) && rest.point === undefined ? { ...rest, point: { x, y } } : { ...value }
   if (out.point !== undefined) out.point = pointOf(out.point, what)
@@ -2576,7 +2598,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       args = axArgs(args)
       // The caller reads these lines itself, so a search shows the part of a cut text that matched. Lookups inside the session never ask.
       const excerpt = typeof args.query === 'string' && args.query.trim() !== ''
-      return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'ref', 'menubar', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'waitMs', 'gone', 'maxBytes']), ...(cancelled ? { signal: cancelled } : {}), ...(excerpt ? { excerpt } : {}) })
+      return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'within', 'withinRole', 'ref', 'menubar', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'waitMs', 'gone', 'maxBytes']), ...(cancelled ? { signal: cancelled } : {}), ...(excerpt ? { excerpt } : {}) })
     }
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)
@@ -2628,10 +2650,16 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
         throw bad(page ? 'app is the browser to open the page in, such as "Safari"' : 'app is an app name such as "Numbers"')
       }
       if (given(args, 'reuse') && typeof args.reuse !== 'boolean') throw bad('reuse is true or false')
+      if (given(args, 'newTab') && typeof args.newTab !== 'boolean') throw bad('newTab is true or false')
+      if (given(args, 'window') && (!Number.isInteger(args.window) || (args.window as number) < 0)) throw bad('window must be a non-negative window number')
+      if (args.expect !== undefined) validateExpectation(args.expect)
       return session.open(caller, {
         ...(typeof args.app === 'string' ? { app: args.app } : {}), ...(typeof args.url === 'string' ? { url: args.url } : {}),
         ...(typeof args.reuse === 'boolean' ? { reuse: args.reuse } : {}),
+        ...(typeof args.newTab === 'boolean' ? { newTab: args.newTab } : {}),
+        ...(typeof args.window === 'number' ? { window: args.window } : {}),
         ...(args.activate === true ? { activate: true } : {}), ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
+        ...(args.expect !== undefined ? { expect: args.expect as never } : {}),
       })
     }
     case 'desktop_quit': {

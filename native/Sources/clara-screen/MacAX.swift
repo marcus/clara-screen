@@ -1079,6 +1079,12 @@ struct LiveAX: AXSource {
   func canOpen(_ e: El) -> Bool { reads.canOpen(e, lists: AX.listsRead(e.e, kAXExpandedAttribute)) }
   func countRows(_ e: El) -> Int? { AX.count(e.e, kAXRowsAttribute) }
   func countSelectedRows(_ e: El) -> Int? { AX.count(e.e, kAXSelectedRowsAttribute) }
+  func url(_ e: El) -> String? {
+    guard let v = AX.attr(e.e, "AXURL") else { return nil }
+    if let u = v as? URL { return u.absoluteString }
+    if let s = v as? String { return s }
+    return nil
+  }
 }
 
 /// What a live source makes of the three reads a walk asks of an element, in the order it asks them: its

@@ -128,5 +128,6 @@ public final class RecordingSource<S: AXSource>: AXSource {
   public func canOpen(_ e: S.Element) -> Bool { base.canOpen(e) }
   public func countRows(_ e: S.Element) -> Int? { base.countRows(e) }
   public func countSelectedRows(_ e: S.Element) -> Int? { base.countSelectedRows(e) }
+  public func url(_ e: S.Element) -> String? { base.url(e) }
   public func last(_ e: S.Element) -> NodeInfo? { seen[e] }
 }

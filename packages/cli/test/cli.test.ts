@@ -2378,10 +2378,11 @@ test('tools/list keeps to the part of JSON Schema that readers of tool parameter
     // Text says both that a lease takes, the digits of a window and the word. The number is the other shape.
     'desktop_lease.window': ['string', /A window number, or "foreground"/],
   }
-  for (const expect of ['desktop_intent.expect', 'desktop_act.expect', 'desktop_batch.expect', 'desktop_batch.steps[].expect']) {
+  for (const expect of ['desktop_intent.expect', 'desktop_act.expect', 'desktop_open.expect', 'desktop_batch.expect', 'desktop_batch.steps[].expect']) {
     // One shape, and the words for the branches that said which of its keys are needed.
-    SHAPES[expect] = ['object', /: give ax, window, visual, or a combination\./]
+    SHAPES[expect] = ['object', /: give ax, window, heading, visual, or a combination\./]
     SHAPES[`${expect}.ax.value`] = ['string', /A number is taken as its text, and true or false /]
+    SHAPES[`${expect}.window.dialog`] = ['boolean', /true\/false for an open dialog, or text /]
   }
   assert.deepEqual(Object.entries(SHAPES).filter(([path, [type, other]]) => named(path).type !== type || !other.test(named(path).description ?? '')).map(([path]) => `${path} is listed as ${String(named(path).type)}: ${named(path).description}`), [])
   // And no other place takes a shape the list does not name. The table, which judges a call, is walked beside the
@@ -2403,27 +2404,29 @@ test('tools/list keeps to the part of JSON Schema that readers of tool parameter
   // a sentence on one tool is a decision on that tool's line and the size of the list a decision on its own. A
   // tool or a list that passes its number fails here. Whoever raises a number does it in the same change, and
   // says there what the bytes buy.
+  // Raised for destination expect (heading, ax.nameContains, window.urlContains, window.dialog, and desktop_open.expect),
+  // open --new-tab/--window, and within/withinRole card/dialog scoping.
   const CEILING: Record<string, number> = {
-    desktop_intent: 7800,
+    desktop_intent: 8300,
     desktop_clipboard: 700,
     desktop_windows: 2000,
     desktop_window: 1400,
     desktop_look: 1500,
     desktop_read_text: 1200,
-    desktop_ax: 3300,
-    desktop_act: 7800,
+    desktop_ax: 3500,
+    desktop_act: 8200,
     desktop_vla: 1700,
     desktop_decide: 1500,
     desktop_drive: 1600,
-    desktop_open: 3800,
+    desktop_open: 5800,
     desktop_quit: 800,
-    desktop_batch: 10600,
+    desktop_batch: 11200,
     desktop_cdp: 600,
     desktop_lease: 800,
     desktop_health: 700,
     desktop_policy: 1000,
   }
-  const WHOLE = 48_000
+  const WHOLE = 52_000
   const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value))
   assert.deepEqual(tools.map(tool => tool.name).sort(), Object.keys(CEILING).sort(), 'a new tool is given a ceiling of its own here')
   assert.deepEqual(tools.filter(tool => bytes(tool) > CEILING[tool.name]!).map(tool => `${tool.name} is ${bytes(tool)} bytes, over ${CEILING[tool.name]}`), [])
@@ -4827,9 +4830,9 @@ test('an act takes the words of an intent target: one element by a name, a text 
   // What is not a name: refused before the helper hears of it.
   const reads = helper.of('ax_tree').length
   const said = async (target: unknown, extra: Record<string, unknown> = {}) => { const e = await refusal(callTool(rt, 'desktop_act', { act: 'press', window: 11, target, ...extra })); assert.equal(e.code, 'bad_request', JSON.stringify(target)); return e.message }
-  assert.equal(await said({ name: 'Save', ref: 'e5' }), 'target: name goes with role and in and nothing else, and ref was given beside it')
-  assert.equal(await said({ name: 'Save', text: 'Save' }), 'target: name goes with role and in and nothing else, and text was given beside it')
-  assert.equal(await said({ text: 'Save', point: { x: 1, y: 2 } }), 'target: text goes with role and in and nothing else, and point was given beside it')
+  assert.equal(await said({ name: 'Save', ref: 'e5' }), 'target: name goes with role and in and within and nothing else, and ref was given beside it')
+  assert.equal(await said({ name: 'Save', text: 'Save' }), 'target: name goes with role and in and within and nothing else, and text was given beside it')
+  assert.equal(await said({ text: 'Save', point: { x: 1, y: 2 } }), 'target: text goes with role and in and within and nothing else, and point was given beside it')
   assert.equal(await said({ name: ' ' }), 'target: name, text and role are each a nonempty string')
   assert.equal(await said({ name: 'Save', role: 7 }), 'target: name, text and role are each a nonempty string')
   assert.equal(await said({ role: 'AXButton', in: 'page' }), 'target.in takes "web": only what is inside the window\'s web page')
@@ -4961,7 +4964,7 @@ test('an intent target takes exactName in every spelling, and a name that fits s
   assert.equal((await refusal(callTool(rt, 'desktop_intent', { verb: 'scroll_until', window: 11, container: { exactName: 'Sailings' }, targetText: 'Sailing 40', hint: 'scroll the list down' }))).message, `container: ${hinted}`)
   const hintedLate = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }, { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: { exactName: 'close' }, hint: 'the red dot' } }] }))
   assert.equal(hintedLate.message, `steps[1]: target: ${hinted}`)
-  assert.equal(await said({ exactName: 'close', rol: 'AXButton' }), 'target does not take rol (did you mean role?). It takes ref, role, name, exactName, text, selector, point, shotPoint, description, shot, x, y')
+  assert.equal(await said({ exactName: 'close', rol: 'AXButton' }), 'target does not take rol (did you mean role?). It takes ref, role, name, exactName, text, within, selector, point, shotPoint, description, shot, x, y')
   const batch = await refusal(callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'Harbour' } }, { tool: 'desktop_intent', args: { verb: 'click', window: 11, target: { exactName: 'close', name: 'close' } } }] }))
   assert.equal(batch.message, `steps[1]: target: ${only}`)
   assert.equal(helper.calls.length, before)
@@ -10291,7 +10294,7 @@ test('targets, points and regions refuse a key of their own that they do not tak
   const { helper, rt } = await runtime(noApps)
   const said = async (tool: string, args: Record<string, unknown>) => { const e = await refusal(callTool(rt, tool, args)); assert.equal(e.code, 'bad_request'); return e.message }
   const act = (args: Record<string, unknown>) => said('desktop_act', { act: 'drag', window: 11, ...args })
-  const point = 'It takes ref, point, shot, x, y, shotPoint', takes = `${point}, exactName, name, text, role, in`
+  const point = 'It takes ref, point, shot, x, y, shotPoint', takes = `${point}, exactName, name, text, role, in, within`
   assert.equal(await act({ target: { exactName: 'Save', rol: 'button' } }), `target does not take rol (did you mean role?). ${takes}`)
   assert.equal(await act({ target: { name: 'Save', rol: 'button' } }), `target does not take rol (did you mean role?). ${takes}`)
   assert.equal(await act({ target: 'e3', path: ['point:1,2', { pont: { x: 1, y: 2 } }] }), `path[1] does not take pont (did you mean point?). ${point}`)
@@ -10299,14 +10302,14 @@ test('targets, points and regions refuse a key of their own that they do not tak
   // only the target can be a name.
   assert.equal(await act({ target: { ref: 'e3', rol: 'button' } }), `target does not take rol. ${takes}`)
   // A name beside a ref is two aims: neither is dropped for the other.
-  assert.equal(await act({ target: { ref: 'e2', role: 'AXTextArea', name: '' } }), 'target: name goes with role and in and nothing else, and ref was given beside it')
+  assert.equal(await act({ target: { ref: 'e2', role: 'AXTextArea', name: '' } }), 'target: name goes with role and in and within and nothing else, and ref was given beside it')
   assert.equal(await act({ target: 'e3', to: { point: { x: 1, y: 2 }, shot_point: 'shot_ab12:1,2' } }), `to does not take shot_point. ${point}`)
   assert.equal(await act({ target: 'e3', to: { name: 'Done' } }), `to does not take name. ${point}`)
   assert.equal(await act({ target: 'e3', to: { exactName: 'Done' } }), `to does not take exactName. ${point}`)
   assert.equal(await act({ target: { point: { x: 1, y: 2, screen: true } } }), 'target.point does not take screen. It takes x, y')
   assert.equal(await act({ target: { shotPoint: { shot: 'shot_ab12', x: 1, y: 2, scale: 2 } } }), 'target.shotPoint does not take scale. It takes shot, x, y')
   const intent = (args: Record<string, unknown>) => said('desktop_intent', { verb: 'drag', window: 11, ...args })
-  const spec = 'It takes ref, role, name, exactName, text, selector, point, shotPoint, description, shot, x, y'
+  const spec = 'It takes ref, role, name, exactName, text, within, selector, point, shotPoint, description, shot, x, y'
   assert.equal(await intent({ from: { name: 'Card', rle: 'row' }, to: 'Done' }), `from does not take rle (did you mean role?). ${spec}`)
   // An intent target takes an exact name as an act's does, and the same key beside it.
   assert.equal(await intent({ from: 'Card', to: { exactName: 'Done', rle: 'button' } }), `to does not take rle (did you mean role?). ${spec}`)
@@ -10328,7 +10331,7 @@ test('targets, points and regions refuse a key of their own that they do not tak
   // The command line reads the same objects: the stray key is named after its option, and the exit is 2.
   for (const [argv, said] of [
     [['act', 'press', '--window', '11', '--target', '{"exactName":"Save","rol":"button"}'], /--target does not take rol \(did you mean role\?\)/],
-    [['act', 'press', '--window', '11', '--target', '{"ref":"e3","name":""}'], /--target: name goes with role and in and nothing else, and ref was given beside it/],
+    [['act', 'press', '--window', '11', '--target', '{"ref":"e3","name":""}'], /--target: name goes with role and in and within and nothing else, and ref was given beside it/],
     [['intent', 'click', '--window', '11', '--target', '{"name":"Save","rle":"button"}'], /--target does not take rle \(did you mean role\?\)/],
     [['look', '--window', '11', '--crop', '{"x":0,"y":0,"width":9,"height":9,"scale":2}'], /--crop does not take scale/],
     [['vla', '--window', '11', '--instruction', 'Click Save', '--roi', '{"x":0,"y":0,"width":9,"hight":9}'], /--roi does not take hight \(did you mean height\?\)/],
@@ -10396,7 +10399,7 @@ test('a batch checks the keys of every step before step one: a typo in a later s
   assert.deepEqual((await press({ requireEffect: true, colour: 'red' })).detail, { unknown: ['requireEffect'], suggestions: {} })
   // A new window's wait may ride in the arguments of the step that waits for it, and nowhere else.
   assert.match((await press({ waitMs: 50 })).message, /^steps\[1\]: waitMs is the wait for window "\$new", a desktop_ax match or a desktop_windows listing: this step is none of them\. desktop_act takes expect, act, window, target, /)
-  assert.equal((await said(type('Harbour'), { tool: 'desktop_open', args: { app: 'Timetable', waitMs: 500 } })).message, 'steps[1]: waitMs is the wait for window "$new", a desktop_ax match or a desktop_windows listing: this step is none of them. desktop_open takes app, url, reuse, activate, timeoutMs')
+  assert.equal((await said(type('Harbour'), { tool: 'desktop_open', args: { app: 'Timetable', waitMs: 500 } })).message, 'steps[1]: waitMs is the wait for window "$new", a desktop_ax match or a desktop_windows listing: this step is none of them. desktop_open takes app, url, reuse, newTab, window, activate, timeoutMs, expect')
   assert.deepEqual(helper.calls, [], 'no step of any of them ran')
   assert.deepEqual(rt.session.leases.all(), [])
   // The same over MCP and from the command line, where the tool refuses and the exit is 1.
@@ -11894,6 +11897,7 @@ test('the options a command lists are the ones it reads, and each reaches its to
     instruction: 'Click Save', 'end-rule': 'status', params: '{"ignoreCache":true}', steps: '[{"tool":"desktop_health"}]', args: '{"force":true}', class: 'act.background', bundle: 'com.example.timetable', for: 'agent-7', 'trust-tier': 'local', shot: 'shot_a1', languages: 'ja-JP,ko-KR',
     questions: '{"q1":{"type":"noul","instructions":"Ready?"}}', context: 'Settings view', model: 'systemone-gemini-2', 'decision-threshold': '0.8',
     visual: 'Dark Mode toggle', guard: '{"goal":"Save"}', goal: 'Switch to Dark mode', threshold: '0.85',
+    within: 'Choose your location', 'within-role': 'dialog',
   }
   const LINE: Record<string, string[]> = {
     health: ['health'], policy: ['policy', 'check'], windows: ['windows'], window: ['window', '11'], open: ['open'], quit: ['quit'], look: ['look'], ax: ['ax'], intent: ['intent', 'click'],
@@ -11906,7 +11910,8 @@ test('the options a command lists are the ones it reads, and each reaches its to
     const needed: Record<string, string | boolean> = command === 'batch' ? { steps: VALUE.steps! } : command === 'decide' ? { questions: VALUE.questions! } : command === 'drive' ? { goal: VALUE.goal! } : {}
     for (const option of takes) {
       // Listed and not read would be taken and dropped: the same fault as before, one list further out.
-      const { [option]: _, ...without } = needed
+      const { [option]: _, ...baseWithout } = needed
+      const without = option === 'within' && (command === 'intent' || command === 'act') ? { ...baseWithout, target: 'text:Submit' } : baseWithout
       const made = call({ ...without, [option]: option === 'shot' && (command === 'decide' || command === 'drive') ? true : (VALUE[option] ?? true) })
       assert.notDeepEqual(made, call(without), `${command} --${option} changes nothing`)
       assert.ok(typeof made !== 'string', `${command} --${option}: ${made}`)
@@ -11915,7 +11920,7 @@ test('the options a command lists are the ones it reads, and each reaches its to
     }
     // Read and not listed could never be given. window and expect are read before the command is known.
     const read = new Set<string>()
-    const allFlags = Object.fromEntries(takes.filter(option => !(command === 'drive' && option === 'no-shot')).map(option => [option, option === 'shot' && (command === 'decide' || command === 'drive') ? true : (VALUE[option] ?? true)]))
+    const allFlags = Object.fromEntries(takes.filter(option => !(command === 'drive' && option === 'no-shot') && !(command === 'act' && option === 'from') && !(command === 'open' && option === 'no-reuse')).map(option => [option, option === 'target' && (command === 'intent' || command === 'act') ? 'text:Submit' : option === 'shot' && (command === 'decide' || command === 'drive') ? true : (VALUE[option] ?? true)]))
     call(new Proxy(allFlags, { get: (flags, name) => { read.add(String(name)); return Reflect.get(flags, name) } }))
     assert.deepEqual([...read].filter(name => !takes.includes(name) && name !== 'window' && name !== 'expect'), [], command)
   }
@@ -12390,4 +12395,40 @@ test('the picture a batch asked for is on the trail by its own look line, with i
   assert.deepEqual(lines.filter(l => l.event === 'screen.look').map(l => l.detail), [{ window: 11, shot: batch.afterShot?.shot, path: SHOT, after: true }])
   assert.deepEqual(lines.filter(l => l.event === 'screen.act').map(l => ['shot' in l.detail, 'path' in l.detail, 'noShot' in l.detail]), [[false, false, false]])
   await rt.session.close()
+})
+
+test('CLI flags map open --new-tab/--window/--expect, ax --within/--within-role, and intent/act --within cleanly', () => {
+  const opened = toolCall(['open'], {
+    url: 'https://example.com/search',
+    'new-tab': true,
+    window: '42',
+    expect: '{"window":{"urlContains":"example.com"},"heading":"Results","waitMs":3000}',
+  })
+  assert.deepEqual(opened, {
+    name: 'desktop_open',
+    args: {
+      url: 'https://example.com/search',
+      newTab: true,
+      window: 42,
+      expect: { window: { urlContains: 'example.com' }, heading: 'Results', waitMs: 3000 },
+    },
+  })
+
+  const axScoped = toolCall(['ax'], { window: '42', query: 'Submit', role: 'button', within: 'Choose your location', 'within-role': 'dialog' })
+  assert.deepEqual(axScoped, {
+    name: 'desktop_ax',
+    args: { window: 42, query: 'Submit', role: 'button', within: 'Choose your location', withinRole: 'dialog' },
+  })
+
+  const intentScoped = toolCall(['intent', 'click'], { window: '42', target: 'Add to cart', within: 'Fage Total 2%' })
+  assert.deepEqual(intentScoped, {
+    name: 'desktop_intent',
+    args: { verb: 'click', window: 42, target: { name: 'Add to cart', within: 'Fage Total 2%' } },
+  })
+
+  const actScoped = toolCall(['act', 'press'], { window: '42', target: 'text:Submit', within: '{"role":"dialog","name":"Location"}' })
+  assert.deepEqual(actScoped, {
+    name: 'desktop_act',
+    args: { act: 'press', window: 42, target: { text: 'Submit', within: { role: 'dialog', name: 'Location' } } },
+  })
 })

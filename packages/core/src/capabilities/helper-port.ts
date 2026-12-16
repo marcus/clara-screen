@@ -780,6 +780,10 @@ export interface AxTreeOptions {
   offscreen?: boolean
   /** `web`: only what is inside the web page of a browser window, not its toolbar and tabs. Refused for a helper whose hello lacks `capabilities.ax_web_scope`. */
   in?: 'web'
+  /** Scope matches to a card, row, or dialog matching this text. Refused for a helper whose hello lacks `capabilities.ax_within`. */
+  within?: string
+  /** Optional container role paired with `within` (for example `dialog` or `row`). */
+  withinRole?: string
   inline?: boolean
   fresh?: boolean
   maxBytes?: number
@@ -849,6 +853,8 @@ export interface AxTreeReply {
    * absent. An older helper never says it.
    */
   noPage?: NoPage
+  /** Sanitized URL of the window's active web area, when available. */
+  url?: string
   raw: HelperReply
 }
 export interface LeaseSetOptions {
@@ -924,6 +930,13 @@ export interface BrowserInfo {
   /** False while a browser that was just started has not finished starting. */
   launched?: boolean
 }
+export interface OpenTabInfo {
+  index: number
+  count?: number
+  url?: string
+  title?: string
+  selected: boolean
+}
 export interface OpenUrlOptions {
   bundle: string
   /** The address as the browser is given it. */
@@ -933,6 +946,10 @@ export interface OpenUrlOptions {
   cap?: number
   /** Whether the page may go into a window the caller has already in that browser. Default true. */
   reuse?: boolean
+  /** Open the URL in a new tab of an existing browser window instead of spawning a new window. */
+  newTab?: boolean
+  /** Explicit existing window ID to open the new tab in (goes with `newTab: true`). */
+  window?: number
   /** The browser is about to be brought forward: its front window is not put back, and a person who is using it does not hold the call back. */
   activate?: boolean
   /**
@@ -945,6 +962,8 @@ export interface OpenUrlOptions {
 export interface OpenUrlReply {
   window: WindowInfo & { heldBy?: string }
   reused: boolean
+  newTab?: true
+  tab?: OpenTabInfo
   family?: string
   /**
    * Whether the window that was the browser's front one is its front one again. Missing when there was none to put
@@ -1047,6 +1066,15 @@ export class HelperClient {
     })
   }
 
+  async requireOpenUrlTab(): Promise<void> {
+    await this.requireOpenUrl()
+    const hello = await this.hello()
+    if (hello.capabilities?.open_url_tab === true) return
+    throw new ScreenRefusal('unavailable', `the running Clara Screen helper${hello.helper_version ? ` (${hello.helper_version})` : ''} is older than open with newTab: update the app`, {
+      retryable: false, detail: { reason: 'open_tab_unsupported', ...(hello.helper_version ? { helperVersion: hello.helper_version } : {}) },
+    })
+  }
+
   /**
    * Whether an app is a browser a page can be opened in, and whether it runs. Nothing is sent to the browser. One
    * that is not is refused `unavailable` with `detail.reason: "browser_unsupported"`, and the refusal names the
@@ -1072,9 +1100,12 @@ export class HelperClient {
    * A helper whose hello does not say `capabilities.open_url_guard`, as one up to 0.5.0 does not, is not asked: the
    * page is then refused where it was, by `openUrl`, after the person was asked.
    */
-  async openUrlGuard(options: { bundle: string; app: string; agent: Caller; reuse?: boolean; activate?: boolean }): Promise<void> {
+  async openUrlGuard(options: { bundle: string; app: string; agent: Caller; reuse?: boolean; newTab?: boolean; window?: number; activate?: boolean }): Promise<void> {
     if (this.port.state().hello?.capabilities?.open_url_guard !== true) return
-    await this.request('open_url_guard', defined({ bundle: options.bundle, app: options.app, agent: { id: options.agent.id, name: options.agent.name }, reuse: options.reuse, activate: options.activate || undefined }))
+    await this.request('open_url_guard', defined({
+      bundle: options.bundle, app: options.app, agent: { id: options.agent.id, name: options.agent.name },
+      reuse: options.reuse, new_tab: options.newTab || undefined, window: options.window, activate: options.activate || undefined,
+    }))
   }
 
   /**
@@ -1104,12 +1135,26 @@ export class HelperClient {
    * the caller's. The address is judged by whoever calls this: the helper takes any http or https address.
    */
   async openUrl(options: OpenUrlOptions): Promise<OpenUrlReply> {
-    await this.requireOpenUrl()
+    if (options.newTab) await this.requireOpenUrlTab()
+    else await this.requireOpenUrl()
     const agent = { id: options.agent.id, name: options.agent.name, colour: options.agent.colour ?? '' }
-    const reply = await this.request('open_url', defined({ bundle: options.bundle, url: options.url, agent, cap: options.cap, reuse: options.reuse, activate: options.activate || undefined, launch: options.launch }), OPEN_URL_MS)
+    const reply = await this.request('open_url', defined({
+      bundle: options.bundle, url: options.url, agent, cap: options.cap, reuse: options.reuse,
+      new_tab: options.newTab || undefined, window: options.window, activate: options.activate || undefined, launch: options.launch,
+    }), OPEN_URL_MS)
     if (!reply.window || typeof reply.window !== 'object') throw new ScreenRefusal('unavailable', 'the helper answered an open without the window', { retryable: false, detail: { reason: 'delivery_unknown', op: 'open_url' } })
+    const rawTab = reply.tab && typeof reply.tab === 'object' ? reply.tab as Record<string, unknown> : undefined
+    const tab: OpenTabInfo | undefined = rawTab && typeof rawTab.index === 'number' ? {
+      index: rawTab.index,
+      selected: rawTab.selected === true,
+      ...(typeof rawTab.count === 'number' ? { count: rawTab.count } : {}),
+      ...(typeof rawTab.url === 'string' && rawTab.url ? { url: rawTab.url } : {}),
+      ...(typeof rawTab.title === 'string' && rawTab.title ? { title: rawTab.title } : {}),
+    } : undefined
     return {
       window: this.windowTold(reply.window), reused: reply.reused === true,
+      ...(reply.new_tab === true ? { newTab: true as const } : {}),
+      ...(tab ? { tab } : {}),
       ...(typeof reply.family === 'string' ? { family: reply.family } : {}),
       ...(typeof reply.front_restored === 'boolean' ? { frontRestored: reply.front_restored } : {}),
       ...(reply.came_forward === true ? { cameForward: true as const } : {}),
@@ -1263,6 +1308,7 @@ export class HelperClient {
       [options.full, 'ax_full_text', 'full', 'would cut long labels and values all the same. Read one element by ref for its whole text'],
       [options.offscreen, 'ax_offscreen', 'offscreen', 'would read only the visible part of the window all the same. Scroll and read again'],
       [options.in, 'ax_web_scope', 'in', 'would read the whole window all the same. Read the web area by its ref'],
+      [options.within || options.withinRole, 'ax_within', 'within', 'would search the whole window instead of the requested card or dialog'],
     ]
     for (const [value, capability, name, why] of asked) {
       if (!value) continue
@@ -1275,6 +1321,7 @@ export class HelperClient {
     const reply = await this.request('ax_tree', defined({
       window: options.window, menubar: options.menubar, query: options.query, role: options.role, exact_name: options.exactName, ref: options.ref,
       skeleton: options.skeleton, full: options.full, excerpt: options.excerpt || undefined, offscreen: options.offscreen, in: options.in,
+      within: options.within, within_role: options.withinRole,
       inline: options.inline, fresh: options.fresh, max_bytes: options.maxBytes, max_depth: options.maxDepth, max_ms: options.maxMs, agent,
     }))
     // A menu bar can have unread hosts even when every row returned by the other hosts fit.
@@ -1291,6 +1338,7 @@ export class HelperClient {
       ...(blockedBy ? { blockedBy } : {}),
       ...(appleMenu ? { appleMenu } : {}),
       ...(noPage ? { noPage } : {}),
+      ...(typeof reply.url === 'string' && reply.url ? { url: reply.url } : {}),
       raw: reply,
     }
   }

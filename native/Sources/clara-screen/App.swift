@@ -30,7 +30,7 @@ final class Helper {
   private let trackLock = NSLock()
   private struct Cached {
     let text: String; let refs: Int; let truncated: Bool; let omitted: Int; let clipped: Int; let offscreen: Int; let element: JSON?
-    let appleMenu: String?; let at: Date
+    let appleMenu: String?; let pageURL: String?; let at: Date
   }
   private var axCache: [String: Cached] = [:]
   private let cacheLock = NSLock()
@@ -265,7 +265,7 @@ final class Helper {
                              "keys_reach": true,
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
                              "set_value_keys": true, "watch_launch": true, "watch_front": true, "watch_front_window": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true, "ax_max_ms": true,
-                             "ax_menubar_dialog": true, "open_url": true, "changes": true,
+                             "ax_menubar_dialog": true, "open_url": true, "open_url_tab": true, "ax_within": true, "changes": true,
                              // The change log logs nothing an app posts while its keyboard is in a password field or
                              // cannot be read (ChangeLog.keyboard). A helper that says `changes` without this word
                              // can log what a page says of its root for each key typed into a password field, so a
@@ -332,6 +332,10 @@ final class Helper {
     let agent = try r.require(Agent.parse(r.raw["agent"]), "agent")
     let bundle = try r.require(r.string("bundle"), "bundle")
     let reuse = try r.flag("reuse", default: true), activate = try r.flag("activate", default: false)
+    let newTab = try r.flag("new_tab", default: false)
+    let targetWindow: UInt32? = r.raw["window"] == nil ? nil : try r.require(r.windowID("window"), "window")
+    if newTab && !reuse { throw ScreenError(.badRequest, "new_tab opens in an existing window and cannot be combined with reuse: false") }
+    if targetWindow != nil && !newTab { throw ScreenError(.badRequest, "window goes with new_tab: true") }
     guard let family = BrowserFamily.of(bundle: bundle) else { throw Self.unsupportedBrowser(bundle) }
     if hiddenApps.contains(bundle) { throw ScreenError(.hiddenApp, "\(Agent.shown(bundle, limit: 80)) is hidden from agents") }
     let app = Browsers.running(bundle: bundle)
@@ -340,7 +344,7 @@ final class Helper {
     // A browser that is not running has no process to read: `heldBack` is told so, and reads none.
     let target = BrowserOpener.Target(pid: app?.processIdentifier ?? 0, bundle: bundle, name: name, family: family)
     // The address is not read for this question.
-    let asked = BrowserOpener.Request(agent: agent.id, url: "", reuse: reuse, activate: activate)
+    let asked = BrowserOpener.Request(agent: agent.id, url: "", reuse: reuse, activate: activate, newTab: newTab, window: targetWindow)
     if let held = opener.heldBack(asked, in: target, running: app != nil, foreground: { [self] in leases.foregroundLease?.agent }) { throw held }
     return [:]
   }
@@ -391,6 +395,10 @@ final class Helper {
     let cap = try r.raw["cap"] == nil ? WindowLedger.defaultCap : r.require(r.int("cap"), "integer cap")
     guard (1...64).contains(cap) else { throw ScreenError(.badRequest, "cap is a number of windows from 1 to 64") }
     let reuse = try r.flag("reuse", default: true), activate = try r.flag("activate", default: false)
+    let newTab = try r.flag("new_tab", default: false)
+    let targetWindow: UInt32? = r.raw["window"] == nil ? nil : try r.require(r.windowID("window"), "window")
+    if newTab && !reuse { throw ScreenError(.badRequest, "new_tab opens in an existing window and cannot be combined with reuse: false") }
+    if targetWindow != nil && !newTab { throw ScreenError(.badRequest, "window goes with new_tab: true") }
     guard let family = BrowserFamily.of(bundle: bundle) else { throw Self.unsupportedBrowser(bundle) }
     if hiddenApps.contains(bundle) { throw ScreenError(.hiddenApp, "\(Agent.shown(bundle, limit: 80)) is hidden from agents") }
     guard let app = Browsers.running(bundle: bundle) else {
@@ -412,7 +420,7 @@ final class Helper {
     let launch = r.string("launch") ?? UUID().uuidString
     // What the watch has seen by the time the open ends, refused or not, is said before the reply goes out.
     defer { if !activate { runner.checkLaunch(token: launch, cancel: false) } }
-    let opened = try opener.open(BrowserOpener.Request(agent: agent.id, url: url, cap: cap, reuse: reuse, activate: activate), in: target,
+    let opened = try opener.open(BrowserOpener.Request(agent: agent.id, url: url, cap: cap, reuse: reuse, activate: activate, newTab: newTab, window: targetWindow), in: target,
                                  halted: { [self] in pageHalt(agent: agent, since: began) },
                                  watchFront: { [self] in runner.rewatchLaunch(bundle: bundle, token: launch, agent: agent) },
                                  // The lease the focus watch stands down for: under it nothing would see the browser come forward.
@@ -429,15 +437,26 @@ final class Helper {
       throw ScreenError(.noWindow, "window \(opened.window) of \(name) took the page and has closed since", retryable: false, extra: ["window": Int(opened.window), "app": name])
     }
     let front = w.onscreen && Windows.isFront(w.id)
+    let ownMark = ledger.owner(of: w.id, pid: w.pid).map(WindowLedger.mark) ?? (opened.newTab ? nil : WindowLedger.mark(of: agent.id))
     var reply: JSON = ["window": w.listing(display: Displays.current().display(for: w.frame)?.id, front: front,
-                                           heldBy: leases.holder(ofWindow: w.id), openedBy: WindowLedger.mark(of: agent.id)),
+                                           heldBy: leases.holder(ofWindow: w.id), openedBy: ownMark),
                        "reused": opened.reused, "family": family.rawValue]
+    if opened.newTab {
+      reply["new_tab"] = true
+      if let tab = opened.tab {
+        var tj: JSON = ["index": tab.index, "selected": tab.selected]
+        if let count = tab.count { tj["count"] = count }
+        if let tabURL = AXTree.sanitizePageURL(tab.url) { tj["url"] = tabURL }
+        if let title = tab.title, !title.isEmpty { tj["title"] = title }
+        reply["tab"] = tj
+      }
+    }
     if let restored = opened.frontRestored { reply["front_restored"] = restored }
     // The browser is the app in front now and was not when it was asked for the window: it came forward.
     if opened.cameForward { reply["came_forward"] = true }
     let covers = w.onscreen ? Windows.occludedBy(w.id, region: w.frame) : []
     if !covers.isEmpty { reply["occluded"] = true; reply["occludedBy"] = covers.map(Int.init) }
-    log("open_url: \(agent.name) \(opened.reused ? "sent a page to its window" : "opened window") \(w.id) in \(name)\(covers.isEmpty ? "" : ", covered")")
+    log("open_url: \(agent.name) \(opened.newTab ? "opened a new tab in window" : opened.reused ? "sent a page to its window" : "opened window") \(w.id) in \(name)\(covers.isEmpty ? "" : ", covered")")
     return reply
   }
 
@@ -605,9 +624,13 @@ final class Helper {
     let maxDepth = min(80, max(1, r.int("max_depth") ?? 40))
     func nonEmpty(_ k: String) -> String? { r.string(k).flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } }
     let ref = nonEmpty("ref"), query = nonEmpty("query"), role = nonEmpty("role")
+    let within = nonEmpty("within"), withinRole = nonEmpty("within_role")
     let maxBytes = AXTree.byteBudget(r.int("max_bytes"), scoped: ref != nil)
     let exactName = nonEmpty("exact_name")
     let skeleton = r.bool("skeleton") ?? false
+    if (within != nil || withinRole != nil), ref != nil || wantsMenubar || skeleton {
+      throw ScreenError(.badRequest, "within cannot be combined with ref, menubar or skeleton")
+    }
     // Labels and values whole instead of cut at the listing width (hello says `ax_full_text` for a helper that reads this).
     let wholeText = r.bool("full") ?? false
     // On a query read, the part of a cut text around the match, in a part of its own (`match="…"`). Asked for by a
@@ -622,13 +645,13 @@ final class Helper {
     }
     let gen = refs.observe(wid, size: w.frame.size).generation
     // Filtered and scoped reads are cached apart from full ones. The window number leads, for invalidate.
-    let key = ["\(wid)", "\(gen)", "\(menubar)", "\(maxBytes)", "\(maxDepth)", "\(inline)", "\(skeleton)", "\(wholeText)", "\(excerpt)", "\(offscreen)", "\(webOnly)", ref ?? "", query ?? "", role ?? ""].joined(separator: "/\u{1F}")
+    let key = ["\(wid)", "\(gen)", "\(menubar)", "\(maxBytes)", "\(maxDepth)", "\(inline)", "\(skeleton)", "\(wholeText)", "\(excerpt)", "\(offscreen)", "\(webOnly)", ref ?? "", query ?? "", role ?? "", within ?? "", withinRole ?? ""].joined(separator: "/\u{1F}")
     // A read of the app's menu bar names the dialog of the app for which a press on one of its commands would be
     // held back (menuBarReadFields): the menus are the dialog's until it is answered, so a caller that finds its
     // command disabled there knows where to act instead. Asked as things stand now, cached text or not.
     func beside() -> JSON { runner.menuBarReadFields(w, menubar: menubar, ref: ref) }
     // Even a three-second cached tree can miss a newly launched status item or its open menu.
-    let cacheTree = exactName == nil && !statusBar
+    let cacheTree = exactName == nil && within == nil && withinRole == nil && !statusBar
     if cacheTree, r.bool("fresh") != true, let c = cacheLock.withLock({ axCache[key] }), Date().timeIntervalSince(c.at) < 3 {
       var reply: JSON = ["text": c.text, "refs": c.refs, "generation": gen, "truncated": c.truncated, "clipped": c.clipped, "cached": true,
                          "window": Int(wid)]
@@ -636,6 +659,7 @@ final class Helper {
       if c.omitted > 0 { reply["omitted"] = c.omitted }
       if c.offscreen > 0 { reply["offscreen"] = c.offscreen }
       if let appleMenu = c.appleMenu { reply["apple_menu"] = appleMenu }
+      if let pageURL = c.pageURL { reply["url"] = pageURL }
       reply.merge(beside()) { _, said in said }
       return reply
     }
@@ -692,6 +716,7 @@ final class Helper {
     let options = AXTree.Options(allowZeroFrame: menubar, query: query, role: role, exactName: exactName, includeRoot: ref != nil,
                                  inline: inline, windowFrame: menubar ? nil : w.frame, skeleton: skeleton, breadcrumbs: true,
                                  collapseAppleMenu: menubar, full: wholeText, excerpt: excerpt, webOnly: webOnly, offscreen: offscreen,
+                                 within: within, withinRole: withinRole,
                                  deadline: AXTree.walkDeadline(began: t0, now: Date(), maxMs: r.int("max_ms")))
     // What is open over a whole window (sheets, dialogs, popovers, a menu) leads the text. A context or pop-up menu is
     // not in the window's tree, so it is also read in full after the window.
@@ -767,7 +792,7 @@ final class Helper {
       cacheLock.withLock {
         axCache[key] = !checkParent && noPage == nil && res.cacheable && (status?.skipped ?? 0) == 0
           ? Cached(text: res.text, refs: res.refs, truncated: res.truncated, omitted: res.omitted, clipped: res.clipped,
-                   offscreen: res.offscreen, element: element, appleMenu: res.appleMenu, at: Date()) : nil
+                   offscreen: res.offscreen, element: element, appleMenu: res.appleMenu, pageURL: res.pageURL, at: Date()) : nil
       }
     }
     var reply: JSON = ["text": noPage?.closing(res.text, app: w.app, maxBytes: maxBytes) ?? res.text, "refs": res.refs, "generation": gen, "truncated": res.truncated,
@@ -793,6 +818,7 @@ final class Helper {
     // A read of the menu bar names the item it kept shut as the Apple menu, by its title or by standing first in the
     // bar, so a caller that follows a path of names keeps out of the same item whatever it is titled.
     if let appleMenu = res.appleMenu { reply["apple_menu"] = appleMenu }
+    if let pageURL = res.pageURL { reply["url"] = pageURL }
     reply.merge(beside()) { _, said in said }
     if let status, let statusShift {
       reply["status_items"] = status.items.count
