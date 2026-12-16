@@ -1,11 +1,11 @@
 export type {
-  AfterShot, Changed, ChangedLines, ChooseIntent, ClickIntent, DecisionPick, DecisionTimings, DragIntent, Intent, IntentResult, IntentVerb, MenuIntent, OpenedWindow, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
+  AfterShot, Changed, ChangedLines, ChooseIntent, ClickIntent, DecisionPick, DecisionScrollCheck, DecisionScrollChoice, DecisionTimings, DragIntent, Intent, IntentResult, IntentVerb, MenuIntent, OpenedWindow, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
   ScrollUntilIntent, SetFieldIntent, Strategy, TargetInput, TargetSpec, VlaControls,
 } from './types.ts'
 export { AUTO_ROUTES, INTENT_VERBS, STRATEGIES } from './types.ts'
 export type { RouterOptions } from './router.ts'
 export { IntentRouter, describeIntent, describeTarget } from './router.ts'
-export type { AppLauncher, ClipboardRequest, ClipboardResult, AxElement, AxOptions, AxResult, DecideOptions, DecideResult, ExitDialog, ExitDialogs, LookOptions, LookResult, OpenRequest, OpenResult, PointInput, PolicyLeftOut, PolicyPreview, QuitRequest, QuitResult, ReadTextOptions, ReadTextResult, SessionActRequest, SessionHealth, SessionOptions, VerificationVisual, VlaRequest, WindowsFilter, WindowsWait, WindowsWaitResult } from './session.ts'
+export type { AppLauncher, BatchGuardCheck, BatchGuardOptions, ClipboardRequest, ClipboardResult, AxElement, AxOptions, AxResult, DecideOptions, DecideResult, DriveEscalationReason, DriveOptions, DriveResult, DriveStepRecord, ExitDialog, ExitDialogs, LookOptions, LookResult, OpenRequest, OpenResult, PointInput, PolicyLeftOut, PolicyPreview, QuitRequest, QuitResult, ReadTextOptions, ReadTextResult, SessionActRequest, SessionHealth, SessionOptions, VerificationVisual, VlaRequest, WindowsFilter, WindowsWait, WindowsWaitResult } from './session.ts'
 export { DesktopSession, SENSITIVE_BUNDLES, TEXT_COLUMNS, macLauncher } from './session.ts'
 export type { AddressProbe, HostRefusal, WebAddress } from './web-address.ts'
 export { WEB_ADDRESS_MAX, machineAddresses, refuseHost, webAddress } from './web-address.ts'

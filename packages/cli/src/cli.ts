@@ -158,7 +158,7 @@ Commands
          drag --from T --to T
          set_field --target T --text s [--submit]
          menu --path "File>Export>PNG"
-         scroll_until --target-text s [--container T] [--direction down|up] [--max-steps n] [--step n]
+         scroll_until --target-text s [--visual s] [--container T] [--direction down|up] [--max-steps n] [--step n]
          each verb reads its own options, and one of another verb is refused, not dropped
          --hint is the instruction for a pointer model, and can stand in for the target of a click or a drag
          menu takes --path as whole item titles from the menu bar down to a command; > or › separates them and
@@ -274,9 +274,12 @@ Commands
   vla-check [--vla-url ws://host:8765/ws]   probe the optional pointer model; exit 0 only when it answers
   decide --window N --questions '{"done":{"type":"noul","instructions":"Is the modal closed?"}}' [--shot] [--annotate] [--no-ax] [--crop R] [--context S] [--model M] [--local-only] [--timeout-ms n]
                                          ask the optional decision model typed noul, choice or score questions over a window
+  drive --window N --goal "Open Appearance and switch to Dark" [--max-steps 8] [--threshold 0.8] [--shot|--no-shot] [--settle-ms 120] [--model M] [--local-only] [--timeout-ms n]
+                                         run a bounded decision-model micro-loop for a short navigation sub-goal
   cdp --window N --method Page.navigate [--params '{"url":"..."}']
   batch --steps '[{"tool":"desktop_act","args":{"act":"click","window":123,"target":"point:100,50"},"requireEffect":true},{"tool":"desktop_act","args":{"act":"type","window":123,"text":"hello"}}]' [--continue-on-error]
                                         --hold-foreground focuses the first target before step one for inline edits
+                                        --guard '{"goal":"..."}' runs a fast mid-batch plan_stale check between steps
                                         tookFocus reports the initial change, focusHeld marks steps using the hold,
                                         and focusRestored reports handback. A null means the helper did not report it
                                         several tool calls on one connection and one lease; --steps @file.json reads a file
@@ -390,7 +393,7 @@ A value follows its option or is joined to it with =. The name of an option the 
 joined, as in --query=--offscreen: after a space it is that option, and the one before it is refused for want of a value.
 `
 
-const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'orient', 'look', 'no-reuse', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground', 'borrow-focus', 'shot', 'no-ax', 'local-only'])
+const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'orient', 'look', 'no-reuse', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground', 'borrow-focus', 'shot', 'no-shot', 'no-ax', 'local-only'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
 const EVERYWHERE = [...RUNTIME_OPTIONS, 'pretty', 'compact', 'help']
@@ -414,11 +417,12 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   open: ['app', 'url', 'no-reuse', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
   ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone'],
-  intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'decision-threshold', 'expect', ...POINTER_MODEL],
+  intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'visual', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'decision-threshold', 'expect', ...POINTER_MODEL],
   act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dialog', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms', 'borrow-focus'],
   vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
   decide: ['window', 'questions', 'shot', 'annotate', 'no-ax', 'crop', 'context', 'model', 'local-only', 'timeout-ms'],
-  cdp: ['window', 'method', 'params'], batch: ['steps', 'expect', 'continue-on-error', 'hold-foreground', 'compact-steps'],
+  drive: ['window', 'goal', 'max-steps', 'threshold', 'shot', 'no-shot', 'settle-ms', 'model', 'local-only', 'timeout-ms'],
+  cdp: ['window', 'method', 'params'], batch: ['steps', 'expect', 'guard', 'continue-on-error', 'hold-foreground', 'compact-steps'],
   lease: ['window'], call: ['args'], clipboard: ['window', 'text', 'types'],
 }
 
@@ -616,7 +620,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         args: defined({
           ...vlaFlags(flags), verb: sub.replace(/-/g, '_'), window, expect, target: target(text(flags, 'target'), 'target'), from: target(text(flags, 'from'), 'from'), to: target(text(flags, 'to'), 'to'),
           text: text(flags, 'text'), path: path === undefined ? undefined : path.startsWith('[') ? json(path, 'path') : menuPathOf(path),
-          targetText: text(flags, 'target-text'), container: target(text(flags, 'container'), 'container'), strategy: text(flags, 'strategy'), hint: text(flags, 'hint'),
+          targetText: text(flags, 'target-text'), visual: text(flags, 'visual'), container: target(text(flags, 'container'), 'container'), strategy: text(flags, 'strategy'), hint: text(flags, 'hint'),
           button: text(flags, 'button'), count: number(flags, 'count'), submit: flags.submit, direction: text(flags, 'direction'), maxSteps: number(flags, 'max-steps'), step: number(flags, 'step'), timeoutMs: number(flags, 'timeout-ms'), decisionThreshold: number(flags, 'decision-threshold'),
         }),
       }
@@ -661,6 +665,25 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         }),
       }
     }
+    case 'drive': {
+      const goal = text(flags, 'goal')
+      if (!goal) throw new UsageError('drive needs --goal, a short navigation sub-goal')
+      if (flags.shot && flags['no-shot']) throw new UsageError('drive takes --shot or --no-shot, not both')
+      return {
+        name: 'desktop_drive',
+        args: defined({
+          window,
+          goal,
+          maxSteps: number(flags, 'max-steps'),
+          threshold: number(flags, 'threshold'),
+          includeShot: flags.shot ? true : flags['no-shot'] ? false : undefined,
+          settleMs: number(flags, 'settle-ms'),
+          model: text(flags, 'model'),
+          localOnly: flags['local-only'] ? true : undefined,
+          timeoutMs: number(flags, 'timeout-ms'),
+        }),
+      }
+    }
     case 'open': return { name: 'desktop_open', args: defined({ app: text(flags, 'app') ?? sub, url: text(flags, 'url'), reuse: flags['no-reuse'] ? false : undefined, activate: flags.activate, timeoutMs: number(flags, 'timeout-ms') }) }
     case 'quit': return { name: 'desktop_quit', args: defined({ app: text(flags, 'app') ?? sub, timeoutMs: number(flags, 'timeout-ms') }) }
     case 'batch': {
@@ -670,7 +693,9 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       if (given.startsWith('@')) { try { source = readFileSync(given.slice(1), 'utf8') } catch (error) { throw new UsageError(`--steps: cannot read ${given.slice(1)} (${(error as Error).message})`) } }
       const steps = json(source, 'steps')
       if (!Array.isArray(steps)) throw new UsageError('--steps must be a JSON list')
-      return { name: 'desktop_batch', args: defined({ steps, expect, compact: flags['compact-steps'], holdForeground: flags['hold-foreground'], continueOnError: flags['continue-on-error'] }) }
+      const rawGuard = text(flags, 'guard')
+      const guard = rawGuard === undefined ? undefined : json(rawGuard, 'guard')
+      return { name: 'desktop_batch', args: defined({ steps, expect, guard, compact: flags['compact-steps'], holdForeground: flags['hold-foreground'], continueOnError: flags['continue-on-error'] }) }
     }
     case 'cdp': { const params = text(flags, 'params'); return { name: 'desktop_cdp', args: defined({ window, method: text(flags, 'method'), params: params ? json(params, 'params') : undefined }) } }
     case 'lease': { const w = text(flags, 'window'); return { name: 'desktop_lease', args: defined({ action: sub ?? 'list', window: w === 'foreground' ? w : window }) } }

@@ -23,7 +23,7 @@ import { MAX_BOUND_TEXT_BYTES, bindingForm, planBindings, refOfRead, standIn, un
 import type { BindingUse } from '../../core/src/router/bindings.ts'
 import { ELSEWHERE, HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
 import type { ExitDialog, ExitDialogs, Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
-import type { ActKind, ActionClass, AddressProbe, AfterShot, AppLauncher, AuditSink, BlockerInfo, Caller, Changed, ClipboardRequest, DecisionDialect, DecisionEndpointConfig, DecisionLocality, DecisionQuestion, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
+import type { ActKind, ActionClass, AddressProbe, AfterShot, AppLauncher, AuditSink, BatchGuardCheck, BatchGuardOptions, BlockerInfo, Caller, Changed, ClipboardRequest, DecisionDialect, DecisionEndpointConfig, DecisionLocality, DecisionQuestion, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.7.0'
 /**
@@ -423,6 +423,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
         text: { type: 'string', description: 'set_field: the text to put in the field. choose: the option, as its list writes it. One line, at most 200 characters and 800 bytes.' },
         path: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'menu: whole item titles from the menu bar down to a command, as ["File","Export","PNG"] or "File>Export>PNG" (› also separates). A trailing … may be left out. A path that stops short presses nothing and says where.' },
         targetText: { type: 'string', description: 'scroll_until: text that must become visible.' },
+        visual: { type: 'string', description: 'scroll_until: visual/semantic target description judged by the decision model.' },
         container: TARGET,
         strategy: { type: 'string', enum: [...STRATEGIES] },
         hint: { type: 'string', description: 'The instruction for a pointer model, instead of one built from the target.' },
@@ -534,6 +535,18 @@ export const TOOL_TABLE: readonly ToolDef[] = [
         afterShot: { type: 'boolean', description: 'One picture when the batch ends or stops, of the window its last act or intent step went to: afterShot on the result, as on desktop_act. Where the last step that ran took one for itself, it is that one. A step asks for its own in args.' },
         changed: { type: 'boolean', description: 'changed on the result, as on desktop_act, once when the batch ends or stops: of the window its last act or intent step went to. A step asks for its own in args.' },
         changedBytes: CHANGED_BYTES, changedMs: CHANGED_MS,
+        guard: {
+          type: 'object', additionalProperties: false,
+          description: 'Mid-batch decision-model guard between steps (text-only AX diff by default; set visual true for screenshots). Aborts remaining steps if plan_stale reaches threshold.',
+          properties: {
+            visual: { type: 'boolean' },
+            goal: { type: 'string' },
+            threshold: { type: 'number', minimum: 0.01, maximum: 1 },
+            model: { type: 'string' },
+            localOnly: { type: 'boolean' },
+            timeoutMs: { type: 'integer', minimum: 100 },
+          },
+        },
       },
     },
   },
@@ -562,6 +575,24 @@ export const TOOL_TABLE: readonly ToolDef[] = [
         context: { description: 'Optional extra JSON object or string merged into state.', anyOf: [{ type: 'object' }, { type: 'string' }] },
         model: { type: 'string', description: 'Override the configured decision model or alias.' },
         localOnly: { type: 'boolean', description: 'Restrict this call to local decision endpoints.' },
+        timeoutMs: { type: 'integer', minimum: 100 },
+      },
+    },
+  },
+  {
+    name: 'desktop_drive',
+    description: 'Bounded fast decision-model micro-loop for short navigation sub-goals (click, scroll, back). Runs one batched forward pass per step (status, action, target_ref) with sparse-AX auto-OCR fallback, escalating immediately on needs_text, blocked, low_confidence, or no_progress.',
+    inputSchema: {
+      type: 'object', additionalProperties: false, required: ['window', 'goal'],
+      properties: {
+        window: WINDOW,
+        goal: { type: 'string', description: 'Short navigation sub-goal to reach in this window.' },
+        maxSteps: { type: 'integer', minimum: 1, maximum: 25, description: 'Max executed actions (default 8, max 25).' },
+        threshold: { type: 'number', minimum: 0.01, maximum: 1, description: 'Min decision score to execute or accept done (default 0.8).' },
+        includeShot: { type: 'boolean', description: 'Attach an annotated screenshot each step (default true when supported).' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Pause after each action before re-observing (default 120).' },
+        model: { type: 'string', description: 'Override the configured decision model or alias.' },
+        localOnly: { type: 'boolean', description: 'Restrict decision calls to local endpoints.' },
         timeoutMs: { type: 'integer', minimum: 100 },
       },
     },
@@ -624,7 +655,7 @@ type Args = Record<string, unknown>
 
 /** Whether a tool's result reports a failure it did not throw: an intent that did not succeed, or a pointer model run that did not finish. */
 export function toolFailed(name: string, result: unknown): boolean {
-  if (name === 'desktop_intent' || name === 'desktop_act' || name === 'desktop_window') return (result as { ok?: boolean }).ok === false
+  if (name === 'desktop_intent' || name === 'desktop_act' || name === 'desktop_window' || name === 'desktop_drive') return (result as { ok?: boolean }).ok === false
   if (name === 'desktop_vla') return ((result as { results?: { ok?: boolean }[] }).results ?? []).some(r => r.ok === false)
   if (name === 'desktop_batch') return (result as { ok?: boolean }).ok === false
   return false
@@ -659,6 +690,8 @@ export interface BatchResult {
   afterShot?: AfterShot
   /** What changed, asked of the batch (`changed: true`) or by the host for every call: made once when it ended or stopped, of the window its last act or intent step went to. */
   changed?: Changed
+  /** Mid-batch `step_done` / `plan_stale` checks recorded when `guard` was enabled. */
+  guardChecks?: Omit<BatchGuardCheck, 'axText'>[]
   results: BatchStepResult[]
 }
 
@@ -698,7 +731,7 @@ const isMutation = (tool: string) => tool === 'desktop_act' || tool === 'desktop
  */
 export const STOP_HOLDS: Readonly<Record<string, boolean | ((args: Args) => boolean)>> = {
   desktop_intent: true, desktop_act: true, desktop_vla: true, desktop_cdp: true, desktop_window: true, desktop_clipboard: true,
-  desktop_open: true, desktop_quit: true, desktop_batch: true,
+  desktop_open: true, desktop_quit: true, desktop_batch: true, desktop_drive: true,
   desktop_windows: false, desktop_look: false, desktop_read_text: false, desktop_ax: false, desktop_decide: false, desktop_health: false, desktop_policy: false,
   // Holding a window is where input in it begins. Listing who holds what reads, and a release only gives back.
   desktop_lease: args => !['list', 'release'].includes(String(args.action ?? 'list')),
@@ -750,13 +783,24 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   if (args.expect !== undefined && lastAct < 0) throw bad('A batch expect needs an act or intent')
   if (args.afterShot === true && lastAct < 0) throw bad('A batch afterShot needs an act or intent')
   if (args.changed === true && lastAct < 0) throw bad('A batch changed needs an act or intent')
+  let guard: BatchGuardOptions | undefined
+  if (args.guard !== undefined) {
+    if (!isObject(args.guard)) throw bad('guard must be an object')
+    if (args.guard.threshold !== undefined && (typeof args.guard.threshold !== 'number' || !Number.isFinite(args.guard.threshold) || args.guard.threshold <= 0 || args.guard.threshold > 1)) {
+      throw bad('guard.threshold must be a number in (0, 1]')
+    }
+    if (!runtime.registry.decision?.configured) {
+      throw new ScreenRefusal('decision_unavailable', 'batch guard requires a configured decision model endpoint', { retryable: false, detail: { reason: 'unconfigured' } })
+    }
+    guard = args.guard as BatchGuardOptions
+  }
   const anchors = new Set<number>()
   let anchor = -1
   const calls = steps.map((step, i): { tool: string; args: Args; requireEffect: boolean | 'changed' | undefined } => {
     const s = step as { tool?: unknown; args?: unknown; waitMs?: unknown; expect?: unknown; requireEffect?: unknown; expectChanged?: unknown } | null
     if (isObject(s)) refuseUnknownKeys(`steps[${i}]`, s, Object.keys(STEP.properties), { name: 'tool', arguments: 'args' })
     if (!s || typeof s !== 'object' || typeof s.tool !== 'string') throw bad(`steps[${i}] needs a tool name`)
-    if (s.tool === 'desktop_batch') throw bad(`steps[${i}]: a batch cannot hold a batch`)
+    if (s.tool === 'desktop_batch' || s.tool === 'desktop_drive') throw bad(`steps[${i}]: a batch cannot hold ${s.tool}`)
     if (!TOOLS.some(t => t.name === s.tool)) throw bad(`steps[${i}]: unknown tool ${s.tool}`)
     if (s.args !== undefined && (s.args === null || typeof s.args !== 'object' || Array.isArray(s.args))) throw bad(`steps[${i}]: args is an object`)
     const wanted = s.requireEffect ?? s.expectChanged
@@ -872,6 +916,14 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   let failedAt: number | undefined
   let tookFocus: boolean | null = null
   let focusError: BatchResult['error']
+  let guardError: BatchResult['error']
+  const guardChecks: Omit<BatchGuardCheck, 'axText'>[] = []
+  const guardAxByWindow = new Map<number, string>()
+  const summarizeStep = (tool: string, stepArgs: Args): string => {
+    const kind = tool === 'desktop_act' ? String(stepArgs.act ?? '') : tool === 'desktop_intent' ? String(stepArgs.verb ?? stepArgs.intent ?? '') : ''
+    const target = typeof stepArgs.target === 'string' ? stepArgs.target : isObject(stepArgs.target) ? JSON.stringify(stepArgs.target) : undefined
+    return [tool, kind, target ? `target=${target.slice(0, 80)}` : undefined].filter(Boolean).join(' ')
+  }
   let focusRestored: boolean | undefined
   let focusNote: string | undefined
   let verification: Verification | undefined
@@ -968,6 +1020,12 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         }
         // A bound target and text, read in the window the step has by now. Then the watch for what a named act opens.
         if (bound) await bound.rest(i, input, anchors.has(i) ? resolveOpened : undefined)
+        if (guard && isMutation(call.tool) && i < calls.length - 1 && typeof input.window === 'number' && !guardAxByWindow.has(input.window)) {
+          try {
+            const baseline = await runtime.session.ax(runtime.caller, { window: input.window, fresh: true, maxBytes: 16 * 1024 })
+            guardAxByWindow.set(input.window, baseline.text)
+          } catch { /* baseline AX diff is best-effort; checkBatchGuard still reads fresh AX after the step */ }
+        }
         called = true
         // Only the session knows whether a step got far enough for a picture.
         const result = await callTool(runtime, call.tool, input, cancelled, batchShot)
@@ -1056,6 +1114,56 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       if (pictured) own = isMutation(call.tool) ? ownAfterShot(entry) : undefined
       if (block) ownBlock = isMutation(call.tool) ? ownChanged(entry) : undefined
       if (!entry.ok) { failedAt ??= i; if (args.continueOnError !== true || went || held) break }
+      if (guard && entry.ok && isMutation(call.tool) && i < calls.length - 1 && !cancelled?.aborted) {
+        const guardWin = typeof entry.window === 'number' ? entry.window : (typeof call.args.window === 'number' ? call.args.window : undefined)
+        if (guardWin !== undefined) {
+          try {
+            const nextCall = calls[i + 1]!
+            const checked = await runtime.session.checkBatchGuard(runtime.caller, {
+              window: guardWin,
+              ...(guard.goal ? { goal: guard.goal } : {}),
+              completedStep: {
+                index: i,
+                tool: call.tool,
+                summary: summarizeStep(call.tool, call.args),
+                ...(isObject(entry.result) && typeof entry.result.effect === 'string' ? { effect: entry.result.effect } : {}),
+              },
+              nextStep: { index: i + 1, tool: nextCall.tool, summary: summarizeStep(nextCall.tool, nextCall.args) },
+              ...(guardAxByWindow.has(guardWin) ? { previousAx: guardAxByWindow.get(guardWin) } : {}),
+              ...(guard.visual !== undefined ? { visual: guard.visual } : {}),
+              ...(guard.threshold !== undefined ? { threshold: guard.threshold } : {}),
+              ...(guard.model ? { model: guard.model } : {}),
+              ...(guard.localOnly !== undefined ? { localOnly: guard.localOnly } : {}),
+              ...(guard.timeoutMs !== undefined ? { timeoutMs: guard.timeoutMs } : {}),
+            })
+            if (checked.axText !== undefined) guardAxByWindow.set(guardWin, checked.axText)
+            const { axText: _axText, ...record } = checked
+            guardChecks.push(record)
+            if (checked.stale) {
+              guardError = {
+                code: checked.fenceStale ? 'inconclusive' : 'failed',
+                message: checked.fenceStale
+                  ? `Batch guard aborted before steps[${i + 1}]: window changed or stopped while guard check was in flight`
+                  : `Batch guard aborted before steps[${i + 1}]: plan_stale=${checked.planStale?.toFixed(2) ?? 'unknown'} reached threshold ${checked.threshold}`,
+                detail: {
+                  reason: checked.fenceStale ? 'stale_decision' : 'plan_stale',
+                  afterStep: i,
+                  nextStep: i + 1,
+                  ...(checked.stepDone !== undefined ? { stepDone: checked.stepDone } : {}),
+                  ...(checked.planStale !== undefined ? { planStale: checked.planStale } : {}),
+                  threshold: checked.threshold,
+                },
+              }
+              break
+            }
+          } catch (error) {
+            guardError = error instanceof ScreenRefusal
+              ? error.toJSON()
+              : { code: 'decision_unavailable', message: error instanceof Error ? error.message : String(error), detail: { reason: 'guard_failed', afterStep: i, nextStep: i + 1 } }
+            break
+          }
+        }
+      }
     }
     // The one picture asked of the batch, of the window its last act or intent went to, taken before a foreground
     // the batch holds is given back. Where the last step that ran took one for itself, that is this picture already
@@ -1078,11 +1186,12 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   return {
     ...(focusWindow !== undefined ? { tookFocus, focusRestored: focusRestored ?? null } : focusRestored !== undefined ? { focusRestored } : {}),
     ...(focusNote !== undefined ? { focusNote } : {}),
-    ...(focusError ? { error: focusError } : {}),
+    ...(focusError || guardError ? { error: focusError ?? guardError } : {}),
     ...(verification ? { verification } : {}),
     ...(afterShot ? { afterShot } : {}),
     ...(changed ? { changed } : {}),
-    ok: !focusError && failedAt === undefined, completed: results.filter(r => r.ok).length, total: calls.length,
+    ...(guardChecks.length ? { guardChecks } : {}),
+    ok: !focusError && !guardError && failedAt === undefined, completed: results.filter(r => r.ok).length, total: calls.length,
     ...(cut ? { ok: false, cancelled: true } : {}),
     ...(unverified.length ? { unverified } : {}),
     ...(failedAt !== undefined ? { failedAt } : {}), ...(results.length < calls.length ? { stopped: true } : {}), results,
@@ -1978,7 +2087,7 @@ export const KINDS: Readonly<Record<string, { by: string; takes: Readonly<Record
     by: 'verb',
     takes: {
       click: ['target', 'button', 'count'], drag: ['from', 'to'], set_field: ['target', 'text', 'submit'], choose: ['target', 'text'], menu: ['path'],
-      scroll_until: ['container', 'targetText', 'direction', 'maxSteps', 'step'],
+      scroll_until: ['container', 'targetText', 'visual', 'direction', 'maxSteps', 'step'],
     } satisfies Record<IntentVerb, readonly string[]>,
     meant: { drag: { target: 'from' }, scroll_until: { text: 'targetText' } },
   },
@@ -2020,7 +2129,7 @@ function kindKeys(tool: string, kind: string, args: Args): void {
   // borrowFocus is a click's and a press's, and is not listed for the same bound: with it a press that says a name
   // back would pass the 200 bytes and lose the name. A kind that does not take it is told which kinds do.
   // changed and its two limits are every kind's, as afterShot is, and are left out as it is.
-  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && key !== 'afterShot' && key !== 'borrowFocus' && key !== 'decisionThreshold' && !AFTERWARDS.includes(key) && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key))
+  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && key !== 'afterShot' && key !== 'borrowFocus' && key !== 'decisionThreshold' && key !== 'visual' && !AFTERWARDS.includes(key) && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key))
     && !(tool === 'desktop_act' && (key === 'settleMs' || key === 'generation') && (toPage(args) || kind === 'dialog')))
   // The name is said back where it fits, as the target to give. Where it would take the refusal past 200 bytes it is not.
   const say = (echo: boolean): string => `${by} ${kind} does not take ${stray.map(key => {
@@ -2084,7 +2193,7 @@ function actNeeds(args: Args): void {
  * What the router asks of each verb (IntentRouter.invalid), asked of the intent as it will be sent, before the
  * session is, for the same reasons and in the same words.
  */
-function intentNeeds({ verb, hint, text, path, targetText, ...intent }: Args): void {
+function intentNeeds({ verb, hint, text, path, targetText, visual, ...intent }: Args): void {
   const aims = (key: string): boolean => {
     const t = intent[key]
     return typeof t === 'string' ? !!t : isObject(t) && ['ref', 'exactName', 'name', 'text', 'role', 'selector', 'point', 'shotPoint', 'description'].some(part => t[part])
@@ -2101,11 +2210,11 @@ function intentNeeds({ verb, hint, text, path, targetText, ...intent }: Args): v
     optionText(text)
   }
   if (verb === 'menu' && !(Array.isArray(path) && path.length && path.every(item => typeof item === 'string' && item.trim()))) throw bad('menu needs a path of item names')
-  if (verb === 'scroll_until' && !(typeof targetText === 'string' && targetText.trim())) throw bad('scroll_until needs targetText')
+  if (verb === 'scroll_until' && !(typeof targetText === 'string' && targetText.trim()) && !(typeof visual === 'string' && visual.trim())) throw bad('scroll_until needs targetText or visual')
 }
 
 /** The keys whose values a parser of their own reads, and says more about than a type can. */
-const PARSED = ['expect', 'steps', 'target', 'from', 'to', 'container', 'crop', 'roi', 'settleMs']
+const PARSED = ['expect', 'steps', 'target', 'from', 'to', 'container', 'crop', 'roi']
 
 /**
  * Refuses a value that is not what its key takes, and a key that this kind of call does not read, before anything
@@ -2123,7 +2232,7 @@ function checkValues(tool: string, args: Args): void {
       // A window is a number or its digits, as windowOf reads it. The clipboard takes the number only.
       const digits = typeof value === 'string' && /^-?\d+$/.test(value) && tool !== 'desktop_clipboard'
       if (!fits(properties.window!, digits ? Number(value) : value)) throw bad('window must be a window number')
-    } else if (!PARSED.includes(key) && !(key === 'path' && tool === 'desktop_act') && !fits(properties[key]!, value)) {
+    } else if (!PARSED.includes(key) && !(key === 'settleMs' && tool === 'desktop_act') && !(key === 'path' && tool === 'desktop_act') && !fits(properties[key]!, value)) {
       throw bad(`${key} is ${asked(properties[key]!)}, not ${shown(value)}`)
     }
   }
@@ -2573,6 +2682,20 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
         ...(args.localOnly === true ? { localOnly: true } : {}),
         ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
       })
+    }
+    case 'desktop_drive': {
+      return session.during(() => session.drive(caller, {
+        window: windowOf(args),
+        goal: String(args.goal ?? ''),
+        ...(typeof args.maxSteps === 'number' ? { maxSteps: args.maxSteps } : {}),
+        ...(typeof args.threshold === 'number' ? { threshold: args.threshold } : {}),
+        ...(typeof args.includeShot === 'boolean' ? { includeShot: args.includeShot } : {}),
+        ...(typeof args.settleMs === 'number' ? { settleMs: args.settleMs } : {}),
+        ...(typeof args.model === 'string' ? { model: args.model } : {}),
+        ...(args.localOnly === true ? { localOnly: true } : {}),
+        ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
+        ...(cancelled ? { signal: cancelled } : {}),
+      }), cancelled)
     }
     case 'desktop_health': {
       const health = await session.health({ force: args.force === true })

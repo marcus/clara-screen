@@ -22,6 +22,11 @@ export interface DecisionTimings {
 
 export interface DecisionPick {
   ref?: string
+  /** Window-local point when the picked candidate came from sparse-AX auto-OCR fallback (`source: 'ocr'`). */
+  point?: Point
+  source?: 'ax' | 'ocr'
+  ocrFallback?: boolean
+  ocrCached?: boolean
   choice: string
   confidence?: number
   probability?: number
@@ -31,6 +36,24 @@ export interface DecisionPick {
   unchanged?: boolean
   timings: DecisionTimings
 }
+
+export type DecisionScrollChoice = 'found' | 'scroll_down' | 'scroll_up' | 'stuck'
+
+export type DecisionScrollCheck =
+  | { unchanged: true; frameHash: string; timings: DecisionTimings }
+  | {
+    unchanged: false
+    frameHash?: string
+    choice: DecisionScrollChoice
+    score?: number
+    confidence?: number
+    probability?: number
+    model: string
+    dialect: 'systemone' | 'google'
+    locality: 'local' | 'hosted'
+    stale?: true
+    timings: DecisionTimings
+  }
 
 export type IntentVerb = 'click' | 'drag' | 'set_field' | 'menu' | 'scroll_until' | 'choose'
 export const INTENT_VERBS: readonly IntentVerb[] = ['click', 'drag', 'set_field', 'menu', 'scroll_until', 'choose']
@@ -93,7 +116,10 @@ export interface ScrollUntilIntent extends IntentBase {
   verb: 'scroll_until'
   /** What to scroll. Defaults to the middle of the window or page. */
   container?: TargetInput
-  targetText: string
+  /** Text that must become visible. Required unless `visual` is provided. */
+  targetText?: string
+  /** Visual or semantic description to scroll until visible, judged by the optional decision backend. */
+  visual?: string
   direction?: 'down' | 'up'
   maxSteps?: number
   /** Lines per step for events, 100 CSS pixels per unit for a page. */
@@ -255,8 +281,13 @@ export interface RouteContext {
    */
   paste?: false
   /**
-   * Ask the optional decision backend to pick one AX ref among candidate lines (with an annotated screenshot when
-   * image decisions are supported). Returns undefined when no decision backend is configured or confident.
+   * Ask the optional decision backend to pick one AX ref (or sparse-AX OCR candidate) among candidate lines, with an
+   * annotated screenshot when image decisions are supported. Returns undefined when unconfigured or stale.
    */
-  decideTarget?(input: { window: number; description: string; candidates: readonly { ref: string; line: string }[]; threshold?: number; annotate?: boolean }): Promise<DecisionPick | undefined>
+  decideTarget?(input: { window: number; description: string; candidates: readonly { ref: string; line: string }[]; threshold?: number; annotate?: boolean; allowOcr?: boolean }): Promise<DecisionPick | undefined>
+  /**
+   * Ask the optional decision backend whether a visual scroll target is visible, which way to scroll, or whether the
+   * view is stuck. Short-circuits with `unchanged: true` when `frameHash` matches `lastFrameHash`.
+   */
+  decideScroll?(input: { window: number; description: string; step: number; direction?: 'down' | 'up'; lastFrameHash?: string; threshold?: number }): Promise<DecisionScrollCheck | undefined>
 }

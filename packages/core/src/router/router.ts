@@ -554,19 +554,22 @@ export class IntentRouter {
   menu(window: number, path: string[], options: Omit<MenuIntent, 'verb' | 'window' | 'path'> = {}, ctx?: RouteContext): Promise<IntentResult> {
     return this.run({ verb: 'menu', window, path, ...options }, ctx)
   }
-  scrollUntil(window: number, container: TargetInput | undefined, targetText: string, options: Omit<ScrollUntilIntent, 'verb' | 'window' | 'container' | 'targetText'> = {}, ctx?: RouteContext): Promise<IntentResult> {
-    return this.run({ verb: 'scroll_until', window, targetText, ...(container !== undefined ? { container } : {}), ...options }, ctx)
+  scrollUntil(window: number, container: TargetInput | undefined, targetText?: string, options: Omit<ScrollUntilIntent, 'verb' | 'window' | 'container' | 'targetText'> = {}, ctx?: RouteContext): Promise<IntentResult> {
+    return this.run({ verb: 'scroll_until', window, ...(targetText !== undefined ? { targetText } : {}), ...(container !== undefined ? { container } : {}), ...options }, ctx)
   }
 
   /** The routes an intent would consider, in order, before any is found inapplicable. */
-  plan(intent: Pick<Intent, 'verb' | 'strategy'>): RouteStep[] {
+  plan(intent: Pick<Intent, 'verb' | 'strategy'> & { visual?: string }): RouteStep[] {
     const strategy = intent.strategy ?? 'auto'
-    if (strategy === 'decision') return ['click', 'set_field', 'choose'].includes(intent.verb) ? ['decision'] : []
+    if (strategy === 'decision') return ['click', 'set_field', 'choose', 'scroll_until'].includes(intent.verb) ? ['decision'] : []
     if (strategy === 'auto') {
       const base = [...AUTO_ROUTES[intent.verb]]
       if (this.registry.decision?.configured && intent.verb === 'click') {
         const idx = base.indexOf('vla')
         if (idx >= 0) base.splice(idx, 0, 'decision')
+      }
+      if (intent.verb === 'scroll_until' && typeof intent.visual === 'string' && intent.visual.trim()) {
+        base.unshift('decision')
       }
       return base
     }
@@ -784,7 +787,7 @@ export class IntentRouter {
     if (intent.verb === 'set_field' && (empty(intent.target) || typeof intent.text !== 'string')) return 'set_field needs a target and text'
     if (intent.verb === 'choose' && (empty(intent.target) || typeof intent.text !== 'string' || !intent.text.trim())) return 'choose needs a target and text: the option to choose'
     if (intent.verb === 'menu' && (!Array.isArray(intent.path) || !intent.path.length || intent.path.some(p => typeof p !== 'string' || !p.trim()))) return 'menu needs a path of item names'
-    if (intent.verb === 'scroll_until' && !intent.targetText?.trim()) return 'scroll_until needs targetText'
+    if (intent.verb === 'scroll_until' && !intent.targetText?.trim() && !intent.visual?.trim()) return 'scroll_until needs targetText or visual'
     return undefined
   }
 
@@ -1258,7 +1261,7 @@ export class IntentRouter {
     window: number,
     description: string,
     ctx: RouteContext,
-    options: { prefer?: readonly string[]; threshold?: number; emptyWhat: string },
+    options: { prefer?: readonly string[]; threshold?: number; emptyWhat: string; allowOcr?: boolean },
   ): Promise<{ ok: true; pick: DecisionPick & { ref: string } } | { ok: false; outcome: Extract<Outcome, { ok: false }> }> {
     if (!ctx.decideTarget) {
       return { ok: false, outcome: { ok: false, code: 'decision_unavailable', message: 'no decision target resolver is wired on this session', unsent: true } }
@@ -1270,13 +1273,17 @@ export class IntentRouter {
       const out = this.fromThrown(thrown)
       return { ok: false, outcome: { ...(out as Extract<Outcome, { ok: false }>), unsent: true } }
     }
-    if (!candidates.length) return { ok: false, outcome: noTarget(options.emptyWhat) as Extract<Outcome, { ok: false }> }
+    const allowOcr = options.allowOcr !== false
+    if (!candidates.length && !allowOcr) return { ok: false, outcome: noTarget(options.emptyWhat) as Extract<Outcome, { ok: false }> }
     let pick: DecisionPick | undefined
     try {
-      pick = await ctx.decideTarget({ window, description, candidates, ...(options.threshold !== undefined ? { threshold: options.threshold } : {}), annotate: true })
+      pick = await ctx.decideTarget({ window, description, candidates, ...(options.threshold !== undefined ? { threshold: options.threshold } : {}), annotate: true, allowOcr })
     } catch (thrown) {
       const out = this.fromThrown(thrown)
       return { ok: false, outcome: { ...(out as Extract<Outcome, { ok: false }>), unsent: true } }
+    }
+    if (!pick) {
+      if (!candidates.length) return { ok: false, outcome: noTarget(options.emptyWhat) as Extract<Outcome, { ok: false }> }
     }
     if (!pick?.ref) {
       const reason = pick?.choice === 'need_scroll' ? 'need_scroll' : 'decision_no_match'
@@ -1455,12 +1462,19 @@ export class IntentRouter {
           if (!picked.ok) return picked.outcome
           const pick = picked.pick
           const dispatchStart = this.now()
-          const act = (intent.count ?? 1) > 1 && r.windowEvent
-            ? r.windowEvent.click(window, { ref: pick.ref }, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), count: intent.count })
-            : intent.button === 'right'
-              ? r.ax!.action(window, pick.ref, 'menu', ctx.lease)
-              : r.ax!.press(window, pick.ref, ctx.lease)
-          const outcome = await sent('decision', act, { ref: pick.ref, decision: { ...pick, timings: { ...pick.timings, dispatchMs: Math.max(0, this.now() - dispatchStart) } } })
+          const isOcr = pick.source === 'ocr' && pick.point !== undefined
+          if (isOcr && !r.windowEvent) {
+            return { ok: false, code: 'unavailable', message: 'clicking an OCR candidate needs window_event support', unsent: true, detail: { decision: pick } }
+          }
+          const act = isOcr
+            ? r.windowEvent!.click(window, { point: pick.point! }, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) })
+            : (intent.count ?? 1) > 1 && r.windowEvent
+              ? r.windowEvent.click(window, { ref: pick.ref }, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), count: intent.count })
+              : intent.button === 'right'
+                ? r.ax!.action(window, pick.ref, 'menu', ctx.lease)
+                : r.ax!.press(window, pick.ref, ctx.lease)
+          const targetInfo = isOcr ? { point: pick.point, ocrRef: pick.ref } : { ref: pick.ref }
+          const outcome = await sent('decision', act, { ...targetInfo, decision: { ...pick, timings: { ...pick.timings, dispatchMs: Math.max(0, this.now() - dispatchStart) } } })
           if (outcome.ok && outcome.detail?.decision) {
             const d = outcome.detail.decision as DecisionPick
             d.timings = { ...d.timings, dispatchMs: Math.max(0, this.now() - dispatchStart) }
@@ -2046,6 +2060,18 @@ export class IntentRouter {
           if (!picked.ok) return picked.outcome
           const pick = picked.pick
           const dispatchStart = this.now()
+          if (pick.source === 'ocr' && pick.point) {
+            if (!r.windowEvent) {
+              return { ok: false, code: 'unavailable', message: 'typing into an OCR candidate needs window_event support', unsent: true, detail: { decision: pick } }
+            }
+            return sent(r.windowEvent.click(window, { point: pick.point }, ctx.lease ? { lease: ctx.lease } : {}).then(async clicked => {
+              if (clicked.blockedBy) return clicked
+              return r.windowEvent!.type(window, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...unpasted })
+            }), result => {
+              const decision: DecisionPick = { ...pick, timings: { ...pick.timings, dispatchMs: Math.max(0, this.now() - dispatchStart) } }
+              return this.acted(result, { point: pick.point, ocrRef: pick.ref, decision })
+            })
+          }
           return sent(r.ax!.setValue(window, pick.ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...unpasted }), result => {
             const decision: DecisionPick = { ...pick, timings: { ...pick.timings, dispatchMs: Math.max(0, this.now() - dispatchStart) } }
             return this.acted(result, { ref: pick.ref, decision })
@@ -2113,7 +2139,7 @@ export class IntentRouter {
           ?? ((intent.hint ?? describeTarget(t)) ? undefined : { reason: 'decision needs words, a description, or a hint', code: 'bad_request' as const }),
         run: async () => {
           const description = intent.hint ?? describeTarget(t)!
-          const picked = await this.pickDecisionTarget(window, description, ctx, { prefer: [...AX_CHOICE_ROLES], threshold: intent.decisionThreshold, emptyWhat: description })
+          const picked = await this.pickDecisionTarget(window, description, ctx, { prefer: [...AX_CHOICE_ROLES], threshold: intent.decisionThreshold, emptyWhat: description, allowOcr: false })
           if (!picked.ok) return picked.outcome
           const pick = picked.pick
           const dispatchStart = this.now()
@@ -2266,15 +2292,18 @@ export class IntentRouter {
     }
   }
 
-  // scroll_until: scroll a step, look for the text, repeat. The check is always ours, never the model's word.
+  // scroll_until: scroll a step, look for the text (or visual target via decision model), repeat.
 
   private scrollRoutes(intent: ScrollUntilIntent, ctx: CheckedRoute): Partial<Record<RouteStep, Route>> {
-    const { window, targetText } = intent, r = this.registry
+    const { window } = intent, r = this.registry
+    const targetText = intent.targetText?.trim() || undefined
+    const visual = intent.visual?.trim() || undefined
     const container = intent.container !== undefined ? spec(intent.container) : undefined
-    const maxSteps = Math.max(1, intent.maxSteps ?? 40)
+    const maxSteps = Math.max(1, intent.maxSteps ?? (visual ? 20 : 40))
     const sign = intent.direction === 'up' ? -1 : 1
     const settle = this.options.scrollSettleMs ?? 80
     const lease = ctx.lease ? { lease: ctx.lease } : {}
+    const needsText = targetText ? undefined : { reason: 'requires targetText (visual scroll_until uses the decision route)' }
 
     // A scroll that failed may have moved the content unless its refusal says that nothing was sent
     // (mayHaveScrolled): it counts, as it does for a `scroll` act.
@@ -2283,7 +2312,7 @@ export class IntentRouter {
     }
     // The title bar's own buttons are never the text: `Close` is in view in every window, and the scroll would end
     // before its first step.
-    const visibleInAx = async (): Promise<boolean> => (await r.ax!.findAll(window, { text: targetText }, { fresh: true, titleBar: false })).length > 0
+    const visibleInAx = async (): Promise<boolean> => targetText ? (await r.ax!.findAll(window, { text: targetText }, { fresh: true, titleBar: false })).length > 0 : false
     const centre = async (): Promise<Point | undefined> => {
       const frame = ctx.frame ?? (await r.helper!.windows()).find(w => w.window === window)?.frame
       return frame ? { x: Math.round(frame.width / 2), y: Math.round(frame.height / 2) } : undefined
@@ -2291,7 +2320,7 @@ export class IntentRouter {
 
     const eventRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
       step,
-      skip: () => this.noHelper(window, backend, step) ?? (r.ax ? undefined : { reason: 'checking for the text needs the ax backend' }),
+      skip: () => needsText ?? this.noHelper(window, backend, step) ?? (r.ax ? undefined : { reason: 'checking for the text needs the ax backend' }),
       run: async () => {
         const point = container ? (await this.helperTarget(window, container, ctx, intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}))?.target : await centre().then(p => p ? { point: p } : undefined)
         if (!point) return container ? noTarget(describeTarget(container) ?? 'the container') : notFound(`window ${window}`)
@@ -2337,18 +2366,18 @@ export class IntentRouter {
       let still = 0, wheeled = 0
       try {
         for (let steps = 0; steps <= maxSteps; steps++) {
-          const state = await cdp.textState(targetText, container?.selector)
+          const state = await cdp.textState(targetText!, container?.selector)
           if (state.visible) return ok({ found: true, steps })
           if (steps === maxSteps || !wheel) break
           await sent(cdp.wheel(state.x, state.y, 0, px))
           wheeled += 1
           ctx.scrolled?.()
           await this.sleep(settle)
-          const after = await cdp.textState(targetText, container?.selector)
+          const after = await cdp.textState(targetText!, container?.selector)
           still = after.scrollTop === state.scrollTop ? still + 1 : 0
           if (still >= 2) {
             // The wheel moves nothing more. Text that is in the page but in another scroller can still be brought in.
-            if (after.present && await cdp.locate({ text: targetText }) && (await cdp.textState(targetText)).visible) return ok({ found: true, steps: steps + 1, via: 'scrollIntoView' })
+            if (after.present && await cdp.locate({ text: targetText! }) && (await cdp.textState(targetText!)).visible) return ok({ found: true, steps: steps + 1, via: 'scrollIntoView' })
             return fail('not_found', `"${targetText}" did not appear; the page stopped scrolling after ${steps + 1} steps`, { terminal: true, detail: { steps: steps + 1, reason: 'end_reached' } })
           }
         }
@@ -2360,13 +2389,130 @@ export class IntentRouter {
     }
 
     return {
+      decision: {
+        step: 'decision',
+        skip: async () => await this.decisionSkip()
+          ?? (ctx.decideScroll ? undefined : { reason: 'no decision scroll checker is wired on this session', code: 'decision_unavailable' as const })
+          ?? (visual || intent.hint || targetText ? undefined : { reason: 'scroll_until needs visual, hint, or targetText', code: 'bad_request' as const })
+          ?? (r.cdpFor(window) || (this.helperWindow(window) && (r.windowEvent || r.foreground)) ? undefined : { reason: `nothing can scroll window ${window}` }),
+        run: async () => {
+          const description = visual ?? intent.hint ?? targetText!
+          const threshold = intent.decisionThreshold ?? 0.8
+          const cdp = r.cdpFor(window)
+          const scroller = r.windowEvent ?? r.foreground
+          let point: ActTarget | undefined
+          let pane: string | undefined
+          if (!cdp) {
+            point = container
+              ? (await this.helperTarget(window, container, ctx, intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}))?.target
+              : await centre().then(p => p ? { point: p } : undefined)
+            if (!point) return container ? noTarget(describeTarget(container) ?? 'the container') : notFound(`window ${window}`)
+            pane = container && !container.ref && 'ref' in point ? point.ref : undefined
+          }
+          const scrolledDetail = pane ? { container: pane } : {}
+          let lastFrameHash: string | undefined
+          let unchangedFrames = 0
+          let decisionCalls = 0
+          let lastDecision: Record<string, unknown> | undefined
+          for (let steps = 0; steps <= maxSteps; steps++) {
+            // OS predicate first: if targetText is also supplied, confirm via AX or CDP before spending a decision call.
+            if (targetText) {
+              if (cdp) {
+                const state = await cdp.textState(targetText, container?.selector)
+                if (state.visible) return ok({ found: true, steps, via: 'cdp', decisionCalls, ...scrolledDetail })
+              } else if (r.ax && await visibleInAx()) {
+                return ok({ found: true, steps, via: 'ax', decisionCalls, ...scrolledDetail })
+              }
+            }
+            const check = await ctx.decideScroll!({
+              window,
+              description,
+              step: steps,
+              ...(intent.direction ? { direction: intent.direction } : {}),
+              ...(lastFrameHash ? { lastFrameHash } : {}),
+              threshold,
+            })
+            if (!check) {
+              return { ok: false, code: 'decision_unavailable', message: 'decision model is not available for visual scroll_until', ...(steps === 0 ? { unsent: true as const } : { terminal: true }) }
+            }
+            if (check.unchanged) {
+              unchangedFrames += 1
+              if (unchangedFrames >= 2) {
+                return fail('not_found', `"${description}" did not appear; the view stopped changing after ${steps} scroll steps`, {
+                  terminal: true,
+                  detail: { steps, reason: 'end_reached', unchangedFrames, decisionCalls, ...(lastDecision ? { decision: lastDecision } : {}), ...scrolledDetail },
+                })
+              }
+            } else {
+              if (check.stale) {
+                return fail('inconclusive', 'the window changed or stopped while the visual scroll check was in flight', {
+                  terminal: true,
+                  detail: { steps, reason: 'stale_decision', decisionCalls, ...scrolledDetail },
+                })
+              }
+              decisionCalls += 1
+              unchangedFrames = 0
+              if (check.frameHash) lastFrameHash = check.frameHash
+              const decisionPick: DecisionPick = {
+                choice: check.choice,
+                ...(check.confidence !== undefined ? { confidence: check.confidence } : {}),
+                ...(check.probability !== undefined ? { probability: check.probability } : {}),
+                model: check.model,
+                dialect: check.dialect,
+                locality: check.locality,
+                unchanged: false,
+                timings: check.timings,
+              }
+              lastDecision = decisionPick as unknown as Record<string, unknown>
+              const confident = check.score !== undefined && check.score >= threshold
+              if (check.choice === 'found' && confident) {
+                return ok({ found: true, steps, decisionCalls, decision: decisionPick, ...scrolledDetail })
+              }
+              if (check.choice === 'stuck' && confident) {
+                return fail('not_found', `"${description}" is not reachable; the scroll appears stuck after ${steps} steps`, {
+                  terminal: true,
+                  detail: { steps, reason: 'stuck', decisionCalls, decision: decisionPick, ...scrolledDetail },
+                })
+              }
+              if (steps === maxSteps) break
+              const dir = check.choice === 'scroll_up' && confident ? -1
+                : check.choice === 'scroll_down' && confident ? 1
+                  : sign
+              if (cdp) {
+                const state = await cdp.textState(targetText ?? '', container?.selector)
+                await sent(cdp.wheel(state.x, state.y, 0, dir * (intent.step ?? 4) * 100))
+              } else {
+                const result = await sent(scroller!.scroll(window, point!, 0, dir * (intent.step ?? 5), lease))
+                if (result.blockedBy) return this.acted(result)
+              }
+              ctx.scrolled?.()
+              await this.sleep(settle)
+              continue
+            }
+            if (steps === maxSteps) break
+            if (cdp) {
+              const state = await cdp.textState(targetText ?? '', container?.selector)
+              await sent(cdp.wheel(state.x, state.y, 0, sign * (intent.step ?? 4) * 100))
+            } else {
+              const result = await sent(scroller!.scroll(window, point!, 0, sign * (intent.step ?? 5), lease))
+              if (result.blockedBy) return this.acted(result)
+            }
+            ctx.scrolled?.()
+            await this.sleep(settle)
+          }
+          return fail('not_found', `"${description}" did not appear in ${maxSteps} scroll steps`, {
+            terminal: true,
+            detail: { steps: maxSteps, reason: 'max_steps', decisionCalls, ...(lastDecision ? { decision: lastDecision } : {}), ...scrolledDetail },
+          })
+        },
+      },
       ax: {
         step: 'ax',
-        skip: () => this.noHelper(window, r.ax, 'ax'),
+        skip: () => needsText ?? this.noHelper(window, r.ax, 'ax'),
         // The element is in the tree, in view or past it: ask its scroll area to show it. Otherwise, or when it then
         // is still outside the window, the next route scrolls step by step.
         run: async () => {
-          const node = await r.ax!.find(window, { text: targetText }, { offscreen: true, titleBar: false })
+          const node = await r.ax!.find(window, { text: targetText! }, { offscreen: true, titleBar: false })
           if (!node) return notFound(`"${targetText}" in the accessibility tree`)
           const shown = await sent(r.ax!.scrollTo(window, node.ref, ctx.lease))
           if (!shown.blockedBy) ctx.scrolled?.()
@@ -2374,12 +2520,12 @@ export class IntentRouter {
           return this.acted(shown, { found: true, steps: 0, ref: node.ref, ...(node.offscreen ? { offscreen: true } : {}) })
         },
       },
-      cdp: { step: 'cdp', skip: () => this.noCdp(window), run: () => cdpLoop(r.cdpFor(window)!, true) },
+      cdp: { step: 'cdp', skip: () => needsText ?? this.noCdp(window), run: () => cdpLoop(r.cdpFor(window)!, true) },
       window_event: eventRoute('window_event', r.windowEvent),
       foreground: eventRoute('foreground', r.foreground),
       vla: {
         step: 'vla',
-        skip: async () => await this.vlaSkip() ?? (r.cdpFor(window) || (this.helperWindow(window) && r.ax) ? undefined : { reason: `nothing can show window ${window} to a pointer model and check the result` }),
+        skip: async () => needsText ?? await this.vlaSkip() ?? (r.cdpFor(window) || (this.helperWindow(window) && r.ax) ? undefined : { reason: `nothing can show window ${window} to a pointer model and check the result` }),
         run: async () => {
           const cdp = r.cdpFor(window)
           const surface = await this.surfaceFor(intent, cdp ? 'cdp' : 'event', ctx)

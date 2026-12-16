@@ -2404,7 +2404,7 @@ test('tools/list keeps to the part of JSON Schema that readers of tool parameter
   // tool or a list that passes its number fails here. Whoever raises a number does it in the same change, and
   // says there what the bytes buy.
   const CEILING: Record<string, number> = {
-    desktop_intent: 7600,
+    desktop_intent: 7800,
     desktop_clipboard: 700,
     desktop_windows: 2000,
     desktop_window: 1400,
@@ -2414,15 +2414,16 @@ test('tools/list keeps to the part of JSON Schema that readers of tool parameter
     desktop_act: 7800,
     desktop_vla: 1700,
     desktop_decide: 1500,
+    desktop_drive: 1600,
     desktop_open: 3800,
     desktop_quit: 800,
-    desktop_batch: 10000,
+    desktop_batch: 10600,
     desktop_cdp: 600,
     desktop_lease: 800,
     desktop_health: 700,
     desktop_policy: 1000,
   }
-  const WHOLE = 46_000
+  const WHOLE = 48_000
   const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value))
   assert.deepEqual(tools.map(tool => tool.name).sort(), Object.keys(CEILING).sort(), 'a new tool is given a ceiling of its own here')
   assert.deepEqual(tools.filter(tool => bytes(tool) > CEILING[tool.name]!).map(tool => `${tool.name} is ${bytes(tool)} bytes, over ${CEILING[tool.name]}`), [])
@@ -3045,6 +3046,7 @@ test('what a stop holds is said for every tool of the list, a tool that is not c
     desktop_cdp: [{ window: 11, method: 'Page.reload' }], desktop_window: [{ window: 11, x: 5 }, { window: 11, action: 'close' }],
     desktop_clipboard: [{ action: 'read' }, { action: 'write', text: 'x' }], desktop_open: [{ app: 'Ledger', timeoutMs: 0 }], desktop_quit: [{ app: 'Ledger', timeoutMs: 0 }],
     desktop_batch: [{ steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'x' } }] }],
+    desktop_drive: [{ window: 11, goal: 'Open Appearance' }],
     desktop_windows: [{}], desktop_look: [{ window: 11 }], desktop_read_text: [{ window: 11 }], desktop_ax: [{ window: 11 }], desktop_decide: [{ window: 11, questions: { q: { type: 'noul', instructions: 'Ready?' } } }], desktop_health: [{}], desktop_policy: [{}],
     desktop_lease: [{}, { action: 'list' }, { action: 'release' }, { action: 'hold', window: 11 }],
   }
@@ -10216,6 +10218,7 @@ const PLAIN: Record<string, Record<string, unknown>> = {
   desktop_open: { app: 'Timetable' }, desktop_quit: { app: 'Timetable' }, desktop_batch: { steps: [{ tool: 'desktop_health' }] },
   desktop_cdp: { window: 11, method: 'Page.reload' }, desktop_lease: { action: 'hold', window: 11 }, desktop_health: {}, desktop_policy: {},
   desktop_clipboard: { action: 'read' }, desktop_read_text: { window: 11 }, desktop_decide: { window: 11, questions: { q1: { type: 'noul', instructions: 'Ready?' } } },
+  desktop_drive: { window: 11, goal: 'Open Appearance' },
 }
 // No app by any name: a call that should have been refused never starts or stops a real one.
 const noApps = { launcher: { bundleOf: async () => undefined, launch: async () => {} } }
@@ -10238,7 +10241,7 @@ for (const tool of TOOLS) test(`${tool.name} refuses a key its schema does not l
   // it only shows the rules, names an app there is none of, or needs a permission this profile does not give.
   const error = await callTool(rt, tool.name, PLAIN[tool.name]).then(() => undefined, (e: unknown) => e)
   assert.equal((error as ScreenRefusal | undefined)?.detail?.unknown, undefined)
-  assert.equal(helper.calls.length > 0, !['desktop_open', 'desktop_quit', 'desktop_policy', 'desktop_clipboard', 'desktop_decide'].includes(tool.name))
+  assert.equal(helper.calls.length > 0, !['desktop_open', 'desktop_quit', 'desktop_policy', 'desktop_clipboard', 'desktop_decide', 'desktop_drive'].includes(tool.name))
   await rt.session.close()
 })
 
@@ -10444,15 +10447,15 @@ const KINDS: Record<string, { by: string; always: string[]; base: Record<string,
   },
   desktop_intent: {
     by: 'verb', always: ['verb', 'intent', 'window', 'strategy', 'hint', 'timeoutMs', 'decisionThreshold', 'roi', 'trace', 'noProgress', 'expect', 'afterShot', 'changed', 'changedBytes', 'changedMs'], base: { window: 11, strategy: 'auto', hint: 'in the toolbar', timeoutMs: 500, decisionThreshold: 0.8, roi: '1,2,30,40', trace: true, noProgress: { windowMs: 900 }, afterShot: false, changed: false, changedBytes: 512, changedMs: 250 },
-    value: { target: 'Save', from: 'point:4,5', to: 'point:40,50', text: 'Hello', path: ['File', 'Export'], targetText: 'Sailing 9', container: 'ref:e3', button: 'right', count: 2, submit: true, direction: 'up', maxSteps: 1, step: 3 },
-    idle: { target: [''], from: [''], to: [''], container: [''], text: [''], path: [[], ''], targetText: [''], button: ['left'], count: [1], submit: [false], direction: ['down'] },
+    value: { target: 'Save', from: 'point:4,5', to: 'point:40,50', text: 'Hello', path: ['File', 'Export'], targetText: 'Sailing 9', visual: 'Dark Mode toggle', container: 'ref:e3', button: 'right', count: 2, submit: true, direction: 'up', maxSteps: 1, step: 3 },
+    idle: { target: [''], from: [''], to: [''], container: [''], text: [''], path: [[], ''], targetText: [''], visual: [''], button: ['left'], count: [1], submit: [false], direction: ['down'] },
     calls: {
       click: [{ target: 'Save', button: 'right', count: 1 }, {}],
       drag: [{ from: 'point:4,5', to: 'point:40,50' }],
       set_field: [{ target: 'Save', text: 'Hello', submit: true }],
       choose: [{ target: 'Deck', text: 'Upper' }],
       menu: [{ path: ['File', 'Export'] }, { path: 'File > Export' }],
-      scroll_until: [{ container: 'ref:e3', targetText: 'Sailing 9', direction: 'up', maxSteps: 1, step: 3 }, { targetText: 'Sailing 9' }],
+      scroll_until: [{ container: 'ref:e3', targetText: 'Sailing 9', visual: 'Sailing 9', direction: 'up', maxSteps: 1, step: 3 }, { targetText: 'Sailing 9' }],
     },
   },
   desktop_clipboard: {
@@ -11062,8 +11065,8 @@ test('what a kind needs is asked before the desktop is: no lease is taken for a 
     ['desktop_intent', { verb: 'menu' }, 'menu needs a path of item names'],
     ['desktop_intent', { verb: 'menu', path: [] }, 'menu needs a path of item names'],
     ['desktop_intent', { verb: 'menu', path: 'File > ' }, 'menu needs a path of item names'],
-    ['desktop_intent', { verb: 'scroll_until', container: 'ref:e3' }, 'scroll_until needs targetText'],
-    ['desktop_intent', { verb: 'scroll_until', targetText: ' ' }, 'scroll_until needs targetText'],
+    ['desktop_intent', { verb: 'scroll_until', container: 'ref:e3' }, 'scroll_until needs targetText or visual'],
+    ['desktop_intent', { verb: 'scroll_until', targetText: ' ' }, 'scroll_until needs targetText or visual'],
   ]
   for (const [tool, call, message] of needs) {
     const refused = await refusal(callTool(rt, tool, { window: 11, ...call }))
@@ -11877,7 +11880,7 @@ test('the help names every option a command takes, and none that no command does
     'press, click --target P [--button right] [--count 2] [--mods cmd,shift]', 'action --target P --name action', 'drag --target P --to P [--button right] [--mods shift]',
     'scroll --target P [--dx n] [--dy n] [--unit line|pixel]', 'type --text s [--target P] [--confirm]', 'keys --keys cmd+s,return [--target P]', 'set_value --target P --text s [--confirm]', 'focus [--target P]',
     'click --target T [--button right] [--count 2]', 'drag --from T --to T', 'set_field --target T --text s [--submit]', 'menu --path "File>Export>PNG"',
-    'scroll_until --target-text s [--container T] [--direction down|up] [--max-steps n] [--step n]',
+    'scroll_until --target-text s [--visual s] [--container T] [--direction down|up] [--max-steps n] [--step n]',
   ]) assert.ok(help.includes(line), line)
 })
 
@@ -11890,20 +11893,21 @@ test('the options a command lists are the ones it reads, and each reaches its to
     expect: '{"window":{"titleChanged":true}}', roi: '1,2,30,40', 'no-progress-ms': '900', 'no-progress-calls': '4', method: 'event', keys: 'cmd+s', name: 'AXShowMenu', dialog: 'confirm', dx: '0', dy: '3', unit: 'line', mods: 'shift', 'settle-ms': '900',
     instruction: 'Click Save', 'end-rule': 'status', params: '{"ignoreCache":true}', steps: '[{"tool":"desktop_health"}]', args: '{"force":true}', class: 'act.background', bundle: 'com.example.timetable', for: 'agent-7', 'trust-tier': 'local', shot: 'shot_a1', languages: 'ja-JP,ko-KR',
     questions: '{"q1":{"type":"noul","instructions":"Ready?"}}', context: 'Settings view', model: 'systemone-gemini-2', 'decision-threshold': '0.8',
+    visual: 'Dark Mode toggle', guard: '{"goal":"Save"}', goal: 'Switch to Dark mode', threshold: '0.85',
   }
   const LINE: Record<string, string[]> = {
     health: ['health'], policy: ['policy', 'check'], windows: ['windows'], window: ['window', '11'], open: ['open'], quit: ['quit'], look: ['look'], ax: ['ax'], intent: ['intent', 'click'],
-    act: ['act', 'drag'], vla: ['vla'], decide: ['decide'], cdp: ['cdp'], batch: ['batch'], lease: ['lease', 'hold'], call: ['call', 'desktop_health'], clipboard: ['clipboard', 'copy'], 'read-text': ['read-text'],
+    act: ['act', 'drag'], vla: ['vla'], decide: ['decide'], drive: ['drive'], cdp: ['cdp'], batch: ['batch'], lease: ['lease', 'hold'], call: ['call', 'desktop_health'], clipboard: ['clipboard', 'copy'], 'read-text': ['read-text'],
   }
   assert.deepEqual(Object.keys(COMMAND_OPTIONS).filter(command => !LINE[command]), ['setup', 'launch-at-login', 'version', 'tools', 'vla-check', 'mcp'], 'the commands that are not a tool call')
   for (const [command, line] of Object.entries(LINE)) {
     const takes = COMMAND_OPTIONS[command]!
     const call = (flags: Record<string, string | boolean>) => { try { return toolCall(line, flags) } catch (error) { return String(error) } }
-    const needed: Record<string, string | boolean> = command === 'batch' ? { steps: VALUE.steps! } : command === 'decide' ? { questions: VALUE.questions! } : {}
+    const needed: Record<string, string | boolean> = command === 'batch' ? { steps: VALUE.steps! } : command === 'decide' ? { questions: VALUE.questions! } : command === 'drive' ? { goal: VALUE.goal! } : {}
     for (const option of takes) {
       // Listed and not read would be taken and dropped: the same fault as before, one list further out.
       const { [option]: _, ...without } = needed
-      const made = call({ ...without, [option]: option === 'shot' && command === 'decide' ? true : (VALUE[option] ?? true) })
+      const made = call({ ...without, [option]: option === 'shot' && (command === 'decide' || command === 'drive') ? true : (VALUE[option] ?? true) })
       assert.notDeepEqual(made, call(without), `${command} --${option} changes nothing`)
       assert.ok(typeof made !== 'string', `${command} --${option}: ${made}`)
       const accepted = Object.keys(TOOLS.find(t => t.name === made.name)!.inputSchema.properties)
@@ -11911,7 +11915,8 @@ test('the options a command lists are the ones it reads, and each reaches its to
     }
     // Read and not listed could never be given. window and expect are read before the command is known.
     const read = new Set<string>()
-    call(new Proxy(Object.fromEntries(takes.map(option => [option, VALUE[option] ?? true])), { get: (flags, name) => { read.add(String(name)); return Reflect.get(flags, name) } }))
+    const allFlags = Object.fromEntries(takes.filter(option => !(command === 'drive' && option === 'no-shot')).map(option => [option, option === 'shot' && (command === 'decide' || command === 'drive') ? true : (VALUE[option] ?? true)]))
+    call(new Proxy(allFlags, { get: (flags, name) => { read.add(String(name)); return Reflect.get(flags, name) } }))
     assert.deepEqual([...read].filter(name => !takes.includes(name) && name !== 'window' && name !== 'expect'), [], command)
   }
 })

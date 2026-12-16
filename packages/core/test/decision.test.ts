@@ -51,10 +51,15 @@ class FakeHelper implements HelperPort {
   bundle = 'com.example.demo'
   shotPath: string
   pressed: string[] = []
+  acts: Record<string, unknown>[] = []
+  ocrLines: [string, number, number, number, number][] = []
+  readTextCalls = 0
+  captureCalls = 0
+  onAct?: (params: Record<string, unknown>) => void
   private listeners = new Set<(event: HelperEvent) => void>()
 
   constructor(shotPath: string) { this.shotPath = shotPath }
-  state(): HelperState { return { connected: true, socket: 'fake', hello: { protocol_version: 2, helper_version: '0.6.3', armed: true, grants: { ax: true, screen: true } } } }
+  state(): HelperState { return { connected: true, socket: 'fake', hello: { protocol_version: 2, helper_version: '0.7.0', armed: true, grants: { ax: true, screen: true } } } }
   async connect(): Promise<boolean> { return true }
   async close(): Promise<void> {}
   onEvent(listener: (event: HelperEvent) => void): () => void {
@@ -64,7 +69,7 @@ class FakeHelper implements HelperPort {
   emit(event: HelperEvent): void { for (const fn of this.listeners) fn(event) }
 
   async request(op: string, params: Record<string, unknown> = {}): Promise<HelperReply> {
-    if (op === 'hello') return { ok: true, protocol_version: 2, helper_version: '0.6.3', armed: true, grants: { ax: true, screen: true } }
+    if (op === 'hello') return { ok: true, protocol_version: 2, helper_version: '0.7.0', armed: true, grants: { ax: true, screen: true } }
     if (op === 'windows') {
       return {
         ok: true,
@@ -81,6 +86,7 @@ class FakeHelper implements HelperPort {
       return { ok: true, window: 11, text: this.treeText, generation: 1 }
     }
     if (op === 'capture') {
+      this.captureCalls += 1
       return {
         ok: true,
         window: 11,
@@ -92,10 +98,23 @@ class FakeHelper implements HelperPort {
         ...(params.annotate ? { ax: this.treeText } : {}),
       }
     }
+    if (op === 'read_text') {
+      this.readTextCalls += 1
+      return {
+        ok: true,
+        window: 11,
+        rect: { x: 0, y: 0, width: 800, height: 600 },
+        scale: 1,
+        lines: this.ocrLines,
+        generation: 1,
+      }
+    }
     if (op === 'act') {
+      this.acts.push(params)
       const target = params.target as { ref?: string } | undefined
       if (target?.ref) this.pressed.push(target.ref)
-      return { ok: true, method_used: 'ax', effect: 'changed', input_sent: true }
+      this.onAct?.(params)
+      return { ok: true, method_used: params.method === 'event' ? 'event' : 'ax', effect: 'changed', input_sent: true }
     }
     if (op === 'lease_set' || op === 'lease_clear') return { ok: true }
     return { ok: true }
@@ -462,6 +481,280 @@ test('DesktopSession frame-hash gating, desktop_decide, generation fence, disamb
     const noDec = await bare.session.intent(ALICE, { verb: 'click', window: 11, strategy: 'decision', target: { description: 'Gear' } })
     assert.equal(noDec.ok, false)
     assert.equal(noDec.error?.code, 'decision_unavailable')
+  } finally {
+    await mock.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Phase 2: sparse-AX auto-OCR with frame-hash cache, visual scroll_until, mid-batch plan_stale guard, and desktop_drive micro-loop', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cs-decision-p2-'))
+  const shotPath = join(dir, 'frame.png')
+  writeFileSync(shotPath, PNG_A)
+  const helper = new FakeHelper(shotPath)
+
+  let mode: 'ocr' | 'scroll' | 'guard' | 'drive' = 'ocr'
+  let scrollSeq: { choice: string; score: number }[] = []
+  let guardStaleProb = 0.05
+  let drivePlan: { status: string; statusScore: number; action: string; actionScore: number; target: string; targetScore: number }[] = []
+  let triggerFenceOnNextDecision = false
+
+  const mock = await withMockHttp(req => {
+    const body = JSON.parse(req.body) as { state: Record<string, unknown>; images?: string[]; questions: Record<string, { type: string; criteria?: Record<string, string> }> }
+    if (triggerFenceOnNextDecision) {
+      triggerFenceOnNextDecision = false
+      helper.emit({ event: 'window_changed', window: 11 })
+    }
+    if (mode === 'ocr' && body.questions.target_ref) {
+      const choice = Object.keys(body.questions.target_ref.criteria ?? {}).includes('ocr_1') ? 'ocr_1' : 'e2'
+      return { body: { model: 'systemone-gemini-2', answers: { target_ref: { choice, probabilities: { [choice]: 0.95 }, confidence: 0.95 } } } }
+    }
+    if (mode === 'scroll' && body.questions.scroll_state) {
+      const next = scrollSeq.shift() ?? { choice: 'found', score: 0.94 }
+      return { body: { model: 'systemone-gemini-2', answers: { scroll_state: { choice: next.choice, probabilities: { [next.choice]: next.score }, confidence: next.score } } } }
+    }
+    if (mode === 'guard' && body.questions.plan_stale) {
+      return {
+        body: {
+          model: 'systemone-gemini-2',
+          answers: {
+            step_done: { noul: 1 - guardStaleProb, confidence: 0.92 },
+            plan_stale: { noul: guardStaleProb, confidence: 0.92 },
+          },
+          usage: { input_tokens: 40, output_tokens: 0 },
+        },
+      }
+    }
+    if (mode === 'drive' && body.questions.status) {
+      const next = drivePlan.shift() ?? { status: 'done', statusScore: 0.96, action: 'none', actionScore: 0.96, target: 'none', targetScore: 0.96 }
+      return {
+        body: {
+          model: 'systemone-gemini-2',
+          answers: {
+            status: { choice: next.status, probabilities: { [next.status]: next.statusScore }, confidence: next.statusScore },
+            action: { choice: next.action, probabilities: { [next.action]: next.actionScore }, confidence: next.actionScore },
+            ...(body.questions.target_ref ? { target_ref: { choice: next.target, probabilities: { [next.target]: next.targetScore }, confidence: next.targetScore } } : {}),
+          },
+          usage: { input_tokens: 60, output_tokens: 0 },
+        },
+      }
+    }
+    return { body: { model: 'systemone-gemini-2', answers: {} } }
+  })
+
+  try {
+    const decision = new DecisionBackend({ endpoint: { url: `${mock.url}/v1/systemone`, model: 'systemone-gemini-2' } })
+    const rt = await createRuntime({ helper, decisionBackend: decision, shotsPath: 'off' })
+
+    // 1. Sparse-AX auto-OCR (< 5 interactive lines, including empty canvas) + frame-hash OCR cache.
+    mode = 'ocr'
+    helper.treeText = 'e1 AXWindow "Canvas"'
+    helper.ocrLines = [['Launch Demo', 100, 200, 120, 40], ['Cancel', 260, 200, 80, 40]]
+    helper.acts = []
+    helper.readTextCalls = 0
+    const ocr1 = await rt.session.intent(ALICE, { verb: 'click', window: 11, strategy: 'decision', target: { description: 'Launch Demo button' } })
+    assert.equal(ocr1.ok, true)
+    assert.equal(helper.readTextCalls, 1)
+    assert.equal(ocr1.detail?.decision?.ref, 'ocr_1')
+    assert.equal(ocr1.detail?.decision?.source, 'ocr')
+    assert.equal(ocr1.detail?.decision?.ocrFallback, true)
+    assert.equal(ocr1.detail?.decision?.ocrCached, false)
+    assert.deepEqual(ocr1.detail?.point, { x: 160, y: 220 })
+    assert.deepEqual((helper.acts[0] as { target?: unknown }).target, { point: { x: 160, y: 220 } })
+
+    // Same frameHash reuses cached OCR without calling helper read_text again.
+    const ocr2 = await rt.session.intent(ALICE, { verb: 'click', window: 11, strategy: 'decision', target: { description: 'Launch Demo button' } })
+    assert.equal(ocr2.ok, true)
+    assert.equal(helper.readTextCalls, 1)
+    assert.equal(ocr2.detail?.decision?.ocrCached, true)
+
+    // Changing frame bytes invalidates the OCR cache.
+    writeFileSync(shotPath, PNG_B)
+    const ocr3 = await rt.session.intent(ALICE, { verb: 'click', window: 11, strategy: 'decision', target: { description: 'Launch Demo button' } })
+    assert.equal(ocr3.ok, true)
+    assert.equal(helper.readTextCalls, 2)
+    assert.equal(ocr3.detail?.decision?.ocrCached, false)
+
+    // Dense AX (>= 5 interactive lines) skips OCR fallback.
+    helper.treeText = [
+      'e1 AXWindow "Dense"',
+      '  e2 AXButton "One" (10,10 60x20)',
+      '  e3 AXButton "Two" (10,40 60x20)',
+      '  e4 AXButton "Three" (10,70 60x20)',
+      '  e5 AXButton "Four" (10,100 60x20)',
+      '  e6 AXButton "Five" (10,130 60x20)',
+    ].join('\n')
+    const dense = await rt.session.intent(ALICE, { verb: 'click', window: 11, strategy: 'decision', target: { description: 'One' } })
+    assert.equal(dense.ok, true)
+    assert.equal(helper.readTextCalls, 2)
+    assert.equal(dense.detail?.decision?.ocrFallback, undefined)
+
+    // 2. Visual scroll_until: scrolls down, skips decision on unchanged frames, finds on frame change, and uses OS predicate first when targetText is present.
+    mode = 'scroll'
+    const scrollCli = toolCall(['intent', 'scroll_until'], { window: '11', visual: 'Dark Mode toggle' })
+    assert.equal(scrollCli.name, 'desktop_intent')
+    assert.equal(scrollCli.args.visual, 'Dark Mode toggle')
+
+    let scrollCount = 0
+    helper.onAct = params => {
+      if (params.act === 'scroll') {
+        scrollCount += 1
+        if (scrollCount === 1) writeFileSync(shotPath, PNG_A)
+      }
+    }
+    writeFileSync(shotPath, PNG_B)
+    scrollSeq = [{ choice: 'scroll_down', score: 0.91 }, { choice: 'found', score: 0.95 }]
+    const vScroll = await rt.session.intent(ALICE, { verb: 'scroll_until', window: 11, visual: 'Dark Mode toggle', maxSteps: 5 })
+    assert.equal(vScroll.ok, true)
+    assert.equal(vScroll.backendUsed, 'decision')
+    assert.equal(vScroll.detail?.steps, 1)
+    assert.equal(vScroll.detail?.decisionCalls, 2)
+
+    // Identical frames stop scrolling with end_reached without extra decision calls.
+    helper.onAct = undefined
+    const callsBeforeStill = mock.seen.length
+    scrollSeq = [{ choice: 'scroll_down', score: 0.92 }]
+    const stuckScroll = await rt.session.intent(ALICE, { verb: 'scroll_until', window: 11, visual: 'Missing banner', maxSteps: 6 })
+    assert.equal(stuckScroll.ok, false)
+    assert.equal(stuckScroll.error?.detail?.reason, 'end_reached')
+    assert.equal(mock.seen.length - callsBeforeStill, 1)
+
+    // OS predicate first: when targetText is visible in AX, visual scroll_until succeeds with 0 decision calls.
+    const callsBeforeAxScroll = mock.seen.length
+    const axFirstScroll = await rt.session.intent(ALICE, { verb: 'scroll_until', window: 11, targetText: 'Three', visual: 'Three button' })
+    assert.equal(axFirstScroll.ok, true)
+    assert.equal(axFirstScroll.detail?.via, 'ax')
+    assert.equal(mock.seen.length, callsBeforeAxScroll)
+
+    // 3. Mid-batch plan_stale guard in desktop_batch: text-only by default, proceeds when fresh, aborts before step 1 when plan_stale >= threshold.
+    await rt.session.release(ALICE, 11)
+    mode = 'guard'
+    const batchCli = toolCall(['batch'], { steps: '[{"tool":"desktop_act","args":{"act":"press","window":11,"target":"ref:e2"}}]', guard: '{"goal":"Save"}' })
+    assert.equal(batchCli.name, 'desktop_batch')
+    assert.deepEqual(batchCli.args.guard, { goal: 'Save' })
+
+    helper.acts = []
+    helper.captureCalls = 0
+    guardStaleProb = 0.08
+    const okBatch = await callTool(rt, 'desktop_batch', {
+      guard: { goal: 'Click One then Two' },
+      steps: [
+        { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e2' } },
+        { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' } },
+      ],
+    }) as { ok: boolean; completed: number; guardChecks?: { planStale?: number; stale: boolean }[] }
+    assert.equal(okBatch.ok, true)
+    assert.equal(okBatch.completed, 2)
+    assert.equal(okBatch.guardChecks?.length, 1)
+    assert.equal(okBatch.guardChecks?.[0]?.stale, false)
+    assert.equal(helper.captureCalls, 0, 'text-only batch guard must not take screenshots unless visual: true')
+
+    helper.acts = []
+    guardStaleProb = 0.91
+    const staleBatch = await callTool(rt, 'desktop_batch', {
+      guard: { goal: 'Click One then Two', threshold: 0.8 },
+      steps: [
+        { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e2' } },
+        { tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e3' } },
+      ],
+    }) as { ok: boolean; stopped?: boolean; completed: number; results: unknown[]; error?: { detail?: { reason?: string; nextStep?: number } } }
+    assert.equal(staleBatch.ok, false)
+    assert.equal(staleBatch.stopped, true)
+    assert.equal(staleBatch.completed, 1)
+    assert.equal(staleBatch.results.length, 1)
+    assert.equal(staleBatch.error?.detail?.reason, 'plan_stale')
+    assert.equal(staleBatch.error?.detail?.nextStep, 1)
+    assert.equal(helper.acts.length, 1, 'step 1 must not execute after plan_stale abort')
+
+    // Batch guard without a configured decision backend fails fast before step 0.
+    const unconfiguredRt = await createRuntime({ helper, shotsPath: 'off' })
+    await assert.rejects(
+      callTool(unconfiguredRt, 'desktop_batch', {
+        guard: { goal: 'Safe run' },
+        steps: [{ tool: 'desktop_act', args: { act: 'press', window: 11, target: 'ref:e2' } }],
+      }),
+      (e: unknown) => e instanceof ScreenRefusal && e.code === 'decision_unavailable',
+    )
+    await unconfiguredRt.session.close()
+
+    // 4. Bounded decision micro-loop (desktop_drive + CLI + escalation paths).
+    mode = 'drive'
+    assert.equal(stopHolds('desktop_drive', {}), true)
+    const driveCli = toolCall(['drive'], { window: '11', goal: 'Switch to Dark mode', 'max-steps': '6', 'no-shot': true })
+    assert.equal(driveCli.name, 'desktop_drive')
+    assert.equal(driveCli.args.maxSteps, 6)
+    assert.equal(driveCli.args.includeShot, false)
+
+    // Happy path: click e2 -> scroll_down -> done (mutating AX each step so progress check passes).
+    let driveStepIdx = 0
+    helper.treeText = 'e1 AXWindow "Settings"\n  e2 AXButton "Appearance" (10,10 80x24)\n  e3 AXButton "General" (10,40 80x24)'
+    helper.ocrLines = []
+    helper.acts = []
+    helper.onAct = () => {
+      driveStepIdx += 1
+      helper.treeText = `e1 AXWindow "Settings"\n  e2 AXButton "Appearance" (10,10 80x24)\n  e4 AXButton "Dark ${driveStepIdx}" (10,80 80x24)`
+      writeFileSync(shotPath, driveStepIdx % 2 === 1 ? PNG_A : PNG_B)
+    }
+    drivePlan = [
+      { status: 'continue', statusScore: 0.94, action: 'click', actionScore: 0.95, target: 'e2', targetScore: 0.93 },
+      { status: 'continue', statusScore: 0.92, action: 'scroll_down', actionScore: 0.91, target: 'none', targetScore: 0.9 },
+      { status: 'done', statusScore: 0.97, action: 'none', actionScore: 0.97, target: 'none', targetScore: 0.97 },
+    ]
+    const driven = await callTool(rt, 'desktop_drive', { window: 11, goal: 'Open Appearance and scroll to Dark', maxSteps: 5, settleMs: 0 }) as {
+      ok: boolean; outcome: string; stepsExecuted: number; steps: { action: string; targetRef?: string; executed: boolean }[]; usage?: { inputTokens?: number }
+    }
+    assert.equal(driven.ok, true)
+    assert.equal(driven.outcome, 'done')
+    assert.equal(driven.stepsExecuted, 2)
+    assert.equal(driven.steps.length, 3)
+    assert.equal(driven.steps[0]?.action, 'click')
+    assert.equal(driven.steps[0]?.targetRef, 'e2')
+    assert.equal(driven.steps[1]?.action, 'scroll_down')
+    assert.equal(driven.steps[2]?.executed, false)
+    assert.equal(driven.usage?.inputTokens, 180)
+
+    // Escalation: needs_text hands back targetRef immediately without clicking.
+    await rt.session.release(rt.caller, 11)
+    helper.acts = []
+    drivePlan = [{ status: 'needs_text', statusScore: 0.95, action: 'none', actionScore: 0.95, target: 'e2', targetScore: 0.91 }]
+    const needsText = await rt.session.drive(ALICE, { window: 11, goal: 'Enter search query', settleMs: 0 })
+    assert.equal(needsText.ok, false)
+    assert.equal(needsText.outcome, 'escalated')
+    assert.equal(needsText.escalationReason, 'needs_text')
+    assert.equal(needsText.escalationDetail?.targetRef, 'e2')
+    assert.equal(helper.acts.length, 0)
+
+    // Escalation: low confidence does not dispatch.
+    drivePlan = [{ status: 'continue', statusScore: 0.95, action: 'click', actionScore: 0.95, target: 'e2', targetScore: 0.42 }]
+    const lowConf = await rt.session.drive(ALICE, { window: 11, goal: 'Click unclear icon', settleMs: 0 })
+    assert.equal(lowConf.ok, false)
+    assert.equal(lowConf.outcome, 'escalated')
+    assert.equal(lowConf.escalationReason, 'low_confidence')
+    assert.equal(helper.acts.length, 0)
+
+    // Escalation: stale generation fence mid-flight aborts before acting.
+    triggerFenceOnNextDecision = true
+    drivePlan = [{ status: 'continue', statusScore: 0.96, action: 'click', actionScore: 0.96, target: 'e2', targetScore: 0.96 }]
+    const staleDrive = await rt.session.drive(ALICE, { window: 11, goal: 'Click Appearance', settleMs: 0 })
+    assert.equal(staleDrive.ok, false)
+    assert.equal(staleDrive.outcome, 'escalated')
+    assert.equal(staleDrive.escalationReason, 'stale_decision')
+    assert.equal(helper.acts.length, 0)
+
+    // Escalation: two unchanged steps trigger no_progress.
+    helper.onAct = undefined
+    drivePlan = [
+      { status: 'continue', statusScore: 0.95, action: 'click', actionScore: 0.95, target: 'e2', targetScore: 0.95 },
+      { status: 'continue', statusScore: 0.95, action: 'click', actionScore: 0.95, target: 'e2', targetScore: 0.95 },
+      { status: 'continue', statusScore: 0.95, action: 'click', actionScore: 0.95, target: 'e2', targetScore: 0.95 },
+    ]
+    const stalled = await rt.session.drive(ALICE, { window: 11, goal: 'Stuck button', maxSteps: 5, settleMs: 0 })
+    assert.equal(stalled.ok, false)
+    assert.equal(stalled.outcome, 'escalated')
+    assert.equal(stalled.escalationReason, 'no_progress')
+    assert.equal(stalled.stepsExecuted, 2)
+
+    await rt.session.close()
   } finally {
     await mock.close()
     rmSync(dir, { recursive: true, force: true })

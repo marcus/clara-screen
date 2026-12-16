@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
-import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
+import { axLine, countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, clickRefusal, dialogChanged, pagePoint, replyTaken, sentPartWay, untilStopped } from '../capabilities/cdp-backend.ts'
 import { modifierFlags, parseKeys, typedTextLimit } from '../capabilities/cdp-keys.ts'
 import type { CdpBackend, PageFrame, PageSent } from '../capabilities/cdp-backend.ts'
@@ -47,7 +47,7 @@ import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIn
 import { refuseNamedHost, refuseWrittenHost, shownHost, webAddress, type AddressProbe } from './web-address.ts'
 import { keptName, keptPath, keptSentence } from './act-audit.ts'
 import type { CheckedRoute } from './router.ts'
-import type { AfterShot, Changed, ChangedLines, DecisionPick, DecisionTimings, Intent, IntentResult, OpenedWindow, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
+import type { AfterShot, Changed, ChangedLines, DecisionPick, DecisionScrollCheck, DecisionScrollChoice, DecisionTimings, Intent, IntentResult, OpenedWindow, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 import { diffOutlines, fitChanged, topLines, type OutlineRead } from './outline-diff.ts'
 
 export interface SessionOptions {
@@ -623,6 +623,111 @@ export interface DecideResult {
   usage?: DecisionUsage
   timings: DecisionTimings
 }
+
+export interface BatchGuardOptions {
+  /** Also attach a window screenshot to the mid-batch check (default false: text-only AX diff first). */
+  visual?: boolean
+  /** Brief description of the overall goal of the batch. */
+  goal?: string
+  /** Minimum `plan_stale` noul probability required to abort the remaining steps (default 0.8). */
+  threshold?: number
+  model?: string
+  localOnly?: boolean
+  timeoutMs?: number
+}
+
+export interface BatchGuardCheck {
+  afterStep: number
+  nextStep: number
+  window: number
+  stepDone?: number
+  planStale?: number
+  stale: boolean
+  fenceStale?: true
+  threshold: number
+  model: string
+  dialect: DecisionDialect
+  locality: DecisionLocality
+  frameHash?: string
+  unchanged?: boolean
+  usage?: DecisionUsage
+  timings: DecisionTimings
+  /** Latest AX outline read for this window, reused as baseline for the next guard check. */
+  axText?: string
+}
+
+export type DriveEscalationReason =
+  | 'needs_text'
+  | 'blocked'
+  | 'impossible'
+  | 'low_confidence'
+  | 'no_progress'
+  | 'stale_decision'
+  | 'blocker'
+  | 'action_failed'
+
+export interface DriveOptions {
+  window: number
+  /** Short navigation sub-goal, e.g. "Open Appearance settings and enable Dark mode". */
+  goal: string
+  /** Hard cap on executed actions (default 8, max 25). */
+  maxSteps?: number
+  /** Minimum probability/confidence to accept a decision (default 0.8). */
+  threshold?: number
+  /** Include an annotated window screenshot on each step (default true when endpoint supports images and pixels are allowed). */
+  includeShot?: boolean
+  /** Pause in ms after each action before re-observing (default 120, max 2000). */
+  settleMs?: number
+  model?: string
+  localOnly?: boolean
+  timeoutMs?: number
+  signal?: AbortSignal
+}
+
+export interface DriveStepRecord {
+  step: number
+  status: string
+  statusScore?: number
+  action: string
+  actionScore?: number
+  targetRef?: string
+  targetScore?: number
+  targetSource?: 'ax' | 'ocr'
+  executed: boolean
+  methodUsed?: string
+  effect?: string
+  frameHash?: string
+  unchanged?: boolean
+  ocrFallback?: boolean
+  ocrCached?: boolean
+  timings: DecisionTimings
+}
+
+export interface DriveResult {
+  ok: boolean
+  outcome: 'done' | 'escalated' | 'max_steps' | 'cancelled'
+  escalationReason?: DriveEscalationReason
+  escalationDetail?: Record<string, unknown>
+  window: number
+  goal: string
+  model?: string
+  dialect?: DecisionDialect
+  locality?: DecisionLocality
+  stepsExecuted: number
+  steps: DriveStepRecord[]
+  totalMs: number
+  totalObserveMs: number
+  totalDecideMs: number
+  totalActMs: number
+  usage?: DecisionUsage
+}
+
+const SPARSE_AX_THRESHOLD = 5
+const OCR_CACHE_MAX = 64
+const DRIVE_DEFAULT_MAX_STEPS = 8
+const DRIVE_MAX_STEPS_LIMIT = 25
+const DRIVE_DEFAULT_SETTLE_MS = 120
+const DRIVE_MAX_SETTLE_MS = 2000
 export interface ReadTextOptions {
   window: number
   /** Only this part of the window: in window points from its top left, or, with a shot id, in the pixels of that earlier look. The boxes come back in the space the crop was given in. */
@@ -1800,6 +1905,8 @@ export class DesktopSession {
   private localDecisionBundles: Set<string>
   /** Last full-window frameHash seen per `${callerId}:${window}` for change-gated looks and decisions. */
   private lastFrameHash = new Map<string, string>()
+  /** Cached Vision OCR lines keyed by `${callerId}:${window}` and invalidated whenever `frameHash` or `generation` changes. */
+  private ocrCache = new Map<string, { frameHash: string; generation?: number; lines: TextRow[] }>()
   /** Monotonic fence bumped per window (and globally via `globalDecisionFence`) on stop, window change, or scroll. */
   private decisionFences = new Map<number, number>()
   private globalDecisionFence = 0
@@ -4099,18 +4206,86 @@ export class DesktopSession {
     }
   }
 
+  private async readTextCached(
+    caller: Caller,
+    info: WindowInfo,
+    frameHash: string | undefined,
+  ): Promise<{ lines: TextRow[]; cached: boolean } | undefined> {
+    if (info.window < 0 || !this.registry.helper) return undefined
+    const key = `${caller.id}:${info.window}`
+    if (frameHash) {
+      const hit = this.ocrCache.get(key)
+      if (hit && hit.frameHash === frameHash && (info.generation === undefined || hit.generation === undefined || hit.generation === info.generation)) {
+        return { lines: hit.lines, cached: true }
+      }
+    }
+    try {
+      const reply = await this.registry.helper.readText({ window: info.window, agent: caller })
+      if (frameHash) {
+        this.ocrCache.delete(key)
+        this.ocrCache.set(key, { frameHash, ...(info.generation !== undefined ? { generation: info.generation } : {}), lines: reply.lines })
+        while (this.ocrCache.size > OCR_CACHE_MAX) {
+          const oldest = this.ocrCache.keys().next().value
+          if (oldest !== undefined) this.ocrCache.delete(oldest)
+          else break
+        }
+      }
+      return { lines: reply.lines, cached: false }
+    } catch {
+      return undefined
+    }
+  }
+
+  private async sparseOcrCandidates(
+    caller: Caller,
+    info: WindowInfo,
+    axCount: number,
+    frameHash: string | undefined,
+    maxCandidates: number,
+  ): Promise<{ candidates: { ref: string; line: string; point: Point }[]; cached: boolean } | undefined> {
+    if (axCount >= SPARSE_AX_THRESHOLD || info.window < 0 || maxCandidates <= 0) return undefined
+    if (info.frame.width <= 0 || info.frame.height <= 0) return undefined
+    const ocr = await this.readTextCached(caller, info, frameHash)
+    if (!ocr || ocr.lines.length === 0) return undefined
+    const candidates: { ref: string; line: string; point: Point }[] = []
+    for (const [text, x, y, width, height] of ocr.lines) {
+      if (candidates.length >= maxCandidates) break
+      const clean = text.trim()
+      if (!clean || !(width > 0) || !(height > 0)) continue
+      const idx = candidates.length + 1
+      const ref = `ocr_${idx}`
+      candidates.push({
+        ref,
+        line: `${ref} text ${JSON.stringify(clean.slice(0, 120))} rect=(${Math.round(x)},${Math.round(y)},${Math.round(width)},${Math.round(height)})`,
+        point: { x: Math.round(x + width / 2), y: Math.round(y + height / 2) },
+      })
+    }
+    return { candidates, cached: ocr.cached }
+  }
+
+  private decisionCandidatesFromText(axText: string, max = 250): { ref: string; line: string }[] {
+    const nodes = parseAxText(axText)
+    const keep = nodes.filter(n => {
+      if (n.ref === 'e1' || n.role === 'AXWindow' || n.role === 'AXApplication') return false
+      return Boolean(n.label || n.value || n.role !== 'AXGroup')
+    })
+    return keep.slice(0, max).map(n => ({ ref: n.ref, line: axLine(n) }))
+  }
+
   /**
-   * Disambiguate or select one AX ref from candidate lines using the optional decision backend (with an annotated
-   * screenshot when pixels are allowed and the endpoint accepts images). Drops stale replies if the fence moved.
+   * Disambiguate or select one AX ref (or sparse-AX OCR candidate) from candidate lines using the optional decision
+   * backend (with an annotated screenshot when pixels are allowed and the endpoint accepts images). Drops stale
+   * replies if the fence moved.
    */
   private async decideTargetFor(
     caller: Caller,
     info: WindowInfo,
-    input: { window: number; description: string; candidates: readonly { ref: string; line: string }[]; threshold?: number; annotate?: boolean },
+    input: { window: number; description: string; candidates: readonly { ref: string; line: string }[]; threshold?: number; annotate?: boolean; allowOcr?: boolean },
     approved?: Set<ActionClass>,
   ): Promise<DecisionPick | undefined> {
     const decision = this.registry.decision
-    if (!decision?.configured || input.candidates.length === 0) return undefined
+    const allowOcr = input.allowOcr !== false
+    if (!decision?.configured || (input.candidates.length === 0 && !allowOcr)) return undefined
     const health = await decision.health()
     if (!health.available) return undefined
 
@@ -4118,23 +4293,42 @@ export class DesktopSession {
     const observeStart = this.now()
     let image: DecisionImage | undefined
     let unchanged: boolean | undefined
+    let frameHash: string | undefined
     const supportsImages = health.detail?.supportsImages !== false
     const pixelsAllowed = approved?.has('observe.pixels') || this.policy.evaluate({
       caller, actionClass: 'observe.pixels',
       ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false,
     }).effect === 'allow'
-    if (supportsImages && pixelsAllowed && input.annotate !== false) {
+    const wantOcr = allowOcr && input.candidates.length < SPARSE_AX_THRESHOLD && pixelsAllowed && info.window >= 0
+    if ((supportsImages && pixelsAllowed && input.annotate !== false) || wantOcr) {
       try {
-        const look = await this.takeLook(caller, { window: info.window, annotate: true }, undefined, { approved, trackFrameHash: false })
+        const look = await this.takeLook(caller, { window: info.window, ...(supportsImages && input.annotate !== false ? { annotate: true } : {}) }, undefined, { approved, trackFrameHash: false })
         unchanged = look.unchanged
-        image = await this.readImageForDecision(look.path)
+        frameHash = look.frameHash
+        if (supportsImages && input.annotate !== false) image = await this.readImageForDecision(look.path)
       } catch { /* fall back to text-only candidate selection if capture fails */ }
     }
-    const observeMs = Math.max(0, this.now() - observeStart)
 
-    const capped = input.candidates.slice(0, 253)
+    const ocrPoints = new Map<string, Point>()
+    let ocrFallback = false
+    let ocrCached: boolean | undefined
+    const combined: { ref: string; line: string }[] = [...input.candidates.slice(0, 253)]
+    if (wantOcr) {
+      const ocr = await this.sparseOcrCandidates(caller, info, input.candidates.length, frameHash, Math.max(0, 253 - combined.length))
+      if (ocr && ocr.candidates.length > 0) {
+        ocrFallback = true
+        ocrCached = ocr.cached
+        for (const c of ocr.candidates) {
+          combined.push({ ref: c.ref, line: c.line })
+          ocrPoints.set(c.ref, c.point)
+        }
+      }
+    }
+    const observeMs = Math.max(0, this.now() - observeStart)
+    if (combined.length === 0) return undefined
+
     const criteria: Record<string, string> = {}
-    for (const c of capped) criteria[c.ref] = c.line.slice(0, 200)
+    for (const c of combined) criteria[c.ref] = c.line.slice(0, 200)
     criteria.none = 'None of the listed elements match the requested target'
     criteria.need_scroll = 'The requested target is not visible here and requires scrolling'
 
@@ -4142,7 +4336,8 @@ export class DesktopSession {
       state: {
         window: { window: info.window, ...(info.app ? { app: info.app } : {}), ...(info.title ? { title: info.title } : {}) },
         target: input.description,
-        candidates: capped.map(c => c.line),
+        candidates: combined.map(c => c.line),
+        ...(ocrFallback ? { ocrFallback: true } : {}),
       },
       ...(image ? { images: [image] } : {}),
       questions: {
@@ -4161,10 +4356,12 @@ export class DesktopSession {
     const probability = probMap?.[choice]
     const score = probability ?? ans?.confidence
     const threshold = input.threshold ?? 0.8
-    const validRef = choice !== 'none' && choice !== 'need_scroll' && capped.some(c => c.ref === choice) && score !== undefined && score >= threshold
+    const validRef = choice !== 'none' && choice !== 'need_scroll' && combined.some(c => c.ref === choice) && score !== undefined && score >= threshold
+    const ocrPoint = validRef ? ocrPoints.get(choice) : undefined
     const timings: DecisionTimings = { observeMs, decideMs: res.latencyMs }
     return {
-      ...(validRef ? { ref: choice } : {}),
+      ...(validRef ? { ref: choice, source: ocrPoint ? ('ocr' as const) : ('ax' as const), ...(ocrPoint ? { point: ocrPoint } : {}) } : {}),
+      ...(ocrFallback ? { ocrFallback: true, ...(ocrCached !== undefined ? { ocrCached } : {}) } : {}),
       choice,
       ...(ans?.confidence !== undefined ? { confidence: ans.confidence } : {}),
       ...(probability !== undefined ? { probability } : {}),
@@ -4173,6 +4370,563 @@ export class DesktopSession {
       locality: res.locality,
       ...(unchanged !== undefined ? { unchanged } : {}),
       timings,
+    }
+  }
+
+  /**
+   * Visual/semantic scroll checker for `scroll_until` with `visual`. Uses frame-hash change gating to skip redundant
+   * decision calls when consecutive frames are identical, and enforces the generation fence.
+   */
+  private async decideScrollFor(
+    caller: Caller,
+    info: WindowInfo,
+    input: { window: number; description: string; step: number; direction?: 'down' | 'up'; lastFrameHash?: string; threshold?: number },
+    approved?: Set<ActionClass>,
+  ): Promise<DecisionScrollCheck | undefined> {
+    const decision = this.registry.decision
+    if (!decision?.configured) return undefined
+    const health = await decision.health()
+    if (!health.available) return undefined
+    if (health.detail?.supportsImages === false) {
+      throw new ScreenRefusal('decision_unavailable', 'visual scroll_until requires a decision endpoint that supports images', { retryable: false, detail: { reason: 'images_unsupported' } })
+    }
+    await this.authorize(caller, 'observe.pixels', info, undefined, undefined, approved)
+
+    const fenceBefore = this.decisionFenceOf(info.window)
+    const observeStart = this.now()
+    const look = await this.takeLook(caller, { window: info.window }, undefined, { approved, trackFrameHash: false })
+    if (input.step > 0 && look.frameHash && input.lastFrameHash && look.frameHash === input.lastFrameHash) {
+      return {
+        unchanged: true,
+        frameHash: look.frameHash,
+        timings: { observeMs: Math.max(0, this.now() - observeStart), decideMs: 0 },
+      }
+    }
+    const image = await this.readImageForDecision(look.path)
+    const observeMs = Math.max(0, this.now() - observeStart)
+
+    const res = await decision.decide({
+      state: {
+        window: { window: info.window, ...(info.app ? { app: info.app } : {}), ...(info.title ? { title: info.title } : {}) },
+        target: input.description,
+        step: input.step,
+        preferredDirection: input.direction ?? 'down',
+      },
+      images: [image],
+      questions: {
+        scroll_state: {
+          type: 'choice',
+          instructions: `Look at this window while scrolling for "${input.description}". Choose "found" if it is clearly visible now, "scroll_down" or "scroll_up" to keep looking, or "stuck" if the view cannot reach it.`,
+          criteria: {
+            found: `The target "${input.description}" is clearly visible in the current view`,
+            scroll_down: 'The target is not visible yet; scroll down to continue searching',
+            scroll_up: 'The target is not visible yet; scroll up to continue searching',
+            stuck: 'The scrollable view reached its limit or the target does not belong to this screen',
+          },
+        },
+      },
+    }, { localOnly: this.isLocalOnlyDecision(info) })
+
+    const timings: DecisionTimings = { observeMs, decideMs: res.latencyMs }
+    const ans = res.answers.scroll_state
+    const rawChoice = ans?.choice
+    const choice: DecisionScrollChoice = rawChoice === 'found' || rawChoice === 'scroll_down' || rawChoice === 'scroll_up' || rawChoice === 'stuck'
+      ? rawChoice
+      : (input.direction === 'up' ? 'scroll_up' : 'scroll_down')
+    const probMap = ans?.probabilities && !Array.isArray(ans.probabilities) ? ans.probabilities : undefined
+    const probability = probMap?.[choice]
+    const score = probability ?? ans?.confidence
+    const stale = this.decisionFenceOf(info.window) !== fenceBefore
+    return {
+      unchanged: false,
+      ...(look.frameHash ? { frameHash: look.frameHash } : {}),
+      choice,
+      ...(score !== undefined ? { score } : {}),
+      ...(ans?.confidence !== undefined ? { confidence: ans.confidence } : {}),
+      ...(probability !== undefined ? { probability } : {}),
+      model: res.model,
+      dialect: res.dialect,
+      locality: res.locality,
+      ...(stale ? { stale: true as const } : {}),
+      timings,
+    }
+  }
+
+  /**
+   * Fast mid-batch `step_done?` / `plan_stale?` check between planned batch steps. Runs text-only AX diff first,
+   * attaching a screenshot only when `visual: true` is requested.
+   */
+  async checkBatchGuard(
+    caller: Caller,
+    options: {
+      window: number
+      goal?: string
+      completedStep: { index: number; tool: string; summary: string; effect?: string }
+      nextStep: { index: number; tool: string; summary: string }
+      previousAx?: string
+      visual?: boolean
+      threshold?: number
+      model?: string
+      localOnly?: boolean
+      timeoutMs?: number
+    },
+  ): Promise<BatchGuardCheck> {
+    const decision = this.registry.decision
+    if (!decision?.configured) {
+      throw new ScreenRefusal('decision_unavailable', 'batch guard requires a configured decision model endpoint', { retryable: false, detail: { reason: 'unconfigured' } })
+    }
+    const threshold = options.threshold ?? 0.8
+    if (!Number.isFinite(threshold) || threshold <= 0 || threshold > 1) {
+      throw new ScreenRefusal('bad_request', 'guard.threshold must be a number in (0, 1]')
+    }
+    const info = await this.windowInfo(options.window)
+    await this.authorize(caller, 'observe.ax', info)
+    if (options.visual === true) await this.authorize(caller, 'observe.pixels', info)
+
+    const fenceBefore = this.decisionFenceOf(info.window)
+    const observeStart = this.now()
+    let axText = ''
+    let lookResult: LookResult | undefined
+    let image: DecisionImage | undefined
+    const tasks: Promise<void>[] = [
+      this.readAx({ window: info.window, agent: caller, fresh: true, maxBytes: 16 * 1024 }).then(r => { axText = r.text }),
+    ]
+    if (options.visual === true) {
+      tasks.push(this.takeLook(caller, { window: info.window }, undefined, { trackFrameHash: false }).then(async r => {
+        lookResult = r
+        image = await this.readImageForDecision(r.path)
+      }))
+    }
+    await Promise.all(tasks)
+    const observeMs = Math.max(0, this.now() - observeStart)
+
+    let axDiff: { added: string[]; removed: string[]; unchanged: boolean } | undefined
+    if (options.previousAx !== undefined) {
+      const prevLines = new Set(options.previousAx.split('\n').map(l => l.trim()).filter(Boolean))
+      const currLines = axText.split('\n').map(l => l.trim()).filter(Boolean)
+      const currSet = new Set(currLines)
+      const added = currLines.filter(l => !prevLines.has(l)).slice(0, 40)
+      const removed = [...prevLines].filter(l => !currSet.has(l)).slice(0, 40)
+      axDiff = { added, removed, unchanged: added.length === 0 && removed.length === 0 }
+    }
+
+    const res = await decision.decide({
+      ...(options.model ? { model: options.model } : {}),
+      state: {
+        window: { window: info.window, ...(info.app ? { app: info.app } : {}), ...(info.title ? { title: info.title } : {}) },
+        ...(options.goal ? { goal: options.goal } : {}),
+        completedStep: options.completedStep,
+        nextStep: options.nextStep,
+        ...(axDiff ? { axDiff } : {}),
+        ax: axText.slice(0, 8192),
+      },
+      ...(image ? { images: [image] } : {}),
+      questions: {
+        step_done: {
+          type: 'noul',
+          instructions: `Did step ${options.completedStep.index} (${options.completedStep.summary}) leave the UI in a valid state so the planned batch can proceed to step ${options.nextStep.index} (${options.nextStep.summary})?`,
+        },
+        plan_stale: {
+          type: 'noul',
+          instructions: `Has the UI diverged (unexpected modal, error banner, wrong screen, or missing next target) such that running step ${options.nextStep.index} (${options.nextStep.summary}) would now be wrong or unsafe?`,
+        },
+      },
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    }, { localOnly: this.isLocalOnlyDecision(info, options.localOnly) })
+
+    const fenceStale = this.decisionFenceOf(info.window) !== fenceBefore
+    const stepDone = res.answers.step_done?.noul
+    const planStale = res.answers.plan_stale?.noul
+    const stale = fenceStale || (planStale !== undefined && planStale >= threshold)
+    const timings: DecisionTimings = { observeMs, decideMs: res.latencyMs }
+
+    this.record('screen.batch_guard', caller, {
+      actionClass: options.visual === true ? 'observe.pixels' : 'observe.ax',
+      ...(info.bundle ? { bundle: info.bundle } : {}),
+      effect: 'ok',
+      detail: {
+        window: info.window,
+        afterStep: options.completedStep.index,
+        nextStep: options.nextStep.index,
+        stale,
+        ...(fenceStale ? { fenceStale: true } : {}),
+        ...(stepDone !== undefined ? { stepDone } : {}),
+        ...(planStale !== undefined ? { planStale } : {}),
+        model: res.model,
+        dialect: res.dialect,
+        locality: res.locality,
+        timings,
+      },
+    })
+
+    return {
+      afterStep: options.completedStep.index,
+      nextStep: options.nextStep.index,
+      window: info.window,
+      ...(stepDone !== undefined ? { stepDone } : {}),
+      ...(planStale !== undefined ? { planStale } : {}),
+      stale,
+      ...(fenceStale ? { fenceStale: true as const } : {}),
+      threshold,
+      model: res.model,
+      dialect: res.dialect,
+      locality: res.locality,
+      ...(lookResult?.frameHash ? { frameHash: lookResult.frameHash } : {}),
+      ...(lookResult?.unchanged !== undefined ? { unchanged: lookResult.unchanged } : {}),
+      ...(res.usage ? { usage: res.usage } : {}),
+      timings,
+      axText,
+    }
+  }
+
+  /**
+   * Bounded decision-model micro-loop (`desktop_drive`): executes short step-capped navigation sub-goals using one
+   * batched forward pass per step (`status` + `action` + `target_ref`), with sparse-AX auto-OCR fallback, frame-hash
+   * progress checks, generation fencing, and immediate escalation on `needs_text`, `blocked`, `low_confidence`, or
+   * `no_progress`.
+   */
+  async drive(caller: Caller, options: DriveOptions): Promise<DriveResult> {
+    const started = this.now()
+    if (typeof options.goal !== 'string' || !options.goal.trim()) {
+      throw new ScreenRefusal('bad_request', 'drive needs a non-empty goal string')
+    }
+    const maxSteps = options.maxSteps ?? DRIVE_DEFAULT_MAX_STEPS
+    if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > DRIVE_MAX_STEPS_LIMIT) {
+      throw new ScreenRefusal('bad_request', `maxSteps must be an integer between 1 and ${DRIVE_MAX_STEPS_LIMIT}`)
+    }
+    const threshold = options.threshold ?? 0.8
+    if (!Number.isFinite(threshold) || threshold <= 0 || threshold > 1) {
+      throw new ScreenRefusal('bad_request', 'threshold must be a number in (0, 1]')
+    }
+    const settleMs = options.settleMs ?? DRIVE_DEFAULT_SETTLE_MS
+    if (!Number.isFinite(settleMs) || settleMs < 0 || settleMs > DRIVE_MAX_SETTLE_MS) {
+      throw new ScreenRefusal('bad_request', `settleMs must be between 0 and ${DRIVE_MAX_SETTLE_MS}`)
+    }
+
+    const decision = this.registry.decision
+    if (!decision?.configured) {
+      throw new ScreenRefusal('decision_unavailable', 'no decision model endpoint is configured', { retryable: false, detail: { reason: 'unconfigured' } })
+    }
+    const health = await decision.health()
+    if (!health.available) {
+      throw new ScreenRefusal('decision_unavailable', `decision model is not reachable (${health.reason ?? 'unknown'})`, { retryable: true, detail: { reason: health.reason ?? 'unavailable' } })
+    }
+
+    this.refuseStopped(caller)
+    const info = await this.windowInfo(options.window)
+    const approved = new Set<ActionClass>()
+    await this.authorize(caller, 'observe.ax', info, undefined, undefined, approved)
+    await this.authorize(caller, this.actClass(info, false), info, undefined, undefined, approved)
+
+    const supportsImages = health.detail?.supportsImages !== false
+    let useShot = false
+    if (options.includeShot === true) {
+      if (!supportsImages) {
+        throw new ScreenRefusal('decision_unavailable', 'includeShot: true requires a decision endpoint that supports images', { retryable: false, detail: { reason: 'images_unsupported' } })
+      }
+      await this.authorize(caller, 'observe.pixels', info, undefined, undefined, approved)
+      useShot = true
+    }
+    const pixelsAllowed = approved.has('observe.pixels') || this.policy.evaluate({
+      caller, actionClass: 'observe.pixels',
+      ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false,
+    }).effect === 'allow'
+    if (options.includeShot !== false && supportsImages && pixelsAllowed && !useShot) {
+      approved.add('observe.pixels')
+      useShot = true
+    }
+
+    const stopHeard = this.stopWatch(caller)
+    const lease = await this.lease(caller, info.window)
+    const steps: DriveStepRecord[] = []
+    let stepsExecuted = 0
+    let totalObserveMs = 0
+    let totalDecideMs = 0
+    let totalActMs = 0
+    let inputTokens = 0
+    let outputTokens = 0
+    let sawUsage = false
+    let lastModel: string | undefined
+    let lastDialect: DecisionDialect | undefined
+    let lastLocality: DecisionLocality | undefined
+    let lastAx = ''
+    let lastFrameHash: string | undefined
+    let noProgressCount = 0
+
+    const finish = (
+      outcome: DriveResult['outcome'],
+      escalationReason?: DriveEscalationReason,
+      escalationDetail?: Record<string, unknown>,
+    ): DriveResult => {
+      const totalMs = Math.max(0, this.now() - started)
+      const usage: DecisionUsage | undefined = sawUsage ? { inputTokens, ...(outputTokens > 0 ? { outputTokens } : {}) } : undefined
+      this.record('screen.drive', caller, {
+        actionClass: this.actClass(info, false),
+        ...(info.bundle ? { bundle: info.bundle } : {}),
+        effect: outcome === 'done' ? 'ok' : 'refused',
+        ...(escalationReason ? { reason: escalationReason } : {}),
+        detail: {
+          window: info.window, outcome, stepsExecuted,
+          ...(lastModel ? { model: lastModel, dialect: lastDialect, locality: lastLocality } : {}),
+          totalMs, totalObserveMs, totalDecideMs, totalActMs,
+          ...(usage ? { usage } : {}),
+        },
+      })
+      return {
+        ok: outcome === 'done',
+        outcome,
+        ...(escalationReason ? { escalationReason } : {}),
+        ...(escalationDetail ? { escalationDetail } : {}),
+        window: info.window,
+        goal: options.goal,
+        ...(lastModel ? { model: lastModel, dialect: lastDialect, locality: lastLocality } : {}),
+        stepsExecuted,
+        steps,
+        totalMs,
+        totalObserveMs,
+        totalDecideMs,
+        totalActMs,
+        ...(usage ? { usage } : {}),
+      }
+    }
+
+    try {
+      // Allow up to `maxSteps` executed actions plus one final observation/check pass after step `maxSteps` to confirm `done`.
+      for (let step = 0; step <= maxSteps; step++) {
+        if (options.signal?.aborted) return finish('cancelled')
+        const stopped = stopHeard(false)
+        if (stopped) return finish('escalated', 'blocker', { code: stopped.code, message: stopped.message })
+
+        const fenceBefore = this.decisionFenceOf(info.window)
+        const observeStart = this.now()
+        let axText = ''
+        let image: DecisionImage | undefined
+        let frameHash: string | undefined
+        let unchanged: boolean | undefined
+
+        const obsTasks: Promise<void>[] = [
+          this.readAx({ window: info.window, agent: caller, fresh: true, maxBytes: 24 * 1024 }).then(r => { axText = r.text }),
+        ]
+        if (useShot) {
+          obsTasks.push(this.takeLook(caller, { window: info.window, annotate: true }, undefined, { approved, trackFrameHash: false }).then(async r => {
+            frameHash = r.frameHash
+            if (lastFrameHash !== undefined && frameHash !== undefined) unchanged = frameHash === lastFrameHash
+            image = await this.readImageForDecision(r.path)
+          }))
+        }
+        await Promise.all(obsTasks)
+
+        const axCandidates = this.decisionCandidatesFromText(axText, 250)
+        const ocrPoints = new Map<string, Point>()
+        let ocrFallback = false
+        let ocrCached: boolean | undefined
+        const candidates: { ref: string; line: string }[] = [...axCandidates]
+        if (axCandidates.length < SPARSE_AX_THRESHOLD && pixelsAllowed && info.window >= 0) {
+          if (!frameHash) {
+            try {
+              const look = await this.takeLook(caller, { window: info.window }, undefined, { approved, trackFrameHash: false })
+              frameHash = look.frameHash
+              if (lastFrameHash !== undefined && frameHash !== undefined) unchanged = frameHash === lastFrameHash
+            } catch { /* proceed with uncached OCR if look fails */ }
+          }
+          const ocr = await this.sparseOcrCandidates(caller, info, axCandidates.length, frameHash, Math.max(0, 250 - candidates.length))
+          if (ocr && ocr.candidates.length > 0) {
+            ocrFallback = true
+            ocrCached = ocr.cached
+            for (const c of ocr.candidates) {
+              candidates.push({ ref: c.ref, line: c.line })
+              ocrPoints.set(c.ref, c.point)
+            }
+          }
+        }
+        const observeMs = Math.max(0, this.now() - observeStart)
+        totalObserveMs += observeMs
+
+        if (step > 0) {
+          const stateUnchanged = axText === lastAx && (frameHash === undefined || frameHash === lastFrameHash)
+          noProgressCount = stateUnchanged ? noProgressCount + 1 : 0
+          if (noProgressCount >= 2) {
+            return finish('escalated', 'no_progress', { step, message: 'two consecutive actions produced no observable AX or frame change' })
+          }
+        }
+
+        const targetCriteria: Record<string, string> = {}
+        for (const c of candidates) targetCriteria[c.ref] = c.line.slice(0, 200)
+        targetCriteria.none = 'No element needs to be clicked (goal is done, blocked, or action is scroll/back)'
+
+        const questions: Record<string, DecisionQuestion> = {
+          status: {
+            type: 'choice',
+            instructions: `Evaluate progress toward the goal: "${options.goal}". Choose "done" if already achieved, "continue" if another navigation action is needed, "needs_text" if free-form text entry is required, "blocked" if an unexpected dialog/error/login blocks progress, or "impossible" if unreachable.`,
+            criteria: {
+              done: 'The goal has been achieved on screen right now',
+              continue: 'More navigation actions are needed to achieve the goal',
+              needs_text: 'Achieving the goal requires typing or authoring text into a field',
+              blocked: 'An unexpected modal, error banner, permission prompt, or login blocks progress',
+              impossible: 'The goal cannot be reached from this window',
+            },
+          },
+          action: {
+            type: 'choice',
+            instructions: `Choose the single next navigation action toward "${options.goal}", or "none" if status is not "continue".`,
+            criteria: {
+              click: 'Click or press the chosen target_ref element',
+              scroll_down: 'Scroll down in the window to reveal more elements',
+              scroll_up: 'Scroll up in the window to reveal earlier elements',
+              back: 'Press Escape to dismiss a popover or navigate back',
+              none: 'No action needed',
+            },
+          },
+          ...(candidates.length > 0 ? {
+            target_ref: {
+              type: 'choice',
+              instructions: `If action is "click" (or status is "needs_text"), select the element ref to act on; otherwise choose "none".`,
+              criteria: targetCriteria,
+            },
+          } : {}),
+        }
+
+        const res = await decision.decide({
+          ...(options.model ? { model: options.model } : {}),
+          state: {
+            window: { window: info.window, ...(info.app ? { app: info.app } : {}), ...(info.title ? { title: info.title } : {}) },
+            goal: options.goal,
+            step,
+            maxSteps,
+            history: steps.slice(-6).map(s => ({ step: s.step, action: s.action, ...(s.targetRef ? { targetRef: s.targetRef } : {}), ...(s.effect ? { effect: s.effect } : {}) })),
+            candidates: candidates.map(c => c.line),
+            ...(ocrFallback ? { ocrFallback: true } : {}),
+            ax: axText.slice(0, 8192),
+          },
+          ...(image ? { images: [image] } : {}),
+          questions,
+          ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        }, { localOnly: this.isLocalOnlyDecision(info, options.localOnly), ...(options.signal ? { signal: options.signal } : {}) })
+
+        totalDecideMs += res.latencyMs
+        lastModel = res.model
+        lastDialect = res.dialect
+        lastLocality = res.locality
+        if (res.usage) {
+          sawUsage = true
+          inputTokens += res.usage.inputTokens ?? 0
+          outputTokens += res.usage.outputTokens ?? 0
+        }
+
+        const scoreOf = (ans?: DecisionAnswer): { choice: string; score?: number } => {
+          const choice = ans?.choice ?? 'none'
+          const probs = ans?.probabilities && !Array.isArray(ans.probabilities) ? ans.probabilities : undefined
+          return { choice, score: probs?.[choice] ?? ans?.confidence }
+        }
+        const st = scoreOf(res.answers.status)
+        const actChoice = scoreOf(res.answers.action)
+        const tgt = scoreOf(res.answers.target_ref)
+        const validTarget = tgt.choice !== 'none' && candidates.some(c => c.ref === tgt.choice)
+        const targetSource: 'ax' | 'ocr' | undefined = validTarget ? (ocrPoints.has(tgt.choice) ? 'ocr' : 'ax') : undefined
+
+        const record: DriveStepRecord = {
+          step,
+          status: st.choice,
+          ...(st.score !== undefined ? { statusScore: st.score } : {}),
+          action: actChoice.choice,
+          ...(actChoice.score !== undefined ? { actionScore: actChoice.score } : {}),
+          ...(validTarget ? { targetRef: tgt.choice, targetSource } : {}),
+          ...(tgt.score !== undefined ? { targetScore: tgt.score } : {}),
+          executed: false,
+          ...(frameHash ? { frameHash } : {}),
+          ...(unchanged !== undefined ? { unchanged } : {}),
+          ...(ocrFallback ? { ocrFallback: true, ...(ocrCached !== undefined ? { ocrCached } : {}) } : {}),
+          timings: { observeMs, decideMs: res.latencyMs },
+        }
+        steps.push(record)
+
+        if (this.decisionFenceOf(info.window) !== fenceBefore) {
+          return finish('escalated', 'stale_decision', { step, message: 'window changed or stopped while decision call was in flight' })
+        }
+
+        if (st.choice === 'done' && st.score !== undefined && st.score >= threshold) {
+          return finish('done')
+        }
+        if (st.choice === 'needs_text' || st.choice === 'blocked' || st.choice === 'impossible') {
+          return finish('escalated', st.choice, {
+            step,
+            ...(validTarget ? { targetRef: tgt.choice, targetSource } : {}),
+            ...(st.score !== undefined ? { score: st.score } : {}),
+          })
+        }
+        if (step === maxSteps) {
+          return finish('max_steps')
+        }
+        if (st.choice !== 'continue' || st.score === undefined || st.score < threshold) {
+          return finish('escalated', 'low_confidence', { step, field: 'status', choice: st.choice, score: st.score, threshold })
+        }
+        if (actChoice.choice === 'none' || actChoice.score === undefined || actChoice.score < threshold) {
+          return finish('escalated', 'low_confidence', { step, field: 'action', choice: actChoice.choice, score: actChoice.score, threshold })
+        }
+        if (actChoice.choice === 'click' && (!validTarget || tgt.score === undefined || tgt.score < threshold)) {
+          return finish('escalated', 'low_confidence', { step, field: 'target_ref', choice: tgt.choice, score: tgt.score, threshold })
+        }
+
+        const actStart = this.now()
+        try {
+          let actRes: ActResult
+          if (actChoice.choice === 'click') {
+            const ocrPoint = ocrPoints.get(tgt.choice)
+            actRes = await this.act(caller, {
+              act: 'click',
+              window: info.window,
+              target: ocrPoint ? { point: ocrPoint } : { ref: tgt.choice },
+              method: ocrPoint ? 'event' : 'auto',
+            })
+          } else if (actChoice.choice === 'scroll_down' || actChoice.choice === 'scroll_up') {
+            actRes = await this.act(caller, {
+              act: 'scroll',
+              window: info.window,
+              dx: 0,
+              dy: actChoice.choice === 'scroll_down' ? 5 : -5,
+              method: 'event',
+            })
+          } else if (actChoice.choice === 'back') {
+            actRes = await this.act(caller, {
+              act: 'keys',
+              window: info.window,
+              keys: ['escape'],
+              method: 'auto',
+            })
+          } else {
+            return finish('escalated', 'low_confidence', { step, field: 'action', choice: actChoice.choice })
+          }
+          const dispatchMs = Math.max(0, this.now() - actStart)
+          totalActMs += dispatchMs
+          record.executed = true
+          record.methodUsed = actRes.methodUsed
+          record.effect = actRes.effect
+          record.timings.dispatchMs = dispatchMs
+          stepsExecuted += 1
+
+          if (actRes.blockedBy) {
+            return finish('escalated', 'blocker', { step, blockedBy: actRes.blockedBy })
+          }
+        } catch (error) {
+          const dispatchMs = Math.max(0, this.now() - actStart)
+          totalActMs += dispatchMs
+          record.timings.dispatchMs = dispatchMs
+          const refusal = error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) }
+          const reason: DriveEscalationReason = error instanceof ScreenRefusal && ['stopped', 'user_active', 'locked', 'dialog_open'].includes(error.code) ? 'blocker' : 'action_failed'
+          return finish('escalated', reason, { step, error: refusal })
+        }
+
+        lastAx = axText
+        if (frameHash) lastFrameHash = frameHash
+        if (settleMs > 0) {
+          const appStart = this.now()
+          await pause(settleMs, options.signal)
+          record.timings.appResponseMs = Math.max(0, this.now() - appStart)
+        }
+      }
+      return finish('max_steps')
+    } finally {
+      if (stepsExecuted === 0) await this.giveBack(caller, lease)
     }
   }
 
@@ -5784,6 +6538,7 @@ export class DesktopSession {
       scrolled: () => { this.bumpDecisionFence(intent.window); for (const id of this.shots.noteScroll(intent.window, caller.id)) own.add(id) },
       ...(this.registry.decision?.configured ? {
         decideTarget: input => this.decideTargetFor(caller, info, input, approved),
+        decideScroll: input => this.decideScrollFor(caller, info, input, approved),
       } : {}),
       // A name is looked up before a route is asked for, so the tree is read before the first gate. A guarded
       // call reads it inside its route, and takes the foreground only where the target is known.
