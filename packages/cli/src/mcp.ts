@@ -589,7 +589,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
         goal: { type: 'string', description: 'Short navigation sub-goal to reach in this window.' },
         maxSteps: { type: 'integer', minimum: 1, maximum: 25, description: 'Max executed actions (default 8, max 25).' },
         threshold: { type: 'number', minimum: 0.01, maximum: 1, description: 'Min decision score to execute or accept done (default 0.8).' },
-        includeShot: { type: 'boolean', description: 'Attach an annotated screenshot each step (default true when supported).' },
+        includeShot: { type: 'boolean', description: 'true: always attach screenshot; false: text-only AX; omitted: auto (text-only on rich AX, screenshot on sparse AX or low confidence).' },
         settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Pause after each action before re-observing (default 120).' },
         model: { type: 'string', description: 'Override the configured decision model or alias.' },
         localOnly: { type: 'boolean', description: 'Restrict decision calls to local endpoints.' },

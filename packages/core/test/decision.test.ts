@@ -497,12 +497,12 @@ test('Phase 2: sparse-AX auto-OCR with frame-hash cache, visual scroll_until, mi
   let scrollSeq: { choice: string; score: number }[] = []
   let guardStaleProb = 0.05
   let drivePlan: { status: string; statusScore: number; action: string; actionScore: number; target: string; targetScore: number }[] = []
-  let triggerFenceOnNextDecision = false
+  let triggerFenceCount = 0
 
   const mock = await withMockHttp(req => {
     const body = JSON.parse(req.body) as { state: Record<string, unknown>; images?: string[]; questions: Record<string, { type: string; criteria?: Record<string, string> }> }
-    if (triggerFenceOnNextDecision) {
-      triggerFenceOnNextDecision = false
+    if (triggerFenceCount > 0) {
+      triggerFenceCount -= 1
       helper.emit({ event: 'window_changed', window: 11 })
     }
     if (mode === 'ocr' && body.questions.target_ref) {
@@ -732,9 +732,21 @@ test('Phase 2: sparse-AX auto-OCR with frame-hash cache, visual scroll_until, mi
     assert.equal(lowConf.escalationReason, 'low_confidence')
     assert.equal(helper.acts.length, 0)
 
-    // Escalation: stale generation fence mid-flight aborts before acting.
-    triggerFenceOnNextDecision = true
-    drivePlan = [{ status: 'continue', statusScore: 0.96, action: 'click', actionScore: 0.96, target: 'e2', targetScore: 0.96 }]
+    // Escalation: transient single fence move discards stale verdict and re-observes once; repeated fence moves escalate stale_decision.
+    triggerFenceCount = 1
+    drivePlan = [
+      { status: 'continue', statusScore: 0.96, action: 'click', actionScore: 0.96, target: 'e2', targetScore: 0.96 },
+      { status: 'done', statusScore: 0.97, action: 'none', actionScore: 0.97, target: 'none', targetScore: 0.97 },
+    ]
+    const transientDrive = await rt.session.drive(ALICE, { window: 11, goal: 'Click Appearance', settleMs: 0 })
+    assert.equal(transientDrive.ok, true, 'single transient fence move discards stale reply and re-observes cleanly')
+    assert.equal(helper.acts.length, 0, 'stale verdict before retry must never execute')
+
+    triggerFenceCount = 2
+    drivePlan = [
+      { status: 'continue', statusScore: 0.96, action: 'click', actionScore: 0.96, target: 'e2', targetScore: 0.96 },
+      { status: 'continue', statusScore: 0.96, action: 'click', actionScore: 0.96, target: 'e2', targetScore: 0.96 },
+    ]
     const staleDrive = await rt.session.drive(ALICE, { window: 11, goal: 'Click Appearance', settleMs: 0 })
     assert.equal(staleDrive.ok, false)
     assert.equal(staleDrive.outcome, 'escalated')
@@ -863,6 +875,102 @@ test('Phase 2 review invariants: no foreground scroll leak, OCR audit, --no-shot
     assert.equal(helper.acts.length, 1)
     await rt.session.close()
     await session.close()
+  } finally {
+    await mock.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Eval optimizations: deduplicated AX payload, passive readout split, and adaptive visual retry on low confidence', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cs-decision-opt-'))
+  const shotPath = join(dir, 'frame.png')
+  writeFileSync(shotPath, PNG_A)
+  const helper = new FakeHelper(shotPath)
+  helper.treeText = [
+    'e1 AXWindow "Calculator"',
+    '  e2 AXStaticText "Display" value="42"',
+    '  e3 AXButton "7" press (10,10 40x30)',
+    '  e4 AXButton "8" press (60,10 40x30)',
+    '  e5 AXButton "9" press (110,10 40x30)',
+    '  e6 AXButton "Multiply" press (160,10 40x30)',
+    '  e7 AXButton "Equals" press (210,10 40x30)',
+  ].join('\n')
+
+  const seenBodies: { state: Record<string, unknown>; images?: string[]; questions: Record<string, { criteria?: Record<string, string> }> }[] = []
+  let retryMode = false
+  const mock = await withMockHttp(req => {
+    const body = JSON.parse(req.body) as { state: Record<string, unknown>; images?: string[]; questions: Record<string, { criteria?: Record<string, string> }> }
+    seenBodies.push(body)
+    if (body.questions.status) {
+      if (retryMode && !body.images?.length) {
+        return {
+          body: {
+            model: 'systemone-gemini-2',
+            answers: {
+              status: { choice: 'continue', probabilities: { continue: 0.94 } },
+              action: { choice: 'click', probabilities: { click: 0.94 } },
+              target_ref: { choice: 'e3', probabilities: { e3: 0.55 } },
+            },
+          },
+        }
+      }
+      if (retryMode && body.images?.length) {
+        retryMode = false
+        return {
+          body: {
+            model: 'systemone-gemini-2',
+            answers: {
+              status: { choice: 'continue', probabilities: { continue: 0.96 } },
+              action: { choice: 'click', probabilities: { click: 0.96 } },
+              target_ref: { choice: 'e3', probabilities: { e3: 0.95 } },
+            },
+          },
+        }
+      }
+      return {
+        body: {
+          model: 'systemone-gemini-2',
+          answers: {
+            status: { choice: 'done', probabilities: { done: 0.97 } },
+            action: { choice: 'none', probabilities: { none: 0.97 } },
+            target_ref: { choice: 'none', probabilities: { none: 0.97 } },
+          },
+        },
+      }
+    }
+    return { body: { model: 'systemone-gemini-2', answers: {} } }
+  })
+
+  try {
+    const decision = new DecisionBackend({ endpoint: { url: `${mock.url}/v1/systemone`, model: 'systemone-gemini-2' } })
+    const rt = await createRuntime({ helper, decisionBackend: decision, shotsPath: 'off' })
+
+    // 1. Rich AX (>= 5 interactive buttons) with omitted includeShot runs fast text-only AX, zero captures, zero duplicated state.candidates/state.ax, and keeps AXStaticText in readout.
+    helper.captureCalls = 0
+    const fast = await rt.session.drive(ALICE, { window: 11, goal: 'Confirm display shows 42', settleMs: 0 })
+    assert.equal(fast.ok, true)
+    assert.equal(helper.captureCalls, 0)
+    const firstReq = seenBodies[0]!
+    assert.equal('candidates' in firstReq.state, false, 'candidates must not be duplicated in state')
+    assert.equal('ax' in firstReq.state, false, 'raw AX tree must not be duplicated in state')
+    assert.ok(Array.isArray(firstReq.state.elements) && (firstReq.state.elements as string[]).some(l => l.includes('value="42"')))
+    const critKeys = Object.keys(firstReq.questions.target_ref?.criteria ?? {})
+    assert.equal(critKeys.includes('e2'), false, 'passive AXStaticText must not pollute target_ref criteria')
+    assert.equal(critKeys.includes('e3'), true)
+
+    // 2. Adaptive visual retry: low-confidence text-only step automatically captures annotated screenshot and retries once before escalating.
+    retryMode = true
+    helper.captureCalls = 0
+    helper.acts = []
+    const adaptive = await rt.session.drive(ALICE, { window: 11, goal: 'Press 7', maxSteps: 2, settleMs: 0 })
+    assert.equal(adaptive.ok, true)
+    assert.equal(adaptive.stepsExecuted, 1)
+    assert.equal(helper.captureCalls, 1)
+    assert.equal(adaptive.steps[0]?.visualRetry, true)
+    assert.equal(adaptive.steps[0]?.shotUsed, true)
+    assert.deepEqual(helper.pressed.at(-1), 'e3')
+
+    await rt.session.close()
   } finally {
     await mock.close()
     rmSync(dir, { recursive: true, force: true })

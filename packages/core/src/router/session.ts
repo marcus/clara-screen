@@ -698,6 +698,8 @@ export interface DriveStepRecord {
   effect?: string
   frameHash?: string
   unchanged?: boolean
+  shotUsed?: boolean
+  visualRetry?: boolean
   ocrFallback?: boolean
   ocrCached?: boolean
   timings: DecisionTimings
@@ -724,6 +726,9 @@ export interface DriveResult {
 
 const SPARSE_AX_THRESHOLD = 5
 const OCR_CACHE_MAX = 64
+const PASSIVE_AX_ROLES: ReadonlySet<string> = new Set([
+  'AXStaticText', 'AXHeading', 'AXImage', 'AXScrollBar', 'AXRuler', 'AXRulerMarker', 'AXSplitter', 'AXValueIndicator', 'AXProgressIndicator', 'AXBusyIndicator',
+])
 const DRIVE_DEFAULT_MAX_STEPS = 8
 const DRIVE_MAX_STEPS_LIMIT = 25
 const DRIVE_DEFAULT_SETTLE_MS = 120
@@ -4269,13 +4274,56 @@ export class DesktopSession {
     return { candidates, cached: ocr.cached }
   }
 
-  private decisionCandidatesFromText(axText: string, max = 250): { ref: string; line: string }[] {
+  private splitAxForDecision(axText: string, maxCandidates = 250): { candidates: { ref: string; short: string; line: string }[]; elements: string[] } {
     const nodes = parseAxText(axText)
-    const keep = nodes.filter(n => {
-      if (n.ref === 'e1' || n.role === 'AXWindow' || n.role === 'AXApplication') return false
-      return Boolean(n.label || n.value || n.role !== 'AXGroup')
-    })
-    return keep.slice(0, max).map(n => ({ ref: n.ref, line: axLine(n) }))
+    const interactive: { ref: string; short: string; line: string }[] = []
+    const passive: { ref: string; short: string; line: string }[] = []
+    const readout: string[] = []
+    let readoutChars = 0
+    const shortOf = (n: ReturnType<typeof parseAxText>[number]): string => {
+      const role = n.role.replace(/^AX/, '')
+      const lbl = n.label ? ` "${n.label.slice(0, 48)}"` : ''
+      const val = n.value !== undefined && n.value !== '' ? ` val="${n.value.slice(0, 32)}"` : ''
+      return `${role}${lbl}${val}`.trim() || n.ref
+    }
+    for (const n of nodes) {
+      if (n.ref === 'e1' || n.role === 'AXWindow' || n.role === 'AXApplication') continue
+      const line = axLine(n)
+      const short = shortOf(n)
+      const hasAction = /\b(press|menu|confirm|increment|decrement|showmenu|pick)\b/i.test(n.rest)
+      const isPassive = PASSIVE_AX_ROLES.has(n.role) || (n.role === 'AXGroup' && !hasAction)
+      if (!isPassive || (hasAction && n.role !== 'AXRuler' && n.role !== 'AXRulerMarker')) {
+        if (n.label || n.value || hasAction || n.role !== 'AXGroup') {
+          interactive.push({ ref: n.ref, short, line })
+          continue
+        }
+      }
+      if ((n.label || n.value) && n.role !== 'AXRulerMarker' && n.role !== 'AXScrollBar') {
+        passive.push({ ref: n.ref, short, line })
+        if (readout.length < 40 && readoutChars < 2048) {
+          const compact = line.slice(0, 140)
+          readout.push(compact)
+          readoutChars += compact.length
+        }
+      }
+    }
+    const candidates = (interactive.length > 0 ? interactive : passive).slice(0, maxCandidates)
+    // Compact single list for `state.elements` so `status`, `action`, and `target_ref` all see interactive state
+    // (selected, value="0"/"1") plus passive display readouts without repeating the full raw AX tree.
+    const elements: string[] = []
+    let chars = 0
+    for (const c of candidates) {
+      const compact = `${c.ref} ${c.short}`
+      if (chars + compact.length > 5000) break
+      elements.push(compact)
+      chars += compact.length
+    }
+    for (const r of readout) {
+      if (chars + r.length > 7000) break
+      elements.push(r)
+      chars += r.length
+    }
+    return { candidates, elements }
   }
 
   /**
@@ -4342,7 +4390,6 @@ export class DesktopSession {
       state: {
         window: { window: info.window, ...(info.app ? { app: info.app } : {}), ...(info.title ? { title: info.title } : {}) },
         target: input.description,
-        candidates: combined.map(c => c.line),
         ...(ocrFallback ? { ocrFallback: true } : {}),
       },
       ...(image ? { images: [image] } : {}),
@@ -4628,22 +4675,19 @@ export class DesktopSession {
     await this.authorize(caller, this.actClass(info, false), info, undefined, undefined, approved)
 
     const supportsImages = health.detail?.supportsImages !== false
-    let useShot = false
-    if (options.includeShot === true) {
+    const shotMode: 'always' | 'never' | 'auto' = options.includeShot === true ? 'always' : options.includeShot === false ? 'never' : 'auto'
+    if (shotMode === 'always') {
       if (!supportsImages) {
         throw new ScreenRefusal('decision_unavailable', 'includeShot: true requires a decision endpoint that supports images', { retryable: false, detail: { reason: 'images_unsupported' } })
       }
       await this.authorize(caller, 'observe.pixels', info, undefined, undefined, approved)
-      useShot = true
     }
     const pixelsAllowed = approved.has('observe.pixels') || this.policy.evaluate({
       caller, actionClass: 'observe.pixels',
       ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false,
     }).effect === 'allow'
-    if (options.includeShot !== false && supportsImages && pixelsAllowed && !useShot) {
-      approved.add('observe.pixels')
-      useShot = true
-    }
+    if (shotMode === 'auto' && pixelsAllowed) approved.add('observe.pixels')
+    const canAttachShot = shotMode !== 'never' && supportsImages && pixelsAllowed
 
     const stopHeard = this.stopWatch(caller)
     const lease = await this.lease(caller, info.window)
@@ -4704,235 +4748,302 @@ export class DesktopSession {
     try {
       // Allow up to `maxSteps` executed actions plus one final observation/check pass after step `maxSteps` to confirm `done`.
       for (let step = 0; step <= maxSteps; step++) {
-        if (options.signal?.aborted) return finish('cancelled')
-        const stopped = stopHeard(false)
-        if (stopped) return finish('escalated', 'blocker', { code: stopped.code, message: stopped.message })
+        let staleRetries = 0
+        for (;;) {
+          if (options.signal?.aborted) return finish('cancelled')
+          const stopped = stopHeard(false)
+          if (stopped) return finish('escalated', 'blocker', { code: stopped.code, message: stopped.message })
 
-        const observeStart = this.now()
-        let axText = ''
-        let image: DecisionImage | undefined
-        let frameHash: string | undefined
-        let unchanged: boolean | undefined
+          const observeStart = this.now()
+          let axText = ''
+          let image: DecisionImage | undefined
+          let frameHash: string | undefined
+          let unchanged: boolean | undefined
 
-        const obsTasks: Promise<void>[] = [
-          this.readAx({ window: info.window, agent: caller, fresh: true, maxBytes: 24 * 1024 }).then(r => { axText = r.text }),
-        ]
-        if (useShot) {
-          obsTasks.push(this.takeLook(caller, { window: info.window, annotate: true }, undefined, { approved, trackFrameHash: false }).then(async r => {
-            frameHash = r.frameHash
-            if (lastFrameHash !== undefined && frameHash !== undefined) unchanged = frameHash === lastFrameHash
-            image = await this.readImageForDecision(r.path)
-          }))
-        }
-        await Promise.all(obsTasks)
-
-        const axCandidates = this.decisionCandidatesFromText(axText, 250)
-        const ocrPoints = new Map<string, Point>()
-        let ocrFallback = false
-        let ocrCached: boolean | undefined
-        const candidates: { ref: string; line: string }[] = [...axCandidates]
-        if (options.includeShot !== false && axCandidates.length < SPARSE_AX_THRESHOLD && pixelsAllowed && info.window >= 0) {
-          if (!frameHash) {
-            try {
-              const look = await this.takeLook(caller, { window: info.window }, undefined, { approved, trackFrameHash: false })
-              frameHash = look.frameHash
+          const obsTasks: Promise<void>[] = [
+            this.readAx({ window: info.window, agent: caller, fresh: true, maxBytes: 24 * 1024 }).then(r => { axText = r.text }),
+          ]
+          if (shotMode === 'always') {
+            obsTasks.push(this.takeLook(caller, { window: info.window, annotate: true }, undefined, { approved, trackFrameHash: false }).then(async r => {
+              frameHash = r.frameHash
               if (lastFrameHash !== undefined && frameHash !== undefined) unchanged = frameHash === lastFrameHash
-            } catch { /* proceed with uncached OCR if look fails */ }
+              image = await this.readImageForDecision(r.path)
+            }))
           }
-          const ocr = await this.sparseOcrCandidates(caller, info, axCandidates.length, frameHash, Math.max(0, 250 - candidates.length))
-          if (ocr && ocr.candidates.length > 0) {
-            ocrFallback = true
-            ocrCached = ocr.cached
-            for (const c of ocr.candidates) {
-              candidates.push({ ref: c.ref, line: c.line })
-              ocrPoints.set(c.ref, c.point)
+          await Promise.all(obsTasks)
+
+          const { candidates: axCandidates, elements } = this.splitAxForDecision(axText, 250)
+          const ocrPoints = new Map<string, Point>()
+          let ocrFallback = false
+          let ocrCached: boolean | undefined
+          const candidates: { ref: string; short: string; line: string }[] = [...axCandidates]
+          const sparseAx = axCandidates.length < SPARSE_AX_THRESHOLD
+          if (shotMode !== 'never' && sparseAx && pixelsAllowed && info.window >= 0) {
+            if (!frameHash) {
+              try {
+                const look = await this.takeLook(caller, { window: info.window, ...(canAttachShot ? { annotate: true } : {}) }, undefined, { approved, trackFrameHash: false })
+                frameHash = look.frameHash
+                if (lastFrameHash !== undefined && frameHash !== undefined) unchanged = frameHash === lastFrameHash
+                if (canAttachShot && !image) image = await this.readImageForDecision(look.path)
+              } catch { /* proceed with uncached OCR if look fails */ }
+            }
+            const ocr = await this.sparseOcrCandidates(caller, info, axCandidates.length, frameHash, Math.max(0, 250 - candidates.length))
+            if (ocr && ocr.candidates.length > 0) {
+              ocrFallback = true
+              ocrCached = ocr.cached
+              for (const c of ocr.candidates) {
+                candidates.push({ ref: c.ref, short: c.line.slice(0, 96), line: c.line })
+                elements.push(c.line.slice(0, 120))
+                ocrPoints.set(c.ref, c.point)
+              }
             }
           }
-        }
-        const observeMs = Math.max(0, this.now() - observeStart)
-        totalObserveMs += observeMs
-        const fenceBefore = this.decisionFenceOf(info.window)
+          let observeMs = Math.max(0, this.now() - observeStart)
+          totalObserveMs += observeMs
 
-        if (step > 0) {
-          const stateUnchanged = axText === lastAx && (frameHash === undefined || frameHash === lastFrameHash)
-          noProgressCount = stateUnchanged ? noProgressCount + 1 : 0
-          if (noProgressCount >= 2) {
-            return finish('escalated', 'no_progress', { step, message: 'two consecutive actions produced no observable AX or frame change' })
+          if (step > 0 && staleRetries === 0) {
+            const stateUnchanged = axText === lastAx && (frameHash === undefined || frameHash === lastFrameHash)
+            noProgressCount = stateUnchanged ? noProgressCount + 1 : 0
+            if (noProgressCount >= 2) {
+              return finish('escalated', 'no_progress', { step, message: 'two consecutive actions produced no observable AX or frame change' })
+            }
           }
-        }
 
-        const targetCriteria: Record<string, string> = {}
-        for (const c of candidates) targetCriteria[c.ref] = c.line.slice(0, 200)
-        targetCriteria.none = 'No element needs to be clicked (goal is done, blocked, or action is scroll/back)'
+          const targetCriteria: Record<string, string> = {}
+          for (const c of candidates) targetCriteria[c.ref] = c.short
+          targetCriteria.none = 'No element needs to be clicked (goal is done, blocked, or action is scroll/back)'
 
-        const questions: Record<string, DecisionQuestion> = {
-          status: {
-            type: 'choice',
-            instructions: `Evaluate progress toward the goal: "${options.goal}". Choose "done" if already achieved, "continue" if another navigation action is needed, "needs_text" if free-form text entry is required, "blocked" if an unexpected dialog/error/login blocks progress, or "impossible" if unreachable.`,
-            criteria: {
-              done: 'The goal has been achieved on screen right now',
-              continue: 'More navigation actions are needed to achieve the goal',
-              needs_text: 'Achieving the goal requires typing or authoring text into a field',
-              blocked: 'An unexpected modal, error banner, permission prompt, or login blocks progress',
-              impossible: 'The goal cannot be reached from this window',
-            },
-          },
-          action: {
-            type: 'choice',
-            instructions: `Choose the single next navigation action toward "${options.goal}", or "none" if status is not "continue".`,
-            criteria: {
-              click: 'Click or press the chosen target_ref element',
-              scroll_down: 'Scroll down in the window to reveal more elements',
-              scroll_up: 'Scroll up in the window to reveal earlier elements',
-              back: 'Press Escape to dismiss a popover or navigate back',
-              none: 'No action needed',
-            },
-          },
-          ...(candidates.length > 0 ? {
-            target_ref: {
+          const questions: Record<string, DecisionQuestion> = {
+            status: {
               type: 'choice',
-              instructions: `If action is "click" (or status is "needs_text"), select the element ref to act on; otherwise choose "none".`,
-              criteria: targetCriteria,
+              instructions: `Evaluate progress toward the goal: "${options.goal}". Choose "done" if already achieved, "continue" if another navigation action is needed, "needs_text" if free-form text entry is required, "blocked" if an unexpected dialog/error/login blocks progress, or "impossible" if unreachable.`,
+              criteria: {
+                done: 'The goal has been achieved on screen right now',
+                continue: 'More navigation actions are needed to achieve the goal',
+                needs_text: 'Achieving the goal requires typing or authoring text into a field',
+                blocked: 'An unexpected modal, error banner, permission prompt, or login blocks progress',
+                impossible: 'The goal cannot be reached from this window',
+              },
             },
-          } : {}),
-        }
+            action: {
+              type: 'choice',
+              instructions: `Choose the single next navigation action toward "${options.goal}", or "none" if status is not "continue".`,
+              criteria: {
+                click: 'Click or press the chosen target_ref element',
+                scroll_down: 'Scroll down in the window to reveal more elements',
+                scroll_up: 'Scroll up in the window to reveal earlier elements',
+                back: 'Press Escape to dismiss a popover or navigate back',
+                none: 'No action needed',
+              },
+            },
+            ...(candidates.length > 0 ? {
+              target_ref: {
+                type: 'choice',
+                instructions: 'If action is "click" (or status is "needs_text"), select the element ref to act on; if multiple valid uncompleted elements apply, deterministically pick the FIRST one in goal order. Otherwise choose "none".',
+                criteria: targetCriteria,
+              },
+            } : {}),
+          }
 
-        const res = await decision.decide({
-          ...(options.model ? { model: options.model } : {}),
-          state: {
+          const statePayload: Record<string, unknown> = {
             window: { window: info.window, ...(info.app ? { app: info.app } : {}), ...(info.title ? { title: info.title } : {}) },
             goal: options.goal,
             step,
             maxSteps,
-            history: steps.slice(-6).map(s => ({ step: s.step, action: s.action, ...(s.targetRef ? { targetRef: s.targetRef } : {}), ...(s.effect ? { effect: s.effect } : {}) })),
-            candidates: candidates.map(c => c.line),
+            ...(steps.length > 0 ? { history: steps.slice(-6).map(s => ({ step: s.step, action: s.action, ...(s.targetRef ? { targetRef: s.targetRef } : {}), ...(s.effect ? { effect: s.effect } : {}) })) } : {}),
+            ...(elements.length > 0 ? { elements } : {}),
             ...(ocrFallback ? { ocrFallback: true } : {}),
-            ax: axText.slice(0, 8192),
-          },
-          ...(image ? { images: [image] } : {}),
-          questions,
-          ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-        }, { localOnly: this.isLocalOnlyDecision(info, options.localOnly), ...(options.signal ? { signal: options.signal } : {}) })
+          }
 
-        totalDecideMs += res.latencyMs
-        lastModel = res.model
-        lastDialect = res.dialect
-        lastLocality = res.locality
-        if (res.usage) {
-          sawUsage = true
-          inputTokens += res.usage.inputTokens ?? 0
-          outputTokens += res.usage.outputTokens ?? 0
-        }
+          const callDecision = async (attachedImage?: DecisionImage) => {
+            const fenceBefore = this.decisionFenceOf(info.window)
+            const res = await decision.decide({
+              ...(options.model ? { model: options.model } : {}),
+              state: statePayload,
+              ...(attachedImage ? { images: [attachedImage] } : {}),
+              questions,
+              ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+            }, { localOnly: this.isLocalOnlyDecision(info, options.localOnly), ...(options.signal ? { signal: options.signal } : {}) })
+            totalDecideMs += res.latencyMs
+            lastModel = res.model
+            lastDialect = res.dialect
+            lastLocality = res.locality
+            if (res.usage) {
+              sawUsage = true
+              inputTokens += res.usage.inputTokens ?? 0
+              outputTokens += res.usage.outputTokens ?? 0
+            }
+            return { res, fenceMoved: this.decisionFenceOf(info.window) !== fenceBefore }
+          }
 
-        const scoreOf = (ans?: DecisionAnswer): { choice: string; score?: number } => {
-          const choice = ans?.choice ?? 'none'
-          const probs = ans?.probabilities && !Array.isArray(ans.probabilities) ? ans.probabilities : undefined
-          return { choice, score: probs?.[choice] ?? ans?.confidence }
-        }
-        const st = scoreOf(res.answers.status)
-        const actChoice = scoreOf(res.answers.action)
-        const tgt = scoreOf(res.answers.target_ref)
-        const validTarget = tgt.choice !== 'none' && candidates.some(c => c.ref === tgt.choice)
-        const targetSource: 'ax' | 'ocr' | undefined = validTarget ? (ocrPoints.has(tgt.choice) ? 'ocr' : 'ax') : undefined
+          const scoreOf = (ans?: DecisionAnswer): { choice: string; score?: number } => {
+            const choice = ans?.choice ?? 'none'
+            const probs = ans?.probabilities && !Array.isArray(ans.probabilities) ? ans.probabilities : undefined
+            return { choice, score: probs?.[choice] ?? ans?.confidence }
+          }
 
-        const record: DriveStepRecord = {
-          step,
-          status: st.choice,
-          ...(st.score !== undefined ? { statusScore: st.score } : {}),
-          action: actChoice.choice,
-          ...(actChoice.score !== undefined ? { actionScore: actChoice.score } : {}),
-          ...(validTarget ? { targetRef: tgt.choice, targetSource } : {}),
-          ...(tgt.score !== undefined ? { targetScore: tgt.score } : {}),
-          executed: false,
-          ...(frameHash ? { frameHash } : {}),
-          ...(unchanged !== undefined ? { unchanged } : {}),
-          ...(ocrFallback ? { ocrFallback: true, ...(ocrCached !== undefined ? { ocrCached } : {}) } : {}),
-          timings: { observeMs, decideMs: res.latencyMs },
-        }
-        steps.push(record)
+          let { res, fenceMoved } = await callDecision(image)
+          let stepDecideMs = res.latencyMs
+          let visualRetry = false
 
-        if (this.decisionFenceOf(info.window) !== fenceBefore) {
-          return finish('escalated', 'stale_decision', { step, message: 'window changed or stopped while decision call was in flight' })
-        }
+          const evalConfidence = (r: typeof res) => {
+            const st = scoreOf(r.answers.status)
+            const actChoice = scoreOf(r.answers.action)
+            const tgt = scoreOf(r.answers.target_ref)
+            const validTarget = tgt.choice !== 'none' && candidates.some(c => c.ref === tgt.choice)
+            const lowStatus = st.choice === 'continue' && (st.score === undefined || st.score < threshold)
+            const lowDone = st.choice === 'done' && (st.score === undefined || st.score < threshold)
+            const lowAction = st.choice === 'continue' && (actChoice.choice === 'none' || actChoice.score === undefined || actChoice.score < threshold)
+            const lowTarget = st.choice === 'continue' && actChoice.choice === 'click' && (!validTarget || tgt.score === undefined || tgt.score < threshold)
+            return { st, actChoice, tgt, validTarget, lowConf: lowStatus || lowDone || lowAction || lowTarget }
+          }
 
-        if (st.choice === 'done' && st.score !== undefined && st.score >= threshold) {
-          return finish('done')
-        }
-        if (st.choice === 'needs_text' || st.choice === 'blocked' || st.choice === 'impossible') {
-          return finish('escalated', st.choice, {
+          let evaluated = evalConfidence(res)
+          // In adaptive mode (includeShot omitted), if fast text-only AX had low confidence, retry this single step once with an annotated screenshot before escalating.
+          if (!fenceMoved && evaluated.lowConf && shotMode === 'auto' && !image && canAttachShot) {
+            const retryObsStart = this.now()
+            try {
+              const look = await this.takeLook(caller, { window: info.window, annotate: true }, undefined, { approved, trackFrameHash: false })
+              frameHash = look.frameHash
+              if (lastFrameHash !== undefined && frameHash !== undefined) unchanged = frameHash === lastFrameHash
+              image = await this.readImageForDecision(look.path)
+            } catch { /* keep original text-only verdict */ }
+            const extraObsMs = Math.max(0, this.now() - retryObsStart)
+            observeMs += extraObsMs
+            totalObserveMs += extraObsMs
+            if (image) {
+              visualRetry = true
+              const retried = await callDecision(image)
+              res = retried.res
+              fenceMoved = retried.fenceMoved
+              stepDecideMs += res.latencyMs
+              evaluated = evalConfidence(res)
+            }
+          }
+
+          if (fenceMoved) {
+            if (options.signal?.aborted) return finish('cancelled')
+            const stopNow = stopHeard(false)
+            if (stopNow) return finish('escalated', 'blocker', { code: stopNow.code, message: stopNow.message })
+            if (staleRetries < 1) {
+              staleRetries += 1
+              continue
+            }
+            const { st, actChoice, tgt, validTarget } = evaluated
+            const targetSource: 'ax' | 'ocr' | undefined = validTarget ? (ocrPoints.has(tgt.choice) ? 'ocr' : 'ax') : undefined
+            steps.push({
+              step, status: st.choice, ...(st.score !== undefined ? { statusScore: st.score } : {}),
+              action: actChoice.choice, ...(actChoice.score !== undefined ? { actionScore: actChoice.score } : {}),
+              ...(validTarget ? { targetRef: tgt.choice, targetSource } : {}), ...(tgt.score !== undefined ? { targetScore: tgt.score } : {}),
+              executed: false, ...(frameHash ? { frameHash } : {}), ...(unchanged !== undefined ? { unchanged } : {}),
+              ...(image ? { shotUsed: true } : {}), ...(visualRetry ? { visualRetry: true } : {}),
+              ...(ocrFallback ? { ocrFallback: true, ...(ocrCached !== undefined ? { ocrCached } : {}) } : {}),
+              timings: { observeMs, decideMs: stepDecideMs },
+            })
+            return finish('escalated', 'stale_decision', { step, message: 'window changed or stopped while decision call was in flight' })
+          }
+
+          const { st, actChoice, tgt, validTarget } = evaluated
+          const targetSource: 'ax' | 'ocr' | undefined = validTarget ? (ocrPoints.has(tgt.choice) ? 'ocr' : 'ax') : undefined
+
+          const record: DriveStepRecord = {
             step,
+            status: st.choice,
+            ...(st.score !== undefined ? { statusScore: st.score } : {}),
+            action: actChoice.choice,
+            ...(actChoice.score !== undefined ? { actionScore: actChoice.score } : {}),
             ...(validTarget ? { targetRef: tgt.choice, targetSource } : {}),
-            ...(st.score !== undefined ? { score: st.score } : {}),
-          })
-        }
-        if (step === maxSteps) {
-          return finish('max_steps')
-        }
-        if (st.choice !== 'continue' || st.score === undefined || st.score < threshold) {
-          return finish('escalated', 'low_confidence', { step, field: 'status', choice: st.choice, score: st.score, threshold })
-        }
-        if (actChoice.choice === 'none' || actChoice.score === undefined || actChoice.score < threshold) {
-          return finish('escalated', 'low_confidence', { step, field: 'action', choice: actChoice.choice, score: actChoice.score, threshold })
-        }
-        if (actChoice.choice === 'click' && (!validTarget || tgt.score === undefined || tgt.score < threshold)) {
-          return finish('escalated', 'low_confidence', { step, field: 'target_ref', choice: tgt.choice, score: tgt.score, threshold })
-        }
-
-        const actStart = this.now()
-        try {
-          let actRes: ActResult
-          if (actChoice.choice === 'click') {
-            const ocrPoint = ocrPoints.get(tgt.choice)
-            actRes = await this.act(caller, {
-              act: 'click',
-              window: info.window,
-              target: ocrPoint ? { point: ocrPoint } : { ref: tgt.choice },
-              method: ocrPoint ? 'event' : 'auto',
-            })
-          } else if (actChoice.choice === 'scroll_down' || actChoice.choice === 'scroll_up') {
-            actRes = await this.act(caller, {
-              act: 'scroll',
-              window: info.window,
-              dx: 0,
-              dy: actChoice.choice === 'scroll_down' ? 5 : -5,
-              method: 'event',
-            })
-          } else if (actChoice.choice === 'back') {
-            actRes = await this.act(caller, {
-              act: 'keys',
-              window: info.window,
-              keys: ['escape'],
-              method: 'auto',
-            })
-          } else {
-            return finish('escalated', 'low_confidence', { step, field: 'action', choice: actChoice.choice })
+            ...(tgt.score !== undefined ? { targetScore: tgt.score } : {}),
+            executed: false,
+            ...(frameHash ? { frameHash } : {}),
+            ...(unchanged !== undefined ? { unchanged } : {}),
+            ...(image ? { shotUsed: true } : {}),
+            ...(visualRetry ? { visualRetry: true } : {}),
+            ...(ocrFallback ? { ocrFallback: true, ...(ocrCached !== undefined ? { ocrCached } : {}) } : {}),
+            timings: { observeMs, decideMs: stepDecideMs },
           }
-          const dispatchMs = Math.max(0, this.now() - actStart)
-          totalActMs += dispatchMs
-          record.executed = true
-          record.methodUsed = actRes.methodUsed
-          record.effect = actRes.effect
-          record.timings.dispatchMs = dispatchMs
-          stepsExecuted += 1
+          steps.push(record)
 
-          if (actRes.blockedBy) {
-            return finish('escalated', 'blocker', { step, blockedBy: actRes.blockedBy })
+          if (st.choice === 'done' && st.score !== undefined && st.score >= threshold) {
+            return finish('done')
           }
-        } catch (error) {
-          const dispatchMs = Math.max(0, this.now() - actStart)
-          totalActMs += dispatchMs
-          record.timings.dispatchMs = dispatchMs
-          const refusal = error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) }
-          const reason: DriveEscalationReason = error instanceof ScreenRefusal && ['stopped', 'user_active', 'locked', 'dialog_open'].includes(error.code) ? 'blocker' : 'action_failed'
-          return finish('escalated', reason, { step, error: refusal })
-        }
+          if (st.choice === 'needs_text' || st.choice === 'blocked' || st.choice === 'impossible') {
+            return finish('escalated', st.choice, {
+              step,
+              ...(validTarget ? { targetRef: tgt.choice, targetSource } : {}),
+              ...(st.score !== undefined ? { score: st.score } : {}),
+            })
+          }
+          if (step === maxSteps) {
+            return finish('max_steps')
+          }
+          if (st.choice !== 'continue' || st.score === undefined || st.score < threshold) {
+            return finish('escalated', 'low_confidence', { step, field: 'status', choice: st.choice, score: st.score, threshold })
+          }
+          if (actChoice.choice === 'none' || actChoice.score === undefined || actChoice.score < threshold) {
+            return finish('escalated', 'low_confidence', { step, field: 'action', choice: actChoice.choice, score: actChoice.score, threshold })
+          }
+          if (actChoice.choice === 'click' && (!validTarget || tgt.score === undefined || tgt.score < threshold)) {
+            return finish('escalated', 'low_confidence', { step, field: 'target_ref', choice: tgt.choice, score: tgt.score, threshold })
+          }
 
-        lastAx = axText
-        if (frameHash) lastFrameHash = frameHash
-        if (settleMs > 0) {
-          const appStart = this.now()
-          await pause(settleMs, options.signal)
-          record.timings.appResponseMs = Math.max(0, this.now() - appStart)
+          const actStart = this.now()
+          try {
+            let actRes: ActResult
+            if (actChoice.choice === 'click') {
+              const ocrPoint = ocrPoints.get(tgt.choice)
+              actRes = await this.act(caller, {
+                act: 'click',
+                window: info.window,
+                target: ocrPoint ? { point: ocrPoint } : { ref: tgt.choice },
+                method: ocrPoint ? 'event' : 'auto',
+              })
+            } else if (actChoice.choice === 'scroll_down' || actChoice.choice === 'scroll_up') {
+              actRes = await this.act(caller, {
+                act: 'scroll',
+                window: info.window,
+                dx: 0,
+                dy: actChoice.choice === 'scroll_down' ? 5 : -5,
+                method: 'event',
+              })
+            } else if (actChoice.choice === 'back') {
+              actRes = await this.act(caller, {
+                act: 'keys',
+                window: info.window,
+                keys: ['escape'],
+                method: 'auto',
+              })
+            } else {
+              return finish('escalated', 'low_confidence', { step, field: 'action', choice: actChoice.choice })
+            }
+            const dispatchMs = Math.max(0, this.now() - actStart)
+            totalActMs += dispatchMs
+            record.executed = true
+            record.methodUsed = actRes.methodUsed
+            record.effect = actRes.effect
+            record.timings.dispatchMs = dispatchMs
+            stepsExecuted += 1
+
+            if (actRes.blockedBy) {
+              return finish('escalated', 'blocker', { step, blockedBy: actRes.blockedBy })
+            }
+          } catch (error) {
+            const dispatchMs = Math.max(0, this.now() - actStart)
+            totalActMs += dispatchMs
+            record.timings.dispatchMs = dispatchMs
+            const refusal = error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) }
+            const reason: DriveEscalationReason = error instanceof ScreenRefusal && ['stopped', 'user_active', 'locked', 'dialog_open'].includes(error.code) ? 'blocker' : 'action_failed'
+            return finish('escalated', reason, { step, error: refusal })
+          }
+
+          lastAx = axText
+          if (frameHash) lastFrameHash = frameHash
+          if (settleMs > 0) {
+            const appStart = this.now()
+            await pause(settleMs, options.signal)
+            record.timings.appResponseMs = Math.max(0, this.now() - appStart)
+          }
+          break
         }
       }
       return finish('max_steps')
