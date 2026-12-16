@@ -3773,17 +3773,23 @@ export class DesktopSession {
    * `after` is set for the picture after an act (lookAfter), with what a person approved earlier in the same intent,
    * and with `late` where the picture has a time of its own: once that says so, the picture is not kept.
    */
-  private async takeLook(caller: Caller, options: LookOptions, after?: { approved?: Set<ActionClass>; late?: () => boolean }): Promise<LookResult> {
+  private async takeLook(
+    caller: Caller,
+    options: LookOptions,
+    after?: { approved?: Set<ActionClass>; late?: () => boolean },
+    internal?: { approved?: Set<ActionClass>; trackFrameHash?: boolean },
+  ): Promise<LookResult> {
     const info = await this.windowInfo(options.window)
     // A page is looked at whole: its look takes no crop, and says so (`applied: false`). The same test as below.
     const whole = this.registry.cdpFor(options.window) !== undefined && (options.window < 0 || !this.registry.helper)
     const region = () => options.crop ? this.cropRegion(options.crop, info, whole) : undefined
     // A crop that cannot be taken, such as one read off a picture that is gone, is refused before anyone is asked to allow the look.
     // For the picture after an act nobody is asked at all: it is refused where a person would be.
+    const approved = after?.approved ?? internal?.approved
     const unasked = (): void => {
-      if (!after?.approved?.has('observe.pixels')) throw new ScreenRefusal('approval_unavailable', 'a look at this window needs approval, and nobody is asked for the picture after an act. A look of your own asks')
+      if (!approved?.has('observe.pixels')) throw new ScreenRefusal('approval_unavailable', 'a look at this window needs approval, and nobody is asked for the picture after an act. A look of your own asks')
     }
-    await this.authorize(caller, 'observe.pixels', info, undefined, undefined, after?.approved, after ? unasked : region)
+    await this.authorize(caller, 'observe.pixels', info, undefined, undefined, approved, after ? unasked : region)
     // The picture after an act may have a time of its own (lookAfter). Once that is over, whoever waited for it has
     // gone on, so the look ends where it is: it asks for no picture, keeps none that came, and leaves no file.
     const inTime = (): void => { if (after?.late?.()) throw new ScreenRefusal('timeout', 'the picture came after its time') }
@@ -3839,19 +3845,20 @@ export class DesktopSession {
     if (crop) result.crop = { requested: crop.rect, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}), ...(crop.cut ? { cut: true } : {}) }
     if (after) shot.after = true
     let frameHash: string | undefined
-    if (page && (options.window < 0 || !this.registry.helper)) {
-      try { frameHash = hashFrameBytes(await readFile(result.path)) } catch { /* ignore unreadable path */ }
-    } else if (result.path) {
+    if (result.path) {
       try { frameHash = hashFrameBytes(await readFile(result.path)) } catch { /* synthetic mock path may not exist on disk */ }
     }
+    const trackFrameHash = internal?.trackFrameHash ?? !after
     if (frameHash) {
       shot.frameHash = frameHash
       result.frameHash = frameHash
-      if (!crop && !options.annotate && !after) {
+      if (!crop && !options.annotate && trackFrameHash) {
         const key = `${caller.id}:${options.window}`
         const prev = this.lastFrameHash.get(key)
         if (prev !== undefined) result.unchanged = prev === frameHash
+        this.lastFrameHash.delete(key)
         this.lastFrameHash.set(key, frameHash)
+        if (this.lastFrameHash.size > 256) this.lastFrameHash.delete(this.lastFrameHash.keys().next().value!)
       }
     }
     this.shots.add(shot)
@@ -4013,10 +4020,14 @@ export class DesktopSession {
       throw new ScreenRefusal('decision_unavailable', 'no decision model endpoint is configured', { retryable: false, detail: { reason: 'unconfigured' } })
     }
     const info = await this.windowInfo(options.window)
+    if (options.includeShot === false && (options.annotate || options.crop)) {
+      throw new ScreenRefusal('bad_request', 'annotate and crop require a screenshot (omit includeShot: false)')
+    }
     const includeAx = options.includeAx ?? true
     const includeShot = options.includeShot ?? Boolean(options.annotate || options.crop)
     if (includeAx) await this.authorize(caller, 'observe.ax', info)
     if (includeShot) await this.authorize(caller, 'observe.pixels', info)
+    if (!includeAx && !includeShot) await this.authorize(caller, 'observe.metadata', info)
 
     const fenceBefore = this.decisionFenceOf(info.window)
     const observeStart = this.now()
@@ -4057,8 +4068,9 @@ export class DesktopSession {
 
     const stale = this.decisionFenceOf(info.window) !== fenceBefore
     const timings: DecisionTimings = { observeMs, decideMs: res.latencyMs }
+    const actionClass: ActionClass = includeShot ? 'observe.pixels' : includeAx ? 'observe.ax' : 'observe.metadata'
     this.record('screen.decide', caller, {
-      actionClass: includeShot ? 'observe.pixels' : 'observe.ax',
+      actionClass,
       ...(info.bundle ? { bundle: info.bundle } : {}),
       effect: 'ok',
       detail: {
@@ -4113,7 +4125,7 @@ export class DesktopSession {
     }).effect === 'allow'
     if (supportsImages && pixelsAllowed && input.annotate !== false) {
       try {
-        const look = await this.takeLook(caller, { window: info.window, annotate: true }, approved ? { approved } : undefined)
+        const look = await this.takeLook(caller, { window: info.window, annotate: true }, undefined, { approved, trackFrameHash: false })
         unchanged = look.unchanged
         image = await this.readImageForDecision(look.path)
       } catch { /* fall back to text-only candidate selection if capture fails */ }
@@ -4147,9 +4159,9 @@ export class DesktopSession {
     const choice = ans?.choice ?? 'none'
     const probMap = ans?.probabilities && !Array.isArray(ans.probabilities) ? ans.probabilities : undefined
     const probability = probMap?.[choice]
-    const score = probability ?? ans?.confidence ?? 1
+    const score = probability ?? ans?.confidence
     const threshold = input.threshold ?? 0.8
-    const validRef = choice !== 'none' && choice !== 'need_scroll' && capped.some(c => c.ref === choice) && score >= threshold
+    const validRef = choice !== 'none' && choice !== 'need_scroll' && capped.some(c => c.ref === choice) && score !== undefined && score >= threshold
     const timings: DecisionTimings = { observeMs, decideMs: res.latencyMs }
     return {
       ...(validRef ? { ref: choice } : {}),
@@ -4820,7 +4832,7 @@ export class DesktopSession {
                 const verifyStart = this.now()
                 const fenceBefore = this.decisionFenceOf(info.window)
                 const observeStart = this.now()
-                const shot = await this.takeLook(caller, { window: info.window }, approvedEarlier ? { approved: approvedEarlier } : undefined)
+                const shot = await this.takeLook(caller, { window: info.window }, undefined, { approved: approvedEarlier, trackFrameHash: false })
                 if (shot.frameHash && shot.frameHash === lastVisualHash && lastVisualOutcome) {
                   if (lastVisualOutcome.detail) {
                     evidence.visual = { ...lastVisualOutcome.detail, unchanged: true, timings: { observeMs: Math.max(0, this.now() - observeStart), decideMs: 0, verifyMs: Math.max(0, this.now() - verifyStart) } }

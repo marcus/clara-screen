@@ -28,7 +28,7 @@ export type {
 } from './decision-backend.ts'
 export {
   DECISION_DEFAULT_COOLDOWN_MS, DECISION_DEFAULT_TIMEOUT_MS, DECISION_MAX_BODY_BYTES, DECISION_MAX_IMAGE_BYTES, DECISION_MAX_IMAGES, DECISION_MAX_QUESTIONS,
-  DecisionBackend, buildGoogleDecisionsPayload, buildSystemOnePayload, inferDecisionDialect, inferDecisionLocality, validateDecisionQuestions,
+  DecisionBackend, buildGoogleDecisionsPayload, buildSystemOnePayload, inferDecisionDialect, validateDecisionQuestions,
 } from './decision-backend.ts'
 export type { HealthReport, PageGovernor, RegistryOptions } from './registry.ts'
 export { CapabilityRegistry } from './registry.ts'

@@ -7,8 +7,8 @@
  * `cooldownMs`, allowing callers and routes to fall back cleanly to deterministic AX/CDP/event paths.
  *
  * Speaks two vendor-neutral HTTP JSON dialects with zero external dependencies:
- * - `systemone`: TypeSafe / Rook `/v1/systemone` (`{ model, state, questions, images? }` with Bearer auth and
- *   optional `X-Rook-Requirements` JSON header).
+ * - `systemone`: System One HTTP JSON protocol (`POST /v1/systemone`, `{ model, state, questions, images? }` with
+ *   optional Bearer auth and configurable requirements header).
  * - `google`: Direct Google Decisions API (`POST .../v1beta/decisions`, `{ model, input, questions }` with
  *   `x-goog-api-key` auth and ordered text + image parts).
  */
@@ -37,7 +37,7 @@ export interface DecisionRequest {
   images?: readonly DecisionImage[]
   questions: Readonly<Record<string, DecisionQuestion>>
   timeoutMs?: number
-  /** Optional pass-through routing hints (sent as `X-Rook-Requirements` on `systemone`). */
+  /** Optional pass-through routing hints (sent on `systemone` when `requirementsHeader` is configured). */
   requirements?: Record<string, unknown>
 }
 
@@ -76,6 +76,8 @@ export interface DecisionEndpointConfig {
   maxBodyBytes?: number
   timeoutMs?: number
   headers?: Record<string, string>
+  /** Optional header name used to send JSON routing hints (such as `localOnly: true`) on `systemone` endpoints. */
+  requirementsHeader?: string
 }
 
 export interface DecisionBackendOptions {
@@ -116,6 +118,7 @@ interface ResolvedEndpoint {
   maxBodyBytes: number
   timeoutMs: number
   headers?: Record<string, string>
+  requirementsHeader?: string
   failedAt?: number
   lastError?: string
 }
@@ -128,17 +131,6 @@ export function inferDecisionDialect(url: string): DecisionDialect {
   return 'systemone'
 }
 
-export function inferDecisionLocality(url: string, dialect: DecisionDialect, model?: string): DecisionLocality {
-  if (dialect === 'google') return 'hosted'
-  // A Rook/SystemOne alias naming a hosted provider stays hosted even when reached over loopback.
-  if (model && /(gemini|hosted|openai|anthropic|jev)/i.test(model) && !/onejev/i.test(model)) return 'hosted'
-  try {
-    const host = new URL(url).hostname.toLowerCase()
-    if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') return 'local'
-  } catch { /* fall through */ }
-  return 'hosted'
-}
-
 function resolveEndpoint(cfg: DecisionEndpointConfig): ResolvedEndpoint {
   const url = cfg.url.trim()
   if (!url) throw new ScreenRefusal('bad_config', 'decision endpoint url must not be empty')
@@ -149,7 +141,8 @@ function resolveEndpoint(cfg: DecisionEndpointConfig): ResolvedEndpoint {
   }
   const dialect = cfg.dialect ?? inferDecisionDialect(url)
   const model = (cfg.model?.trim()) || (dialect === 'google' ? 'gemini-decision-2' : 'systemone')
-  const locality = cfg.locality ?? inferDecisionLocality(url, dialect, model)
+  // Require locality to be configured explicitly; assume hosted otherwise so loopback gateways are never misclassified as local.
+  const locality: DecisionLocality = cfg.locality ?? 'hosted'
   return {
     url,
     dialect,
@@ -163,6 +156,7 @@ function resolveEndpoint(cfg: DecisionEndpointConfig): ResolvedEndpoint {
     maxBodyBytes: cfg.maxBodyBytes ?? DECISION_MAX_BODY_BYTES,
     timeoutMs: cfg.timeoutMs ?? DECISION_DEFAULT_TIMEOUT_MS,
     ...(cfg.headers ? { headers: { ...cfg.headers } } : {}),
+    ...(cfg.requirementsHeader ? { requirementsHeader: cfg.requirementsHeader } : {}),
   }
 }
 
@@ -439,7 +433,9 @@ export class DecisionBackend implements CapabilityBackend {
     } else {
       if (key) headers.Authorization = `Bearer ${key}`
       const reqs = injectLocalOnly ? { ...(request.requirements ?? {}), localOnly: true } : request.requirements
-      if (reqs && Object.keys(reqs).length > 0) headers['X-Rook-Requirements'] = JSON.stringify(reqs)
+      if (reqs && Object.keys(reqs).length > 0 && endpoint.requirementsHeader) {
+        headers[endpoint.requirementsHeader] = JSON.stringify(reqs)
+      }
     }
 
     const timeoutMs = request.timeoutMs ?? endpoint.timeoutMs
@@ -452,6 +448,7 @@ export class DecisionBackend implements CapabilityBackend {
     const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs)
     const started = this.now()
     let response: Response
+    let rawText: string
     try {
       response = await this.fetchImpl(endpoint.url, {
         method: 'POST',
@@ -460,8 +457,14 @@ export class DecisionBackend implements CapabilityBackend {
         redirect: 'error',
         signal: controller.signal,
       })
+      rawText = await response.text()
     } catch (error) {
-      const timedOut = controller.signal.aborted && !options.signal?.aborted
+      if (options.signal?.aborted) {
+        throw new ScreenRefusal('stopped', 'decision request was cancelled', {
+          retryable: false, detail: { reason: 'aborted', dialect: endpoint.dialect },
+        })
+      }
+      const timedOut = controller.signal.aborted
       const msg = timedOut ? `decision request timed out after ${timeoutMs} ms` : (error instanceof Error ? error.message : String(error))
       endpoint.failedAt = this.now()
       endpoint.lastError = msg
@@ -473,7 +476,6 @@ export class DecisionBackend implements CapabilityBackend {
       options.signal?.removeEventListener('abort', onAbort)
     }
 
-    const rawText = await response.text()
     const latencyMs = Math.max(0, this.now() - started)
     if (!response.ok) {
       let detailMsg = rawText.slice(0, 300)
@@ -514,9 +516,7 @@ export class DecisionBackend implements CapabilityBackend {
     for (const key of Object.keys(request.questions)) {
       if (Object.hasOwn(rawAnswers, key)) answers[key] = parseAnswer((rawAnswers as Record<string, unknown>)[key])
     }
-    const answeredModel = typeof parsed.model === 'string' && parsed.model.trim()
-      ? parsed.model
-      : response.headers.get('x-rook-model') || model
+    const answeredModel = typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model : model
     const usage = parseUsage(parsed.usage)
     return {
       model: answeredModel,

@@ -354,9 +354,10 @@ after your last act there, and never between two commands.
 Options
   --socket <path|off>     helper socket (CLARA_SCREEN_SOCKET); off for a host with no helper
   --vla-url <ws://...>    pointer model endpoint, repeatable or comma separated (CLARA_SCREEN_VLA_URLS)
-  --decision-url <url>    optional decision model endpoint: Rook/SystemOne or Google Decisions API (CLARA_SCREEN_DECISION_URL)
+  --decision-url <url>    optional decision model endpoint: System One or Google Decisions API (CLARA_SCREEN_DECISION_URL)
   --decision-model <id>   decision model or alias (CLARA_SCREEN_DECISION_MODEL)
   --decision-dialect <d>  systemone or google (auto-inferred from URL; CLARA_SCREEN_DECISION_DIALECT)
+  --decision-locality <l> local or hosted (default hosted; CLARA_SCREEN_DECISION_LOCALITY)
   --decision-key-env <v>  env var holding the decision API/Bearer key (CLARA_SCREEN_DECISION_KEY_ENV)
   --decision-local-url <u> optional local decision endpoint for localOnly calls (CLARA_SCREEN_DECISION_LOCAL_URL)
   --decision-local-model <id> local decision model or alias (CLARA_SCREEN_DECISION_LOCAL_MODEL)

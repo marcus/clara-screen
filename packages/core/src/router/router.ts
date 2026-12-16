@@ -180,13 +180,13 @@ const readsTree = (step: RouteStep): boolean => step === 'ax' || step === 'windo
 /** Why a route that reads the tree is passed over once a name was looked for in a read without the window's page, as `skipped` lists it. */
 const READ_WITHOUT_PAGE = "the window's page was missing from the read, and this route finds a name in the accessibility tree"
 /** How a name is looked up: in the menu bar, among some roles first, as the dropdown a choice is made in, in the web page alone. */
-type Lookup = { menubar?: boolean; prefer?: readonly string[]; dropdown?: boolean; in?: 'web' }
+type Lookup = { menubar?: boolean; prefer?: readonly string[]; dropdown?: boolean; in?: 'web'; decisionThreshold?: number }
 /** An element a name stands for, by reading alone, with its line where the read has one. `offscreen`: it lies outside the visible part of the window. */
 type Looked = { ref: string; line?: string; offscreen?: true; decision?: DecisionPick }
 /** What a title bar button's line is kept under (IntentRouter.holders): the window it was read in, and the sentence a route says of the words it holds the letters of when it does not find them. */
 const heldUnder = (window: number, sentence: string): string => JSON.stringify([window, sentence])
 /** One lookup of a name: the same window, words, role and way of looking are the same question. */
-const lookupKey = (window: number, t: TargetSpec, options: Lookup): string => JSON.stringify([window, t.exactName ?? null, t.role ?? null, words(t) ?? null, options.prefer ?? null, options.menubar === true, options.dropdown === true, options.in ?? null])
+const lookupKey = (window: number, t: TargetSpec, options: Lookup): string => JSON.stringify([window, t.exactName ?? null, t.role ?? null, words(t) ?? null, options.prefer ?? null, options.menubar === true, options.dropdown === true, options.in ?? null, options.decisionThreshold ?? null])
 /** What an exact name may stand beside. A second aim would be read by some routes and not by others. */
 const EXACT_NAME_ALONE = 'exactName goes with role and nothing else. It is the whole label of one element in the accessibility tree'
 /** A pointer model is given the hint and never the name, so the two together would act on whatever the hint finds. */
@@ -1051,18 +1051,26 @@ export class IntentRouter {
       return undefined
     }
     // Ambiguous AX candidates: when a decision backend is configured, disambiguate with an annotated screenshot before giving up.
+    let decision: DecisionPick | undefined
     if (found && !('ref' in found) && !t.exactName && found.detail.reason === 'target_ambiguous' && ctx.decideTarget && Array.isArray(found.detail.candidates)) {
       const candidates = found.detail.candidates
         .map(line => { const m = /^\s*(e\d+)\b/.exec(String(line)); return m ? { ref: m[1]!, line: String(line).trim() } : undefined })
         .filter((c): c is { ref: string; line: string } => c !== undefined)
       if (candidates.length >= 2) {
         try {
-          const pick = await ctx.decideTarget({ window, description: describeTarget(t) ?? 'the target', candidates, annotate: true })
+          const pick = await ctx.decideTarget({
+            window,
+            description: describeTarget(t) ?? 'the target',
+            candidates,
+            ...(options.decisionThreshold !== undefined ? { threshold: options.decisionThreshold } : {}),
+            annotate: true,
+          })
           if (pick?.ref) {
             const matched = candidates.find(c => c.ref === pick.ref)
             if (matched) {
               const offscreen = /\boffscreen\b/.test(matched.line)
-              return { ref: matched.ref, line: matched.line, ...(offscreen ? { offscreen: true as const } : {}), decision: pick }
+              found = { ref: matched.ref, line: matched.line, ...(offscreen ? { offscreen: true as const } : {}) }
+              decision = pick
             }
           }
         } catch { /* fall through to original target_ambiguous refusal */ }
@@ -1077,7 +1085,7 @@ export class IntentRouter {
       if (!chosen) return undefined
       if (!('ref' in chosen)) throw new Unresolved(chosen.message, chosen.detail)
     }
-    return { ref: found.ref, ...(found.line ? { line: found.line } : {}), ...(found.offscreen ? { offscreen: true as const } : {}) }
+    return { ref: found.ref, ...(found.line ? { line: found.line } : {}), ...(found.offscreen ? { offscreen: true as const } : {}), ...(decision ? { decision } : {}) }
   }
 
   /**
@@ -1111,7 +1119,10 @@ export class IntentRouter {
       : intent.verb === 'set_field' ? [[intent.target, { prefer: FIELD_ROLES }]]
       : intent.verb === 'choose' ? [[intent.target, { prefer: [...AX_CHOICE_ROLES], dropdown: true }]]
       : intent.verb === 'scroll_until' ? [[intent.container, {}]] : []
-    const page: Lookup = intent.strategy === 'cdp' ? { in: 'web' } : {}
+    const page: Lookup = {
+      ...(intent.strategy === 'cdp' ? { in: 'web' as const } : {}),
+      ...(intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}),
+    }
     const aims = all.flatMap(([aim, options]) => aim === undefined ? [] : [[spec(aim), { ...options, ...page }] as const])
       .filter(([t]) => !t.ref && !t.point && !t.selector && (t.exactName || words(t) || t.role))
     if (!aims.length) return undefined
@@ -1138,9 +1149,9 @@ export class IntentRouter {
   }
 
   /** What a helper event can aim at: a point as given, a ref, or a ref found by name. */
-  private async helperTarget(window: number, t: TargetSpec, ctx: CheckedRoute): Promise<{ target: ActTarget; found?: AxHit['found'] } | undefined> {
+  private async helperTarget(window: number, t: TargetSpec, ctx: CheckedRoute, options: Lookup = {}): Promise<{ target: ActTarget; found?: AxHit['found'] } | undefined> {
     if (t.point) return { target: { point: t.point } }
-    const hit = await this.axRef(window, t, ctx)
+    const hit = await this.axRef(window, t, ctx, options)
     return hit ? { target: { ref: hit.ref }, ...(hit.found ? { found: hit.found } : {}) } : undefined
   }
 
@@ -1241,6 +1252,46 @@ export class IntentRouter {
       ? [...keep.filter(n => prefer.includes(n.role.replace(/^AX/, '').toLowerCase())), ...keep.filter(n => !prefer.includes(n.role.replace(/^AX/, '').toLowerCase()))]
       : keep
     return ordered.slice(0, 253).map(n => ({ ref: n.ref, line: axLine(n) }))
+  }
+
+  private async pickDecisionTarget(
+    window: number,
+    description: string,
+    ctx: RouteContext,
+    options: { prefer?: readonly string[]; threshold?: number; emptyWhat: string },
+  ): Promise<{ ok: true; pick: DecisionPick & { ref: string } } | { ok: false; outcome: Extract<Outcome, { ok: false }> }> {
+    if (!ctx.decideTarget) {
+      return { ok: false, outcome: { ok: false, code: 'decision_unavailable', message: 'no decision target resolver is wired on this session', unsent: true } }
+    }
+    let candidates: { ref: string; line: string }[]
+    try {
+      candidates = await this.decisionCandidates(window, options.prefer)
+    } catch (thrown) {
+      const out = this.fromThrown(thrown)
+      return { ok: false, outcome: { ...(out as Extract<Outcome, { ok: false }>), unsent: true } }
+    }
+    if (!candidates.length) return { ok: false, outcome: noTarget(options.emptyWhat) as Extract<Outcome, { ok: false }> }
+    let pick: DecisionPick | undefined
+    try {
+      pick = await ctx.decideTarget({ window, description, candidates, ...(options.threshold !== undefined ? { threshold: options.threshold } : {}), annotate: true })
+    } catch (thrown) {
+      const out = this.fromThrown(thrown)
+      return { ok: false, outcome: { ...(out as Extract<Outcome, { ok: false }>), unsent: true } }
+    }
+    if (!pick?.ref) {
+      const reason = pick?.choice === 'need_scroll' ? 'need_scroll' : 'decision_no_match'
+      return {
+        ok: false,
+        outcome: {
+          ok: false,
+          code: 'not_found',
+          message: `decision model could not match ${description} (${pick?.choice ?? 'stale'})`,
+          detail: { reason, ...(pick ? { decision: pick } : {}) },
+          unsent: true,
+        },
+      }
+    }
+    return { ok: true, pick: pick as DecisionPick & { ref: string } }
   }
 
   private vlaSkip(): Promise<{ reason: string; code: RouteErrorCode } | undefined> {
@@ -1370,11 +1421,12 @@ export class IntentRouter {
         throw thrown
       }
     }
+    const threshold: Lookup = intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}
     const eventRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
       step,
       skip: () => this.noHelper(window, backend, step) ?? (t.point || named(t) ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' }),
       run: async () => {
-        const aim = await this.helperTarget(window, t, ctx)
+        const aim = await this.helperTarget(window, t, ctx, threshold)
         if (!aim) return noTarget(describeTarget(t) ?? 'the target')
         return sent(step, backend!.click(window, aim.target, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }), aim.found)
       },
@@ -1386,7 +1438,7 @@ export class IntentRouter {
           ?? (named(t) ? undefined : { reason: 'ax needs a ref, a role or a name', code: 'bad_request' as const })
           ?? ((intent.count ?? 1) > 1 ? { reason: 'a multiple click has no accessibility form', code: 'bad_request' as const } : undefined),
         run: async () => {
-          const hit = await this.axRef(window, t, ctx)
+          const hit = await this.axRef(window, t, ctx, threshold)
           if (!hit) return noTarget(describeTarget(t) ?? 'the element')
           const { ref, found, decision } = hit
           return sent('ax', intent.button === 'right' ? r.ax!.action(window, ref, 'menu', ctx.lease) : r.ax!.press(window, ref, ctx.lease), { ref, ...found, ...(decision ? { decision } : {}) })
@@ -1398,15 +1450,10 @@ export class IntentRouter {
           ?? this.noHelper(window, r.ax, 'ax')
           ?? ((intent.hint ?? describeTarget(t)) ? undefined : { reason: 'decision needs words, a description, or a hint', code: 'bad_request' as const }),
         run: async () => {
-          if (!ctx.decideTarget) return fail('decision_unavailable', 'no decision target resolver is wired on this session')
-          const candidates = await this.decisionCandidates(window)
-          if (!candidates.length) return noTarget(intent.hint ?? describeTarget(t) ?? 'the element')
           const description = intent.hint ?? describeTarget(t)!
-          const pick = await ctx.decideTarget({ window, description, candidates, threshold: intent.decisionThreshold, annotate: true })
-          if (!pick?.ref) {
-            const reason = pick?.choice === 'need_scroll' ? 'need_scroll' : 'decision_no_match'
-            return { ok: false, code: 'not_found', message: `decision model could not match ${description} (${pick?.choice ?? 'stale'})`, detail: { reason, ...(pick ? { decision: pick } : {}) }, unsent: true }
-          }
+          const picked = await this.pickDecisionTarget(window, description, ctx, { threshold: intent.decisionThreshold, emptyWhat: description })
+          if (!picked.ok) return picked.outcome
+          const pick = picked.pick
           const dispatchStart = this.now()
           const act = (intent.count ?? 1) > 1 && r.windowEvent
             ? r.windowEvent.click(window, { ref: pick.ref }, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), count: intent.count })
@@ -1486,7 +1533,8 @@ export class IntentRouter {
         step: 'foreground',
         skip: () => this.noHelper(window, r.foreground, 'foreground') ?? ((from.point || named(from)) && (to.point || named(to)) ? undefined : { reason: 'foreground needs a point, a ref or a name for both ends', code: 'bad_request' }),
         run: async () => {
-          const p = await this.helperTarget(window, from, ctx), q = await this.helperTarget(window, to, ctx)
+          const threshold: Lookup = intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}
+          const p = await this.helperTarget(window, from, ctx, threshold), q = await this.helperTarget(window, to, ctx, threshold)
           if (!p || !q) return noTarget(!p ? a ?? 'the start' : b ?? 'the end')
           return this.acted(await r.foreground!.drag(window, p.target, q.target, ctx.lease ? { lease: ctx.lease } : {}), { ...p.found, ...q.found })
         },
@@ -1757,7 +1805,7 @@ export class IntentRouter {
         // click at the point (clickedBy). Not attempted, so nobody is asked for the foreground on the way.
         ?? (t.point && clickedBy ? { reason: `a click for the text already went in this set_field by ${clickedBy}, or may have, and ${step} would begin with a second click at the point` } : undefined),
       run: async () => {
-        const hit = t.point ? undefined : await this.axRef(window, t, ctx, { prefer: FIELD_ROLES })
+        const hit = t.point ? undefined : await this.axRef(window, t, ctx, { prefer: FIELD_ROLES, ...(intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}) })
         const target: ActTarget | undefined = t.point ? { point: t.point } : hit ? { ref: hit.ref } : undefined
         if (!target) return noTarget(describeTarget(t) ?? 'the field')
         // A point has no element to clear, so the field is clicked first and what is typed lands at the caret.
@@ -1866,7 +1914,7 @@ export class IntentRouter {
         step: 'ax',
         skip: () => this.noHelper(window, r.ax, 'ax') ?? (named(t) ? undefined : { reason: 'ax needs a ref, a role or a name', code: 'bad_request' }),
         run: async () => {
-          const hit = await this.axRef(window, t, ctx, { prefer: FIELD_ROLES })
+          const hit = await this.axRef(window, t, ctx, { prefer: FIELD_ROLES, ...(intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}) })
           if (!hit) return noTarget(describeTarget(t) ?? 'the field')
           const { ref, found } = hit
           // Without submit the helper may repair a write that a field ignores. With submit it refuses such a write
@@ -1993,15 +2041,10 @@ export class IntentRouter {
           ?? this.noHelper(window, r.ax, 'ax')
           ?? ((intent.hint ?? describeTarget(t)) ? undefined : { reason: 'decision needs words, a description, or a hint', code: 'bad_request' as const }),
         run: async () => {
-          if (!ctx.decideTarget) return fail('decision_unavailable', 'no decision target resolver is wired on this session')
-          const candidates = await this.decisionCandidates(window, FIELD_ROLES)
-          if (!candidates.length) return noTarget(intent.hint ?? describeTarget(t) ?? 'the field')
           const description = intent.hint ?? describeTarget(t)!
-          const pick = await ctx.decideTarget({ window, description, candidates, threshold: intent.decisionThreshold, annotate: true })
-          if (!pick?.ref) {
-            const reason = pick?.choice === 'need_scroll' ? 'need_scroll' : 'decision_no_match'
-            return { ok: false, code: 'not_found', message: `decision model could not match ${description} (${pick?.choice ?? 'stale'})`, detail: { reason, ...(pick ? { decision: pick } : {}) }, unsent: true }
-          }
+          const picked = await this.pickDecisionTarget(window, description, ctx, { prefer: FIELD_ROLES, threshold: intent.decisionThreshold, emptyWhat: description })
+          if (!picked.ok) return picked.outcome
+          const pick = picked.pick
           const dispatchStart = this.now()
           return sent(r.ax!.setValue(window, pick.ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...unpasted }), result => {
             const decision: DecisionPick = { ...pick, timings: { ...pick.timings, dispatchMs: Math.max(0, this.now() - dispatchStart) } }
@@ -2043,7 +2086,7 @@ export class IntentRouter {
       run: async () => {
         // Both routes look the same way, so one miss is the answer. A name that fits several dropdowns alike, or
         // only things that hold no options, is not resolved by taking the first: nothing is sent.
-        const aim = await this.axRef(window, t, ctx, { prefer: [...AX_CHOICE_ROLES], dropdown: true })
+        const aim = await this.axRef(window, t, ctx, { prefer: [...AX_CHOICE_ROLES], dropdown: true, ...(intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}) })
         if (!aim) return { ...noTarget(describeTarget(t) ?? 'the dropdown'), terminal: true }
         const ref = aim.ref
         let result: ActResult
@@ -2069,15 +2112,10 @@ export class IntentRouter {
           ?? this.noHelper(window, r.ax, 'ax')
           ?? ((intent.hint ?? describeTarget(t)) ? undefined : { reason: 'decision needs words, a description, or a hint', code: 'bad_request' as const }),
         run: async () => {
-          if (!ctx.decideTarget) return fail('decision_unavailable', 'no decision target resolver is wired on this session')
-          const candidates = await this.decisionCandidates(window, [...AX_CHOICE_ROLES])
-          if (!candidates.length) return noTarget(intent.hint ?? describeTarget(t) ?? 'the dropdown')
           const description = intent.hint ?? describeTarget(t)!
-          const pick = await ctx.decideTarget({ window, description, candidates, threshold: intent.decisionThreshold, annotate: true })
-          if (!pick?.ref) {
-            const reason = pick?.choice === 'need_scroll' ? 'need_scroll' : 'decision_no_match'
-            return { ok: false, code: 'not_found', message: `decision model could not match ${description} (${pick?.choice ?? 'stale'})`, detail: { reason, ...(pick ? { decision: pick } : {}) }, unsent: true }
-          }
+          const picked = await this.pickDecisionTarget(window, description, ctx, { prefer: [...AX_CHOICE_ROLES], threshold: intent.decisionThreshold, emptyWhat: description })
+          if (!picked.ok) return picked.outcome
+          const pick = picked.pick
           const dispatchStart = this.now()
           let result: ActResult
           try { result = await r.ax!.choose(window, pick.ref, text, lease) } catch (thrown) { return told('decision', this.chooseRefused(thrown, 'decision', pick.ref)) }
@@ -2255,7 +2293,7 @@ export class IntentRouter {
       step,
       skip: () => this.noHelper(window, backend, step) ?? (r.ax ? undefined : { reason: 'checking for the text needs the ax backend' }),
       run: async () => {
-        const point = container ? (await this.helperTarget(window, container, ctx))?.target : await centre().then(p => p ? { point: p } : undefined)
+        const point = container ? (await this.helperTarget(window, container, ctx, intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}))?.target : await centre().then(p => p ? { point: p } : undefined)
         if (!point) return container ? noTarget(describeTarget(container) ?? 'the container') : notFound(`window ${window}`)
         // A container given by a name or a role is an element the lookup chose, and by a role alone it is the biggest
         // scroll area where several are. The answer says which one was scrolled. Where the text did not come, it

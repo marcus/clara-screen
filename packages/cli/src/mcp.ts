@@ -23,7 +23,7 @@ import { MAX_BOUND_TEXT_BYTES, bindingForm, planBindings, refOfRead, standIn, un
 import type { BindingUse } from '../../core/src/router/bindings.ts'
 import { ELSEWHERE, HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
 import type { ExitDialog, ExitDialogs, Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
-import type { ActKind, ActionClass, AddressProbe, AfterShot, AppLauncher, AuditSink, BlockerInfo, Caller, Changed, ClipboardRequest, DecisionDialect, DecisionEndpointConfig, DecisionQuestion, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
+import type { ActKind, ActionClass, AddressProbe, AfterShot, AppLauncher, AuditSink, BlockerInfo, Caller, Changed, ClipboardRequest, DecisionDialect, DecisionEndpointConfig, DecisionLocality, DecisionQuestion, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.6.3'
 /**
@@ -80,9 +80,9 @@ export interface RuntimeOptions {
   /** `true` asks every act, intent and batch that does not say for what changed (CLARA_SCREEN_CHANGED=on). See Runtime.changed. */
   changed?: boolean
   /** Optional decision model endpoint (CLARA_SCREEN_DECISION_URL). */
-  decision?: DecisionEndpointConfig
+  decision?: Partial<DecisionEndpointConfig>
   /** Optional local decision model endpoint for localOnly calls (CLARA_SCREEN_DECISION_LOCAL_URL). */
-  decisionLocal?: DecisionEndpointConfig
+  decisionLocal?: Partial<DecisionEndpointConfig>
   /** Optional bundle ids restricted to local decision endpoints (CLARA_SCREEN_DECISION_LOCAL_BUNDLES). */
   decisionLocalBundles?: string[]
   /** For tests: an injected DecisionBackend instance. */
@@ -215,16 +215,34 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
   const surface = options.surface ?? (socket === 'off' && cdpUrl ? 'headless-cdp' : 'local-macos')
   const vlaUrls = options.vlaUrls?.length ? options.vlaUrls : list(env('CLARA_SCREEN_VLA_URLS'))
   const decisionUrl = options.decision?.url ?? env('CLARA_SCREEN_DECISION_URL')
-  const decisionDialect = (options.decision?.dialect ?? env('CLARA_SCREEN_DECISION_DIALECT')) as DecisionDialect | undefined
+  const rawDialect = options.decision?.dialect ?? env('CLARA_SCREEN_DECISION_DIALECT')
+  let decisionDialect: DecisionDialect | undefined
+  if (rawDialect !== undefined) {
+    if (rawDialect === 'systemone' || rawDialect === 'google') decisionDialect = rawDialect
+    else warnings.push(`decision: CLARA_SCREEN_DECISION_DIALECT expects systemone or google, got ${JSON.stringify(rawDialect)}; inferring from URL`)
+  }
+  const rawLocality = options.decision?.locality ?? env('CLARA_SCREEN_DECISION_LOCALITY')
+  let decisionLocality: DecisionLocality | undefined
+  if (rawLocality !== undefined) {
+    if (rawLocality === 'local' || rawLocality === 'hosted') decisionLocality = rawLocality
+    else warnings.push(`decision: CLARA_SCREEN_DECISION_LOCALITY expects local or hosted, got ${JSON.stringify(rawLocality)}; assuming hosted`)
+  }
+  if (!decisionUrl && options.decision && Object.keys(options.decision).length > 0) {
+    warnings.push('decision: decision options were passed without --decision-url or CLARA_SCREEN_DECISION_URL; ignoring')
+  }
   const decisionEndpoint: DecisionEndpointConfig | undefined = decisionUrl ? {
     ...options.decision,
     url: decisionUrl,
     ...(decisionDialect ? { dialect: decisionDialect } : {}),
+    ...(decisionLocality ? { locality: decisionLocality } : {}),
     ...((options.decision?.model ?? env('CLARA_SCREEN_DECISION_MODEL')) ? { model: options.decision?.model ?? env('CLARA_SCREEN_DECISION_MODEL') } : {}),
     ...((options.decision?.apiKeyEnv ?? env('CLARA_SCREEN_DECISION_KEY_ENV')) ? { apiKeyEnv: options.decision?.apiKeyEnv ?? env('CLARA_SCREEN_DECISION_KEY_ENV') } : {}),
     ...(options.decision?.supportsImages !== undefined ? { supportsImages: options.decision.supportsImages } : env('CLARA_SCREEN_DECISION_TEXT_ONLY') === '1' ? { supportsImages: false } : {}),
   } : undefined
   const decisionLocalUrl = options.decisionLocal?.url ?? env('CLARA_SCREEN_DECISION_LOCAL_URL')
+  if (!decisionLocalUrl && options.decisionLocal && Object.keys(options.decisionLocal).length > 0) {
+    warnings.push('decision: local decision options were passed without --decision-local-url or CLARA_SCREEN_DECISION_LOCAL_URL; ignoring')
+  }
   const decisionLocalEndpoint: DecisionEndpointConfig | undefined = decisionLocalUrl ? {
     ...options.decisionLocal,
     url: decisionLocalUrl,
@@ -2832,7 +2850,7 @@ export class OptionError extends Error {}
 
 /** The runtime's options, each with a value: what the server takes, and every command of the CLI. */
 export const RUNTIME_OPTIONS: readonly string[] = [
-  'socket', 'vla-url', 'decision-url', 'decision-model', 'decision-dialect', 'decision-key-env', 'decision-local-url', 'decision-local-model', 'decision-local-key-env', 'decision-local-bundles',
+  'socket', 'vla-url', 'decision-url', 'decision-model', 'decision-dialect', 'decision-locality', 'decision-key-env', 'decision-local-url', 'decision-local-model', 'decision-local-key-env', 'decision-local-bundles',
   'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'colour', 'color', 'surface', 'audit', 'shots-file', 'after-shot', 'changed',
 ]
 /** All the server takes: those and, after them, one that the server alone reads. The mcp command lists such a one as its own. */
@@ -2849,7 +2867,7 @@ export const optionAsValue = (name: string, value: string, of: string): string =
 export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions {
   const options: RuntimeOptions = {}
   const vla: string[] = []
-  let decisionUrl: string | undefined, decisionModel: string | undefined, decisionDialect: DecisionDialect | undefined, decisionKeyEnv: string | undefined
+  let decisionUrl: string | undefined, decisionModel: string | undefined, decisionDialect: DecisionDialect | undefined, decisionLocality: DecisionLocality | undefined, decisionKeyEnv: string | undefined
   let decisionLocalUrl: string | undefined, decisionLocalModel: string | undefined, decisionLocalKeyEnv: string | undefined
   const decisionLocalBundles: string[] = []
   for (let i = 0; i < argv.length; i++) {
@@ -2873,6 +2891,9 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
       case 'decision-dialect':
         if (value !== 'systemone' && value !== 'google') throw new OptionError('--decision-dialect expects systemone or google')
         decisionDialect = value; used(); break
+      case 'decision-locality':
+        if (value !== 'local' && value !== 'hosted') throw new OptionError('--decision-locality expects local or hosted')
+        decisionLocality = value; used(); break
       case 'decision-key-env': decisionKeyEnv = value; used(); break
       case 'decision-local-url': decisionLocalUrl = value; used(); break
       case 'decision-local-model': decisionLocalModel = value; used(); break
@@ -2911,8 +2932,23 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
     }
   }
   if (vla.length) options.vlaUrls = vla
-  if (decisionUrl) options.decision = { url: decisionUrl, ...(decisionModel ? { model: decisionModel } : {}), ...(decisionDialect ? { dialect: decisionDialect } : {}), ...(decisionKeyEnv ? { apiKeyEnv: decisionKeyEnv } : {}) }
-  if (decisionLocalUrl) options.decisionLocal = { url: decisionLocalUrl, locality: 'local', ...(decisionLocalModel ? { model: decisionLocalModel } : {}), ...(decisionLocalKeyEnv ? { apiKeyEnv: decisionLocalKeyEnv } : {}) }
+  if (decisionUrl || decisionModel || decisionDialect || decisionLocality || decisionKeyEnv) {
+    options.decision = {
+      ...(decisionUrl ? { url: decisionUrl } : {}),
+      ...(decisionModel ? { model: decisionModel } : {}),
+      ...(decisionDialect ? { dialect: decisionDialect } : {}),
+      ...(decisionLocality ? { locality: decisionLocality } : {}),
+      ...(decisionKeyEnv ? { apiKeyEnv: decisionKeyEnv } : {}),
+    }
+  }
+  if (decisionLocalUrl || decisionLocalModel || decisionLocalKeyEnv) {
+    options.decisionLocal = {
+      ...(decisionLocalUrl ? { url: decisionLocalUrl } : {}),
+      locality: 'local',
+      ...(decisionLocalModel ? { model: decisionLocalModel } : {}),
+      ...(decisionLocalKeyEnv ? { apiKeyEnv: decisionLocalKeyEnv } : {}),
+    }
+  }
   if (decisionLocalBundles.length) options.decisionLocalBundles = decisionLocalBundles
   return options
 }
