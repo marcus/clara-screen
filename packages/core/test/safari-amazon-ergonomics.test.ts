@@ -640,7 +640,7 @@ test('observeWindowUrl ignores Email address form fields and reports inconclusiv
   assert.equal(res.verification?.reason, 'no_url')
 })
 
-test('non-AX routes (VLA and decision) skip within-scoped targets even when healthy and card has no match', async () => {
+test('non-AX routes hold a within-scoped target to its container, and refuse before any model is asked when it is not one container', async () => {
   let vlaCalls = 0
   const fakeVla = {
     configured: () => true,
@@ -661,17 +661,20 @@ test('non-AX routes (VLA and decision) skip within-scoped targets even when heal
   const registry = new CapabilityRegistry({ helper: client, vla: fakeVla })
   const session = new DesktopSession({ registry })
 
-  // Auto mode on out-of-stock card: AX misses inside scope -> VLA MUST be skipped (never click another card).
+  // Auto mode on an out-of-stock card: AX misses inside the scope, and no container of that name is in the window,
+  // so the pointer model is never asked and nothing is clicked on another card.
   const autoRes = await session.intent(alice, {
     verb: 'click',
     window: 42,
     target: { name: 'Add to cart', role: 'button', within: 'Out of Stock Yogurt' },
   })
   assert.equal(autoRes.ok, false)
-  assert.equal(vlaCalls, 0, 'VLA must not be called for a within-scoped target')
-  assert.ok(autoRes.skipped.some(s => s.backend === 'vla' && /within/.test(s.reason)))
+  assert.equal(autoRes.sent, false)
+  assert.equal(vlaCalls, 0, 'VLA must not be called for a within-scoped target whose container is not found')
+  assert.equal(autoRes.error?.detail?.reason, 'scope_not_found')
+  assert.ok(autoRes.triedBackends.includes('vla'))
 
-  // Explicit strategy: 'vla' and 'decision' must refuse cleanly with within reason.
+  // Explicit strategy: 'vla' with a container ref whose bounds cannot be read refuses before the model is asked.
   const vlaRes = await session.intent(alice, {
     verb: 'click',
     window: 42,
@@ -679,9 +682,11 @@ test('non-AX routes (VLA and decision) skip within-scoped targets even when heal
     target: { name: 'Add to cart', role: 'button', within: { ref: 'e10' } },
   })
   assert.equal(vlaRes.ok, false)
+  assert.equal(vlaRes.sent, false)
   assert.equal(vlaCalls, 0)
-  assert.ok(vlaRes.skipped.some(s => s.backend === 'vla' && /within/.test(s.reason)))
+  assert.equal(vlaRes.error?.detail?.reason, 'scope_unknown')
 
+  // Without a decision model the decision route says so, and sends nothing.
   const decRes = await session.intent(alice, {
     verb: 'click',
     window: 42,
@@ -689,5 +694,6 @@ test('non-AX routes (VLA and decision) skip within-scoped targets even when heal
     target: { name: 'Add to cart', role: 'button', within: 'Out of Stock Yogurt' },
   })
   assert.equal(decRes.ok, false)
-  assert.ok(decRes.skipped.some(s => s.backend === 'decision' && /within/.test(s.reason)))
+  assert.equal(decRes.sent, false)
+  assert.equal(decRes.error?.code, 'decision_unavailable')
 })

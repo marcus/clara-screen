@@ -853,6 +853,8 @@ export class DesktopSession extends SessionOpen {
     const stillGood = (): void => { this.withPoints(intent, current, caller, own) }
     // A route that goes by a picture or by the page needs no leave to read the accessibility tree. Every other does.
     const readsTree = (step: RouteStep): boolean => !step.startsWith('vla') && step !== 'cdp'
+    // A click by OCR reads the tree only to find the container a `within` names.
+    const intentReadsScope = [aims.target, aims.container].some(t => isObject(t) && (t as { within?: unknown }).within !== undefined)
     // The answer to reading the tree, when it was asked for ahead of the routes. The first route that reads the
     // tree goes on that answer, so it is asked for once and the audit trail has one decision for it, as before.
     let ahead: { refused?: unknown } | undefined
@@ -871,6 +873,9 @@ export class DesktopSession extends SessionOpen {
         decideTarget: input => this.decideTargetFor(caller, info, input, approved),
         decideScroll: input => this.decideScrollFor(caller, info, input, approved),
       } : {}),
+      // Text off the window's pixels for the OCR route and the OCR checks of a scroll: only where the caller may
+      // read the pixels without anyone being asked, or a person said yes in this intent (the OCR route's gate asks).
+      readText: input => this.readTextFor(caller, info, input.crop, approved),
       // A name is looked up before a route is asked for, so the tree is read before the first gate. A guarded
       // call reads it inside its route, and takes the foreground only where the target is known.
       ...(guarded ? {} : {
@@ -887,8 +892,9 @@ export class DesktopSession extends SessionOpen {
         const foreground = isForegroundStep(step)
         routeForeground = foreground
         if (guarded) this.preflight(caller, info, foreground)
-        if (step.startsWith('vla')) await allow('observe.pixels')
-        else if (step !== 'cdp') {
+        // OCR reads the pixels, and a `within` it is held to is found in the tree.
+        if (step.startsWith('vla') || step === 'ocr') await allow('observe.pixels')
+        if (!step.startsWith('vla') && step !== 'cdp' && (step !== 'ocr' || intent.verb === 'scroll_until' || intentReadsScope)) {
           const asked = ahead
           ahead = undefined
           if (asked?.refused) throw asked.refused

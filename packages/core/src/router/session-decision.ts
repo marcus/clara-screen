@@ -6,8 +6,8 @@ import type { DecisionImage } from '../capabilities/decision-backend.ts'
 import type { TextRow } from '../capabilities/helper-port.ts'
 import type { ActionClass } from '../policy/index.ts'
 import { ScreenRefusal } from '../types.ts'
-import type { Caller, Point, WindowInfo } from '../types.ts'
-import type { DecisionPick, DecisionScrollCheck, DecisionScrollChoice, DecisionTimings } from './types.ts'
+import type { Caller, Frame, Point, WindowInfo } from '../types.ts'
+import type { DecideTargetInput, DecisionPick, DecisionScrollCheck, DecisionScrollChoice, DecisionTimings } from './types.ts'
 import { SessionObserve } from './session-observe.ts'
 import { unidentified } from './session-support.ts'
 import type { BatchGuardCheck, DecideOptions, DecideResult, LookResult } from './session-types.ts'
@@ -123,13 +123,41 @@ export abstract class SessionDecision extends SessionObserve {
     }
   }
 
+  /**
+   * Whether `caller` may read this window's pixels with nobody asked: policy allows it, or a person said yes to it
+   * earlier in the same intent (`approved`).
+   */
+  protected pixelsAllowed(caller: Caller, info: WindowInfo, approved?: Set<ActionClass>): boolean {
+    return approved?.has('observe.pixels') === true || this.policy.evaluate({
+      caller, actionClass: 'observe.pixels',
+      ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false,
+    }).effect === 'allow'
+  }
+
+  /**
+   * Text off a window's pixels for a route of an intent: a click by OCR, and the OCR checks of a scroll. Boxes in
+   * window points, `crop` limiting the read to that part of the window. Only where the pixels may be read with nobody
+   * asked (pixelsAllowed): nothing back otherwise, and the route goes on without it. The audit trail gets the window
+   * and a count, never the text.
+   */
+  protected async readTextFor(caller: Caller, info: WindowInfo, crop: Frame | undefined, approved?: Set<ActionClass>): Promise<{ lines: TextRow[] } | undefined> {
+    if (info.window < 0 || !this.registry.helper || !this.pixelsAllowed(caller, info, approved)) return undefined
+    const reply = await this.registry.helper.readText({ window: info.window, agent: caller, ...(crop ? { rect: crop } : {}) })
+    this.record('screen.read_text', caller, {
+      actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok',
+      detail: { window: info.window, lines: reply.lines.length, source: 'route_ocr', ...(crop ? { cropped: true } : {}) },
+    })
+    return { lines: reply.lines }
+  }
+
   protected async readTextCached(
     caller: Caller,
     info: WindowInfo,
     frameHash: string | undefined,
+    crop?: Frame,
   ): Promise<{ lines: TextRow[]; cached: boolean } | undefined> {
     if (info.window < 0 || !this.registry.helper) return undefined
-    const key = `${caller.id}:${info.window}`
+    const key = `${caller.id}:${info.window}${crop ? `:${crop.x},${crop.y},${crop.width},${crop.height}` : ''}`
     if (frameHash) {
       const hit = this.ocrCache.get(key)
       if (hit && hit.frameHash === frameHash && (info.generation === undefined || hit.generation === undefined || hit.generation === info.generation)) {
@@ -137,7 +165,7 @@ export abstract class SessionDecision extends SessionObserve {
       }
     }
     try {
-      const reply = await this.registry.helper.readText({ window: info.window, agent: caller })
+      const reply = await this.registry.helper.readText({ window: info.window, agent: caller, ...(crop ? { rect: crop } : {}) })
       this.record('screen.read_text', caller, {
         actionClass: 'observe.pixels',
         ...(info.bundle ? { bundle: info.bundle } : {}),
@@ -165,10 +193,11 @@ export abstract class SessionDecision extends SessionObserve {
     axCount: number,
     frameHash: string | undefined,
     maxCandidates: number,
+    crop?: Frame,
   ): Promise<{ candidates: { ref: string; line: string; point: Point }[]; cached: boolean } | undefined> {
     if (axCount >= SPARSE_AX_THRESHOLD || info.window < 0 || maxCandidates <= 0) return undefined
     if (info.frame.width <= 0 || info.frame.height <= 0) return undefined
-    const ocr = await this.readTextCached(caller, info, frameHash)
+    const ocr = await this.readTextCached(caller, info, frameHash, crop)
     if (!ocr || ocr.lines.length === 0) return undefined
     const candidates: { ref: string; line: string; point: Point }[] = []
     for (const [text, x, y, width, height] of ocr.lines) {
@@ -251,16 +280,18 @@ export abstract class SessionDecision extends SessionObserve {
   /**
    * Disambiguate or select one AX ref (or sparse-AX OCR candidate) from candidate lines using the optional decision
    * backend (with an annotated screenshot when pixels are allowed and the endpoint accepts images). Drops stale
-   * replies if the fence moved.
+   * replies if the fence moved. `crop` is the container a `within` names: the picture and the text read for the
+   * decision are of it alone. OCR boxes the router read already (`ocrCandidates`) stand in for a read of its own.
    */
   protected async decideTargetFor(
     caller: Caller,
     info: WindowInfo,
-    input: { window: number; description: string; candidates: readonly { ref: string; line: string }[]; threshold?: number; annotate?: boolean; allowOcr?: boolean },
+    input: DecideTargetInput,
     approved?: Set<ActionClass>,
   ): Promise<DecisionPick | undefined> {
     const decision = this.registry.decision
     const allowOcr = input.allowOcr !== false
+    const given = allowOcr ? input.ocrCandidates ?? [] : []
     if (!decision?.configured || (input.candidates.length === 0 && !allowOcr)) return undefined
     const health = await decision.health()
     if (!health.available) return undefined
@@ -271,14 +302,11 @@ export abstract class SessionDecision extends SessionObserve {
     let unchanged: boolean | undefined
     let frameHash: string | undefined
     const supportsImages = health.detail?.supportsImages !== false
-    const pixelsAllowed = approved?.has('observe.pixels') || this.policy.evaluate({
-      caller, actionClass: 'observe.pixels',
-      ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false,
-    }).effect === 'allow'
-    const wantOcr = allowOcr && input.candidates.length < SPARSE_AX_THRESHOLD && pixelsAllowed && info.window >= 0
+    const pixelsAllowed = this.pixelsAllowed(caller, info, approved)
+    const wantOcr = allowOcr && !given.length && input.candidates.length < SPARSE_AX_THRESHOLD && pixelsAllowed && info.window >= 0
     if ((supportsImages && pixelsAllowed && input.annotate !== false) || wantOcr) {
       try {
-        const look = await this.takeLook(caller, { window: info.window, ...(supportsImages && input.annotate !== false ? { annotate: true } : {}) }, undefined, { approved, trackFrameHash: false })
+        const look = await this.takeLook(caller, { window: info.window, ...(supportsImages && input.annotate !== false ? { annotate: true } : {}), ...(input.crop ? { crop: input.crop } : {}) }, undefined, { approved, trackFrameHash: false })
         unchanged = look.unchanged
         frameHash = look.frameHash
         if (supportsImages && input.annotate !== false) image = await this.readImageForDecision(look.path)
@@ -289,8 +317,14 @@ export abstract class SessionDecision extends SessionObserve {
     let ocrFallback = false
     let ocrCached: boolean | undefined
     const combined: { ref: string; line: string }[] = [...input.candidates.slice(0, 253)]
-    if (wantOcr) {
-      const ocr = await this.sparseOcrCandidates(caller, info, input.candidates.length, frameHash, Math.max(0, 253 - combined.length))
+    if (given.length) {
+      ocrFallback = true
+      for (const c of given.slice(0, Math.max(0, 253 - combined.length))) {
+        combined.push({ ref: c.ref, line: c.line })
+        ocrPoints.set(c.ref, c.point)
+      }
+    } else if (wantOcr) {
+      const ocr = await this.sparseOcrCandidates(caller, info, input.candidates.length, frameHash, Math.max(0, 253 - combined.length), input.crop)
       if (ocr && ocr.candidates.length > 0) {
         ocrFallback = true
         ocrCached = ocr.cached

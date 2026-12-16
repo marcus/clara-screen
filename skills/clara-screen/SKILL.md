@@ -26,7 +26,7 @@ Drive macOS windows from the background (CLI: `clara-screen`). Edge cases and re
 - Porcelain: `desktop_intent` (verbs `click`, `drag`, `set_field`, `menu`, `scroll_until`, `choose`; the engine picks the route), `desktop_batch` (steps, `"$new"` windows, `as` bindings, `holdForeground`), `desktop_drive`.
 - Plumbing: `desktop_act` (one act, `method` `auto|ax|event|foreground|cdp`), `desktop_cdp`, `desktop_vla`, `desktop_decide`.
 
-Use plumbing for one exact act, or when porcelain refuses.
+Use plumbing for one exact act, or when porcelain refuses. A click on words the tree lacks falls back to OCR, and System One (when configured) resolves click, set_field and choose targets the tree cannot; both hand the target to a background act.
 
 ## Background first
 

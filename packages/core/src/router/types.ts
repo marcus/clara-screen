@@ -1,15 +1,23 @@
 /** Layer 3 vocabulary: intents (porcelain), the routes they take through the backends, and what comes back. */
 import type { PageFrame } from '../capabilities/cdp-backend.ts'
+import type { TextRow } from '../capabilities/helper-port.ts'
 import type { BlockerInfo, MouseButton } from '../capabilities/types.ts'
 import type { VlaRunOptions, VlaRunResult } from '../capabilities/vla-backend.ts'
 import type { DialogTold, Frame, Point, ScreenErrorCode, ShotPoint, Size } from '../types.ts'
 
-/** `auto` picks the route; the others pin it to one family, for recovery and for benchmarking. */
-export type Strategy = 'auto' | 'ax' | 'cdp' | 'vla' | 'decision' | 'event' | 'foreground'
-export const STRATEGIES: readonly Strategy[] = ['auto', 'ax', 'cdp', 'vla', 'decision', 'event', 'foreground']
+/**
+ * `auto` picks the route; the others pin it to one family, for recovery and for benchmarking. `ocr` is the text
+ * read off the window's pixels on this Mac (click and scroll_until): no model, and the click goes as a background
+ * pointer event.
+ */
+export type Strategy = 'auto' | 'ax' | 'cdp' | 'vla' | 'decision' | 'ocr' | 'event' | 'foreground'
+export const STRATEGIES: readonly Strategy[] = ['auto', 'ax', 'cdp', 'vla', 'decision', 'ocr', 'event', 'foreground']
 
-/** One way of carrying out an intent. `vla+cdp` is the pointer model driving a page; `vla+foreground` the real pointer. */
-export type RouteStep = 'ax' | 'cdp' | 'vla' | 'vla+cdp' | 'vla+foreground' | 'decision' | 'window_event' | 'foreground'
+/**
+ * One way of carrying out an intent. `vla+cdp` is the pointer model driving a page; `vla+foreground` the real
+ * pointer. `ocr` finds literal words in text recognized on the window's pixels, and clicks there with a window event.
+ */
+export type RouteStep = 'ax' | 'cdp' | 'vla' | 'vla+cdp' | 'vla+foreground' | 'decision' | 'ocr' | 'window_event' | 'foreground'
 
 /** Six-clock breakdown for decision-assisted observation, inference, dispatch, and verification. */
 export interface DecisionTimings {
@@ -253,6 +261,19 @@ export interface IntentResult {
   lateFocus?: { window: number; focusRestored: boolean }
 }
 
+/** An OCR box offered to the decision backend: its line, and the window point its middle is at. */
+export interface OcrCandidate { ref: string; line: string; point: Point }
+
+/**
+ * What the router asks the decision backend to resolve a target among. `crop` is the container a `within` scope
+ * names, in window points: the picture and any text read for the decision are of that part alone. `ocrCandidates`
+ * are boxes an OCR read already found for the words, offered beside the tree's lines (a click picks a point there).
+ */
+export interface DecideTargetInput {
+  window: number; description: string; candidates: readonly { ref: string; line: string }[]; threshold?: number; annotate?: boolean; allowOcr?: boolean
+  crop?: Frame; ocrCandidates?: readonly OcrCandidate[]
+}
+
 /** What a host wraps around each attempt. DesktopSession supplies policy and leases here. */
 export interface RouteContext {
   /** The frame the host already resolved for this window, for a scroll without a container. */
@@ -289,7 +310,14 @@ export interface RouteContext {
    * Ask the optional decision backend to pick one AX ref (or sparse-AX OCR candidate) among candidate lines, with an
    * annotated screenshot when image decisions are supported. Returns undefined when unconfigured or stale.
    */
-  decideTarget?(input: { window: number; description: string; candidates: readonly { ref: string; line: string }[]; threshold?: number; annotate?: boolean; allowOcr?: boolean }): Promise<DecisionPick | undefined>
+  decideTarget?(input: DecideTargetInput): Promise<DecisionPick | undefined>
+  /**
+   * Text recognized on the window's pixels on this Mac, each box in window points from the window's top left
+   * (`crop` limits the read to that part of the window, and the boxes stay in window points). Undefined when the
+   * caller's policy does not let the pixels be read without asking, or no helper can read them. Without it the router
+   * asks the helper itself.
+   */
+  readText?(input: { window: number; crop?: Frame }): Promise<{ lines: TextRow[] } | undefined>
   /**
    * Ask the optional decision backend whether a visual scroll target is visible, which way to scroll, or whether the
    * view is stuck. Short-circuits with `unchanged: true` when `frameHash` matches `lastFrameHash`.

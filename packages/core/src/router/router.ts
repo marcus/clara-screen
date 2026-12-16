@@ -7,14 +7,14 @@
  *
  * The router holds no policy. A host passes a RouteContext whose gate runs before every attempt.
  */
-import { AX_CANDIDATES, AX_CHOICE_ROLES, awayFromView, axLine, choiceTarget, normaliseAxScope, parseAxText } from '../capabilities/ax-backend.ts'
-import type { AxReveal } from '../capabilities/ax-backend.ts'
+import { AX_CANDIDATES, AX_CHOICE_ROLES, awayFromView, axBounds, axLine, choiceTarget, normaliseAxScope, parseAxText, scopeAxContainers } from '../capabilities/ax-backend.ts'
+import type { AxNode, AxReveal } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, clickRefusal, controlRefusal, keyboardElsewhere, keyboardOnControl, noFieldWords, pagePoint, replyTaken, sentPartWay } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpLocated, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
 import type { EventBackend } from '../capabilities/event-backend.ts'
 import { HelperVlaSurface, neverWritten, replyLost } from '../capabilities/helper-port.ts'
 import { withoutPage } from '../capabilities/helper-port.ts'
-import type { NoPage } from '../capabilities/helper-port.ts'
+import type { NoPage, TextRow } from '../capabilities/helper-port.ts'
 import type { CapabilityRegistry } from '../capabilities/registry.ts'
 import { countingSent } from '../capabilities/sent.ts'
 import { sentBefore } from '../capabilities/helper-port.ts'
@@ -23,12 +23,12 @@ import { blockerFromError, blockerFromWindow } from '../capabilities/types.ts'
 import type { ActResult, ActTarget, BlockerInfo, VlaSurface } from '../capabilities/types.ts'
 import type { VlaRunResult } from '../capabilities/vla-backend.ts'
 import { ScreenRefusal } from '../types.ts'
-import type { Point } from '../types.ts'
+import type { Frame, Point } from '../types.ts'
 import type { Verification } from './session.ts'
 import { AUTO_ROUTES } from './types.ts'
 import type {
-  ChooseIntent, ClickIntent, DecisionPick, DragIntent, Intent, IntentResult, MenuIntent, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
-  ScrollUntilIntent, SetFieldIntent, Strategy, TargetInput, TargetSpec,
+  ChooseIntent, ClickIntent, DecisionPick, DragIntent, Intent, IntentResult, MenuIntent, OcrCandidate, RouteAttempt, RouteContext, RouteError, RouteErrorCode, RouteSkip, RouteStep,
+  ScrollUntilIntent, SetFieldIntent, Strategy, TargetInput, TargetScope, TargetSpec,
 } from './types.ts'
 
 /** Current transports mark uncertain delivery explicitly. Older ports report only a lost reply. */
@@ -143,10 +143,10 @@ interface Route {
  */
 const TERMINAL: ReadonlySet<string> = new Set(['hidden_app', 'look_only', 'locked', 'stopped', 'no_window', 'minimized', 'bad_request', 'user_denied', 'stale_shot', 'dialog_open'])
 /** The way of clicking a route sends, as a helper refusal names it in `tried`. */
-const WAY_OF: Partial<Record<RouteStep, string>> = { window_event: 'event' }
+const WAY_OF: Partial<Record<RouteStep, string>> = { window_event: 'event', ocr: 'event' }
 const WAY_WORDS: Readonly<Record<string, string>> = { event: 'a background pointer event' }
 const STRATEGY_STEPS: Readonly<Record<Exclude<Strategy, 'auto'>, readonly RouteStep[]>> = {
-  ax: ['ax'], cdp: ['cdp'], vla: ['vla', 'vla+cdp', 'vla+foreground'], decision: ['decision'], event: ['window_event'], foreground: ['foreground'],
+  ax: ['ax'], cdp: ['cdp'], vla: ['vla', 'vla+cdp', 'vla+foreground'], decision: ['decision'], ocr: ['ocr'], event: ['window_event'], foreground: ['foreground'],
 }
 const FIELD_ROLES = ['textfield', 'textarea', 'searchfield', 'combobox', 'securetextfield']
 /** How long a name looked up ahead of the routes stands for its element. A route that starts later reads again. */
@@ -174,10 +174,71 @@ const characters = (text: string): number => [...GRAPHEMES.segment(text)].length
  * its own way. A scroll is aimed at its container only where it is sent as an event: the tree and a page scroll to
  * the text. A menu path is not a name in the window.
  */
-const aimsAt = (intent: Intent, step: RouteStep): boolean => intent.verb === 'scroll_until' ? step === 'window_event' || step === 'foreground' : intent.verb !== 'menu'
-/** Whether a route finds what a name stands for in the accessibility tree. A page over DevTools and a pointer model read no tree: each makes its own match of the words. */
-/** Routes whose target lookup enforces `within` container scoping via the accessibility tree. */
-const SCOPED_ROUTES: ReadonlySet<RouteStep> = new Set(['ax', 'window_event', 'foreground'])
+const aimsAt = (intent: Intent, step: RouteStep): boolean => intent.verb === 'scroll_until' ? step === 'window_event' || step === 'foreground' || step === 'ocr'
+  // A click by OCR makes its own match of the words, in text read off the pixels: the tree's answer is not its.
+  : intent.verb !== 'menu' && step !== 'ocr'
+/**
+ * The routes that keep a target inside the container its `within` names. The tree's routes look inside it. OCR,
+ * the decision model and a pointer model on a helper window are given the container's bounds, as a crop or a region
+ * of interest (IntentRouter.scopeOf), and refuse when there is not one container. A page over DevTools has no way to
+ * be held to it, nor does a drag's pointer model, nor a scroll's pointer model or visual check: those are skipped.
+ */
+const SCOPED_ROUTES: Readonly<Record<Intent['verb'], ReadonlySet<RouteStep>>> = {
+  click: new Set(['ax', 'window_event', 'foreground', 'ocr', 'decision', 'vla']),
+  set_field: new Set(['ax', 'window_event', 'foreground', 'decision']),
+  choose: new Set(['ax', 'foreground', 'decision']),
+  scroll_until: new Set(['ax', 'window_event', 'foreground', 'ocr']),
+  drag: new Set(['foreground']),
+  menu: new Set(['ax', 'foreground']),
+}
+/** How many bytes a read for a `within` container may take: the whole window, so another container of the name is not left out. */
+const SCOPE_BYTES = 64 * 1024
+/** Fewer elements than this in a read is a sparse tree: what the window shows is mostly not in it (a canvas, a remote view). */
+const SPARSE_AX = 5
+/** How words compare with a line read off the pixels: any case, any run of spaces as one, a trailing ellipsis dropped. */
+const foldText = (s: string): string => s.normalize('NFKC').trim().replace(/\s+/g, ' ').replace(/(?:…|\.\.\.)$/, '').toLowerCase()
+/** The part two frames share, or nothing where they do not overlap by a point each way. */
+function overlap(a: Frame, b: Frame): Frame | undefined {
+  const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y)
+  const width = Math.min(a.x + a.width, b.x + b.width) - x, height = Math.min(a.y + a.height, b.y + b.height) - y
+  return width >= 1 && height >= 1 ? { x, y, width, height } : undefined
+}
+/** A box read off the pixels as a candidate line, in the form the decision backend is shown OCR boxes. */
+const ocrLine = (ref: string, text: string, box: Frame): string => `${ref} text ${JSON.stringify(text.trim().slice(0, 120))} rect=(${Math.round(box.x)},${Math.round(box.y)},${Math.round(box.width)},${Math.round(box.height)})`
+
+/**
+ * Where literal words are in text read off a window's pixels. A line that is the words, in any case, is an exact
+ * match. Where no line is, a line that holds them as whole words is a partial one, and its point is where the words
+ * sit along the line. Exact matches are taken before partial ones. One match is `one`; several of the same kind are
+ * `several`, and none is guessed at. A box whose middle is outside `within` is not looked at.
+ */
+export function matchOcrLines(lines: readonly TextRow[], wanted: string, within?: Frame):
+  | { kind: 'one'; text: string; box: Frame; point: Point; match: 'exact' | 'partial' }
+  | { kind: 'several'; match: 'exact' | 'partial'; candidates: OcrCandidate[] }
+  | { kind: 'none' } {
+  const want = foldText(wanted)
+  if (!want) return { kind: 'none' }
+  const boundary = new RegExp(`(?:^|[^\\p{L}\\p{N}])(${want.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(?:$|[^\\p{L}\\p{N}])`, 'u')
+  type Hit = { text: string; box: Frame; point: Point }
+  const exact: Hit[] = [], partial: Hit[] = []
+  for (const [text, x, y, width, height] of lines) {
+    if (!(width > 0) || !(height > 0)) continue
+    const box = { x, y, width, height }
+    const middle = { x: x + width / 2, y: y + height / 2 }
+    if (within && (middle.x < within.x || middle.y < within.y || middle.x > within.x + within.width || middle.y > within.y + within.height)) continue
+    const line = foldText(text)
+    if (line === want) { exact.push({ text, box, point: { x: Math.round(middle.x), y: Math.round(middle.y) } }); continue }
+    const m = boundary.exec(line)
+    if (!m) continue
+    // Where the words sit along the line, as a share of its characters: the line's box is wider than the words.
+    const at = m.index + m[0].indexOf(m[1]!) + m[1]!.length / 2
+    partial.push({ text, box, point: { x: Math.round(x + width * Math.min(1, Math.max(0, at / line.length))), y: Math.round(middle.y) } })
+  }
+  const [hits, match] = exact.length ? [exact, 'exact' as const] : [partial, 'partial' as const]
+  if (hits.length === 1) return { kind: 'one', match, ...hits[0]! }
+  if (!hits.length) return { kind: 'none' }
+  return { kind: 'several', match, candidates: hits.map((h, i) => ({ ref: `ocr_${i + 1}`, line: ocrLine(`ocr_${i + 1}`, h.text, h.box), point: h.point })) }
+}
 
 function intentHasWithin(intent: Intent): boolean {
   const has = (t: TargetInput | undefined): boolean => typeof t === 'object' && t !== null && t.within !== undefined
@@ -573,15 +634,27 @@ export class IntentRouter {
     return this.run({ verb: 'scroll_until', window, ...(targetText !== undefined ? { targetText } : {}), ...(container !== undefined ? { container } : {}), ...options }, ctx)
   }
 
-  /** The routes an intent would consider, in order, before any is found inapplicable. */
+  /**
+   * The routes an intent would consider, in order, before any is found inapplicable. Two join `auto` where they can
+   * run at all. OCR joins a click once the helper can read text (`capabilities.read_text`): after the tree and the
+   * page, which name elements exactly, and before every model, since it is local, free and takes only literal words
+   * that one line on the window shows. The decision model joins a click, a field and a choice once one is configured:
+   * after OCR, so words OCR finds in several places, and descriptions no line shows, are its to resolve, and before
+   * the pointer model and the routes that only aim by the tree again. It resolves a target and hands it to the act
+   * the tree's route would send (IntentRouter.resolveByDecision).
+   */
   plan(intent: Pick<Intent, 'verb' | 'strategy'> & { visual?: string }): RouteStep[] {
     const strategy = intent.strategy ?? 'auto'
     if (strategy === 'decision') return ['click', 'set_field', 'choose', 'scroll_until'].includes(intent.verb) ? ['decision'] : []
+    if (strategy === 'ocr') return intent.verb === 'click' || intent.verb === 'scroll_until' ? ['ocr'] : []
     if (strategy === 'auto') {
       const base = [...AUTO_ROUTES[intent.verb]]
-      if (this.registry.decision?.configured && intent.verb === 'click') {
-        const idx = base.indexOf('vla')
-        if (idx >= 0) base.splice(idx, 0, 'decision')
+      const before = (step: RouteStep, next: RouteStep): void => { const idx = base.indexOf(next); if (idx >= 0) base.splice(idx, 0, step) }
+      if (intent.verb === 'click' && this.readsText()) before('ocr', 'vla')
+      if (this.registry.decision?.configured) {
+        if (intent.verb === 'click') before('decision', 'vla')
+        else if (intent.verb === 'set_field') before('decision', 'window_event')
+        else if (intent.verb === 'choose') before('decision', 'foreground')
       }
       if (intent.verb === 'scroll_until' && typeof intent.visual === 'string' && intent.visual.trim()) {
         base.unshift('decision')
@@ -657,7 +730,7 @@ export class IntentRouter {
         continue
       }
       const scopedIntent = intentHasWithin(intent)
-      const skip = (!SCOPED_ROUTES.has(step) && scopedIntent
+      const skip = (!SCOPED_ROUTES[intent.verb].has(step) && scopedIntent
         ? { reason: `${step} does not support within container scoping`, code: 'bad_request' as const }
         : undefined) ?? await route.skip()
       if (skip) {
@@ -787,7 +860,10 @@ export class IntentRouter {
       const pasteboard = pasteboardOf(outcome.detail)
       attempts.push({ backend: step, ok: false, ms: this.now() - t0, code: outcome.code, message: outcome.message, ...(Object.keys(pasteboard).length ? { detail: pasteboard } : {}) })
       for (const sent of deliveredWays(outcome.detail)) delivered.add(sent)
-      error = { code: outcome.code, message: outcome.message, ...(outcome.retryable !== undefined ? { retryable: outcome.retryable } : {}), ...(outcome.detail ? { detail: outcome.detail } : {}) }
+      // Words that OCR found in several places are a better answer than a later route's that it found them nowhere:
+      // the candidates are the way on.
+      const several = error?.detail?.reason === 'target_ambiguous' && outcome.unsent && outcome.code === 'not_found' && outcome.detail?.reason === 'target_not_found'
+      if (!several) error = { code: outcome.code, message: outcome.message, ...(outcome.retryable !== undefined ? { retryable: outcome.retryable } : {}), ...(outcome.detail ? { detail: outcome.detail } : {}) }
       // The route read the window itself and its page was not in the read: the same holds for the routes after it.
       if (outcome.pageless) pageless = error
       away = neverWritten(outcome)
@@ -1109,7 +1185,11 @@ export class IntentRouter {
       const candidates = found.detail.candidates
         .map(line => { const m = /^\s*(e\d+)\b/.exec(String(line)); return m ? { ref: m[1]!, line: String(line).trim() } : undefined })
         .filter((c): c is { ref: string; line: string } => c !== undefined)
-      if (candidates.length >= 2) {
+      // The candidates are inside the container a `within` names already. The picture is cut to it as well, and
+      // where the container is not one that can be held to, nobody is asked to pick: the refusal stands.
+      let crop: Frame | undefined, held = true
+      if (t.within !== undefined) { try { crop = (await this.scopeOf(window, t.within, ctx)).frame } catch { held = false } }
+      if (candidates.length >= 2 && held) {
         try {
           const pick = await ctx.decideTarget({
             window,
@@ -1118,6 +1198,7 @@ export class IntentRouter {
             ...(options.decisionThreshold !== undefined ? { threshold: options.decisionThreshold } : {}),
             annotate: true,
             allowOcr: false,
+            ...(crop ? { crop } : {}),
           })
           if (pick?.ref) {
             const matched = candidates.find(c => c.ref === pick.ref)
@@ -1294,9 +1375,8 @@ export class IntentRouter {
     return state.then(s => s.available ? undefined : { reason: s.reason, code: 'decision_unavailable' as const })
   }
 
-  private async decisionCandidates(window: number, prefer?: readonly string[]): Promise<{ ref: string; line: string }[]> {
-    const reply = await this.registry.ax!.tree({ window, fresh: true, maxBytes: 24 * 1024 })
-    const nodes = parseAxText(reply.text)
+  /** The lines of a read that the decision model is offered as candidates, the roles in `prefer` first. */
+  private candidateLines(nodes: readonly AxNode[], prefer?: readonly string[]): { ref: string; line: string }[] {
     const keep = nodes.filter(n => {
       if (n.ref === 'e1' || n.role === 'AXWindow' || n.role === 'AXApplication') return false
       if (prefer?.length && prefer.includes(n.role.replace(/^AX/, '').toLowerCase())) return true
@@ -1308,34 +1388,137 @@ export class IntentRouter {
     return ordered.slice(0, 253).map(n => ({ ref: n.ref, line: axLine(n) }))
   }
 
-  private async pickDecisionTarget(
+  private async decisionCandidates(window: number, prefer?: readonly string[]): Promise<{ ref: string; line: string }[]> {
+    const reply = await this.registry.ax!.tree({ window, fresh: true, maxBytes: 24 * 1024 })
+    return this.candidateLines(parseAxText(reply.text), prefer)
+  }
+
+  /** Whether the helper reads text off a window's pixels (`capabilities.read_text`). */
+  private readsText(): boolean { return this.registry.helper?.port.state().hello?.capabilities?.read_text === true }
+
+  /**
+   * Text read off the window's pixels on this Mac, each box in window points. The host's reader where it gives one,
+   * so its policy decides and its audit trail counts the read; the helper otherwise. Nothing back: the host's policy
+   * does not let the pixels be read without asking.
+   */
+  private async readOcr(window: number, ctx: RouteContext, crop?: Frame): Promise<TextRow[] | undefined> {
+    if (ctx.readText) return (await ctx.readText({ window, ...(crop ? { crop } : {}) }))?.lines
+    const helper = this.registry.helper
+    return helper ? (await helper.readText({ window, ...(crop ? { rect: crop } : {}) })).lines : undefined
+  }
+
+  /** Where an element is in its window, in window points, as a read of its ref says it, or its line where that has none. */
+  private async refFrame(window: number, ref: string, line?: AxNode): Promise<Frame | undefined> {
+    const reply = await this.registry.ax!.tree({ window, ref, fresh: true, maxDepth: 1, maxBytes: 4096 })
+    const element = reply.raw.element
+    const local = element && typeof element === 'object' ? (element as { localFrame?: unknown }).localFrame : undefined
+    if (local && typeof local === 'object') {
+      const { x, y, width, height } = local as Record<string, unknown>
+      if ([x, y, width, height].every(n => typeof n === 'number' && Number.isFinite(n))) return { x: x as number, y: y as number, width: width as number, height: height as number }
+    }
+    const own = line ?? parseAxText(reply.text).find(n => n.ref === ref)
+    return own ? axBounds(own) : undefined
+  }
+
+  /**
+   * The one container a `within` names, with its bounds in window points cut to the window, and the elements in it.
+   * A ref is taken as given. Words or a role are matched in a whole, fresh read of the window by the rule the tree's
+   * own scoped lookup has, with its guard against a card next door (scopeAxContainers). The scope is never dropped:
+   * a read cut short, no container, several, or one with no bounds or none inside the window ends the intent here,
+   * with nothing sent (Unresolved), so no route acts outside the card, the row or the dialog that was named.
+   */
+  private async scopeOf(window: number, within: TargetScope, ctx: RouteContext): Promise<{ ref: string; frame: Frame; nodes: AxNode[] }> {
+    const ax = this.registry.ax
+    const scope = normaliseAxScope(within)
+    const named = scope?.ref ?? JSON.stringify(scope?.text ?? scope?.role ?? '')
+    if (!ax || !scope) throw new Unresolved(`within ${named} needs the accessibility tree to find its container, and there is none`, { reason: 'scope_unknown' }, false)
+    let container: AxNode | undefined, nodes: AxNode[]
+    if (scope.ref) {
+      const all = parseAxText((await ax.tree({ window, ref: scope.ref, fresh: true, maxBytes: SCOPE_BYTES })).text)
+      container = all.find(n => n.ref === scope.ref)
+      nodes = all.filter(n => n.ref !== scope.ref)
+    } else {
+      const reply = await ax.tree({ window, fresh: true, maxBytes: SCOPE_BYTES })
+      if (reply.truncated || reply.raw.timed_out === true) {
+        throw new Unresolved(`The container within ${named} names could not be shown to be the only one: the read of the window was cut short. Name the container by its ref.`, { reason: 'scope_unknown' }, false)
+      }
+      const found = scopeAxContainers(parseAxText(reply.text), scope)
+      if (!found.length) throw new Unresolved(`No container matches within ${named}. Read the window and name the container by its ref.`, { reason: 'scope_not_found' }, false)
+      if (found.length > 1) {
+        throw new Unresolved(`${found.length} containers match within ${named}, and nothing is aimed at outside one: name the container by its ref (error.detail.candidates).`,
+          { reason: 'scope_ambiguous', matches: found.length, candidates: found.slice(0, AX_CANDIDATES).map(f => axLine(f.node)) }, false)
+      }
+      container = found[0]!.node
+      nodes = found[0]!.descendants
+    }
+    const ref = container?.ref ?? scope.ref!
+    const bounds = await this.refFrame(window, ref, container)
+    const size = ctx.frame ?? (await this.registry.helper?.windows().catch(() => []))?.find(w => w.window === window)?.frame
+    const frame = bounds && (size ? overlap(bounds, { x: 0, y: 0, width: size.width, height: size.height }) : bounds.width >= 1 && bounds.height >= 1 ? bounds : undefined)
+    if (!frame) {
+      throw new Unresolved(bounds ? `The container within ${named} names (${ref}) is outside the visible part of the window or has no size, so nothing in it can be seen to aim at. Scroll it into view first.`
+        : `The bounds of the container within ${named} names (${ref}) could not be read, so it cannot be held to.`, { reason: bounds ? 'scope_offscreen' : 'scope_unknown', ref, ...(bounds ? { frame: bounds } : {}) }, false)
+    }
+    return { ref, frame, nodes }
+  }
+
+  /**
+   * The region of interest a pointer model is given for a click: the caller's own, the container a `within` names,
+   * or the part the two share. A region outside the container is refused: the model would aim outside the card.
+   */
+  private async vlaRoi(intent: Intent, t: TargetSpec, ctx: RouteContext): Promise<Frame | undefined> {
+    if (t.within === undefined) return intent.roi
+    const { ref, frame } = await this.scopeOf(intent.window, t.within, ctx)
+    if (!intent.roi) return frame
+    const both = overlap(intent.roi, frame)
+    if (!both) throw new Unresolved(`roi does not overlap the container within names (${ref}): a pointer model held to it would aim outside the container.`, { reason: 'roi_outside_scope', ref, frame }, false)
+    return both
+  }
+
+  /**
+   * System One as a resolver: the one element, or OCR box, that the decision model picks for a target, which the
+   * route then acts on the way the tree's route or a window event would. Candidates are the window's elements, or
+   * with `within` only those in its container, whose bounds crop the picture and any text read for the decision.
+   * OCR boxes the words were already found in (`ocrCandidates`) are offered beside them. A target the model does
+   * not pick with enough confidence is not acted on: nothing is sent.
+   */
+  private async resolveByDecision(
     window: number,
-    description: string,
+    t: TargetSpec,
+    intent: Intent,
     ctx: RouteContext,
-    options: { prefer?: readonly string[]; threshold?: number; emptyWhat: string; allowOcr?: boolean },
+    options: { prefer?: readonly string[]; allowOcr: boolean; ocrCandidates?: readonly OcrCandidate[] },
   ): Promise<{ ok: true; pick: DecisionPick & { ref: string } } | { ok: false; outcome: Extract<Outcome, { ok: false }> }> {
+    const description = intent.hint ?? describeTarget(t) ?? 'the target'
     if (!ctx.decideTarget) {
       return { ok: false, outcome: { ok: false, code: 'decision_unavailable', message: 'no decision target resolver is wired on this session', unsent: true } }
     }
     let candidates: { ref: string; line: string }[]
+    let crop: Frame | undefined
     try {
-      candidates = await this.decisionCandidates(window, options.prefer)
+      if (t.within !== undefined) {
+        const scoped = await this.scopeOf(window, t.within, ctx)
+        crop = scoped.frame
+        candidates = this.candidateLines(scoped.nodes, options.prefer)
+      } else candidates = await this.decisionCandidates(window, options.prefer)
     } catch (thrown) {
+      if (thrown instanceof Unresolved) throw thrown
       const out = this.fromThrown(thrown)
       return { ok: false, outcome: { ...(out as Extract<Outcome, { ok: false }>), unsent: true } }
     }
-    const allowOcr = options.allowOcr !== false
-    if (!candidates.length && !allowOcr) return { ok: false, outcome: noTarget(options.emptyWhat) as Extract<Outcome, { ok: false }> }
+    const ocr = options.allowOcr ? options.ocrCandidates ?? [] : []
+    if (!candidates.length && !ocr.length && !options.allowOcr) return { ok: false, outcome: noTarget(description) as Extract<Outcome, { ok: false }> }
     let pick: DecisionPick | undefined
     try {
-      pick = await ctx.decideTarget({ window, description, candidates, ...(options.threshold !== undefined ? { threshold: options.threshold } : {}), annotate: true, allowOcr })
+      pick = await ctx.decideTarget({
+        window, description, candidates, ...(intent.decisionThreshold !== undefined ? { threshold: intent.decisionThreshold } : {}), annotate: true, allowOcr: options.allowOcr,
+        ...(crop ? { crop } : {}), ...(ocr.length ? { ocrCandidates: ocr } : {}),
+      })
     } catch (thrown) {
       const out = this.fromThrown(thrown)
       return { ok: false, outcome: { ...(out as Extract<Outcome, { ok: false }>), unsent: true } }
     }
-    if (!pick) {
-      if (!candidates.length) return { ok: false, outcome: noTarget(options.emptyWhat) as Extract<Outcome, { ok: false }> }
-    }
+    if (!pick && !candidates.length && !ocr.length) return { ok: false, outcome: noTarget(description) as Extract<Outcome, { ok: false }> }
     if (!pick?.ref) {
       const reason = pick?.choice === 'need_scroll' ? 'need_scroll' : 'decision_no_match'
       return {
@@ -1344,7 +1527,7 @@ export class IntentRouter {
           ok: false,
           code: 'not_found',
           message: `decision model could not match ${description} (${pick?.choice ?? 'stale'})`,
-          detail: { reason, ...(pick ? { decision: pick } : {}) },
+          detail: { reason, ...(pick ? { decision: pick } : {}), ...(crop ? { crop } : {}) },
           unsent: true,
         },
       }
@@ -1390,8 +1573,8 @@ export class IntentRouter {
   }
 
   /** A live pointer is keyed by the foreground lease, never the window's. */
-  private surfaceFor(intent: Intent, mode: 'cdp' | 'event' | 'foreground', ctx: RouteContext): Promise<VlaSurface> {
-    const { window, roi } = intent
+  private surfaceFor(intent: Intent, mode: 'cdp' | 'event' | 'foreground', ctx: RouteContext, roi = intent.roi): Promise<VlaSurface> {
+    const { window } = intent
     if (mode === 'cdp') {
       if (roi) throw new ScreenRefusal('bad_request', CDP_ROI_ERROR)
       return CdpVlaSurface.open(this.registry.cdpFor(window)!)
@@ -1459,6 +1642,7 @@ export class IntentRouter {
     // target, or the one that was used where there is no other.
     const strategyAfter = (step: RouteStep): string => {
       if (step === 'window_event' || step === 'foreground') return 'foreground'
+      if (step === 'ocr') return 'ocr'
       return this.helperWindow(window) && (t.point || named(t)) ? 'event' : step
     }
     // A click goes out once per intent unless what comes back says that it did nothing. `known` is what the route
@@ -1480,13 +1664,26 @@ export class IntentRouter {
       }
     }
     const threshold: Lookup = intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}
+    const pointer = { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }
+    // The act the tree's route sends to a ref: a press, or the menu action for a right click. A multiple click has
+    // no accessibility form, and goes as a window event on the ref.
+    const onRef = (step: RouteStep, ref: string, known: Record<string, unknown>): Promise<Outcome> => sent(step,
+      (intent.count ?? 1) > 1 && r.windowEvent ? r.windowEvent.click(window, { ref }, pointer)
+        : intent.button === 'right' ? r.ax!.action(window, ref, 'menu', ctx.lease) : r.ax!.press(window, ref, ctx.lease), known)
+    // The tree named one element for the target (the accessibility route found it), or the decision model picked
+    // one (`decided`). The model resolves targets: it is not asked again for one the tree named, and the routes
+    // after it act on the element it picked.
+    let resolved = false
+    let decided: string | undefined
+    // The OCR boxes the words were read in, where there were several: the decision model is offered them.
+    let several: OcrCandidate[] | undefined
     const eventRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
       step,
-      skip: () => this.noHelper(window, backend, step) ?? (t.point || named(t) ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' }),
+      skip: () => this.noHelper(window, backend, step) ?? (t.point || named(t) || decided ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' }),
       run: async () => {
-        const aim = await this.helperTarget(window, t, ctx, threshold)
+        const aim = decided ? { target: { ref: decided } } : await this.helperTarget(window, t, ctx, threshold)
         if (!aim) return noTarget(describeTarget(t) ?? 'the target')
-        return sent(step, backend!.click(window, aim.target, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) }), aim.found)
+        return sent(step, backend!.click(window, aim.target, pointer), 'found' in aim ? aim.found : decided ? { ref: decided } : undefined)
       },
     })
     return {
@@ -1498,18 +1695,50 @@ export class IntentRouter {
         run: async () => {
           const hit = await this.axRef(window, t, ctx, threshold)
           if (!hit) return noTarget(describeTarget(t) ?? 'the element')
+          resolved = true
           const { ref, found, decision } = hit
-          return sent('ax', intent.button === 'right' ? r.ax!.action(window, ref, 'menu', ctx.lease) : r.ax!.press(window, ref, ctx.lease), { ref, ...found, ...(decision ? { decision } : {}) })
+          return onRef('ax', ref, { ref, ...found, ...(decision ? { decision } : {}) })
+        },
+      },
+      ocr: {
+        step: 'ocr',
+        // Literal words alone: an exact name is a label in the tree, and a description or a hint is for a model.
+        skip: () => this.noHelper(window, r.windowEvent, 'ocr')
+          ?? (this.readsText() ? undefined : { reason: 'the helper that is running cannot read text off a window' })
+          ?? (t.exactName ? { reason: 'exactName is a whole label in the accessibility tree, and OCR reads what is drawn', code: 'bad_request' as const } : undefined)
+          ?? (t.ref || t.point ? { reason: 'ocr aims by words, and the target is a ref or a point', code: 'bad_request' as const } : undefined)
+          ?? (words(t) ? undefined : { reason: 'ocr needs the words drawn on the target, as a name or text: a description or a hint is for a model', code: 'bad_request' as const }),
+        run: async () => {
+          const what = describeTarget(t) ?? 'the target'
+          const scope = t.within !== undefined ? await this.scopeOf(window, t.within, ctx) : undefined
+          let lines: TextRow[] | undefined
+          try { lines = await this.readOcr(window, ctx, scope?.frame) } catch (thrown) {
+            const out = this.fromThrown(thrown)
+            return out.ok ? out : { ...out, unsent: true }
+          }
+          if (!lines) return { ok: false, code: 'policy_denied', unsent: true, message: 'the window\'s pixels may not be read for text without asking' }
+          const found = matchOcrLines(lines, words(t)!, scope?.frame)
+          const inside = scope ? { within: scope.ref, crop: scope.frame } : {}
+          if (found.kind === 'none') return { ...noTarget(what), detail: { reason: 'target_not_found', ...inside } }
+          if (found.kind === 'several') {
+            several = found.candidates
+            return {
+              ok: false, code: 'not_found', unsent: true, retryable: false,
+              message: `${what} is drawn in ${found.candidates.length} places${scope ? ` in ${scope.ref}` : ''}, and OCR does not guess: click one by its point (error.detail.candidates), or narrow the target with within`,
+              detail: { reason: 'target_ambiguous', matches: found.candidates.length, match: found.match, candidates: found.candidates.slice(0, AX_CANDIDATES).map(c => `${c.line} point=(${c.point.x},${c.point.y})`), ...inside },
+            }
+          }
+          return sent('ocr', r.windowEvent!.click(window, { point: found.point }, pointer), { point: found.point, ocr: { text: found.text, box: found.box, match: found.match, ...inside } })
         },
       },
       decision: {
         step: 'decision',
         skip: async () => await this.decisionSkip()
           ?? this.noHelper(window, r.ax, 'ax')
-          ?? ((intent.hint ?? describeTarget(t)) ? undefined : { reason: 'decision needs words, a description, or a hint', code: 'bad_request' as const }),
+          ?? ((intent.hint ?? describeTarget(t)) ? undefined : { reason: 'decision needs words, a description, or a hint', code: 'bad_request' as const })
+          ?? (resolved ? { reason: 'the accessibility tree named one element for the target, and the decision model only resolves targets' } : undefined),
         run: async () => {
-          const description = intent.hint ?? describeTarget(t)!
-          const picked = await this.pickDecisionTarget(window, description, ctx, { threshold: intent.decisionThreshold, emptyWhat: description })
+          const picked = await this.resolveByDecision(window, t, intent, ctx, { allowOcr: true, ...(several ? { ocrCandidates: several } : {}) })
           if (!picked.ok) return picked.outcome
           const pick = picked.pick
           const dispatchStart = this.now()
@@ -1517,19 +1746,12 @@ export class IntentRouter {
           if (isOcr && !r.windowEvent) {
             return { ok: false, code: 'unavailable', message: 'clicking an OCR candidate needs window_event support', unsent: true, detail: { decision: pick } }
           }
-          const act = isOcr
-            ? r.windowEvent!.click(window, { point: pick.point! }, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), ...(intent.count ? { count: intent.count } : {}) })
-            : (intent.count ?? 1) > 1 && r.windowEvent
-              ? r.windowEvent.click(window, { ref: pick.ref }, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.button ? { button: intent.button } : {}), count: intent.count })
-              : intent.button === 'right'
-                ? r.ax!.action(window, pick.ref, 'menu', ctx.lease)
-                : r.ax!.press(window, pick.ref, ctx.lease)
-          const targetInfo = isOcr ? { point: pick.point, ocrRef: pick.ref } : { ref: pick.ref }
-          const outcome = await sent('decision', act, { ...targetInfo, decision: { ...pick, timings: { ...pick.timings, dispatchMs: Math.max(0, this.now() - dispatchStart) } } })
-          if (outcome.ok && outcome.detail?.decision) {
-            const d = outcome.detail.decision as DecisionPick
-            d.timings = { ...d.timings, dispatchMs: Math.max(0, this.now() - dispatchStart) }
-          }
+          if (!isOcr) decided = pick.ref
+          const decision = { ...pick, timings: { ...pick.timings, dispatchMs: 0 } }
+          const outcome = isOcr
+            ? await sent('decision', r.windowEvent!.click(window, { point: pick.point! }, pointer), { point: pick.point, ocrRef: pick.ref, decision })
+            : await onRef('decision', pick.ref, { ref: pick.ref, decision })
+          decision.timings.dispatchMs = Math.max(0, this.now() - dispatchStart)
           return outcome
         },
       },
@@ -1554,8 +1776,10 @@ export class IntentRouter {
         step: 'vla',
         skip: async () => await this.vlaSkip()
           ?? (instruction ? undefined : { reason: 'a pointer model needs words for the target, or a hint', code: 'bad_request' as const })
-          ?? (r.cdpFor(window) || this.helperWindow(window) ? undefined : { reason: `nothing can show window ${window} to a pointer model` }),
-        run: async () => this.vlaOutcome(await this.vlaRun(await this.surfaceFor(intent, r.cdpFor(window) ? 'cdp' : 'event', ctx), [instruction!], intent)),
+          ?? (r.cdpFor(window) || this.helperWindow(window) ? undefined : { reason: `nothing can show window ${window} to a pointer model` })
+          ?? (t.within !== undefined && r.cdpFor(window) ? { reason: 'a pointer model on a page takes no region of interest, so it cannot be held to the container within names' } : undefined),
+        // A `within` is the model's region of interest: it sees the container alone (vlaRoi).
+        run: async () => this.vlaOutcome(await this.vlaRun(await this.surfaceFor(intent, r.cdpFor(window) ? 'cdp' : 'event', ctx, await this.vlaRoi(intent, t, ctx)), [instruction!], intent)),
       },
       window_event: eventRoute('window_event', r.windowEvent),
       foreground: eventRoute('foreground', r.foreground),
@@ -1856,10 +2080,14 @@ export class IntentRouter {
      */
     const keysAfterClick = (still: ScreenRefusal): Outcome => afterClick(heldForModalWindow(still)
       ?? { ok: false, code: still.code, detail: { ...still.detail }, message: `the click did not bring the keyboard to the window, as far as the app says. ${still.message}` }, true)
+    // The tree named the field (the accessibility route found it), or the decision model picked it (`decided`), as
+    // for a click: the model is not asked about a field the tree named, and the routes after it type into its pick.
+    let resolved = false
+    let decided: string | undefined
     const typeRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
       step,
       skip: () => this.noHelper(window, backend, step)
-        ?? (t.point || named(t) ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' as const })
+        ?? (t.point || named(t) || decided ? undefined : { reason: `${step} needs a point, a ref or a name`, code: 'bad_request' as const })
         // Keys for no text are no keys, and a submit after them would send what the field still holds. A helper that
         // replaces by keys empties the field itself: it selects what the field holds and deletes it.
         ?? (text === '' && !replaces() ? { reason: `${step} types the text, and an empty text types nothing: it cannot empty a field`, code: 'bad_request' as const } : undefined)
@@ -1870,7 +2098,8 @@ export class IntentRouter {
         // click at the point (clickedBy). Not attempted, so nobody is asked for the foreground on the way.
         ?? (t.point && clickedBy ? { reason: `a click for the text already went in this set_field by ${clickedBy}, or may have, and ${step} would begin with a second click at the point` } : undefined),
       run: async () => {
-        const hit = t.point ? undefined : await this.axRef(window, t, ctx, { prefer: FIELD_ROLES, ...(intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}) })
+        // A field the decision model picked is the field: it is not looked for again by name.
+        const hit = t.point ? undefined : decided ? { ref: decided } as AxHit : await this.axRef(window, t, ctx, { prefer: FIELD_ROLES, ...(intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}) })
         const target: ActTarget | undefined = t.point ? { point: t.point } : hit ? { ref: hit.ref } : undefined
         if (!target) return noTarget(describeTarget(t) ?? 'the field')
         // A point has no element to clear, so the field is clicked first and what is typed lands at the caret.
@@ -1974,6 +2203,89 @@ export class IntentRouter {
         try { return afterClick(await went, unsent) } catch (thrown) { return afterClick(this.fromThrown(thrown), unsent) }
       },
     })
+    /**
+     * The accessibility write of the value into a field that is known: found by the tree's route, or picked by the
+     * decision model (`extra` carries its pick onto the receipt). Both write it the same way.
+     */
+    const axWrite = async (hit: AxHit, extra: Record<string, unknown> = {}): Promise<Outcome> => {
+      const { ref, found } = hit
+      // Without submit the helper may repair a write that a field ignores. With submit it refuses such a write
+      // itself, before anything is submitted. A pinned strategy ax stays a plain accessibility write.
+      const repair = !intent.submit && intent.strategy !== 'ax'
+      const unpinned = intent.strategy === 'ax' ? ' without strategy ax' : ''
+      // What an ignored write is answered with. An empty field can be typed into by the next route, and a helper
+      // that replaces a field's text by keys is asked for that by the next route, whatever the field holds. A
+      // route that types at the caret would add to text that is there: those stand aside then, and `caret` says
+      // what does replace it. Every form names what works, since the same call would only be ignored again.
+      const miss = (how: string, value: string, caret: string): Outcome => {
+        // With submit the field was not read before the write, and the helper's words do not tell a write the
+        // field ignored from one it took in another form: that it does not hold the text is all that is known.
+        const first = intent.submit ? 'The field does not hold the text after the write, so nothing was submitted.'
+          : 'The field ignored the write: its value did not change and is not the text that was sent.'
+        const next = unpinned ? `: send this set_field${unpinned}` : ''
+        return unwritten(how, ref, value, value === '' ? `${first} Another route can type it${next}.` : replaces() ? `${first} Another route can replace it${next}.` : `${first} ${caret}`)
+      }
+      // A caller that pins strategy ax has said: no key events. The helper submits by the field's own confirm
+      // action, and sends a Return key to a field that has none. So under the pin the field's actions are read
+      // before the write, and a field that does not list the action is sent nothing: the refusal names what works.
+      if (intent.submit && intent.strategy === 'ax') {
+        const actions = await r.ax!.actionsOf(window, ref)
+        if (!actions) return { ok: false, code: 'unavailable', retryable: true, unsent: true, detail: { reason: 'state_unknown', ref },
+          message: 'The actions of the field could not be read, so it is not known whether it can be submitted without a key, and strategy ax sends none. Nothing was written. Read the window, then send this set_field again.' }
+        if (!actions.includes('confirm')) return { ok: false, code: 'unavailable', retryable: false, unsent: true, detail: { reason: 'unsupported_action', ref },
+          message: 'The field has no confirm action, so it can only be submitted by a Return key, and strategy ax sends none. Nothing was written. Send this set_field without strategy ax, or without submit to write the value alone.' }
+      }
+      afterWrite = true
+      const write = sent(r.ax!.setValue(window, ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...(repair ? { repair } : {}), ...unpasted }), async wrote => {
+        const outcome = this.acted(wrote, { ref, ...found, ...extra })
+        // No change is what a field that already held the text reports, and what one that ignored the write
+        // reports. Its value tells the two apart.
+        if (!outcome.ok || intent.submit || wrote.effect !== 'no_effect') return outcome
+        const seen = await look(ref)
+        // The helper's repair typed or pasted the text already.
+        const typed = wrote.methodUsed === 'event' || wrote.methodUsed === 'ax_menu'
+        // A password field, or something that is not a text field, is never read here: the helper's answer stands.
+        if (seen === 'never') return typed ? notShown(outcome) : outcome
+        // The field is one that can be read, and this read did not work. Ok would say that the field holds the
+        // text or needed nothing, and neither is known. Nothing was sent after the write. A caller that gave a
+        // check of its own is answered by that check, as before: what the field holds is its to say.
+        if (!seen) return typed ? notShown(outcome) : ctx.verify ? outcome : unread(ref, 'The write showed no change and the field could not be read afterwards, so it is not known whether it holds the text. Nothing was typed.')
+        // Nothing changed because the field already held the text: nothing needed doing, and the result says
+        // so. A field that shows the text only at a later look, or that the helper had to repair, did not hold
+        // it before, so the write changed it.
+        if (seen.holds) return seen.late || typed || wrote.raw.fallback !== undefined ? this.acted({ ...wrote, effect: 'changed' }, { ref, ...extra }) : this.acted(wrote, { ref, already: true, ...extra })
+        // The helper's repair typed or pasted the text already, and the field reads as it did. A one-line field
+        // would show the text. A text area need not.
+        if (typed) return mirrors(seen.role) ? spent(wrote.methodUsed, ref, seen.value, seen.value) : notShown(outcome)
+        ignored = seen.value
+        return miss(wrote.methodUsed, seen.value, `Nothing was typed, because typing adds to the text a field holds. The helper replaces a field's text only in its app's key window, so bring this window forward (act focus with method foreground) and send this set_field again${unpinned}.`)
+      })
+      // A value the helper refuses outright ends the intent here where the control takes no typing (refusedOutright).
+      const typedInto = (attempt: Promise<Outcome>): Promise<Outcome> => attempt.catch(async thrown => {
+        const ended = await refusedOutright(thrown, ref)
+        if (ended) return ended
+        throw thrown
+      })
+      if (!intent.submit) return typedInto(write)
+      // With submit the helper reads the field itself and refuses to submit one that does not hold the text. It
+      // says that in words only, and they do not tell an ignored write from a late one, or from a field that
+      // could not be read.
+      return typedInto(write.catch(async thrown => {
+        if (!(thrown instanceof ScreenRefusal) || thrown.detail?.helper !== true) throw thrown
+        if (!/did not accept the text/.test(thrown.message)) {
+          // The value is written and the submit was not sent: the Return needs the keyboard, or the window in front.
+          if (/nothing was submitted/.test(thrown.message)) inField = true
+          throw thrown
+        }
+        const seen = await look(ref)
+        // A field that is never read here keeps the helper's answer.
+        if (seen === 'never') throw thrown
+        if (!seen) return unread(ref, 'The helper did not find the text in the field after the write, and the field could not be read afterwards, so what it holds is not known. Nothing was typed, and nothing was submitted.')
+        if (seen.holds) return unsubmitted(ref)
+        ignored = seen.value
+        return miss('ax', seen.value, `Nothing was typed either, because typing adds to the text a field holds. Send this set_field without submit${unpinned ? ' and without strategy ax' : ''}, which lets the helper replace the text, and then again with submit.`)
+      }))
+    }
     const routes: Partial<Record<RouteStep, Route>> = {
       ax: {
         step: 'ax',
@@ -1981,83 +2293,8 @@ export class IntentRouter {
         run: async () => {
           const hit = await this.axRef(window, t, ctx, { prefer: FIELD_ROLES, ...(intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}) })
           if (!hit) return noTarget(describeTarget(t) ?? 'the field')
-          const { ref, found } = hit
-          // Without submit the helper may repair a write that a field ignores. With submit it refuses such a write
-          // itself, before anything is submitted. A pinned strategy ax stays a plain accessibility write.
-          const repair = !intent.submit && intent.strategy !== 'ax'
-          const unpinned = intent.strategy === 'ax' ? ' without strategy ax' : ''
-          // What an ignored write is answered with. An empty field can be typed into by the next route, and a helper
-          // that replaces a field's text by keys is asked for that by the next route, whatever the field holds. A
-          // route that types at the caret would add to text that is there: those stand aside then, and `caret` says
-          // what does replace it. Every form names what works, since the same call would only be ignored again.
-          const miss = (how: string, value: string, caret: string): Outcome => {
-            // With submit the field was not read before the write, and the helper's words do not tell a write the
-            // field ignored from one it took in another form: that it does not hold the text is all that is known.
-            const first = intent.submit ? 'The field does not hold the text after the write, so nothing was submitted.'
-              : 'The field ignored the write: its value did not change and is not the text that was sent.'
-            const next = unpinned ? `: send this set_field${unpinned}` : ''
-            return unwritten(how, ref, value, value === '' ? `${first} Another route can type it${next}.` : replaces() ? `${first} Another route can replace it${next}.` : `${first} ${caret}`)
-          }
-          // A caller that pins strategy ax has said: no key events. The helper submits by the field's own confirm
-          // action, and sends a Return key to a field that has none. So under the pin the field's actions are read
-          // before the write, and a field that does not list the action is sent nothing: the refusal names what works.
-          if (intent.submit && intent.strategy === 'ax') {
-            const actions = await r.ax!.actionsOf(window, ref)
-            if (!actions) return { ok: false, code: 'unavailable', retryable: true, unsent: true, detail: { reason: 'state_unknown', ref },
-              message: 'The actions of the field could not be read, so it is not known whether it can be submitted without a key, and strategy ax sends none. Nothing was written. Read the window, then send this set_field again.' }
-            if (!actions.includes('confirm')) return { ok: false, code: 'unavailable', retryable: false, unsent: true, detail: { reason: 'unsupported_action', ref },
-              message: 'The field has no confirm action, so it can only be submitted by a Return key, and strategy ax sends none. Nothing was written. Send this set_field without strategy ax, or without submit to write the value alone.' }
-          }
-          afterWrite = true
-          const write = sent(r.ax!.setValue(window, ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...(repair ? { repair } : {}), ...unpasted }), async wrote => {
-            const outcome = this.acted(wrote, { ref, ...found })
-            // No change is what a field that already held the text reports, and what one that ignored the write
-            // reports. Its value tells the two apart.
-            if (!outcome.ok || intent.submit || wrote.effect !== 'no_effect') return outcome
-            const seen = await look(ref)
-            // The helper's repair typed or pasted the text already.
-            const typed = wrote.methodUsed === 'event' || wrote.methodUsed === 'ax_menu'
-            // A password field, or something that is not a text field, is never read here: the helper's answer stands.
-            if (seen === 'never') return typed ? notShown(outcome) : outcome
-            // The field is one that can be read, and this read did not work. Ok would say that the field holds the
-            // text or needed nothing, and neither is known. Nothing was sent after the write. A caller that gave a
-            // check of its own is answered by that check, as before: what the field holds is its to say.
-            if (!seen) return typed ? notShown(outcome) : ctx.verify ? outcome : unread(ref, 'The write showed no change and the field could not be read afterwards, so it is not known whether it holds the text. Nothing was typed.')
-            // Nothing changed because the field already held the text: nothing needed doing, and the result says
-            // so. A field that shows the text only at a later look, or that the helper had to repair, did not hold
-            // it before, so the write changed it.
-            if (seen.holds) return seen.late || typed || wrote.raw.fallback !== undefined ? this.acted({ ...wrote, effect: 'changed' }, { ref }) : this.acted(wrote, { ref, already: true })
-            // The helper's repair typed or pasted the text already, and the field reads as it did. A one-line field
-            // would show the text. A text area need not.
-            if (typed) return mirrors(seen.role) ? spent(wrote.methodUsed, ref, seen.value, seen.value) : notShown(outcome)
-            ignored = seen.value
-            return miss(wrote.methodUsed, seen.value, `Nothing was typed, because typing adds to the text a field holds. The helper replaces a field's text only in its app's key window, so bring this window forward (act focus with method foreground) and send this set_field again${unpinned}.`)
-          })
-          // A value the helper refuses outright ends the intent here where the control takes no typing (refusedOutright).
-          const typedInto = (attempt: Promise<Outcome>): Promise<Outcome> => attempt.catch(async thrown => {
-            const ended = await refusedOutright(thrown, ref)
-            if (ended) return ended
-            throw thrown
-          })
-          if (!intent.submit) return typedInto(write)
-          // With submit the helper reads the field itself and refuses to submit one that does not hold the text. It
-          // says that in words only, and they do not tell an ignored write from a late one, or from a field that
-          // could not be read.
-          return typedInto(write.catch(async thrown => {
-            if (!(thrown instanceof ScreenRefusal) || thrown.detail?.helper !== true) throw thrown
-            if (!/did not accept the text/.test(thrown.message)) {
-              // The value is written and the submit was not sent: the Return needs the keyboard, or the window in front.
-              if (/nothing was submitted/.test(thrown.message)) inField = true
-              throw thrown
-            }
-            const seen = await look(ref)
-            // A field that is never read here keeps the helper's answer.
-            if (seen === 'never') throw thrown
-            if (!seen) return unread(ref, 'The helper did not find the text in the field after the write, and the field could not be read afterwards, so what it holds is not known. Nothing was typed, and nothing was submitted.')
-            if (seen.holds) return unsubmitted(ref)
-            ignored = seen.value
-            return miss('ax', seen.value, `Nothing was typed either, because typing adds to the text a field holds. Send this set_field without submit${unpinned ? ' and without strategy ax' : ''}, which lets the helper replace the text, and then again with submit.`)
-          }))
+          resolved = true
+          return axWrite(hit, hit.decision ? { decision: hit.decision } : {})
         },
       },
       cdp: {
@@ -2104,17 +2341,18 @@ export class IntentRouter {
         step: 'decision',
         skip: async () => await this.decisionSkip()
           ?? this.noHelper(window, r.ax, 'ax')
-          ?? ((intent.hint ?? describeTarget(t)) ? undefined : { reason: 'decision needs words, a description, or a hint', code: 'bad_request' as const }),
+          ?? ((intent.hint ?? describeTarget(t)) ? undefined : { reason: 'decision needs words, a description, or a hint', code: 'bad_request' as const })
+          ?? (resolved ? { reason: 'the accessibility tree named one field for the target, and the decision model only resolves targets' } : undefined)
+          ?? (clickedBy ? { reason: `a click for the text already went in this set_field by ${clickedBy}, or may have` } : undefined),
+        // Never an OCR box: a label drawn on the window is no field, and text typed at it would go wherever the click left the keyboard.
         run: async () => {
-          const description = intent.hint ?? describeTarget(t)!
-          const picked = await this.pickDecisionTarget(window, description, ctx, { prefer: FIELD_ROLES, threshold: intent.decisionThreshold, emptyWhat: description, allowOcr: false })
+          const picked = await this.resolveByDecision(window, t, intent, ctx, { prefer: FIELD_ROLES, allowOcr: false })
           if (!picked.ok) return picked.outcome
           const pick = picked.pick
+          decided = pick.ref
           const dispatchStart = this.now()
-          return sent(r.ax!.setValue(window, pick.ref, text, { ...(ctx.lease ? { lease: ctx.lease } : {}), ...(intent.submit ? { confirm: true } : {}), ...unpasted }), result => {
-            const decision: DecisionPick = { ...pick, timings: { ...pick.timings, dispatchMs: Math.max(0, this.now() - dispatchStart) } }
-            return this.acted(result, { ref: pick.ref, decision })
-          })
+          const decision: DecisionPick = { ...pick, timings: { ...pick.timings, dispatchMs: 0 } }
+          try { return await axWrite({ ref: pick.ref }, { decision }) } finally { decision.timings.dispatchMs = Math.max(0, this.now() - dispatchStart) }
         },
       },
       foreground: typeRoute('foreground', r.foreground),
@@ -2145,47 +2383,64 @@ export class IntentRouter {
       if (!left) return refused
       return { ...refused, message: `${refused.message.replace(/\s+$/, '')} The ${left.step} route of this call left the control showing "${left.shows}".`, detail: { ...refused.detail, valueAfter: left.shows } }
     }
+    // The decision model resolves a dropdown only where the tree named none: it is not asked about one the tree
+    // named (`resolved`). One it picked (`decided`) is the dropdown for the route in front as well. Where the tree
+    // named none and the model is to be asked, a miss leaves the intent to it (`unfound`), and the route in front,
+    // which looks the same way, does not look again.
+    let resolved = false, unfound = false
+    let decided: AxHit | undefined
+    const asksModel = (intent.strategy ?? 'auto') === 'auto' && this.registry.decision?.configured === true && ctx.decideTarget !== undefined
+    /** The one act a route sends to a dropdown that is known, and what came of it. */
+    const chooseOn = async (step: RouteStep, aim: AxHit, send: (ref: string) => Promise<ActResult>): Promise<Outcome> => {
+      const ref = aim.ref
+      let result: ActResult
+      try { result = await send(ref) } catch (thrown) { return told(step, this.chooseRefused(thrown, step, ref)) }
+      const outcome = this.acted(result, { ref, ...aim.found, ...(aim.decision ? { decision: aim.decision } : {}), ...result.choice })
+      const choice = result.choice
+      // Sent, and the control still shows what it showed. Nothing was seen to change, and still the option may
+      // have acted (it can be a command, and the control then shows what it showed): it is not sent another way.
+      if (outcome.ok && choice?.verified === false && result.effect === 'no_effect') {
+        return { ok: false, code: 'no_effect', terminal: true, retryable: false, detail: outcome.detail,
+          message: `"${choice.chosen}" was sent once and nothing was seen to change: the control shows "${choice.valueAfter}". It is not sent again. Read the control before choosing again.` }
+      }
+      return outcome
+    }
     const route = (step: 'ax' | 'foreground', send: (ref: string) => Promise<ActResult>): Route => ({
       step,
-      skip: () => this.noHelper(window, step === 'ax' ? r.ax : r.foreground, step) ?? (named(t) ? undefined : { reason: `${step} needs a ref, a role or a name`, code: 'bad_request' }),
+      skip: () => this.noHelper(window, step === 'ax' ? r.ax : r.foreground, step)
+        ?? (named(t) || (step === 'foreground' && decided) ? undefined : { reason: `${step} needs a ref, a role or a name`, code: 'bad_request' })
+        ?? (step === 'foreground' && unfound && !decided ? { reason: 'the accessibility tree has no such dropdown, and this route looks for it the same way' } : undefined),
       run: async () => {
         // Both routes look the same way, so one miss is the answer. A name that fits several dropdowns alike, or
         // only things that hold no options, is not resolved by taking the first: nothing is sent.
-        const aim = await this.axRef(window, t, ctx, { prefer: [...AX_CHOICE_ROLES], dropdown: true, ...(intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}) })
-        if (!aim) return { ...noTarget(describeTarget(t) ?? 'the dropdown'), terminal: true }
-        const ref = aim.ref
-        let result: ActResult
-        try { result = await send(ref) } catch (thrown) { return told(step, this.chooseRefused(thrown, step, ref)) }
-        const outcome = this.acted(result, { ref, ...aim.found, ...(aim.decision ? { decision: aim.decision } : {}), ...result.choice })
-        const choice = result.choice
-        // Sent, and the control still shows what it showed. Nothing was seen to change, and still the option may
-        // have acted (it can be a command, and the control then shows what it showed): it is not sent another way.
-        if (outcome.ok && choice?.verified === false && result.effect === 'no_effect') {
-          return { ok: false, code: 'no_effect', terminal: true, retryable: false, detail: outcome.detail,
-            message: `"${choice.chosen}" was sent once and nothing was seen to change: the control shows "${choice.valueAfter}". It is not sent again. Read the control before choosing again.` }
+        const aim = step === 'foreground' && decided ? decided : await this.axRef(window, t, ctx, { prefer: [...AX_CHOICE_ROLES], dropdown: true, ...(intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}) })
+        if (!aim) {
+          if (step === 'ax' && asksModel) { unfound = true; return noTarget(describeTarget(t) ?? 'the dropdown') }
+          return { ...noTarget(describeTarget(t) ?? 'the dropdown'), terminal: true }
         }
-        return outcome
+        if (step === 'ax') resolved = true
+        return chooseOn(step, aim, send)
       },
     })
+    const viaAx = (ref: string) => r.ax!.choose(window, ref, text, { ...lease, ...(intent.strategy === 'ax' ? { axOnly: true } : {}) })
     return {
       // Auto leaves the method to the helper, which may type a filter into a combo box's field or click an option.
       // Pinned to ax it sends no key and no pointer event.
-      ax: route('ax', ref => r.ax!.choose(window, ref, text, { ...lease, ...(intent.strategy === 'ax' ? { axOnly: true } : {}) })),
+      ax: route('ax', viaAx),
       decision: {
         step: 'decision',
         skip: async () => await this.decisionSkip()
           ?? this.noHelper(window, r.ax, 'ax')
-          ?? ((intent.hint ?? describeTarget(t)) ? undefined : { reason: 'decision needs words, a description, or a hint', code: 'bad_request' as const }),
+          ?? ((intent.hint ?? describeTarget(t)) ? undefined : { reason: 'decision needs words, a description, or a hint', code: 'bad_request' as const })
+          ?? (resolved ? { reason: 'the accessibility tree named one dropdown for the target, and the decision model only resolves targets' } : undefined),
         run: async () => {
-          const description = intent.hint ?? describeTarget(t)!
-          const picked = await this.pickDecisionTarget(window, description, ctx, { prefer: [...AX_CHOICE_ROLES], threshold: intent.decisionThreshold, emptyWhat: description, allowOcr: false })
+          const picked = await this.resolveByDecision(window, t, intent, ctx, { prefer: [...AX_CHOICE_ROLES], allowOcr: false })
           if (!picked.ok) return picked.outcome
           const pick = picked.pick
           const dispatchStart = this.now()
-          let result: ActResult
-          try { result = await r.ax!.choose(window, pick.ref, text, lease) } catch (thrown) { return told('decision', this.chooseRefused(thrown, 'decision', pick.ref)) }
-          const decision: DecisionPick = { ...pick, timings: { ...pick.timings, dispatchMs: Math.max(0, this.now() - dispatchStart) } }
-          return this.acted(result, { ref: pick.ref, decision, ...result.choice })
+          const decision: DecisionPick = { ...pick, timings: { ...pick.timings, dispatchMs: 0 } }
+          decided = { ref: pick.ref, decision }
+          try { return await chooseOn('decision', decided, viaAx) } finally { decision.timings.dispatchMs = Math.max(0, this.now() - dispatchStart) }
         },
       },
       foreground: route('foreground', ref => r.foreground!.send({ act: 'action', name: 'choose', window, target: { ref }, text, ...lease })),
@@ -2357,9 +2612,29 @@ export class IntentRouter {
       return frame ? { x: Math.round(frame.width / 2), y: Math.round(frame.height / 2) } : undefined
     }
 
-    const eventRoute = (step: 'window_event' | 'foreground', backend: EventBackend | undefined): Route => ({
+    /**
+     * The text read off the pixels, for a window whose tree shows little of what it draws (a canvas, a terminal, a
+     * remote view): whether the words are there, and what was read, to tell a view that moved from one that did not.
+     * Nothing back where the text could not be read, or the caller's policy does not let it be read without asking:
+     * the loop goes on by the tree alone.
+     */
+    const ocrRead = async (crop?: Frame): Promise<{ seen: boolean; sig: string } | undefined> => {
+      let lines: TextRow[] | undefined
+      try { lines = await this.readOcr(window, ctx, crop) } catch { return undefined }
+      return lines ? { seen: matchOcrLines(lines, targetText!, crop).kind !== 'none', sig: lines.map(l => l[0]).join('\n') } : undefined
+    }
+
+    /**
+     * Steps of the wheel sent as window events, with a look for the text after each. The tree is looked in first. A
+     * tree with fewer than SPARSE_AX elements has little of what the window shows, so there the text read off its
+     * pixels is looked in as well, where the helper reads text. Pinned to `ocr` the text is looked for in the pixels
+     * alone. Where OCR is looked in, the view has stopped moving only when neither the tree nor the text changed.
+     */
+    const eventRoute = (step: 'window_event' | 'foreground' | 'ocr', backend: EventBackend | undefined): Route => ({
       step,
-      skip: () => needsText ?? this.noHelper(window, backend, step) ?? (r.ax ? undefined : { reason: 'checking for the text needs the ax backend' }),
+      skip: () => needsText ?? this.noHelper(window, backend, step) ?? (step === 'ocr'
+        ? (this.readsText() ? undefined : { reason: 'the helper that is running cannot read text off a window' })
+        : r.ax ? undefined : { reason: 'checking for the text needs the ax backend' }),
       run: async () => {
         const point = container ? (await this.helperTarget(window, container, ctx, intent.decisionThreshold !== undefined ? { decisionThreshold: intent.decisionThreshold } : {}))?.target : await centre().then(p => p ? { point: p } : undefined)
         if (!point) return container ? noTarget(describeTarget(container) ?? 'the container') : notFound(`window ${window}`)
@@ -2378,16 +2653,29 @@ export class IntentRouter {
             detail: { ...scrolled, ...(others ? { candidates: lines.slice(0, AX_CANDIDATES) } : {}) },
           }
         }
-        let before = (await r.ax!.tree({ window, fresh: true, maxBytes: 8 * 1024 })).text, still = 0
+        const pinned = step === 'ocr'
+        const read = async (): Promise<string> => r.ax ? (await r.ax.tree({ window, fresh: true, maxBytes: 8 * 1024 })).text : ''
+        // The text is read inside the container that is scrolled, where its bounds can be read.
+        const crop = 'ref' in point && r.ax ? await this.refFrame(window, point.ref).catch(() => undefined) : undefined
+        let before = await read(), still = 0
+        const useOcr = (): boolean => pinned || (this.readsText() && parseAxText(before).length < SPARSE_AX)
+        // The text as read off the window as it is now, where it has been read since the last step.
+        let ocrNow: { seen: boolean; sig: string } | undefined
         for (let steps = 0; steps <= maxSteps; steps++) {
-          if (await visibleInAx()) return ok({ found: true, steps, ...scrolled })
+          if (!pinned && await visibleInAx()) return ok({ found: true, steps, ...scrolled })
+          if (useOcr()) {
+            ocrNow ??= await ocrRead(crop)
+            if (ocrNow?.seen) return ok({ found: true, steps, via: 'ocr', ...scrolled })
+          }
           if (steps === maxSteps) break
           const result = await sent(backend!.scroll(window, point, 0, sign * (intent.step ?? 5), lease))
           if (result.blockedBy) return this.acted(result)
           ctx.scrolled?.()
           await this.sleep(settle)
-          const after = (await r.ax!.tree({ window, fresh: true, maxBytes: 8 * 1024 })).text
-          still = after === before ? still + 1 : 0
+          const after = await read()
+          const earlier = ocrNow?.sig
+          ocrNow = useOcr() ? await ocrRead(crop) : undefined
+          still = after === before && (earlier === undefined || ocrNow?.sig === earlier) ? still + 1 : 0
           before = after
           // Two steps that changed nothing: the end of the content.
           if (still >= 2) {
@@ -2564,6 +2852,7 @@ export class IntentRouter {
       cdp: { step: 'cdp', skip: () => needsText ?? this.noCdp(window), run: () => cdpLoop(r.cdpFor(window)!, true) },
       window_event: eventRoute('window_event', r.windowEvent),
       foreground: eventRoute('foreground', r.foreground),
+      ocr: eventRoute('ocr', r.windowEvent),
       vla: {
         step: 'vla',
         skip: async () => needsText ?? await this.vlaSkip() ?? (r.cdpFor(window) || (this.helperWindow(window) && r.ax) ? undefined : { reason: `nothing can show window ${window} to a pointer model and check the result` }),

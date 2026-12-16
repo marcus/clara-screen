@@ -417,7 +417,7 @@ const STEP = {
 export const TOOL_TABLE: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
-    description: `Porcelain: act by intent and let the engine pick the route. Verbs: ${INTENT_VERBS.join(', ')}. Routes: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. A missing or ambiguous target fails before any route, with error.detail.candidates. Returns backendUsed, triedBackends and any blocker.`,
+    description: `Porcelain: act by intent and let the engine pick the route. Verbs: ${INTENT_VERBS.join(', ')}. Routes: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Click tries ocr (text on pixels) before vla; decision resolves click, set_field, choose targets. within crops ocr, decision, vla. A missing or ambiguous target fails before any route, with error.detail.candidates. Returns backendUsed, triedBackends and any blocker.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['window'],
       properties: {

@@ -268,8 +268,32 @@ const DIRECT_SCOPE_ROLES: ReadonlySet<string> = new Set([
  * Used as a fallback when the running helper predates native `ax_within` or in mock-helper tests.
  */
 export function scopeAxNodes(nodes: readonly AxNode[], scope: { role?: string; text?: string }, target?: AxQuery): AxNode[] {
+  const { selected, children } = scopeSelect(nodes, scope, target)
+  const outIdx = new Set<number>()
+  const collectDesc = (idx: number) => {
+    for (const c of children[idx]!) { outIdx.add(c); collectDesc(c) }
+  }
+  for (const sc of selected) {
+    if (!target) outIdx.add(sc)
+    collectDesc(sc)
+  }
+  return [...outIdx].sort((a, b) => a - b).map(i => nodes[i]!)
+}
+
+/**
+ * The containers (cards, rows, dialogs) that `scope` names, by the same rule and the same guard against crossing
+ * into a neighbouring card as scopeAxNodes. A container inside another that is also named is left out: a lookup
+ * scoped to both reads the outer one whole. Each comes with its descendants, in tree order.
+ */
+export function scopeAxContainers(nodes: readonly AxNode[], scope: { role?: string; text?: string }): { node: AxNode; descendants: AxNode[] }[] {
+  const { selected, children, parent } = scopeSelect(nodes, scope)
+  const inside = (i: number): boolean => { for (let p = parent[i]; p !== undefined; p = parent[p]) if (selected.has(p)) return true; return false }
+  const below = (i: number): AxNode[] => children[i]!.flatMap(c => [nodes[c]!, ...below(c)])
+  return [...selected].filter(i => !inside(i)).sort((a, b) => a - b).map(i => ({ node: nodes[i]!, descendants: below(i) }))
+}
+
+function scopeSelect(nodes: readonly AxNode[], scope: { role?: string; text?: string }, target?: AxQuery): { selected: Set<number>; children: number[][]; parent: (number | undefined)[] } {
   const n = nodes.length
-  if (!n) return []
   const parent: (number | undefined)[] = Array(n).fill(undefined)
   const children: number[][] = Array.from({ length: n }, () => [])
   const stack: number[] = []
@@ -370,16 +394,7 @@ export function scopeAxNodes(nodes: readonly AxNode[], scope: { role?: string; t
       cur = parent[cur]
     }
   }
-
-  const outIdx = new Set<number>()
-  const collectDesc = (idx: number) => {
-    for (const c of children[idx]!) { outIdx.add(c); collectDesc(c) }
-  }
-  for (const sc of selected) {
-    if (!target) outIdx.add(sc)
-    collectDesc(sc)
-  }
-  return [...outIdx].sort((a, b) => a - b).map(i => nodes[i]!)
+  return { selected, children, parent }
 }
 
 /** The element a name stands for, with its line where the read has one. `offscreen`: it lies outside the visible part of the window. */

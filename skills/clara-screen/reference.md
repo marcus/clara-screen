@@ -24,6 +24,7 @@ Read `sent` first, then `error.detail.reason`, then `retryable`. A count in `typ
 | `covered` | Nothing | `detail.cover` names what is on top. Click it if meant, or scroll clear. |
 | `offscreen`, `out_of_view` | Nothing | `scroll_to` first, or press through AX. `out_of_view` gives a ref you can still use. |
 | `target_ambiguous`, `target_not_found`, `target_unknown` | Nothing | Pick from `candidates` by ref, read the window, or (`target_unknown`) ask again. |
+| `scope_ambiguous`, `scope_not_found`, `scope_offscreen`, `scope_unknown`, `roi_outside_scope` | Nothing | `within` is not one visible container. Name it by ref from `candidates`, scroll it into view, or keep `roi` inside it. |
 | `page_asked`, `page_hidden`, `page_unknown` | Nothing | The browser built no page tree. `page_asked`: read again. `page_hidden`: show part of the window (`desktop_window`) or use `desktop_cdp`. |
 | `stale_ref`, `stale_shot`, `stale_generation` | Nothing | Read or look again and aim at the new refs or pixels. |
 | `selection_unconfirmed` | Nothing typed; a Select All may have gone | Click the field and resend, or use the control's actions. |
@@ -44,6 +45,8 @@ Read `sent` first, then `error.detail.reason`, then `retryable`. A count in `typ
 - `in: "web"` keeps a read to the page of a browser window. Narrow long pages with `query`, or list containers with `skeleton` and read one by `ref`.
 - Long labels are cut and counted in `clipped`. Read the element by `ref`, or pass `full: true`, for text you must not misread.
 - A bare `point:x,y` is window points. `shot:<id>:x,y` is a look's pixels. One that fits only the image is refused as `bad_point` with the spelling to send.
+- `within` holds every route of an intent to one container: the tree's routes look inside it, and OCR, System One and the pointer model see only its bounds (crop or `roi`). CDP routes skip it.
+- Intent `click` by `name` or `text` falls back to OCR (`backendUsed: "ocr"`) when the tree has no match: an exact line beats a partial one, and words drawn twice come back as `target_ambiguous` with each box's `point`. `strategy: "ocr"` pins it; `scroll_until` reads the pixels too where the tree is sparse.
 
 ## Typing and values
 

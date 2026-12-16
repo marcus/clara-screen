@@ -2317,7 +2317,7 @@ test('tools/list offers porcelain and plumbing with schemas', async () => {
   assert.doesNotMatch(intent.description, /pop-up button|combo box/, 'the roles are in the docs: the description says "a dropdown"')
   assert.match(intent.description, /Verbs: click, drag, set_field, menu, scroll_until, choose\./)
   assert.match((intent.inputSchema.properties.text as { description: string }).description, /choose: the option/)
-  assert.deepEqual((intent.inputSchema.properties.strategy as { enum: string[] }).enum, ['auto', 'ax', 'cdp', 'vla', 'decision', 'event', 'foreground'])
+  assert.deepEqual((intent.inputSchema.properties.strategy as { enum: string[] }).enum, ['auto', 'ax', 'cdp', 'vla', 'decision', 'ocr', 'event', 'foreground'])
   assert.match(intent.description, /click: ax > cdp > vla > window_event > foreground/)
   assert.match(intent.description, /drag: cdp > vla\+cdp > vla\+foreground > foreground/)
 })
@@ -11098,7 +11098,7 @@ test('a value of the wrong type is refused by name, never coerced, dropped or le
   assert.equal(await said('desktop_act', { act: 'keys', window: 11, keys: ['cmd+s', 13] }), 'keys is a list of strings or a string, not ["cmd+s",13]')
   assert.equal(await said('desktop_act', { act: 'type', window: 11, text: 2026 }), 'text is a string, not 2026')
   assert.equal(await said('desktop_act', { act: 'press', window: 11, target: 'ref:e3', method: 'mouse' }), 'method is one of auto, ax, event, foreground, cdp, not "mouse"')
-  assert.equal(await said('desktop_intent', { verb: 'click', window: 11, target: 'Save', strategy: 'mouse' }), 'strategy is one of auto, ax, cdp, vla, decision, event, foreground, not "mouse"')
+  assert.equal(await said('desktop_intent', { verb: 'click', window: 11, target: 'Save', strategy: 'mouse' }), 'strategy is one of auto, ax, cdp, vla, decision, ocr, event, foreground, not "mouse"')
   assert.equal(await said('desktop_intent', { verb: 'menu', window: 11, path: { item: 'File' } }), 'path is a list of strings or a string, not {"item":"File"}')
   assert.equal(await said('desktop_look', { window: 11, edge: '960' }), 'edge is a whole number, not "960"')
   assert.equal(await said('desktop_ax', { window: 11, query: 'Save', waitMs: 30001 }), 'waitMs is a whole number from 0 to 30000, not 30001')
@@ -11205,7 +11205,7 @@ test('a batch checks every step in full before step one: a wrong value, kind, ta
   const later: [step: object, message: RegExp][] = [
     [act({ act: 'tap', target: 'ref:e3' }), /^steps\[1\]: act is one of press, action, click, /],
     [intent({ verb: 'press', target: 'Save' }), /^steps\[1\]: verb is one of click, drag, set_field, menu, scroll_until, choose, not "press"$/],
-    [intent({ verb: 'click', target: 'Save', strategy: 'mouse' }), /^steps\[1\]: strategy is one of auto, ax, cdp, vla, decision, event, foreground, not "mouse"$/],
+    [intent({ verb: 'click', target: 'Save', strategy: 'mouse' }), /^steps\[1\]: strategy is one of auto, ax, cdp, vla, decision, ocr, event, foreground, not "mouse"$/],
     [act({ act: 'click', target: 'point:oops' }), /^steps\[1\]: target: a point is \{x, y\} or "x,y"$/],
     [act({ act: 'click', target: 'two words' }), /^steps\[1\]: target is \{ref\}, /],
     [act({ act: 'drag', target: 'ref:e3', to: { point: { x: 1 } } }), /^steps\[1\]: to: a point is \{x, y\} or "x,y"$/],
