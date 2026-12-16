@@ -23,6 +23,13 @@ export type {
   VlaRunOptions, VlaRunResult, VlaServerConfig, VlaSession, VlaSignal, VlaStep, VlaStepStatus, VlaTransport, VlaView, VlaViewRefused, VlaViewSet, VlaWarmup,
 } from './vla-backend.ts'
 export { VLA_CLOSE_REFUSED, VLA_PACKAGE_VERSION, VLA_PROTOCOL_VERSION, VlaBackend, VlaClosed, VlaStepPlayer, connectVlaWebSocket, decodeVla, encodeVla, pressesTwice, validateVla } from './vla-backend.ts'
+export type {
+  DecisionAnswer, DecisionBackendOptions, DecisionCallOptions, DecisionDialect, DecisionEndpointConfig, DecisionImage, DecisionLocality, DecisionQuestion, DecisionRequest, DecisionResult, DecisionUsage,
+} from './decision-backend.ts'
+export {
+  DECISION_DEFAULT_COOLDOWN_MS, DECISION_DEFAULT_TIMEOUT_MS, DECISION_MAX_BODY_BYTES, DECISION_MAX_IMAGE_BYTES, DECISION_MAX_IMAGES, DECISION_MAX_QUESTIONS,
+  DecisionBackend, buildGoogleDecisionsPayload, buildSystemOnePayload, inferDecisionDialect, inferDecisionLocality, validateDecisionQuestions,
+} from './decision-backend.ts'
 export type { HealthReport, PageGovernor, RegistryOptions } from './registry.ts'
 export { CapabilityRegistry } from './registry.ts'
 export type { BrowserIdentity, BrowserProbe } from './cdp-browser.ts'

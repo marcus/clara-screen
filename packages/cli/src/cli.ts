@@ -153,7 +153,7 @@ Commands
                                         (a page below the fold, rows scrolled away); --offscreen reads and searches there too,
                                         each such line marked offscreen, within --max-bytes
                                         --in web keeps a read to the page in a browser window, without its toolbar and tabs
-  intent <click|drag|set_field|menu|scroll_until|choose> --window N [--strategy auto|ax|cdp|vla|event|foreground] [--hint s] [--timeout-ms n]
+  intent <click|drag|set_field|menu|scroll_until|choose> --window N [--strategy auto|ax|cdp|vla|decision|event|foreground] [--hint s] [--timeout-ms n] [--decision-threshold n]
          click --target T [--button right] [--count 2]
          drag --from T --to T
          set_field --target T --text s [--submit]
@@ -272,6 +272,8 @@ Commands
          --no-progress-ms 2200 and --no-progress-calls 10 set the stall thresholds for release tasks.
          Use intent --strategy vla to require the pointer model.
   vla-check [--vla-url ws://host:8765/ws]   probe the optional pointer model; exit 0 only when it answers
+  decide --window N --questions '{"done":{"type":"noul","instructions":"Is the modal closed?"}}' [--shot] [--annotate] [--no-ax] [--crop R] [--context S] [--model M] [--local-only] [--timeout-ms n]
+                                         ask the optional decision model typed noul, choice or score questions over a window
   cdp --window N --method Page.navigate [--params '{"url":"..."}']
   batch --steps '[{"tool":"desktop_act","args":{"act":"click","window":123,"target":"point:100,50"},"requireEffect":true},{"tool":"desktop_act","args":{"act":"type","window":123,"text":"hello"}}]' [--continue-on-error]
                                         --hold-foreground focuses the first target before step one for inline edits
@@ -352,6 +354,14 @@ after your last act there, and never between two commands.
 Options
   --socket <path|off>     helper socket (CLARA_SCREEN_SOCKET); off for a host with no helper
   --vla-url <ws://...>    pointer model endpoint, repeatable or comma separated (CLARA_SCREEN_VLA_URLS)
+  --decision-url <url>    optional decision model endpoint: Rook/SystemOne or Google Decisions API (CLARA_SCREEN_DECISION_URL)
+  --decision-model <id>   decision model or alias (CLARA_SCREEN_DECISION_MODEL)
+  --decision-dialect <d>  systemone or google (auto-inferred from URL; CLARA_SCREEN_DECISION_DIALECT)
+  --decision-key-env <v>  env var holding the decision API/Bearer key (CLARA_SCREEN_DECISION_KEY_ENV)
+  --decision-local-url <u> optional local decision endpoint for localOnly calls (CLARA_SCREEN_DECISION_LOCAL_URL)
+  --decision-local-model <id> local decision model or alias (CLARA_SCREEN_DECISION_LOCAL_MODEL)
+  --decision-local-key-env <v> env var holding the local decision key (CLARA_SCREEN_DECISION_LOCAL_KEY_ENV)
+  --decision-local-bundles <ids> comma-separated bundle ids pinned to local decision endpoints (CLARA_SCREEN_DECISION_LOCAL_BUNDLES)
   --cdp-url <url>         DevTools endpoint or page WebSocket (CLARA_SCREEN_CDP_URL); --cdp-window N binds it to a window
   --policy <file>         policy file (CLARA_SCREEN_POLICY, else ~/.config/clara-screen/policy.json)
   --profile <name>        override the default profile: readonly, supervised, concurrent, unattended
@@ -379,7 +389,7 @@ A value follows its option or is joined to it with =. The name of an option the 
 joined, as in --query=--offscreen: after a space it is that option, and the one before it is refused for want of a value.
 `
 
-const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'orient', 'look', 'no-reuse', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground', 'borrow-focus'])
+const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'orient', 'look', 'no-reuse', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground', 'borrow-focus', 'shot', 'no-ax', 'local-only'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
 const EVERYWHERE = [...RUNTIME_OPTIONS, 'pretty', 'compact', 'help']
@@ -403,9 +413,10 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   open: ['app', 'url', 'no-reuse', 'activate', 'timeout-ms'], quit: ['app', 'timeout-ms'],
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
   ax: ['window', 'query', 'role', 'exact-name', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone'],
-  intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'expect', ...POINTER_MODEL],
+  intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'decision-threshold', 'expect', ...POINTER_MODEL],
   act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dialog', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms', 'borrow-focus'],
   vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
+  decide: ['window', 'questions', 'shot', 'annotate', 'no-ax', 'crop', 'context', 'model', 'local-only', 'timeout-ms'],
   cdp: ['window', 'method', 'params'], batch: ['steps', 'expect', 'continue-on-error', 'hold-foreground', 'compact-steps'],
   lease: ['window'], call: ['args'], clipboard: ['window', 'text', 'types'],
 }
@@ -605,7 +616,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
           ...vlaFlags(flags), verb: sub.replace(/-/g, '_'), window, expect, target: target(text(flags, 'target'), 'target'), from: target(text(flags, 'from'), 'from'), to: target(text(flags, 'to'), 'to'),
           text: text(flags, 'text'), path: path === undefined ? undefined : path.startsWith('[') ? json(path, 'path') : menuPathOf(path),
           targetText: text(flags, 'target-text'), container: target(text(flags, 'container'), 'container'), strategy: text(flags, 'strategy'), hint: text(flags, 'hint'),
-          button: text(flags, 'button'), count: number(flags, 'count'), submit: flags.submit, direction: text(flags, 'direction'), maxSteps: number(flags, 'max-steps'), step: number(flags, 'step'), timeoutMs: number(flags, 'timeout-ms'),
+          button: text(flags, 'button'), count: number(flags, 'count'), submit: flags.submit, direction: text(flags, 'direction'), maxSteps: number(flags, 'max-steps'), step: number(flags, 'step'), timeoutMs: number(flags, 'timeout-ms'), decisionThreshold: number(flags, 'decision-threshold'),
         }),
       }
     }
@@ -626,6 +637,29 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       }
     }
     case 'vla': return { name: 'desktop_vla', args: defined({ ...vlaFlags(flags), window, instruction: text(flags, 'instruction'), endRule: text(flags, 'end-rule'), timeoutMs: number(flags, 'timeout-ms'), foreground: flags.foreground, warmup: flags.warmup }) }
+    case 'decide': {
+      const raw = text(flags, 'questions')
+      if (!raw) throw new UsageError('decide needs --questions, a JSON object of typed questions')
+      const questions = json(raw, 'questions')
+      const crop = text(flags, 'crop')
+      const ctxRaw = text(flags, 'context')
+      const context = ctxRaw === undefined ? undefined : (ctxRaw.startsWith('{') || ctxRaw.startsWith('[') ? json(ctxRaw, 'context') : ctxRaw)
+      return {
+        name: 'desktop_decide',
+        args: defined({
+          window,
+          questions,
+          includeAx: flags['no-ax'] ? false : undefined,
+          includeShot: flags.shot ? true : undefined,
+          annotate: flags.annotate ? true : undefined,
+          crop: crop === undefined ? undefined : usage(() => cropOf(crop.startsWith('{') ? json(crop, 'crop') : crop)),
+          context,
+          model: text(flags, 'model'),
+          localOnly: flags['local-only'] ? true : undefined,
+          timeoutMs: number(flags, 'timeout-ms'),
+        }),
+      }
+    }
     case 'open': return { name: 'desktop_open', args: defined({ app: text(flags, 'app') ?? sub, url: text(flags, 'url'), reuse: flags['no-reuse'] ? false : undefined, activate: flags.activate, timeoutMs: number(flags, 'timeout-ms') }) }
     case 'quit': return { name: 'desktop_quit', args: defined({ app: text(flags, 'app') ?? sub, timeoutMs: number(flags, 'timeout-ms') }) }
     case 'batch': {

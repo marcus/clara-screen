@@ -24,7 +24,7 @@ export type ScreenErrorCode =
   // an act or intent was delivered and what it was to show could not be checked: nothing is known against it, so look, do not send it again
   | 'inconclusive'
   // infrastructure
-  | 'unavailable' | 'no_grant' | 'vla_unavailable'
+  | 'unavailable' | 'no_grant' | 'vla_unavailable' | 'decision_unavailable'
 
 export interface ScreenRefusalOptions { retryable?: boolean; sent?: boolean; detail?: Record<string, unknown> }
 

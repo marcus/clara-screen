@@ -5,11 +5,32 @@ import type { VlaRunOptions, VlaRunResult } from '../capabilities/vla-backend.ts
 import type { DialogTold, Frame, Point, ScreenErrorCode, ShotPoint, Size } from '../types.ts'
 
 /** `auto` picks the route; the others pin it to one family, for recovery and for benchmarking. */
-export type Strategy = 'auto' | 'ax' | 'cdp' | 'vla' | 'event' | 'foreground'
-export const STRATEGIES: readonly Strategy[] = ['auto', 'ax', 'cdp', 'vla', 'event', 'foreground']
+export type Strategy = 'auto' | 'ax' | 'cdp' | 'vla' | 'decision' | 'event' | 'foreground'
+export const STRATEGIES: readonly Strategy[] = ['auto', 'ax', 'cdp', 'vla', 'decision', 'event', 'foreground']
 
 /** One way of carrying out an intent. `vla+cdp` is the pointer model driving a page; `vla+foreground` the real pointer. */
-export type RouteStep = 'ax' | 'cdp' | 'vla' | 'vla+cdp' | 'vla+foreground' | 'window_event' | 'foreground'
+export type RouteStep = 'ax' | 'cdp' | 'vla' | 'vla+cdp' | 'vla+foreground' | 'decision' | 'window_event' | 'foreground'
+
+/** Six-clock breakdown for decision-assisted observation, inference, dispatch, and verification. */
+export interface DecisionTimings {
+  observeMs: number
+  decideMs: number
+  dispatchMs?: number
+  appResponseMs?: number
+  verifyMs?: number
+}
+
+export interface DecisionPick {
+  ref?: string
+  choice: string
+  confidence?: number
+  probability?: number
+  model: string
+  dialect: 'systemone' | 'google'
+  locality: 'local' | 'hosted'
+  unchanged?: boolean
+  timings: DecisionTimings
+}
 
 export type IntentVerb = 'click' | 'drag' | 'set_field' | 'menu' | 'scroll_until' | 'choose'
 export const INTENT_VERBS: readonly IntentVerb[] = ['click', 'drag', 'set_field', 'menu', 'scroll_until', 'choose']
@@ -59,6 +80,8 @@ interface IntentBase extends VlaControls {
   hint?: string
   /** Budget for one pointer model instruction. */
   timeoutMs?: number
+  /** Minimum decision-model probability/confidence required to accept a disambiguated target ref (default 0.8). */
+  decisionThreshold?: number
 }
 export interface ClickIntent extends IntentBase { verb: 'click'; target: TargetInput; button?: MouseButton; count?: number }
 export interface DragIntent extends IntentBase { verb: 'drag'; from: TargetInput; to: TargetInput }
@@ -82,6 +105,7 @@ export type RouteErrorCode = ScreenErrorCode | 'not_found' | 'no_route' | 'block
 type RouteDetail = Record<string, unknown> & Partial<Pick<VlaRunResult, 'view' | 'partialDelivery' | 'dragStart' | 'dragEnd' | 'displacement'>> & {
   /** Per-instruction telemetry and optional observation traces, in execution order. */
   vla?: VlaRunResult[]
+  decision?: DecisionPick
   reason?: string
 }
 export interface RouteError { code: RouteErrorCode; message: string; retryable?: boolean; detail?: RouteDetail }
@@ -230,4 +254,9 @@ export interface RouteContext {
    * caller whose policy does not allow the clipboard. The helper then types where it would have pasted.
    */
   paste?: false
+  /**
+   * Ask the optional decision backend to pick one AX ref among candidate lines (with an annotated screenshot when
+   * image decisions are supported). Returns undefined when no decision backend is configured or confident.
+   */
+  decideTarget?(input: { window: number; description: string; candidates: readonly { ref: string; line: string }[]; threshold?: number; annotate?: boolean }): Promise<DecisionPick | undefined>
 }

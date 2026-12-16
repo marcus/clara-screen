@@ -432,7 +432,7 @@ test('a rule for an app whose id has an underscore is read from the file, shown,
 test('with no helper, health still answers and screen commands fail with a structured refusal', async () => {
   const health = await run(...OFF, 'health')
   assert.equal(health.code, 0)
-  assert.deepEqual(Object.keys(health.json.backends), ['ax', 'window_event', 'foreground_event', 'cdp', 'vla'])
+  assert.deepEqual(Object.keys(health.json.backends), ['ax', 'window_event', 'foreground_event', 'cdp', 'vla', 'decision'])
   assert.ok(Object.values(health.json.backends).every(b => (b as { available: boolean }).available === false))
   assert.deepEqual([health.json.backends.vla.reason, health.json.backends.cdp.reason, health.json.profile, health.json.vla.configured], ['unconfigured', 'unconfigured', 'concurrent', false])
 
@@ -2283,7 +2283,7 @@ test('tools/list offers porcelain and plumbing with schemas', async () => {
   assert.doesNotMatch(intent.description, /pop-up button|combo box/, 'the roles are in the docs: the description says "a dropdown"')
   assert.match(intent.description, /Verbs: click, drag, set_field, menu, scroll_until, choose\./)
   assert.match((intent.inputSchema.properties.text as { description: string }).description, /choose: the option/)
-  assert.deepEqual((intent.inputSchema.properties.strategy as { enum: string[] }).enum, ['auto', 'ax', 'cdp', 'vla', 'event', 'foreground'])
+  assert.deepEqual((intent.inputSchema.properties.strategy as { enum: string[] }).enum, ['auto', 'ax', 'cdp', 'vla', 'decision', 'event', 'foreground'])
   assert.match(intent.description, /click: ax > cdp > vla > window_event > foreground/)
   assert.match(intent.description, /drag: cdp > vla\+cdp > vla\+foreground > foreground/)
 })
@@ -2368,6 +2368,8 @@ test('tools/list keeps to the part of JSON Schema that readers of tool parameter
     'desktop_intent.container': ['string', / or an object with any of /],
     'desktop_look.crop': ['object', / or "x,y,w,h"/],
     'desktop_read_text.crop': ['object', /as desktop_look takes it/],
+    'desktop_decide.crop': ['object', /as desktop_look takes it/],
+    'desktop_decide.context': ['object', /JSON object or string/],
     'desktop_intent.roi': ['object', / or "100,40,300,200"/],
     'desktop_vla.roi': ['object', / or "100,40,300,200"/],
     'desktop_window.display': ['string', / or numeric display id/],
@@ -2378,7 +2380,7 @@ test('tools/list keeps to the part of JSON Schema that readers of tool parameter
   }
   for (const expect of ['desktop_intent.expect', 'desktop_act.expect', 'desktop_batch.expect', 'desktop_batch.steps[].expect']) {
     // One shape, and the words for the branches that said which of its keys are needed.
-    SHAPES[expect] = ['object', /: give ax, window or both\./]
+    SHAPES[expect] = ['object', /: give ax, window, visual, or a combination\./]
     SHAPES[`${expect}.ax.value`] = ['string', /A number is taken as its text, and true or false /]
   }
   assert.deepEqual(Object.entries(SHAPES).filter(([path, [type, other]]) => named(path).type !== type || !other.test(named(path).description ?? '')).map(([path]) => `${path} is listed as ${String(named(path).type)}: ${named(path).description}`), [])
@@ -2402,24 +2404,25 @@ test('tools/list keeps to the part of JSON Schema that readers of tool parameter
   // tool or a list that passes its number fails here. Whoever raises a number does it in the same change, and
   // says there what the bytes buy.
   const CEILING: Record<string, number> = {
-    desktop_intent: 7200,
+    desktop_intent: 7600,
     desktop_clipboard: 700,
     desktop_windows: 2000,
     desktop_window: 1400,
     desktop_look: 1500,
     desktop_read_text: 1200,
     desktop_ax: 3300,
-    desktop_act: 7500,
+    desktop_act: 7800,
     desktop_vla: 1700,
+    desktop_decide: 1500,
     desktop_open: 3800,
     desktop_quit: 800,
-    desktop_batch: 9500,
+    desktop_batch: 10000,
     desktop_cdp: 600,
     desktop_lease: 800,
-    desktop_health: 600,
+    desktop_health: 700,
     desktop_policy: 1000,
   }
-  const WHOLE = 43_000
+  const WHOLE = 46_000
   const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value))
   assert.deepEqual(tools.map(tool => tool.name).sort(), Object.keys(CEILING).sort(), 'a new tool is given a ceiling of its own here')
   assert.deepEqual(tools.filter(tool => bytes(tool) > CEILING[tool.name]!).map(tool => `${tool.name} is ${bytes(tool)} bytes, over ${CEILING[tool.name]}`), [])
@@ -3024,7 +3027,7 @@ test('what a stop holds is said for every tool of the list, a tool that is not c
   const names = TOOLS.map(t => t.name)
   assert.deepEqual(names.filter(name => !Object.hasOwn(STOP_HOLDS, name)), [], 'a tool added to the list is classed here: held, or a read')
   assert.deepEqual(Object.keys(STOP_HOLDS).filter(name => !names.includes(name)), [], 'and nothing is classed that is not a tool')
-  assert.deepEqual(names.filter(name => !stopHolds(name, {})).sort(), ['desktop_ax', 'desktop_health', 'desktop_lease', 'desktop_look', 'desktop_policy', 'desktop_read_text', 'desktop_windows'])
+  assert.deepEqual(names.filter(name => !stopHolds(name, {})).sort(), ['desktop_ax', 'desktop_decide', 'desktop_health', 'desktop_lease', 'desktop_look', 'desktop_policy', 'desktop_read_text', 'desktop_windows'])
   // By action where a tool has both: taking a window is held, and so is an action nobody has classed.
   assert.deepEqual(['list', 'release', undefined, null, 'hold', 'take'].map(action => stopHolds('desktop_lease', { action })), [false, false, false, false, true, true])
   assert.deepEqual([stopHolds('desktop_clipboard', { action: 'read' }), stopHolds('desktop_later', {}), stopHolds('toString', {}), stopHolds('__proto__', {})], [true, true, true, true])
@@ -3035,13 +3038,14 @@ test('what a stop holds is said for every tool of the list, a tool that is not c
   const launched: string[] = []
   const launcher = { bundleOf: async (app: string) => { launched.push(app); return 'com.example.Ledger' }, launch: async (app: string) => { launched.push(app) }, quit: async (bundle: string) => { launched.push(bundle) }, isRunning: async () => true }
   const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', profile: 'unattended', launcher })
+  rt.registry.decision = { configured: true, id: 'decision', surface: 'local-macos', health: async () => ({ id: 'decision', available: true, surface: 'local-macos', checkedAt: 0 }), decide: async () => ({ model: 'test', dialect: 'systemone', locality: 'local', answers: { q: { noul: 0.9 } }, latencyMs: 1 }) } as never
   helper.emit({ event: 'agent_stop', agent: 'tester', leases: [] })
   const calls: Record<string, Record<string, unknown>[]> = {
     desktop_intent: [{ verb: 'click', window: 11, target: 'Save' }], desktop_act: [{ act: 'type', window: 11, text: 'x' }], desktop_vla: [{ window: 11, instruction: 'press Save' }],
     desktop_cdp: [{ window: 11, method: 'Page.reload' }], desktop_window: [{ window: 11, x: 5 }, { window: 11, action: 'close' }],
     desktop_clipboard: [{ action: 'read' }, { action: 'write', text: 'x' }], desktop_open: [{ app: 'Ledger', timeoutMs: 0 }], desktop_quit: [{ app: 'Ledger', timeoutMs: 0 }],
     desktop_batch: [{ steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'x' } }] }],
-    desktop_windows: [{}], desktop_look: [{ window: 11 }], desktop_read_text: [{ window: 11 }], desktop_ax: [{ window: 11 }], desktop_health: [{}], desktop_policy: [{}],
+    desktop_windows: [{}], desktop_look: [{ window: 11 }], desktop_read_text: [{ window: 11 }], desktop_ax: [{ window: 11 }], desktop_decide: [{ window: 11, questions: { q: { type: 'noul', instructions: 'Ready?' } } }], desktop_health: [{}], desktop_policy: [{}],
     desktop_lease: [{}, { action: 'list' }, { action: 'release' }, { action: 'hold', window: 11 }],
   }
   assert.deepEqual(names.filter(name => !calls[name]), [], 'every tool of the list is asked here')
@@ -5081,7 +5085,7 @@ import { MAX_ORIENT_OTHERS, MAX_ORIENT_REPLY_BYTES, ORIENT_LOOK_BYTES } from '..
 
 const FERRY = { pid: 5300, bundle: 'com.example.ferrydesk', app: 'Ferry Desk', display: 1, front: false, minimized: false, onscreen: true }
 const FERRY_TREE = ['e1 AXWindow "Timetable" @40,38 1440x900', ...Array.from({ length: 40 }, (_, i) => `  e${i + 2} AXButton "Sailing ${i + 1} to Island" @${60 + i * 7},${90 + i * 20} 220x24 press`)].join('\n')
-const NOTHING_DOWN_BUT = { cdp: 'unconfigured', vla: 'unconfigured' }
+const NOTHING_DOWN_BUT = { cdp: 'unconfigured', vla: 'unconfigured', decision: 'unconfigured' }
 
 /**
  * A helper with two windows of one app ahead of the two every MemoryHelper lists, the first of them in front. A read
@@ -5888,8 +5892,9 @@ test('over MCP an orient call with look attaches its picture, and the server and
   assert.equal(pictured.content[1]!.data, readFileSync(SHOT).toString('base64'))
   assert.deepEqual(JSON.parse(pictured.content[0]!.text!), pictured.structuredContent)
   // The picture's part has what a look says of one. The tree an annotated look carries is the read, said once.
-  const { shot, ...look } = (pictured.structuredContent as Oriented).orient.look!
-  assert.match(shot, /^shot_/)
+  const { shot, frameHash, ...look } = (pictured.structuredContent as Oriented).orient.look! as Record<string, unknown>
+  assert.match(shot as string, /^shot_/)
+  assert.equal(typeof frameHash, 'string')
   assert.deepEqual(look, { path: SHOT, size: { width: 1600, height: 1200 }, scale: 2, generation: 1 })
   assert.deepEqual(helper.of('capture').map(f => [f.target.window, f.annotate]), [[4800, true]])
   assert.deepEqual([pictured.isError, pictured.structuredContent.orient.ax.text], [false, FERRY_TREE])
@@ -10134,16 +10139,17 @@ test('an act\'s reply says where its time went once, a compact step leaves it ou
   // neither leaves both replies as they were.
   const plainRead = await callTool(rt, 'desktop_ax', { window: 11 }) as any
   const plainLook = await callTool(rt, 'desktop_look', { window: 11, image: false }) as any
-  assert.deepEqual([Object.keys(plainRead), Object.keys(plainLook).sort()], [['window', 'text', 'refs', 'truncated', 'generation'], ['generation', 'path', 'scale', 'shot', 'size', 'window']])
+  assert.deepEqual([Object.keys(plainRead), Object.keys(plainLook).sort()], [['window', 'text', 'refs', 'truncated', 'generation'], ['frameHash', 'generation', 'path', 'scale', 'shot', 'size', 'window']])
   says.ax_tree = { ms: 41, visited: 312 }
   says.capture = { ms: 58, bytes: 184_320 }
   const read = await callTool(rt, 'desktop_ax', { window: 11 }) as any
   assert.deepEqual(read, { ...plainRead, ms: 41, visited: 312 })
   assert.equal(bytes(read) - bytes(plainRead), 22)
   const look = await callTool(rt, 'desktop_look', { window: 11, image: false }) as any
-  const { ms, bytes: size, ...picture } = look
+  const { ms, bytes: size, unchanged: _, ...picture } = look
   assert.deepEqual([ms, size, Object.keys(picture).sort()], [58, 184_320, Object.keys(plainLook).sort()])
-  assert.equal(bytes(look) - bytes(picture), 23)
+  const { unchanged: __, ...lookWithoutUnchanged } = look
+  assert.equal(bytes(lookWithoutUnchanged) - bytes(picture), 23)
 })
 
 test('clipboard copy stops at a refused lease and never replays a lost reply', async t => {
@@ -10209,7 +10215,7 @@ const PLAIN: Record<string, Record<string, unknown>> = {
   desktop_ax: { window: 11 }, desktop_act: { act: 'press', window: 11, target: 'ref:e3' }, desktop_vla: { window: 11, instruction: 'Click Save' },
   desktop_open: { app: 'Timetable' }, desktop_quit: { app: 'Timetable' }, desktop_batch: { steps: [{ tool: 'desktop_health' }] },
   desktop_cdp: { window: 11, method: 'Page.reload' }, desktop_lease: { action: 'hold', window: 11 }, desktop_health: {}, desktop_policy: {},
-  desktop_clipboard: { action: 'read' }, desktop_read_text: { window: 11 },
+  desktop_clipboard: { action: 'read' }, desktop_read_text: { window: 11 }, desktop_decide: { window: 11, questions: { q1: { type: 'noul', instructions: 'Ready?' } } },
 }
 // No app by any name: a call that should have been refused never starts or stops a real one.
 const noApps = { launcher: { bundleOf: async () => undefined, launch: async () => {} } }
@@ -10232,7 +10238,7 @@ for (const tool of TOOLS) test(`${tool.name} refuses a key its schema does not l
   // it only shows the rules, names an app there is none of, or needs a permission this profile does not give.
   const error = await callTool(rt, tool.name, PLAIN[tool.name]).then(() => undefined, (e: unknown) => e)
   assert.equal((error as ScreenRefusal | undefined)?.detail?.unknown, undefined)
-  assert.equal(helper.calls.length > 0, !['desktop_open', 'desktop_quit', 'desktop_policy', 'desktop_clipboard'].includes(tool.name))
+  assert.equal(helper.calls.length > 0, !['desktop_open', 'desktop_quit', 'desktop_policy', 'desktop_clipboard', 'desktop_decide'].includes(tool.name))
   await rt.session.close()
 })
 
@@ -10437,7 +10443,7 @@ const KINDS: Record<string, { by: string; always: string[]; base: Record<string,
     },
   },
   desktop_intent: {
-    by: 'verb', always: ['verb', 'intent', 'window', 'strategy', 'hint', 'timeoutMs', 'roi', 'trace', 'noProgress', 'expect', 'afterShot', 'changed', 'changedBytes', 'changedMs'], base: { window: 11, strategy: 'auto', hint: 'in the toolbar', timeoutMs: 500, roi: '1,2,30,40', trace: true, noProgress: { windowMs: 900 }, afterShot: false, changed: false, changedBytes: 512, changedMs: 250 },
+    by: 'verb', always: ['verb', 'intent', 'window', 'strategy', 'hint', 'timeoutMs', 'decisionThreshold', 'roi', 'trace', 'noProgress', 'expect', 'afterShot', 'changed', 'changedBytes', 'changedMs'], base: { window: 11, strategy: 'auto', hint: 'in the toolbar', timeoutMs: 500, decisionThreshold: 0.8, roi: '1,2,30,40', trace: true, noProgress: { windowMs: 900 }, afterShot: false, changed: false, changedBytes: 512, changedMs: 250 },
     value: { target: 'Save', from: 'point:4,5', to: 'point:40,50', text: 'Hello', path: ['File', 'Export'], targetText: 'Sailing 9', container: 'ref:e3', button: 'right', count: 2, submit: true, direction: 'up', maxSteps: 1, step: 3 },
     idle: { target: [''], from: [''], to: [''], container: [''], text: [''], path: [[], ''], targetText: [''], button: ['left'], count: [1], submit: [false], direction: ['down'] },
     calls: {
@@ -11099,7 +11105,7 @@ test('a value of the wrong type is refused by name, never coerced, dropped or le
   assert.equal(await said('desktop_act', { act: 'keys', window: 11, keys: ['cmd+s', 13] }), 'keys is a list of strings or a string, not ["cmd+s",13]')
   assert.equal(await said('desktop_act', { act: 'type', window: 11, text: 2026 }), 'text is a string, not 2026')
   assert.equal(await said('desktop_act', { act: 'press', window: 11, target: 'ref:e3', method: 'mouse' }), 'method is one of auto, ax, event, foreground, cdp, not "mouse"')
-  assert.equal(await said('desktop_intent', { verb: 'click', window: 11, target: 'Save', strategy: 'mouse' }), 'strategy is one of auto, ax, cdp, vla, event, foreground, not "mouse"')
+  assert.equal(await said('desktop_intent', { verb: 'click', window: 11, target: 'Save', strategy: 'mouse' }), 'strategy is one of auto, ax, cdp, vla, decision, event, foreground, not "mouse"')
   assert.equal(await said('desktop_intent', { verb: 'menu', window: 11, path: { item: 'File' } }), 'path is a list of strings or a string, not {"item":"File"}')
   assert.equal(await said('desktop_look', { window: 11, edge: '960' }), 'edge is a whole number, not "960"')
   assert.equal(await said('desktop_ax', { window: 11, query: 'Save', waitMs: 30001 }), 'waitMs is a whole number from 0 to 30000, not 30001')
@@ -11206,7 +11212,7 @@ test('a batch checks every step in full before step one: a wrong value, kind, ta
   const later: [step: object, message: RegExp][] = [
     [act({ act: 'tap', target: 'ref:e3' }), /^steps\[1\]: act is one of press, action, click, /],
     [intent({ verb: 'press', target: 'Save' }), /^steps\[1\]: verb is one of click, drag, set_field, menu, scroll_until, choose, not "press"$/],
-    [intent({ verb: 'click', target: 'Save', strategy: 'mouse' }), /^steps\[1\]: strategy is one of auto, ax, cdp, vla, event, foreground, not "mouse"$/],
+    [intent({ verb: 'click', target: 'Save', strategy: 'mouse' }), /^steps\[1\]: strategy is one of auto, ax, cdp, vla, decision, event, foreground, not "mouse"$/],
     [act({ act: 'click', target: 'point:oops' }), /^steps\[1\]: target: a point is \{x, y\} or "x,y"$/],
     [act({ act: 'click', target: 'two words' }), /^steps\[1\]: target is \{ref\}, /],
     [act({ act: 'drag', target: 'ref:e3', to: { point: { x: 1 } } }), /^steps\[1\]: to: a point is \{x, y\} or "x,y"$/],
@@ -11883,20 +11889,21 @@ test('the options a command lists are the ones it reads, and each reaches its to
     text: 'Harbour', path: 'File>Export', 'target-text': 'Sailing 9', strategy: 'ax', hint: 'in the toolbar', button: 'right', count: '2', direction: 'down', 'max-steps': '5', step: '3',
     expect: '{"window":{"titleChanged":true}}', roi: '1,2,30,40', 'no-progress-ms': '900', 'no-progress-calls': '4', method: 'event', keys: 'cmd+s', name: 'AXShowMenu', dialog: 'confirm', dx: '0', dy: '3', unit: 'line', mods: 'shift', 'settle-ms': '900',
     instruction: 'Click Save', 'end-rule': 'status', params: '{"ignoreCache":true}', steps: '[{"tool":"desktop_health"}]', args: '{"force":true}', class: 'act.background', bundle: 'com.example.timetable', for: 'agent-7', 'trust-tier': 'local', shot: 'shot_a1', languages: 'ja-JP,ko-KR',
+    questions: '{"q1":{"type":"noul","instructions":"Ready?"}}', context: 'Settings view', model: 'systemone-gemini-2', 'decision-threshold': '0.8',
   }
   const LINE: Record<string, string[]> = {
     health: ['health'], policy: ['policy', 'check'], windows: ['windows'], window: ['window', '11'], open: ['open'], quit: ['quit'], look: ['look'], ax: ['ax'], intent: ['intent', 'click'],
-    act: ['act', 'drag'], vla: ['vla'], cdp: ['cdp'], batch: ['batch'], lease: ['lease', 'hold'], call: ['call', 'desktop_health'], clipboard: ['clipboard', 'copy'], 'read-text': ['read-text'],
+    act: ['act', 'drag'], vla: ['vla'], decide: ['decide'], cdp: ['cdp'], batch: ['batch'], lease: ['lease', 'hold'], call: ['call', 'desktop_health'], clipboard: ['clipboard', 'copy'], 'read-text': ['read-text'],
   }
   assert.deepEqual(Object.keys(COMMAND_OPTIONS).filter(command => !LINE[command]), ['setup', 'launch-at-login', 'version', 'tools', 'vla-check', 'mcp'], 'the commands that are not a tool call')
   for (const [command, line] of Object.entries(LINE)) {
     const takes = COMMAND_OPTIONS[command]!
     const call = (flags: Record<string, string | boolean>) => { try { return toolCall(line, flags) } catch (error) { return String(error) } }
-    const needed: Record<string, string | boolean> = command === 'batch' ? { steps: VALUE.steps! } : {}
+    const needed: Record<string, string | boolean> = command === 'batch' ? { steps: VALUE.steps! } : command === 'decide' ? { questions: VALUE.questions! } : {}
     for (const option of takes) {
       // Listed and not read would be taken and dropped: the same fault as before, one list further out.
       const { [option]: _, ...without } = needed
-      const made = call({ ...without, [option]: VALUE[option] ?? true })
+      const made = call({ ...without, [option]: option === 'shot' && command === 'decide' ? true : (VALUE[option] ?? true) })
       assert.notDeepEqual(made, call(without), `${command} --${option} changes nothing`)
       assert.ok(typeof made !== 'string', `${command} --${option}: ${made}`)
       const accepted = Object.keys(TOOLS.find(t => t.name === made.name)!.inputSchema.properties)

@@ -11014,7 +11014,7 @@ test('a refused act is on the trail as its code, and in the refusal\'s own words
     [{ act: 'press', window: MAIL, target: { label: 'Save' } as never }, 'a target is {ref}, {point: {x, y}} or {shot, x, y}'],
     [{ act: 'press', window: MAIL, target: { name: ' ' } }, 'an AX target by name needs a name or a text, a role, or both, and takes in: "web"'],
     [{ act: 'press', window: MAIL, target: { role: 'button', in: 'page' } as never }, 'an AX target by name needs a name or a text, a role, or both, and takes in: "web"'],
-    [{ ...press, expect: { waitMs: 5 } as never }, 'expect needs ax or window and optional waitMs'],
+    [{ ...press, expect: { waitMs: 5 } as never }, 'expect needs ax, window or visual and optional waitMs'],
     [{ ...press, expect: { ax: { colour: true } } as never }, 'expect does not support ax.colour'],
     [{ ...press, expect: { ax: { exactName: 'Save' }, waitMs: -1 } }, 'waitMs must be an integer from 0 to 30000'],
     [{ act: 'click', window: MAIL, target: point, expect: { ax: { exists: true } } }, 'expect.ax needs an exactName or role when the action has no named or ref target.'],
@@ -11479,7 +11479,7 @@ test('health names what works, what is in the way and who holds what', async () 
   await session.lease(alice, MAIL)
   const health = await session.health()
   assert.equal(health.surface, 'local-macos')
-  assert.deepEqual(Object.fromEntries(Object.entries(health.backends).map(([id, h]) => [id, h.available ? 'up' : h.reason])), { ax: 'up', window_event: 'up', foreground_event: 'up', cdp: 'unconfigured', vla: 'unreachable' })
+  assert.deepEqual(Object.fromEntries(Object.entries(health.backends).map(([id, h]) => [id, h.available ? 'up' : h.reason])), { ax: 'up', window_event: 'up', foreground_event: 'up', cdp: 'unconfigured', vla: 'unreachable', decision: 'unconfigured' })
   assert.deepEqual(health.leases.map(l => [l.key, l.caller]), [[MAIL, 'Agent A']])
   assert.equal(health.blocker, undefined)
   desktop.hello = { ...desktop.hello, locked: true }

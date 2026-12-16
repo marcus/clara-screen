@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { isDeepStrictEqual } from 'node:util'
 import {
-  ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
+  ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DecisionBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
   SocketHelperPort, VlaBackend, callerColour, countingSent, hexColour, listedAs, parsePolicyConfig, refuseUnknownKeys, strayKeys,
 } from '../../core/src/index.ts'
 import { DIALOG_KINDS, InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, borrowRefused, validateExpectation, waitBudget, waitsOnPage } from '../../core/src/router/session.ts'
@@ -23,7 +23,7 @@ import { MAX_BOUND_TEXT_BYTES, bindingForm, planBindings, refOfRead, standIn, un
 import type { BindingUse } from '../../core/src/router/bindings.ts'
 import { ELSEWHERE, HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
 import type { ExitDialog, ExitDialogs, Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
-import type { ActKind, ActionClass, AddressProbe, AfterShot, AppLauncher, AuditSink, BlockerInfo, Caller, Changed, ClipboardRequest, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
+import type { ActKind, ActionClass, AddressProbe, AfterShot, AppLauncher, AuditSink, BlockerInfo, Caller, Changed, ClipboardRequest, DecisionDialect, DecisionEndpointConfig, DecisionQuestion, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
 export const VERSION = '0.6.3'
 /**
@@ -79,6 +79,14 @@ export interface RuntimeOptions {
   afterShot?: boolean
   /** `true` asks every act, intent and batch that does not say for what changed (CLARA_SCREEN_CHANGED=on). See Runtime.changed. */
   changed?: boolean
+  /** Optional decision model endpoint (CLARA_SCREEN_DECISION_URL). */
+  decision?: DecisionEndpointConfig
+  /** Optional local decision model endpoint for localOnly calls (CLARA_SCREEN_DECISION_LOCAL_URL). */
+  decisionLocal?: DecisionEndpointConfig
+  /** Optional bundle ids restricted to local decision endpoints (CLARA_SCREEN_DECISION_LOCAL_BUNDLES). */
+  decisionLocalBundles?: string[]
+  /** For tests: an injected DecisionBackend instance. */
+  decisionBackend?: DecisionBackend
 }
 
 /** Where shots are kept between CLI invocations unless told otherwise. */
@@ -206,7 +214,30 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
   const cdpUrl = options.cdpUrl ?? env('CLARA_SCREEN_CDP_URL')
   const surface = options.surface ?? (socket === 'off' && cdpUrl ? 'headless-cdp' : 'local-macos')
   const vlaUrls = options.vlaUrls?.length ? options.vlaUrls : list(env('CLARA_SCREEN_VLA_URLS'))
-  const registry = new CapabilityRegistry({ surface, helper, vla: new VlaBackend({ endpoints: vlaUrls, surface }) })
+  const decisionUrl = options.decision?.url ?? env('CLARA_SCREEN_DECISION_URL')
+  const decisionDialect = (options.decision?.dialect ?? env('CLARA_SCREEN_DECISION_DIALECT')) as DecisionDialect | undefined
+  const decisionEndpoint: DecisionEndpointConfig | undefined = decisionUrl ? {
+    ...options.decision,
+    url: decisionUrl,
+    ...(decisionDialect ? { dialect: decisionDialect } : {}),
+    ...((options.decision?.model ?? env('CLARA_SCREEN_DECISION_MODEL')) ? { model: options.decision?.model ?? env('CLARA_SCREEN_DECISION_MODEL') } : {}),
+    ...((options.decision?.apiKeyEnv ?? env('CLARA_SCREEN_DECISION_KEY_ENV')) ? { apiKeyEnv: options.decision?.apiKeyEnv ?? env('CLARA_SCREEN_DECISION_KEY_ENV') } : {}),
+    ...(options.decision?.supportsImages !== undefined ? { supportsImages: options.decision.supportsImages } : env('CLARA_SCREEN_DECISION_TEXT_ONLY') === '1' ? { supportsImages: false } : {}),
+  } : undefined
+  const decisionLocalUrl = options.decisionLocal?.url ?? env('CLARA_SCREEN_DECISION_LOCAL_URL')
+  const decisionLocalEndpoint: DecisionEndpointConfig | undefined = decisionLocalUrl ? {
+    ...options.decisionLocal,
+    url: decisionLocalUrl,
+    locality: 'local',
+    ...((options.decisionLocal?.model ?? env('CLARA_SCREEN_DECISION_LOCAL_MODEL')) ? { model: options.decisionLocal?.model ?? env('CLARA_SCREEN_DECISION_LOCAL_MODEL') } : {}),
+    ...((options.decisionLocal?.apiKeyEnv ?? env('CLARA_SCREEN_DECISION_LOCAL_KEY_ENV')) ? { apiKeyEnv: options.decisionLocal?.apiKeyEnv ?? env('CLARA_SCREEN_DECISION_LOCAL_KEY_ENV') } : {}),
+  } : undefined
+  const decision = options.decisionBackend ?? new DecisionBackend({
+    ...(decisionEndpoint ? { endpoint: decisionEndpoint } : {}),
+    ...(decisionLocalEndpoint ? { localEndpoint: decisionLocalEndpoint } : {}),
+    surface,
+  })
+  const registry = new CapabilityRegistry({ surface, helper, vla: new VlaBackend({ endpoints: vlaUrls, surface }), decision })
 
   if (cdpUrl) {
     try {
@@ -246,8 +277,10 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
   const ownGiven = options.ownWindows ?? (env('CLARA_SCREEN_OWN_WINDOWS') !== undefined ? Number(env('CLARA_SCREEN_OWN_WINDOWS')) : undefined)
   const ownWindows = ownGiven !== undefined && Number.isInteger(ownGiven) && ownGiven >= 1 && ownGiven <= 64 ? ownGiven : undefined
   if (ownGiven !== undefined && ownWindows === undefined) warnings.push('own windows: CLARA_SCREEN_OWN_WINDOWS is a whole number from 1 to 64; using 3')
+  const decisionLocalBundles = options.decisionLocalBundles?.length ? options.decisionLocalBundles : list(env('CLARA_SCREEN_DECISION_LOCAL_BUNDLES'))
   const session = new DesktopSession({
     registry, policy: new PolicyEngine(config, audit ? { audit } : {}), ...(audit ? { audit } : {}), ...(options.launcher ? { launcher: options.launcher } : {}),
+    ...(decisionLocalBundles.length ? { localDecisionBundles: decisionLocalBundles } : {}),
     ...(shotsPath ? { shotsPath } : {}), ...(options.openSettleMs !== undefined ? { openSettleMs: options.openSettleMs } : {}),
     ...(ownWindows !== undefined ? { ownWindows } : {}), ...(options.addressProbe ? { addressProbe: options.addressProbe } : {}),
     ...(afterShot ? { afterShot } : {}),
@@ -323,8 +356,8 @@ const VLA_CONTROLS = {
   },
 }
 const EXPECT = {
-  type: 'object', additionalProperties: false, anyOf: [{ required: ['ax'] }, { required: ['window'] }],
-  description: 'Verify all requested conditions before continuing: give ax, window or both. Returns verification.outcome verified, failed or inconclusive. Verification never replays input. Default waitMs 1000.',
+  type: 'object', additionalProperties: false, anyOf: [{ required: ['ax'] }, { required: ['window'] }, { required: ['visual'] }],
+  description: 'Verify all requested conditions before continuing: give ax, window, visual, or a combination. Returns verification.outcome verified, failed or inconclusive. Verification never replays input. Default waitMs 1000.',
   properties: {
     waitMs: WAIT,
     ax: { type: 'object', additionalProperties: false, minProperties: 1, description: 'Give exactName or role, or use the named or ref target of the action.',
@@ -332,6 +365,8 @@ const EXPECT = {
         valueChanged: BOOL, focused: BOOL, selected: BOOL, exists: BOOL } },
     window: { type: 'object', additionalProperties: false, minProperties: 1,
       properties: { opened: BOOL, closed: BOOL, titleContains: { type: 'string' }, titleChanged: BOOL } },
+    visual: { type: 'object', additionalProperties: false, required: ['condition'],
+      properties: { condition: { type: 'string' }, threshold: { type: 'number', minimum: 0.01, maximum: 1 }, includeAx: BOOL, model: { type: 'string' }, localOnly: BOOL } },
   },
 }
 const REQUIRE_EFFECT = [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }]
@@ -374,7 +409,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
         strategy: { type: 'string', enum: [...STRATEGIES] },
         hint: { type: 'string', description: 'The instruction for a pointer model, instead of one built from the target.' },
         button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' }, submit: { type: 'boolean' },
-        direction: { type: 'string', enum: ['down', 'up'] }, maxSteps: { type: 'integer' }, step: { type: 'number' }, timeoutMs: { type: 'integer' },
+        direction: { type: 'string', enum: ['down', 'up'] }, maxSteps: { type: 'integer' }, step: { type: 'number' }, timeoutMs: { type: 'integer' }, decisionThreshold: { type: 'number', minimum: 0.01, maximum: 1 },
         afterShot: AFTER_SHOT,
         changed: CHANGED_AS_ACT, changedBytes: CHANGED_BYTES, changedMs: CHANGED_MS,
       },
@@ -495,8 +530,27 @@ export const TOOL_TABLE: readonly ToolDef[] = [
     inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['list', 'hold', 'release'] }, window: { description: 'A window number, or "foreground". Left out of a release: everything this caller holds.' } } },
   },
   {
+    name: 'desktop_decide',
+    description: 'Ask the optional fast decision model a batch of typed noul, choice, or score questions over a window AX outline and/or screenshot. Returns calibrated answers, frameHash, unchanged, and timings.',
+    inputSchema: {
+      type: 'object', additionalProperties: false, required: ['window', 'questions'],
+      properties: {
+        window: WINDOW,
+        questions: { type: 'object', description: 'Map of question ids to {type:"noul"|"choice"|"score", instructions, criteria?}.' },
+        includeAx: { type: 'boolean', description: 'Include window AX outline in state (default true).' },
+        includeShot: { type: 'boolean', description: 'Attach a fresh window screenshot (default true when annotate or crop is set).' },
+        annotate: { type: 'boolean', description: 'Draw AX ref labels on the screenshot (implies includeShot).' },
+        crop: { description: 'Part to inspect, as desktop_look takes it: in window points, or in an earlier look\'s pixels with its shot id.', anyOf: [{ type: 'object' }, { type: 'string' }] },
+        context: { description: 'Optional extra JSON object or string merged into state.', anyOf: [{ type: 'object' }, { type: 'string' }] },
+        model: { type: 'string', description: 'Override the configured decision model or alias.' },
+        localOnly: { type: 'boolean', description: 'Restrict this call to local decision endpoints.' },
+        timeoutMs: { type: 'integer', minimum: 100 },
+      },
+    },
+  },
+  {
     name: 'desktop_health',
-    description: 'Which backends work right now (ax, window_event, foreground_event, cdp, vla), the helper version and buildVersion in backends.ax.detail, any blocker (locked, tcc_modal, auth_sheet, verification_gate), leases, the pointer model endpoints, and afterShot: true where the session takes a picture after every act and intent.',
+    description: 'Which backends work right now (ax, window_event, foreground_event, cdp, vla, decision), the helper version and buildVersion in backends.ax.detail, any blocker (locked, tcc_modal, auth_sheet, verification_gate), leases, the pointer model endpoints, and afterShot: true where the session takes a picture after every act and intent.',
     inputSchema: { type: 'object', additionalProperties: false, properties: { force: { type: 'boolean', description: 'Probe again, ignoring cached results and open circuits.' } } },
   },
   {
@@ -627,7 +681,7 @@ const isMutation = (tool: string) => tool === 'desktop_act' || tool === 'desktop
 export const STOP_HOLDS: Readonly<Record<string, boolean | ((args: Args) => boolean)>> = {
   desktop_intent: true, desktop_act: true, desktop_vla: true, desktop_cdp: true, desktop_window: true, desktop_clipboard: true,
   desktop_open: true, desktop_quit: true, desktop_batch: true,
-  desktop_windows: false, desktop_look: false, desktop_read_text: false, desktop_ax: false, desktop_health: false, desktop_policy: false,
+  desktop_windows: false, desktop_look: false, desktop_read_text: false, desktop_ax: false, desktop_decide: false, desktop_health: false, desktop_policy: false,
   // Holding a window is where input in it begins. Listing who holds what reads, and a release only gives back.
   desktop_lease: args => !['list', 'release'].includes(String(args.action ?? 'list')),
 }
@@ -706,7 +760,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       input.expect = expectations[0]
     }
     if (isOpened(input.window)) {
-      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_window', 'desktop_act', 'desktop_intent', 'desktop_vla'].includes(s.tool)) {
+      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_decide', 'desktop_window', 'desktop_act', 'desktop_intent', 'desktop_vla'].includes(s.tool)) {
         throw bad(`steps[${i}]: $new needs a prior act or intent with a window number`)
       }
       if (s.waitMs !== undefined && input.waitMs !== undefined && s.waitMs !== input.waitMs) throw bad('conflicting window waits')
@@ -721,7 +775,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   if (args.holdForeground !== undefined && typeof args.holdForeground !== 'boolean') throw bad('holdForeground must be boolean')
   let focusWindow: number | undefined
   if (args.holdForeground) {
-    const target = calls.find(c => ['desktop_act', 'desktop_intent', 'desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_window', 'desktop_vla'].includes(c.tool))
+    const target = calls.find(c => ['desktop_act', 'desktop_intent', 'desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_decide', 'desktop_window', 'desktop_vla'].includes(c.tool))
     if (!target) throw bad('holdForeground needs a step targeting a native window')
     focusWindow = windowOf(target.args)
     for (const { tool, args: input } of calls) {
@@ -1948,7 +2002,7 @@ function kindKeys(tool: string, kind: string, args: Args): void {
   // borrowFocus is a click's and a press's, and is not listed for the same bound: with it a press that says a name
   // back would pass the 200 bytes and lose the name. A kind that does not take it is told which kinds do.
   // changed and its two limits are every kind's, as afterShot is, and are left out as it is.
-  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && key !== 'afterShot' && key !== 'borrowFocus' && !AFTERWARDS.includes(key) && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key))
+  const accepted = Object.keys(TOOLS.find(t => t.name === tool)!.inputSchema.properties).filter(key => key !== by && key !== 'afterShot' && key !== 'borrowFocus' && key !== 'decisionThreshold' && !AFTERWARDS.includes(key) && !(by === 'verb' && key === 'intent') && (!some.includes(key) || reads.includes(key))
     && !(tool === 'desktop_act' && (key === 'settleMs' || key === 'generation') && (toPage(args) || kind === 'dialog')))
   // The name is said back where it fits, as the target to give. Where it would take the refusal past 200 bytes it is not.
   const say = (echo: boolean): string => `${by} ${kind} does not take ${stray.map(key => {
@@ -2350,7 +2404,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       args = intentArgs(args)
       if (!INTENT_VERBS.includes(args.verb as Intent['verb'])) throw bad(`verb is one of ${INTENT_VERBS.join(', ')}`)
       if (args.strategy !== undefined && !STRATEGIES.includes(args.strategy as never)) throw bad(`strategy is one of ${STRATEGIES.join(', ')}`)
-      const picked = pick(args, ['expect', 'verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs', 'afterShot', ...AFTERWARDS])
+      const picked = pick(args, ['expect', 'verb', 'target', 'from', 'to', 'text', 'path', 'targetText', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'maxSteps', 'step', 'timeoutMs', 'decisionThreshold', 'afterShot', ...AFTERWARDS])
       if (picked.changed === undefined && runtime.changed === true) picked.changed = true
       for (const key of ['target', 'from', 'to', 'container']) if (picked[key] !== undefined) picked[key] = intentTargetOf(picked[key], key)
       if (picked.verb === 'menu' && typeof picked.path === 'string') picked.path = menuPathOf(picked.path)
@@ -2486,6 +2540,21 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
         return { released: true, key, ...(focusRestored !== undefined ? session.handback(caller, focusRestored) : {}) }
       }
       throw bad('action is list, hold or release')
+    }
+    case 'desktop_decide': {
+      const crop = given(args, 'crop') ? cropOf(args.crop) : undefined
+      return session.decide(caller, {
+        window: windowOf(args),
+        questions: args.questions as Record<string, DecisionQuestion>,
+        ...(typeof args.includeAx === 'boolean' ? { includeAx: args.includeAx } : {}),
+        ...(typeof args.includeShot === 'boolean' ? { includeShot: args.includeShot } : {}),
+        ...(args.annotate === true ? { annotate: true } : {}),
+        ...(crop ? { crop } : {}),
+        ...(args.context !== undefined ? { context: args.context } : {}),
+        ...(typeof args.model === 'string' ? { model: args.model } : {}),
+        ...(args.localOnly === true ? { localOnly: true } : {}),
+        ...(typeof args.timeoutMs === 'number' ? { timeoutMs: args.timeoutMs } : {}),
+      })
     }
     case 'desktop_health': {
       const health = await session.health({ force: args.force === true })
@@ -2762,7 +2831,10 @@ export async function serveStdio(runtime: Runtime, input: NodeJS.ReadableStream 
 export class OptionError extends Error {}
 
 /** The runtime's options, each with a value: what the server takes, and every command of the CLI. */
-export const RUNTIME_OPTIONS: readonly string[] = ['socket', 'vla-url', 'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'colour', 'color', 'surface', 'audit', 'shots-file', 'after-shot', 'changed']
+export const RUNTIME_OPTIONS: readonly string[] = [
+  'socket', 'vla-url', 'decision-url', 'decision-model', 'decision-dialect', 'decision-key-env', 'decision-local-url', 'decision-local-model', 'decision-local-key-env', 'decision-local-bundles',
+  'cdp-url', 'cdp-window', 'policy', 'profile', 'caller', 'colour', 'color', 'surface', 'audit', 'shots-file', 'after-shot', 'changed',
+]
 /** All the server takes: those and, after them, one that the server alone reads. The mcp command lists such a one as its own. */
 export const SERVER_OPTIONS: readonly string[] = [...RUNTIME_OPTIONS, 'structured-content']
 
@@ -2777,6 +2849,9 @@ export const optionAsValue = (name: string, value: string, of: string): string =
 export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions {
   const options: RuntimeOptions = {}
   const vla: string[] = []
+  let decisionUrl: string | undefined, decisionModel: string | undefined, decisionDialect: DecisionDialect | undefined, decisionKeyEnv: string | undefined
+  let decisionLocalUrl: string | undefined, decisionLocalModel: string | undefined, decisionLocalKeyEnv: string | undefined
+  const decisionLocalBundles: string[] = []
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
     if (!arg.startsWith('--')) continue
@@ -2793,6 +2868,16 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
       case 'text': used(); break // A literal value may itself look like a runtime option.
       case 'socket': options.socket = value; used(); break
       case 'vla-url': vla.push(...list(value)); used(); break
+      case 'decision-url': decisionUrl = value; used(); break
+      case 'decision-model': decisionModel = value; used(); break
+      case 'decision-dialect':
+        if (value !== 'systemone' && value !== 'google') throw new OptionError('--decision-dialect expects systemone or google')
+        decisionDialect = value; used(); break
+      case 'decision-key-env': decisionKeyEnv = value; used(); break
+      case 'decision-local-url': decisionLocalUrl = value; used(); break
+      case 'decision-local-model': decisionLocalModel = value; used(); break
+      case 'decision-local-key-env': decisionLocalKeyEnv = value; used(); break
+      case 'decision-local-bundles': decisionLocalBundles.push(...list(value)); used(); break
       case 'cdp-url': options.cdpUrl = value; used(); break
       case 'cdp-window':
         if (!/^-?\d+$/.test(value)) throw new OptionError('--cdp-window is a window number')
@@ -2826,6 +2911,9 @@ export function runtimeOptionsFromArgv(argv: readonly string[]): RuntimeOptions 
     }
   }
   if (vla.length) options.vlaUrls = vla
+  if (decisionUrl) options.decision = { url: decisionUrl, ...(decisionModel ? { model: decisionModel } : {}), ...(decisionDialect ? { dialect: decisionDialect } : {}), ...(decisionKeyEnv ? { apiKeyEnv: decisionKeyEnv } : {}) }
+  if (decisionLocalUrl) options.decisionLocal = { url: decisionLocalUrl, locality: 'local', ...(decisionLocalModel ? { model: decisionLocalModel } : {}), ...(decisionLocalKeyEnv ? { apiKeyEnv: decisionLocalKeyEnv } : {}) }
+  if (decisionLocalBundles.length) options.decisionLocalBundles = decisionLocalBundles
   return options
 }
 

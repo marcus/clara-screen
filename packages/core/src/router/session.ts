@@ -9,7 +9,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { countCutTexts, normaliseRole, parseAxText } from '../capabilities/ax-backend.ts'
@@ -28,13 +28,15 @@ import { countingSent, sentSoFar } from '../capabilities/sent.ts'
 import { BLOCKER_BUNDLE_IDS, blockerFromWindow, blockerMessage } from '../capabilities/types.ts'
 import type { ActMethod, ActRequest, ActResult, ActTarget, BlockedBy, BlockerInfo, SurfaceTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaEndRule, VlaRunResult } from '../capabilities/vla-backend.ts'
+import { validateDecisionQuestions } from '../capabilities/decision-backend.ts'
+import type { DecisionAnswer, DecisionDialect, DecisionImage, DecisionLocality, DecisionQuestion, DecisionUsage } from '../capabilities/decision-backend.ts'
 import { Leases, leaseLabel, listedAs, shownName, type EndReason } from '../leases.ts'
 import type { Lease, LeaseKey } from '../leases.ts'
 import { mayHaveScrolled } from './router.ts'
 import { PolicyEngine, isActClass, refusalFor } from '../policy/index.ts'
 import { guardedHelper, pinAction } from './target-facts.ts'
 import type { ActionClass, PolicyConfig, PolicyDecision, PolicyRequest, TargetFacts } from '../policy/index.ts'
-import { Shots, shotRegion, windowPoint, windowRegion } from '../shots.ts'
+import { Shots, hashFrameBytes, shotRegion, windowPoint, windowRegion } from '../shots.ts'
 import type { Shot } from '../shots.ts'
 import { PagePictures } from '../page-pictures.ts'
 import { ScreenRefusal, auditCaller } from '../types.ts'
@@ -45,7 +47,7 @@ import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIn
 import { refuseNamedHost, refuseWrittenHost, shownHost, webAddress, type AddressProbe } from './web-address.ts'
 import { keptName, keptPath, keptSentence } from './act-audit.ts'
 import type { CheckedRoute } from './router.ts'
-import type { AfterShot, Changed, ChangedLines, Intent, IntentResult, OpenedWindow, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
+import type { AfterShot, Changed, ChangedLines, DecisionPick, DecisionTimings, Intent, IntentResult, OpenedWindow, RouteStep, TargetInput, TargetSpec, VlaControls } from './types.ts'
 import { diffOutlines, fitChanged, topLines, type OutlineRead } from './outline-diff.ts'
 
 export interface SessionOptions {
@@ -73,6 +75,11 @@ export interface SessionOptions {
    * An app a person only wants to be asked about first is `prompt` in the policy's `bundles`.
    */
   sensitiveBundles?: readonly string[]
+  /**
+   * Optional list of bundle ids whose decision-model calls stay restricted to local decision endpoints (`localOnly`).
+   * Unset or empty lets configured decision endpoints run without extra friction.
+   */
+  localDecisionBundles?: readonly string[]
   /**
    * A JSON file shots are also kept in, so a shot one process took resolves in the next (a `look`, then an `act`
    * on `shot:<id>:x,y`). Unset: memory only. Ignored when `shots` is given.
@@ -122,12 +129,35 @@ export interface SessionOptions {
   now?(): number
 }
 
+export interface VisualExpectation {
+  /** Natural-language condition evaluated via a batched `noul` check against a window screenshot. */
+  condition: string
+  /** Minimum probability required for `condition_met` to verify (default 0.75). */
+  threshold?: number
+  /** Also attach the window's AX outline alongside the screenshot (default false). */
+  includeAx?: boolean
+  /** Optional decision model/alias override. */
+  model?: string
+  /** Force local decision endpoint only. */
+  localOnly?: boolean
+}
+
 export interface Expectation {
   ax?: { exactName?: string; role?: string; value?: string | number | boolean; valueChanged?: boolean; selected?: boolean; focused?: boolean; exists?: boolean }
   window?: { opened?: boolean; closed?: boolean; titleContains?: string; titleChanged?: boolean }
+  visual?: VisualExpectation
   waitMs?: number
 }
 type Verdict = 'verified' | 'failed' | 'inconclusive'
+export interface VerificationVisual {
+  probability?: number
+  confidence?: number
+  loading?: number
+  errorVisible?: number
+  model: string
+  unchanged?: boolean
+  timings: DecisionTimings
+}
 export interface Verification {
   outcome: Verdict
   reads: number
@@ -136,6 +166,7 @@ export interface Verification {
   matches?: number
   ref?: string
   opened?: number[]
+  visual?: VerificationVisual
   /**
    * Set whenever the outcome is `inconclusive`: why the first check that could not be made could not. One of the
    * words below, or the code of a refused read (`stale_ref`, `not_held`, `locked`).
@@ -194,8 +225,8 @@ export function waitBudget(value: unknown = 1000): number {
 
 export function validateExpectation(value: unknown): asserts value is Expectation {
   const invalid = (message: string): never => { throw new ScreenRefusal('bad_request', 'expect ' + message) }
-  if (!isObject(value) || Object.keys(value).some(k => !['ax', 'window', 'waitMs'].includes(k))
-      || (value.ax === undefined && value.window === undefined)) return invalid('needs ax or window and optional waitMs')
+  if (!isObject(value) || Object.keys(value).some(k => !['ax', 'window', 'visual', 'waitMs'].includes(k))
+      || (value.ax === undefined && value.window === undefined && value.visual === undefined)) return invalid('needs ax, window or visual and optional waitMs')
   waitBudget(value.waitMs)
   for (const [section, keys] of [['ax', ['exactName', 'role', 'value', 'valueChanged', 'selected', 'focused', 'exists']],
     ['window', ['opened', 'closed', 'titleContains', 'titleChanged']]] as const) {
@@ -211,6 +242,20 @@ export function validateExpectation(value: unknown): asserts value is Expectatio
       } else if (typeof field !== 'boolean') invalid(key + ' must be a boolean')
     }
     if (obj.exists === false && Object.keys(obj).some(k => !['exactName', 'role', 'exists'].includes(k))) invalid('cannot test the state of an absent element')
+  }
+  if (value.visual !== undefined) {
+    const vis = value.visual
+    if (!isObject(vis)) return invalid('visual must be an object')
+    for (const key of Object.keys(vis)) {
+      if (!['condition', 'threshold', 'includeAx', 'model', 'localOnly'].includes(key)) invalid('does not support visual.' + key)
+    }
+    if (typeof vis.condition !== 'string' || !vis.condition.trim()) invalid('visual.condition must be a nonempty string')
+    if (vis.threshold !== undefined && (typeof vis.threshold !== 'number' || !Number.isFinite(vis.threshold) || vis.threshold <= 0 || vis.threshold > 1)) {
+      invalid('visual.threshold must be a number in (0, 1]')
+    }
+    if (vis.includeAx !== undefined && typeof vis.includeAx !== 'boolean') invalid('visual.includeAx must be a boolean')
+    if (vis.model !== undefined && (typeof vis.model !== 'string' || !vis.model.trim())) invalid('visual.model must be a nonempty string')
+    if (vis.localOnly !== undefined && typeof vis.localOnly !== 'boolean') invalid('visual.localOnly must be a boolean')
   }
 }
 
@@ -539,6 +584,44 @@ export interface LookResult {
   /** What the look cost, as the helper says it: its time to take and write the picture, and the size of the file at `path`. Not on a page looked at over DevTools. */
   ms?: number
   bytes?: number
+  /** 16-hex SHA-256 fingerprint of captured image bytes, when readable on disk or from CDP. */
+  frameHash?: string
+  /** True when this uncropped window look has the exact same frameHash as the caller's previous look of this window. */
+  unchanged?: boolean
+}
+export interface DecideOptions {
+  window: number
+  questions: Record<string, DecisionQuestion>
+  /** Attach the window's AX outline to `state` (default true). */
+  includeAx?: boolean
+  /** Attach a fresh screenshot of the window (default true when annotate or crop is set, false otherwise). */
+  includeShot?: boolean
+  /** Annotate the screenshot with AX ref labels (implies includeShot: true). */
+  annotate?: boolean
+  /** Optional crop region (implies includeShot: true). */
+  crop?: Frame | ShotRegion
+  /** Optional extra context merged into `state`. */
+  context?: unknown
+  /** Override the configured decision model or alias. */
+  model?: string
+  /** Force local decision endpoint only. */
+  localOnly?: boolean
+  timeoutMs?: number
+}
+export interface DecideResult {
+  ok: true
+  window: number
+  model: string
+  dialect: DecisionDialect
+  locality: DecisionLocality
+  answers: Record<string, DecisionAnswer>
+  shot?: string
+  frameHash?: string
+  unchanged?: boolean
+  /** True when the window changed or a stop arrived while the decision call was in flight. */
+  stale?: true
+  usage?: DecisionUsage
+  timings: DecisionTimings
 }
 export interface ReadTextOptions {
   window: number
@@ -1714,6 +1797,12 @@ export class DesktopSession {
   /** What this session gave the helper client to ask before an act that types: see `lastTheKeys`. */
   private keepLease?: (lease: string, keysMs: number, foreground: boolean) => Promise<void>
   private sensitive: Set<string>
+  private localDecisionBundles: Set<string>
+  /** Last full-window frameHash seen per `${callerId}:${window}` for change-gated looks and decisions. */
+  private lastFrameHash = new Map<string, string>()
+  /** Monotonic fence bumped per window (and globally via `globalDecisionFence`) on stop, window change, or scroll. */
+  private decisionFences = new Map<number, number>()
+  private globalDecisionFence = 0
   /**
    * The last outline each caller was given of a window, by caller id and window: what `changed` compares with. At
    * most `OUTLINES_PER_CALLER` a caller and `OUTLINE_CALLERS` callers, the one given longest ago going first. One
@@ -1753,6 +1842,7 @@ export class DesktopSession {
     this.shots = options.shots ?? new Shots({ ...(options.shotsPath ? { path: options.shotsPath } : {}), ...(options.now ? { now: options.now } : {}) })
     this.router = options.router ?? new IntentRouter(this.registry, options.now ? { now: options.now } : {})
     this.sensitive = new Set((options.sensitiveBundles ?? SENSITIVE_BUNDLES).map(b => b.toLowerCase()))
+    this.localDecisionBundles = new Set((options.localDecisionBundles ?? []).map(b => b.toLowerCase()))
     const helper = this.registry.helper
     if (helper) {
       helper.hiddenBundles = this.policy.hiddenBundles()
@@ -1769,12 +1859,19 @@ export class DesktopSession {
             this.usedAt.delete(event.window)
             this.usedAt.set(event.window, this.lastUserInput)
             if (this.usedAt.size > USED_WINDOWS_MAX) this.usedAt.delete(this.usedAt.keys().next().value!)
+            this.bumpDecisionFence(event.window)
           }
         }
-        if (event.event === 'window_changed' && typeof event.window === 'number') this.windowCache.delete(event.window)
+        if (event.event === 'window_changed' && typeof event.window === 'number') {
+          this.windowCache.delete(event.window)
+          this.bumpDecisionFence(event.window)
+        }
         // Every stop is counted as it is heard, for a batch that was under way when it came (stopWatch).
-        if (event.event === 'stop_key') this.stopsHeard.all += 1
-        if (event.event === 'agent_stop' && typeof event.agent === 'string') this.stopsHeard.agent.set(event.agent, (this.stopsHeard.agent.get(event.agent) ?? 0) + 1)
+        if (event.event === 'stop_key') { this.stopsHeard.all += 1; this.bumpDecisionFence() }
+        if (event.event === 'agent_stop' && typeof event.agent === 'string') {
+          this.stopsHeard.agent.set(event.agent, (this.stopsHeard.agent.get(event.agent) ?? 0) + 1)
+          this.bumpDecisionFence()
+        }
         // The person's stop. The helper has dropped these leases. Kept here, they would be announced again.
         if (event.event === 'agent_stop' && typeof event.agent === 'string') {
           this.stoppedCallers.add(event.agent)
@@ -3741,6 +3838,22 @@ export class DesktopSession {
     }
     if (crop) result.crop = { requested: crop.rect, applied: cropped !== undefined, ...(cropped ? { rect: cropped } : {}), ...(crop.cut ? { cut: true } : {}) }
     if (after) shot.after = true
+    let frameHash: string | undefined
+    if (page && (options.window < 0 || !this.registry.helper)) {
+      try { frameHash = hashFrameBytes(await readFile(result.path)) } catch { /* ignore unreadable path */ }
+    } else if (result.path) {
+      try { frameHash = hashFrameBytes(await readFile(result.path)) } catch { /* synthetic mock path may not exist on disk */ }
+    }
+    if (frameHash) {
+      shot.frameHash = frameHash
+      result.frameHash = frameHash
+      if (!crop && !options.annotate && !after) {
+        const key = `${caller.id}:${options.window}`
+        const prev = this.lastFrameHash.get(key)
+        if (prev !== undefined) result.unchanged = prev === frameHash
+        this.lastFrameHash.set(key, frameHash)
+      }
+    }
     this.shots.add(shot)
     this.foregroundHolds.get(caller.id)?.looks.add(id)
     // The line of a picture taken after an act says where its file is. The act's line says it too, and a batch
@@ -3864,6 +3977,191 @@ export class DesktopSession {
     if (typeof reply.raw.ms === 'number') result.ms = reply.raw.ms
     this.record('screen.read_text', caller, { actionClass: 'observe.pixels', ...(info.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { window: options.window, lines: lines.length, ...(shot ? { shot: shot.id } : {}) } })
     return result
+  }
+
+  private bumpDecisionFence(window?: number): void {
+    if (window === undefined) { this.globalDecisionFence += 1; return }
+    this.decisionFences.set(window, (this.decisionFences.get(window) ?? 0) + 1)
+  }
+
+  private decisionFenceOf(window: number): string {
+    return `${this.globalDecisionFence}:${this.decisionFences.get(window) ?? 0}`
+  }
+
+  private isLocalOnlyDecision(info: WindowInfo, requested?: boolean): boolean {
+    if (requested === true) return true
+    return !!info.bundle && this.localDecisionBundles.has(info.bundle.toLowerCase())
+  }
+
+  private async readImageForDecision(path: string): Promise<DecisionImage> {
+    let bytes: Buffer
+    try { bytes = await readFile(path) } catch (error) {
+      throw new ScreenRefusal('unavailable', `could not read screenshot for decision model: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    const isPng = bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47
+    return { mimeType: isPng ? 'image/png' : 'image/jpeg', data: bytes }
+  }
+
+  /**
+   * Ask the optional decision backend a batch of typed questions (`noul`, `choice`, `score`) over a window's AX
+   * outline and/or screenshot. Reuses existing `observe.ax` and `observe.pixels` policy with zero extra prompts.
+   */
+  async decide(caller: Caller, options: DecideOptions): Promise<DecideResult> {
+    validateDecisionQuestions(options.questions)
+    const decision = this.registry.decision
+    if (!decision?.configured) {
+      throw new ScreenRefusal('decision_unavailable', 'no decision model endpoint is configured', { retryable: false, detail: { reason: 'unconfigured' } })
+    }
+    const info = await this.windowInfo(options.window)
+    const includeAx = options.includeAx ?? true
+    const includeShot = options.includeShot ?? Boolean(options.annotate || options.crop)
+    if (includeAx) await this.authorize(caller, 'observe.ax', info)
+    if (includeShot) await this.authorize(caller, 'observe.pixels', info)
+
+    const fenceBefore = this.decisionFenceOf(info.window)
+    const observeStart = this.now()
+    let axText: string | undefined
+    let lookResult: LookResult | undefined
+    let image: DecisionImage | undefined
+
+    const tasks: Promise<void>[] = []
+    if (includeAx) {
+      tasks.push(this.readAx({ window: info.window, agent: caller, maxBytes: 24 * 1024 }).then(r => { axText = r.text }))
+    }
+    if (includeShot) {
+      tasks.push(this.takeLook(caller, {
+        window: info.window,
+        ...(options.annotate ? { annotate: true } : {}),
+        ...(options.crop ? { crop: options.crop } : {}),
+      }).then(async r => {
+        lookResult = r
+        image = await this.readImageForDecision(r.path)
+      }))
+    }
+    await Promise.all(tasks)
+    const observeMs = Math.max(0, this.now() - observeStart)
+
+    const state: Record<string, unknown> = {
+      window: { window: info.window, ...(info.app ? { app: info.app } : {}), ...(info.title ? { title: info.title } : {}) },
+      ...(axText ? { ax: axText } : {}),
+      ...(options.context !== undefined ? { context: options.context } : {}),
+    }
+    const localOnly = this.isLocalOnlyDecision(info, options.localOnly)
+    const res = await decision.decide({
+      ...(options.model ? { model: options.model } : {}),
+      state,
+      ...(image ? { images: [image] } : {}),
+      questions: options.questions,
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    }, { localOnly })
+
+    const stale = this.decisionFenceOf(info.window) !== fenceBefore
+    const timings: DecisionTimings = { observeMs, decideMs: res.latencyMs }
+    this.record('screen.decide', caller, {
+      actionClass: includeShot ? 'observe.pixels' : 'observe.ax',
+      ...(info.bundle ? { bundle: info.bundle } : {}),
+      effect: 'ok',
+      detail: {
+        window: info.window, model: res.model, dialect: res.dialect, locality: res.locality,
+        questions: Object.keys(options.questions).length,
+        ...(lookResult?.frameHash ? { frameHash: lookResult.frameHash } : {}),
+        ...(lookResult?.unchanged !== undefined ? { unchanged: lookResult.unchanged } : {}),
+        ...(stale ? { stale: true } : {}),
+        ...(res.usage ? { usage: res.usage } : {}),
+        timings,
+      },
+    })
+    return {
+      ok: true,
+      window: info.window,
+      model: res.model,
+      dialect: res.dialect,
+      locality: res.locality,
+      answers: res.answers,
+      ...(lookResult ? { shot: lookResult.shot } : {}),
+      ...(lookResult?.frameHash ? { frameHash: lookResult.frameHash } : {}),
+      ...(lookResult?.unchanged !== undefined ? { unchanged: lookResult.unchanged } : {}),
+      ...(stale ? { stale: true as const } : {}),
+      ...(res.usage ? { usage: res.usage } : {}),
+      timings,
+    }
+  }
+
+  /**
+   * Disambiguate or select one AX ref from candidate lines using the optional decision backend (with an annotated
+   * screenshot when pixels are allowed and the endpoint accepts images). Drops stale replies if the fence moved.
+   */
+  private async decideTargetFor(
+    caller: Caller,
+    info: WindowInfo,
+    input: { window: number; description: string; candidates: readonly { ref: string; line: string }[]; threshold?: number; annotate?: boolean },
+    approved?: Set<ActionClass>,
+  ): Promise<DecisionPick | undefined> {
+    const decision = this.registry.decision
+    if (!decision?.configured || input.candidates.length === 0) return undefined
+    const health = await decision.health()
+    if (!health.available) return undefined
+
+    const fenceBefore = this.decisionFenceOf(info.window)
+    const observeStart = this.now()
+    let image: DecisionImage | undefined
+    let unchanged: boolean | undefined
+    const supportsImages = health.detail?.supportsImages !== false
+    const pixelsAllowed = approved?.has('observe.pixels') || this.policy.evaluate({
+      caller, actionClass: 'observe.pixels',
+      ...(info.bundle ? { bundle: info.bundle } : {}), ...unidentified(info), ...(info.systemChrome ? { systemChrome: true } : {}), userActive: false,
+    }).effect === 'allow'
+    if (supportsImages && pixelsAllowed && input.annotate !== false) {
+      try {
+        const look = await this.takeLook(caller, { window: info.window, annotate: true }, approved ? { approved } : undefined)
+        unchanged = look.unchanged
+        image = await this.readImageForDecision(look.path)
+      } catch { /* fall back to text-only candidate selection if capture fails */ }
+    }
+    const observeMs = Math.max(0, this.now() - observeStart)
+
+    const capped = input.candidates.slice(0, 253)
+    const criteria: Record<string, string> = {}
+    for (const c of capped) criteria[c.ref] = c.line.slice(0, 200)
+    criteria.none = 'None of the listed elements match the requested target'
+    criteria.need_scroll = 'The requested target is not visible here and requires scrolling'
+
+    const res = await decision.decide({
+      state: {
+        window: { window: info.window, ...(info.app ? { app: info.app } : {}), ...(info.title ? { title: info.title } : {}) },
+        target: input.description,
+        candidates: capped.map(c => c.line),
+      },
+      ...(image ? { images: [image] } : {}),
+      questions: {
+        target_ref: {
+          type: 'choice',
+          instructions: `Select the single element ref that best matches the target "${input.description}". Choose "none" if none match or "need_scroll" if scrolling is needed.`,
+          criteria,
+        },
+      },
+    }, { localOnly: this.isLocalOnlyDecision(info) })
+
+    if (this.decisionFenceOf(info.window) !== fenceBefore) return undefined
+    const ans = res.answers.target_ref
+    const choice = ans?.choice ?? 'none'
+    const probMap = ans?.probabilities && !Array.isArray(ans.probabilities) ? ans.probabilities : undefined
+    const probability = probMap?.[choice]
+    const score = probability ?? ans?.confidence ?? 1
+    const threshold = input.threshold ?? 0.8
+    const validRef = choice !== 'none' && choice !== 'need_scroll' && capped.some(c => c.ref === choice) && score >= threshold
+    const timings: DecisionTimings = { observeMs, decideMs: res.latencyMs }
+    return {
+      ...(validRef ? { ref: choice } : {}),
+      choice,
+      ...(ans?.confidence !== undefined ? { confidence: ans.confidence } : {}),
+      ...(probability !== undefined ? { probability } : {}),
+      model: res.model,
+      dialect: res.dialect,
+      locality: res.locality,
+      ...(unchanged !== undefined ? { unchanged } : {}),
+      timings,
+    }
   }
 
   /** A window's accessibility tree as text with refs; for a page, an outline of what can be acted on. */
@@ -4418,6 +4716,7 @@ export class DesktopSession {
   private async prepareVerification(caller: Caller, info: WindowInfo, expect: Expectation, target: unknown, approvedEarlier?: Set<ActionClass>, beyond = false): Promise<(found?: { offscreen?: boolean }) => Promise<Verification>> {
     validateExpectation(expect)
     const win = expect.window
+    const vis = expect.visual
     let ax = expect.ax
     let ref: string | undefined
     if (ax && !ax.exactName && !ax.role) {
@@ -4427,16 +4726,19 @@ export class DesktopSession {
       else if (typeof name === 'string' && name.trim()) ax = { ...ax, exactName: name, ...(typeof spec.role === 'string' ? { role: spec.role } : {}) }
       else throw new ScreenRefusal('bad_request', 'expect.ax needs an exactName or role when the action has no named or ref target.')
     }
-    if (ax) await this.authorize(caller, 'observe.ax', info, undefined, undefined, approvedEarlier)
+    if (ax || vis?.includeAx) await this.authorize(caller, 'observe.ax', info, undefined, undefined, approvedEarlier)
     if (win) await this.authorize(caller, 'observe.metadata', info, undefined, undefined, approvedEarlier)
+    if (vis) await this.authorize(caller, 'observe.pixels', info, undefined, undefined, approvedEarlier)
     const before = win ? await this.snapshot(info) : undefined
     const prior = ax?.valueChanged !== undefined ? await this.observeAx(info, ax, ref, beyond) : undefined
+    let lastVisualHash: string | undefined
+    let lastVisualOutcome: { verdict: Verdict; detail?: VerificationVisual; reason?: string } | undefined
     return async found => {
       const past = beyond || found?.offscreen === true
       // `final`: no later read can say anything else (the read was refused, or the window has gone), so a wait ends here.
       const read = async (): Promise<Omit<Verification, 'reads' | 'waitedMs'> & { final?: true }> => {
         const checks: Verification['checks'] = {}
-        const evidence: Pick<Verification, 'matches' | 'ref' | 'opened' | 'omitted' | 'offscreen' | 'closed' | 'sheetInParentWindow' | 'noPage'> = {}
+        const evidence: Pick<Verification, 'matches' | 'ref' | 'opened' | 'omitted' | 'offscreen' | 'closed' | 'sheetInParentWindow' | 'noPage' | 'visual'> = {}
         // Why the first check that could not be made could not. A check that was made is a verdict, and needs no reason.
         let reason: string | undefined
         const settle = (check: string, verdict: Verdict, why: string) => { checks[check] = verdict; if (verdict === 'inconclusive') reason ??= why }
@@ -4503,6 +4805,74 @@ export class DesktopSession {
               if (ax.valueChanged !== undefined) {
                 const same = prior && !('unread' in prior) && prior.ref && prior.ref === hit.ref && prior.generation === hit.generation
                 settle('valueChanged', none || !same ? 'inconclusive' : compare(changed(prior.value, hit.value), ax.valueChanged), none ?? (same ? 'unreadable_value' : 'no_baseline'))
+              }
+            }
+          }
+          if (vis) {
+            // OS predicate first: skip spending a decision call if deterministic window/ax checks already failed.
+            if (evidence.closed) {
+              settle('visual', 'inconclusive', 'window_closed')
+            } else if (!Object.values(checks).includes('failed')) {
+              const decision = this.registry.decision
+              if (!decision?.configured) {
+                settle('visual', 'inconclusive', 'decision_unavailable')
+              } else {
+                const verifyStart = this.now()
+                const fenceBefore = this.decisionFenceOf(info.window)
+                const observeStart = this.now()
+                const shot = await this.takeLook(caller, { window: info.window }, approvedEarlier ? { approved: approvedEarlier } : undefined)
+                if (shot.frameHash && shot.frameHash === lastVisualHash && lastVisualOutcome) {
+                  if (lastVisualOutcome.detail) {
+                    evidence.visual = { ...lastVisualOutcome.detail, unchanged: true, timings: { observeMs: Math.max(0, this.now() - observeStart), decideMs: 0, verifyMs: Math.max(0, this.now() - verifyStart) } }
+                  }
+                  settle('visual', lastVisualOutcome.verdict, lastVisualOutcome.reason ?? 'decision_unavailable')
+                } else {
+                  const image = await this.readImageForDecision(shot.path)
+                  let axText: string | undefined
+                  if (vis.includeAx) {
+                    try { axText = (await this.readAx({ window: info.window, agent: caller, maxBytes: 16 * 1024 })).text } catch { /* image stands alone */ }
+                  }
+                  const observeMs = Math.max(0, this.now() - observeStart)
+                  try {
+                    const res = await decision.decide({
+                      ...(vis.model ? { model: vis.model } : {}),
+                      state: {
+                        window: { window: info.window, ...(info.app ? { app: info.app } : {}), ...(info.title ? { title: info.title } : {}) },
+                        ...(axText ? { ax: axText } : {}),
+                      },
+                      images: [image],
+                      questions: {
+                        condition_met: { type: 'noul', instructions: `Is this condition currently true in the window? ${vis.condition}` },
+                        loading: { type: 'noul', instructions: 'Is the window currently showing a loading spinner, progress bar, or skeleton placeholder?' },
+                        error_visible: { type: 'noul', instructions: 'Is an error banner, warning alert, or failure message visibly shown in this window?' },
+                      },
+                    }, { localOnly: this.isLocalOnlyDecision(info, vis.localOnly) })
+                    if (this.decisionFenceOf(info.window) !== fenceBefore) {
+                      settle('visual', 'inconclusive', 'stale_decision')
+                    } else {
+                      const met = res.answers.condition_met
+                      const prob = met?.noul
+                      const threshold = vis.threshold ?? 0.75
+                      const verdict: Verdict = prob === undefined ? 'inconclusive' : prob >= threshold ? 'verified' : 'failed'
+                      const detail: VerificationVisual = {
+                        ...(prob !== undefined ? { probability: prob } : {}),
+                        ...(met?.confidence !== undefined ? { confidence: met.confidence } : {}),
+                        ...(res.answers.loading?.noul !== undefined ? { loading: res.answers.loading.noul } : {}),
+                        ...(res.answers.error_visible?.noul !== undefined ? { errorVisible: res.answers.error_visible.noul } : {}),
+                        model: res.model,
+                        ...(shot.unchanged !== undefined ? { unchanged: shot.unchanged } : {}),
+                        timings: { observeMs, decideMs: res.latencyMs, verifyMs: Math.max(0, this.now() - verifyStart) },
+                      }
+                      evidence.visual = detail
+                      lastVisualHash = shot.frameHash
+                      lastVisualOutcome = { verdict, detail, ...(verdict === 'inconclusive' ? { reason: 'decision_unavailable' } : {}) }
+                      settle('visual', verdict, 'decision_unavailable')
+                    }
+                  } catch (error) {
+                    const why = error instanceof ScreenRefusal ? error.code : 'decision_unavailable'
+                    settle('visual', 'inconclusive', why)
+                  }
+                }
               }
             }
           }
@@ -5399,7 +5769,10 @@ export class DesktopSession {
       // router is given a registry with no pages, and asks that.
       ...(guarded ? {} : { blocker: () => this.blockerNow(caller, intent.window, info) }),
       pageFrame: () => this.pageFrame(caller, info),
-      scrolled: () => { for (const id of this.shots.noteScroll(intent.window, caller.id)) own.add(id) },
+      scrolled: () => { this.bumpDecisionFence(intent.window); for (const id of this.shots.noteScroll(intent.window, caller.id)) own.add(id) },
+      ...(this.registry.decision?.configured ? {
+        decideTarget: input => this.decideTargetFor(caller, info, input, approved),
+      } : {}),
       // A name is looked up before a route is asked for, so the tree is read before the first gate. A guarded
       // call reads it inside its route, and takes the foreground only where the target is known.
       ...(guarded ? {} : {

@@ -14,12 +14,14 @@ import type { HelperPort, HelperReply } from './helper-port.ts'
 import { BACKEND_IDS, blockerFromError, blockerFromWindows, blockerMessage } from './types.ts'
 import type { BackendHealth, BackendId, BlockerInfo, SurfaceTarget } from './types.ts'
 import type { VlaBackend } from './vla-backend.ts'
+import type { DecisionBackend } from './decision-backend.ts'
 
 export interface RegistryOptions {
   surface?: SurfaceTarget
   /** The helper connection. Leave out on a host with no Clara Screen.app (a headless CDP box, for one). */
   helper?: HelperPort | HelperClient
   vla?: VlaBackend
+  decision?: DecisionBackend
   now?(): number
 }
 
@@ -61,6 +63,7 @@ export class CapabilityRegistry {
   readonly windowEvent?: EventBackend
   readonly foreground?: EventBackend
   vla?: VlaBackend
+  decision?: DecisionBackend
   private pages = new Map<number, CdpBackend>()
   /** The web area a window's page was last found as, and how deep in the tree: read again by itself while it stays. */
   private areas = new Map<number, { ref: string; depth?: number }>()
@@ -78,6 +81,7 @@ export class CapabilityRegistry {
       this.foreground = new EventBackend(this.helper, 'foreground', this.surface)
     }
     if (options.vla) this.vla = options.vla
+    if (options.decision) this.decision = options.decision
   }
 
   /** Whether the surface shares its pointer and screen with a person. */
@@ -241,18 +245,19 @@ export class CapabilityRegistry {
   }
 
   backends(): BackendId[] {
-    return BACKEND_IDS.filter(id => id === 'ax' ? this.ax : id === 'window_event' ? this.windowEvent : id === 'foreground_event' ? this.foreground : id === 'cdp' ? this.pages.size > 0 : this.vla?.configured)
+    return BACKEND_IDS.filter(id => id === 'ax' ? this.ax : id === 'window_event' ? this.windowEvent : id === 'foreground_event' ? this.foreground : id === 'cdp' ? this.pages.size > 0 : id === 'vla' ? this.vla?.configured : this.decision?.configured)
   }
 
   /** Every backend's state, asked in parallel. A backend that is not registered reports `unconfigured`. */
   async health(options: { force?: boolean } = {}): Promise<HealthReport> {
     const missing = (id: BackendId): BackendHealth => ({ id, available: false, reason: 'unconfigured', surface: this.surface, checkedAt: this.now() })
     const pages = [...this.pages.entries()]
-    const [ax, windowEvent, foreground, vla, ...cdp] = await Promise.all([
+    const [ax, windowEvent, foreground, vla, decision, ...cdp] = await Promise.all([
       this.ax?.health() ?? missing('ax'),
       this.windowEvent?.health() ?? missing('window_event'),
       this.foreground?.health() ?? missing('foreground_event'),
       this.vla?.health(options) ?? missing('vla'),
+      this.decision?.health(options) ?? missing('decision'),
       ...pages.map(([, page]) => page.health()),
     ])
     const up = cdp.filter(h => h.available).length
@@ -267,6 +272,7 @@ export class CapabilityRegistry {
         ? { id: 'cdp', available: up > 0, surface: cdp[0]!.surface, checkedAt: this.now(), ...(up ? {} : { reason: cdp[0]!.reason ?? 'unreachable' }), detail: { targets } }
         : missing('cdp'),
       vla: vla!,
+      decision: decision!,
     }
     this.last = report
     return report
@@ -280,6 +286,14 @@ export class CapabilityRegistry {
     if (!this.vla?.configured) return false
     const health = await this.vla.health()
     this.last = { ...this.last, vla: health }
+    return health.available
+  }
+
+  /** Whether the decision model can be used right now. False at once when there is none. */
+  async decisionAvailable(): Promise<boolean> {
+    if (!this.decision?.configured) return false
+    const health = await this.decision.health()
+    this.last = { ...this.last, decision: health }
     return health.available
   }
 

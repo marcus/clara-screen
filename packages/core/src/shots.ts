@@ -10,6 +10,7 @@
  * them the same way, and the mark says that it is of one (`byMethod`): such a method may have done anything to what
  * the page shows.
  */
+import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { ScreenRefusal } from './types.ts'
@@ -58,6 +59,13 @@ export interface Shot {
    * not shown it, and its scale is not the scale of the look the caller did read.
    */
   after?: true
+  /** 16-hex SHA-256 prefix of the captured image bytes, for change-gated observation and OCR caching. */
+  frameHash?: string
+}
+
+/** Fast 64-bit hex fingerprint of captured frame bytes for change-gated decisions and OCR caching. */
+export function hashFrameBytes(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex').slice(0, 16)
 }
 
 export const SHOT_KEEP_MS = 30 * 60_000

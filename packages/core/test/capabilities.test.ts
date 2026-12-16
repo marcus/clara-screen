@@ -3897,7 +3897,7 @@ test('the registry reports each backend, and a missing pointer model is simply u
   assert.deepEqual(registry.backends(), ['ax', 'window_event', 'foreground_event'])
   assert.deepEqual(registry.status(), {})
   const health = await registry.health()
-  assert.deepEqual(Object.fromEntries(Object.entries(health).map(([id, h]) => [id, h.available ? 'up' : h.reason])), { ax: 'up', window_event: 'up', foreground_event: 'up', cdp: 'unconfigured', vla: 'unconfigured' })
+  assert.deepEqual(Object.fromEntries(Object.entries(health).map(([id, h]) => [id, h.available ? 'up' : h.reason])), { ax: 'up', window_event: 'up', foreground_event: 'up', cdp: 'unconfigured', vla: 'unconfigured', decision: 'unconfigured' })
   assert.equal(registry.status().ax?.available, true)
   assert.equal(await registry.vlaAvailable(), false)
 

@@ -10,8 +10,8 @@ import type { Frame, Point, Size, WindowInfo } from '../types.ts'
 export type SurfaceTarget = 'local-macos' | 'headless-cdp' | 'tart-vm' | 'linux-wayland'
 export const SURFACE_TARGETS: readonly SurfaceTarget[] = ['local-macos', 'headless-cdp', 'tart-vm', 'linux-wayland']
 
-export type BackendId = 'ax' | 'window_event' | 'foreground_event' | 'cdp' | 'vla'
-export const BACKEND_IDS: readonly BackendId[] = ['ax', 'window_event', 'foreground_event', 'cdp', 'vla']
+export type BackendId = 'ax' | 'window_event' | 'foreground_event' | 'cdp' | 'vla' | 'decision'
+export const BACKEND_IDS: readonly BackendId[] = ['ax', 'window_event', 'foreground_event', 'cdp', 'vla', 'decision']
 
 export interface BackendHealth {
   id: BackendId
