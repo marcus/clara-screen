@@ -892,9 +892,11 @@ export class DesktopSession extends SessionOpen {
         const foreground = isForegroundStep(step)
         routeForeground = foreground
         if (guarded) this.preflight(caller, info, foreground)
-        // OCR reads the pixels, and a `within` it is held to is found in the tree.
-        if (step.startsWith('vla') || step === 'ocr') await allow('observe.pixels')
-        if (!step.startsWith('vla') && step !== 'cdp' && (step !== 'ocr' || intent.verb === 'scroll_until' || intentReadsScope)) {
+        // OCR and a pointer model read the pixels. The container a `within` holds them to is found in the tree, and
+        // a scroll by OCR reads the tree for its container and to tell a view that moved: those read the tree too.
+        const pictured = step.startsWith('vla') || step === 'ocr'
+        if (pictured) await allow('observe.pixels')
+        if (pictured ? intentReadsScope || (step === 'ocr' && intent.verb === 'scroll_until') : step !== 'cdp') {
           const asked = ahead
           ahead = undefined
           if (asked?.refused) throw asked.refused

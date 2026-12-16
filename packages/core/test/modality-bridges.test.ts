@@ -26,6 +26,7 @@ class Desktop implements HelperPort {
   reads: { rect?: Box }[] = []
   captures: { rect?: Box }[] = []
   streams: { roi?: Box }[] = []
+  treeReads = 0
   onAct?: (params: Record<string, unknown>) => void
   readonly shot: string
   readonly capabilities: Record<string, unknown>
@@ -41,6 +42,7 @@ class Desktop implements HelperPort {
     if (op === 'windows') return { ok: true, windows: [window] }
     if (op === 'window_info') return { ok: true, window }
     if (op === 'ax_tree') {
+      this.treeReads++
       const ref = params.ref as string | undefined
       if (!ref) return { ok: true, window: 11, text: this.tree, refs: 1, truncated: false, generation: 1 }
       // A read of a ref: its own line and those indented under it, and the element with its window-local frame.
@@ -352,4 +354,67 @@ test('scroll_until looks for the text off the pixels where the tree is sparse, b
     assert.equal(blind.result.error?.detail?.reason, 'end_reached')
     assert.equal(blind.desktop.reads.length, 0)
   } finally { done() }
+})
+
+test('review fixes: a scoped pointer model asks for the tree, a target the tree named is not re-aimed by OCR, and boxes System One declined stay the answer', async () => {
+  const { shot, done } = scratch()
+  const model = await systemOne(() => 'none')
+  try {
+    // 1. A pointer model held to a `within` reads the tree for its container: with observe.ax denied and pixels
+    //    allowed, it is refused before any read, and no container's line reaches the caller.
+    let ran = 0
+    const vla = { configured: true, health: async () => ({ available: true }), runSequence: async (_surface: unknown, instructions: string[]) => { ran++; return instructions.map(instruction => ({ ok: true, instruction, outcome: 'complete' })) } }
+    const noTree = new PolicyEngine({
+      defaultProfile: 'no_tree',
+      profiles: { no_tree: { name: 'no_tree', effects: { 'observe.metadata': 'allow', 'observe.ax': 'deny', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'deny', 'act.sensitive': 'deny' } } },
+    })
+    const blind = new Desktop(shot, {})
+    blind.tree = CARDS
+    blind.frames = { ...CARD_FRAMES }
+    const scoped = new DesktopSession({ registry: new CapabilityRegistry({ helper: blind, vla: vla as never }), policy: noTree })
+    const refused = await scoped.intent(ALICE, { verb: 'click', window: 11, strategy: 'vla', target: { name: 'Add to cart', within: 'card' } })
+    assert.equal(refused.ok, false)
+    assert.equal(refused.error?.code, 'policy_denied')
+    assert.equal(refused.sent, false)
+    assert.equal(blind.treeReads, 0)
+    assert.equal(ran, 0)
+    assert.equal(JSON.stringify(refused).includes('Milk card'), false)
+    // The refusal names the tree read as what was denied.
+    assert.equal(refused.error?.detail?.matchedRule, 'profile:no_tree:observe.ax')
+    await scoped.close()
+
+    // 2. The tree named the button and its press was refused with nothing sent: the click goes to that element by a
+    //    window event, and the same words drawn elsewhere are not read or clicked.
+    const desktop = new Desktop(shot)
+    desktop.tree = ['e1 AXWindow "Order"', '  e2 AXButton "Buy"'].join('\n')
+    desktop.lines = [['Buy', 600, 500, 40, 20]]
+    desktop.onAct = params => { if (params.act === 'press') throw new ScreenRefusal('unavailable', 'AXPress is not supported here (e2)', { retryable: false, detail: { helper: true, reason: 'unsupported_action' } }) }
+    const session = new DesktopSession({ registry: new CapabilityRegistry({ helper: desktop }) })
+    const named = await session.intent(ALICE, { verb: 'click', window: 11, target: 'Buy' })
+    assert.equal(named.ok, true, JSON.stringify(named.error))
+    assert.equal(named.backendUsed, 'window_event')
+    assert.ok(named.skipped.some(s => s.backend === 'ocr' && /accessibility tree named one element/.test(s.reason)), JSON.stringify(named.skipped))
+    assert.deepEqual(desktop.acts.at(-1)?.target, { ref: 'e2' })
+    assert.equal(desktop.reads.length, 0)
+    await session.close()
+
+    // 3. OCR reads the words twice and System One picks none: the boxes, with their points, are still the answer.
+    const drawn = new Desktop(shot)
+    drawn.lines = [['OK', 100, 200, 40, 20], ['OK', 300, 200, 40, 20]]
+    const decided = new DesktopSession({ registry: new CapabilityRegistry({ helper: drawn, decision: model.decision }) })
+    const asked = model.seen.length
+    const declined = await decided.intent(ALICE, { verb: 'click', window: 11, target: 'OK' })
+    assert.equal(declined.ok, false)
+    assert.equal(declined.sent, false)
+    assert.ok(declined.triedBackends.includes('decision'))
+    assert.equal(model.seen.length, asked + 1)
+    assert.equal(declined.error?.detail?.reason, 'target_ambiguous')
+    const candidates = declined.error?.detail?.candidates as string[]
+    assert.equal(candidates.length, 2)
+    assert.match(candidates[0]!, /point=\(120,210\)/)
+    assert.match(candidates[1]!, /point=\(320,210\)/)
+    assert.equal(declined.error?.detail?.decision?.choice, 'none')
+    assert.deepEqual(drawn.acts, [])
+    await decided.close()
+  } finally { await model.close(); done() }
 })

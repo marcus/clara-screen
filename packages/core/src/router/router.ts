@@ -714,6 +714,9 @@ export class IntentRouter {
     const delivered = new Set<string>()
     // The route before this one found the helper away and wrote nothing (see neverWritten).
     let away = false
+    // Words OCR read in several places: the answer of the intent unless a later route acts, or answers otherwise
+    // than that it found or picked nothing. The boxes are the way on.
+    let ocrSeveral: RouteError | undefined
     for (let planIndex = 0; planIndex < plan.length; planIndex++) {
       const step = plan[planIndex]!
       const route = routes[step]
@@ -862,8 +865,14 @@ export class IntentRouter {
       for (const sent of deliveredWays(outcome.detail)) delivered.add(sent)
       // Words that OCR found in several places are a better answer than a later route's that it found them nowhere:
       // the candidates are the way on.
-      const several = error?.detail?.reason === 'target_ambiguous' && outcome.unsent && outcome.code === 'not_found' && outcome.detail?.reason === 'target_not_found'
-      if (!several) error = { code: outcome.code, message: outcome.message, ...(outcome.retryable !== undefined ? { retryable: outcome.retryable } : {}), ...(outcome.detail ? { detail: outcome.detail } : {}) }
+      error = { code: outcome.code, message: outcome.message, ...(outcome.retryable !== undefined ? { retryable: outcome.retryable } : {}), ...(outcome.detail ? { detail: outcome.detail } : {}) }
+      if (step === 'ocr' && outcome.detail?.reason === 'target_ambiguous') ocrSeveral = error
+      else if (ocrSeveral && outcome.unsent && outcome.code === 'not_found' && ['target_not_found', 'decision_no_match'].includes(String(outcome.detail?.reason))) {
+        // The decision model declined the boxes, or a later route found nothing: its pick, where it made one, goes beside them.
+        const decision = outcome.detail?.decision as DecisionPick | undefined
+        if (decision) ocrSeveral = { ...ocrSeveral, detail: { ...ocrSeveral.detail, decision } }
+        error = ocrSeveral
+      } else ocrSeveral = undefined
       // The route read the window itself and its page was not in the read: the same holds for the routes after it.
       if (outcome.pageless) pageless = error
       away = neverWritten(outcome)
@@ -1707,6 +1716,8 @@ export class IntentRouter {
           ?? (this.readsText() ? undefined : { reason: 'the helper that is running cannot read text off a window' })
           ?? (t.exactName ? { reason: 'exactName is a whole label in the accessibility tree, and OCR reads what is drawn', code: 'bad_request' as const } : undefined)
           ?? (t.ref || t.point ? { reason: 'ocr aims by words, and the target is a ref or a point', code: 'bad_request' as const } : undefined)
+          // The tree named the element: the routes after it act on that one, never on the same words drawn elsewhere.
+          ?? (resolved ? { reason: 'the accessibility tree named one element for the target, and ocr would aim at drawn words instead' } : undefined)
           ?? (words(t) ? undefined : { reason: 'ocr needs the words drawn on the target, as a name or text: a description or a hint is for a model', code: 'bad_request' as const }),
         run: async () => {
           const what = describeTarget(t) ?? 'the target'
