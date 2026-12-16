@@ -200,7 +200,7 @@ const counting = (): { connect: VlaConnector; attempts: string[] } => {
 test('every message type survives encode and decode', () => {
   const jpeg = new Uint8Array([0xff, 0xd8, 1, 2, 3])
   const messages: VlaMessage[] = [
-    { type: 'config', protocol_version: 106, package_version: '0.8.0', platform: 'macos', features: [] },
+    { type: 'config', protocol_version: 106, package_version: '0.8.1', platform: 'macos', features: [] },
     { type: 'server_config', protocol_version: 106, control_hz: 30, image_schedule: { request_stride: 4, images_per_request: 1, image_stride: 1, image_on_every_capture: false }, play: { button_threshold: 0.5, cursor_deadzone: 0.01, scroll_threshold: 0.5, scroll_gain: 1.5 }, combine: { name: 'replace', numbers: { blend: 0.25 } }, allowed_features: ['debug_data'], model: 'Dexter-1-0.8B' },
     { type: 'view', display: { x: 0, y: 0, w: 1280, h: 800 }, wanted: { x: 0, y: 0, w: 1280, h: 800 } },
     { type: 'view_set', capture: { x: 0, y: 0, w: 1280, h: 800 } },
@@ -219,8 +219,8 @@ test('every message type survives encode and decode', () => {
 })
 
 test('the wire form is the msgpack map vla_protocol 106 expects', () => {
-  const config = decode(encodeVla({ type: 'config', protocol_version: 106, package_version: '0.8.0', platform: 'macos', features: [] }))
-  assert.deepEqual(config, { type: 'config', protocol_version: 106, package_version: '0.8.0', platform: 'macos', features: [] })
+  const config = decode(encodeVla({ type: 'config', protocol_version: 106, package_version: '0.8.1', platform: 'macos', features: [] }))
+  assert.deepEqual(config, { type: 'config', protocol_version: 106, package_version: '0.8.1', platform: 'macos', features: [] })
   assert.equal(VLA_PROTOCOL_VERSION, 106)
   const obs = decode(encodeVla({ type: 'obs', session_id: 'a-b_1', frame: new Uint8Array([1, 2]), state: [0, 0, 0, 0, 0], frame_id: 0, t: 0, request: true })) as Record<string, unknown>
   assert.ok(obs.frame instanceof Uint8Array, 'the frame goes as msgpack bin')
@@ -231,7 +231,7 @@ test('the wire form is the msgpack map vla_protocol 106 expects', () => {
 
 test('malformed messages are refused in both directions', () => {
   const bad = (raw: unknown, pattern: RegExp) => assert.throws(() => decodeVla(encode(raw)), pattern)
-  bad({ type: 'config', protocol_version: 105, package_version: '0.8.0', platform: 'macos', features: [] }, /protocol_version/)
+  bad({ type: 'config', protocol_version: 105, package_version: '0.8.1', platform: 'macos', features: [] }, /protocol_version/)
   bad({ type: 'server_config', protocol_version: true }, /protocol_version/)
   bad({ type: 'teleport' }, /unknown message type/)
   bad([1, 2], /must be a map/)
