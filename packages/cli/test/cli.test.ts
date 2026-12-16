@@ -163,6 +163,20 @@ test('help, version and tools need no helper, and a bad command line exits 2', a
 
 const skillPath = (home: string, harness: string) => join(home, '.' + harness, 'skills', 'clara-screen', 'SKILL.md')
 const skillSource = readFileSync(join(here, '../../../skills/clara-screen/SKILL.md'), 'utf8')
+const referenceSource = readFileSync(join(here, '../../../docs/reference.md'), 'utf8')
+
+// Context budget. An agent pays for the skill and the tool list before its first click, in every session. The
+// skill keeps to the workflow and the tool list to one-line contracts; depth goes to docs/reference.md. Without
+// any description the 18 closed schemas are about 14.5 KB of JSON, so the list's budget sits above that floor.
+test('the skill and the tool list stay within their context budget', () => {
+  assert.ok(Buffer.byteLength(skillSource, 'utf8') <= 8_000, `the skill is ${Buffer.byteLength(skillSource, 'utf8')} bytes`)
+  assert.match(skillSource, /^---\nname: clara-screen\ndescription: .+\n---\n/)
+  const listed = Buffer.byteLength(JSON.stringify(TOOLS), 'utf8')
+  assert.ok(listed <= 25_000, `the tool list is ${listed} bytes`)
+  // The skill points at the reference, and the reference at what it links.
+  assert.ok(skillSource.includes('docs/reference.md'))
+  for (const [, link] of referenceSource.matchAll(/\]\(([a-z-]+\.md)(?:#([a-z-]+))?\)/g)) assert.ok(existsSync(join(here, '../../../docs', link!)), link)
+})
 
 test('install-skill lists all paths without writing and detects existing directories or falls back to agents', () => {
   const home = mkdtempSync(join(scratch, 'skill home '))
@@ -951,7 +965,7 @@ test('open with a url opens a page in a browser window of the caller\'s own, fro
   for (const word of ['open --url https://example.com/page [--app "Safari"] [--no-reuse] [--activate]', 'CLARA_SCREEN_OWN_WINDOWS', 'reason no_automation', 'reason open_url_unconfirmed', 'protectedHosts']) assert.ok(help.includes(word), word)
   const tool = TOOLS.find(t => t.name === 'desktop_open')!
   assert.equal(tool.inputSchema.required, undefined, 'a page needs no app, so the tool says which of the two it was given')
-  for (const word of ['With url', 'reason browser_unsupported', 'user_active', 'reason window_cap', 'url_scheme_refused', 'url_host_refused', 'reason no_automation', 'reason open_url_unconfirmed', 'Do not open the page again']) assert.ok(tool.description.includes(word), word)
+  for (const word of ['With url', 'user_active', 'window_cap', 'url_scheme_refused', 'url_host_refused', 'no_automation', 'open_url_unconfirmed']) assert.ok(tool.description.includes(word), word)
 
   const helper = new PageHelper()
   const IDS: Record<string, string> = { Safari: 'com.apple.Safari', Notes: 'com.apple.Notes', Almanac: 'com.example.almanac' }
@@ -2278,8 +2292,6 @@ test('tools/list offers porcelain and plumbing with schemas', async () => {
   await assert.rejects(callTool(rt, 'desktop_intent', { window: 11 }), /verb is one of/)
   assert.deepEqual((intent.inputSchema.properties.verb as { enum: string[] }).enum, ['click', 'drag', 'set_field', 'menu', 'scroll_until', 'choose'])
   assert.match(intent.description, /choose: ax > foreground/)
-  assert.match(intent.description, /One approval per route covers its focus, keys, presses, click and Escape\./)
-  assert.match(intent.description, /already \(nothing was sent\); no match, or several, is not_found with error\.detail\.options or candidates\./)
   assert.doesNotMatch(intent.description, /pop-up button|combo box/, 'the roles are in the docs: the description says "a dropdown"')
   assert.match(intent.description, /Verbs: click, drag, set_field, menu, scroll_until, choose\./)
   assert.match((intent.inputSchema.properties.text as { description: string }).description, /choose: the option/)
@@ -2367,8 +2379,8 @@ test('tools/list keeps to the part of JSON Schema that readers of tool parameter
     'desktop_intent.to': ['string', / or an object with any of /],
     'desktop_intent.container': ['string', / or an object with any of /],
     'desktop_look.crop': ['object', / or "x,y,w,h"/],
-    'desktop_read_text.crop': ['object', /as desktop_look takes it/],
-    'desktop_decide.crop': ['object', /as desktop_look takes it/],
+    'desktop_read_text.crop': ['object', /as desktop_look takes it/i],
+    'desktop_decide.crop': ['object', /as desktop_look takes it/i],
     'desktop_decide.context': ['object', /JSON object or string/],
     'desktop_intent.roi': ['object', / or "100,40,300,200"/],
     'desktop_vla.roi': ['object', / or "100,40,300,200"/],
@@ -2381,7 +2393,7 @@ test('tools/list keeps to the part of JSON Schema that readers of tool parameter
   for (const expect of ['desktop_intent.expect', 'desktop_act.expect', 'desktop_open.expect', 'desktop_batch.expect', 'desktop_batch.steps[].expect']) {
     // One shape, and the words for the branches that said which of its keys are needed.
     SHAPES[expect] = ['object', /: give ax, window, heading, visual, or a combination\./]
-    SHAPES[`${expect}.ax.value`] = ['string', /A number is taken as its text, and true or false /]
+    SHAPES[`${expect}.ax.value`] = ['string', /Text, or a number or true\/false\./]
     SHAPES[`${expect}.window.dialog`] = ['boolean', /true\/false for an open dialog, or text /]
   }
   assert.deepEqual(Object.entries(SHAPES).filter(([path, [type, other]]) => named(path).type !== type || !other.test(named(path).description ?? '')).map(([path]) => `${path} is listed as ${String(named(path).type)}: ${named(path).description}`), [])
@@ -2404,29 +2416,29 @@ test('tools/list keeps to the part of JSON Schema that readers of tool parameter
   // a sentence on one tool is a decision on that tool's line and the size of the list a decision on its own. A
   // tool or a list that passes its number fails here. Whoever raises a number does it in the same change, and
   // says there what the bytes buy.
-  // Raised for destination expect (heading, ax.nameContains, window.urlContains, window.dialog, and desktop_open.expect),
-  // open --new-tab/--window, and within/withinRole card/dialog scoping.
+  // Cut by the context diet: each description is a one-line contract, and the depth is in docs/reference.md and
+  // docs/architecture.md. The schemas themselves did not change.
   const CEILING: Record<string, number> = {
-    desktop_intent: 8300,
-    desktop_clipboard: 700,
-    desktop_windows: 2000,
-    desktop_window: 1400,
-    desktop_look: 1500,
-    desktop_read_text: 1200,
-    desktop_ax: 3500,
-    desktop_act: 8200,
-    desktop_vla: 1700,
-    desktop_decide: 1500,
-    desktop_drive: 1600,
-    desktop_open: 5800,
-    desktop_quit: 800,
-    desktop_batch: 11200,
-    desktop_cdp: 600,
-    desktop_lease: 800,
-    desktop_health: 700,
-    desktop_policy: 1000,
+    desktop_intent: 4800,
+    desktop_clipboard: 600,
+    desktop_windows: 1200,
+    desktop_window: 800,
+    desktop_look: 800,
+    desktop_read_text: 700,
+    desktop_ax: 1400,
+    desktop_act: 3900,
+    desktop_vla: 1300,
+    desktop_decide: 800,
+    desktop_drive: 800,
+    desktop_open: 2100,
+    desktop_quit: 400,
+    desktop_batch: 4600,
+    desktop_cdp: 400,
+    desktop_lease: 400,
+    desktop_health: 300,
+    desktop_policy: 600,
   }
-  const WHOLE = 52_000
+  const WHOLE = 25_000
   const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value))
   assert.deepEqual(tools.map(tool => tool.name).sort(), Object.keys(CEILING).sort(), 'a new tool is given a ceiling of its own here')
   assert.deepEqual(tools.filter(tool => bytes(tool) > CEILING[tool.name]!).map(tool => `${tool.name} is ${bytes(tool)} bytes, over ${CEILING[tool.name]}`), [])
@@ -2592,7 +2604,7 @@ test('a batch over MCP attaches the image of each look step, as a look alone doe
   // The command line prints paths, as before: nothing is added to its reply.
   for (const run of [one, ten, same]) assert.equal('imagesOmitted' in run.cli, false)
   const schema = TOOLS.find(t => t.name === 'desktop_batch')!
-  assert.match(schema.description, /desktop_look step attaches its image.*newest is attached at any size.*up to 8 images in all and a 1 MB reply.*imagesOmitted/)
+  assert.match(schema.description, /desktop_look steps attach images \(8 max\)/)
 })
 
 test('--structured-content off sends each result as its text block alone: the same JSON, the failure mark and the image, once', async () => {
@@ -3385,7 +3397,6 @@ test('a scroll that names no place is the wheel over the middle of the window', 
   await rt.session.close()
   assert.deepEqual(toolCall(['act', 'scroll'], { window: '11', dy: '3' }).args, { act: 'scroll', window: 11, dy: 3 })
   assert.match((await run('help')).out, /scroll with no --target scrolls at the middle of the window/)
-  assert.match(TOOLS.find(t => t.name === 'desktop_act')!.description, /scroll with no target scrolls at the middle of the window/)
 })
 
 test('a batch takes the string targets an agent writes: point:900,260 is a point, not a crash', async () => {
@@ -4530,12 +4541,10 @@ test('in a batch a step whose expect a stop kept from being checked says that st
     assert.deepEqual([helper.of('act').map(a => a.act), helper.of('ax_tree').filter(t => t.window === 12).length], [['press'], 0], `continueOnError ${continueOnError}`)
     assert.ok(took < 1_500, 'the wait ended at the stop, not at its limit')
   }
-  // The help and the skill say it where they say what an expect answers, and the help where it lists what ends a
-  // batch that was told to go on.
+  // The help says it where it says what an expect answers, and where it lists what ends a batch that was told to go on.
   const help = (await run('help')).out.replace(/\s+/g, ' ')
   for (const words of ['a stop that ended the hold on the window before the check is error stopped, with the stop\'s reason and detail.expect not_checked: the input went (sent true), and a batch ends there.',
     'focus_changed, an expect that a stop kept from being checked (detail.expect not_checked), a count in typedChars']) assert.ok(help.includes(words), words)
-  assert.ok(skillSource.includes('A stop that ended the hold on the window before the check is not that error: it is `stopped` with the stop\'s reason and `error.detail.expect: "not_checked"`, the input went (`sent: true`), and a batch ends there.'))
 })
 
 test('a batch its client cancelled with steps still to run is not ok and says that it was cancelled, and the step the cancel ended is not looked at for what is in the way: the helper is asked nothing more', async () => {
@@ -4851,9 +4860,8 @@ test('an act takes the words of an intent target: one element by a name, a text 
   rt.session.close()
   // The tool text and the help say both spellings, the reasons, and what marks a title bar button's line.
   const tools = Object.fromEntries(TOOLS.map(t => [t.name, t]))
-  assert.match((tools.desktop_act!.inputSchema.properties.target as { description: string }).description, /"text:back" or \{name\|text, role\?\} for the one element those words fit, as on desktop_intent\. Either takes in:"web"\.$/)
-  assert.match(tools.desktop_intent!.description, /Ambiguous matches return error\.detail\.candidates \(reason target_ambiguous\) before any route is tried\./)
-  assert.match(tools.desktop_ax!.description, /running \(a Dock item\)\. titlebar marks the close, minimize, zoom and full screen buttons of the window itself\./)
+  assert.match((tools.desktop_act!.inputSchema.properties.target as { description: string }).description, /"text:back" or \{name\|text, role\?\}/)
+  assert.match(tools.desktop_intent!.description, /ambiguous target fails before any route, with error\.detail\.candidates/)
   const help = (await run('help')).out
   for (const words of [
     'An act also takes the words of a name, as T does: --target text:back, or \'{"name":"back"}\'',
@@ -4973,7 +4981,7 @@ test('an intent target takes exactName in every spelling, and a name that fits s
   assert.match(cli.err, /--target: exactName goes with role and nothing else/)
   // The help and the tool table say so.
   assert.match((await run('help')).out, /exactName:Go Back/)
-  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /\{exactName, role\?\}.*error\.detail\.candidates|error\.detail\.candidates.*\{exactName, role\?\}/)
+  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /error\.detail\.candidates/)
   assert.match((TOOLS.find(t => t.name === 'desktop_intent')!.inputSchema.properties.target as { description: string }).description, / name, exactName, text/)
   // A hint beside an exact name is read by nothing where no pointer model takes the verb: a field is set by its name.
   const before2 = helper.of('act').length
@@ -5068,7 +5076,7 @@ test('windows --lines says each window on a line with what it is picked by, and 
   const own = (await callTool(rt, 'desktop_windows', { app: 'ferry', lines: true }) as { lines: string[] }).lines
   assert.deepEqual(own.slice(-2), ['4810 Ferry Desk "" @1500,0 30×24 system display 1', '4811 Ferry Desk "" @60,90 220×300 system display 1'])
   assert.deepEqual((await callTool(rt, 'desktop_windows', { app: 'ferry', systemChrome: false }) as { windows: { window: number }[] }).windows.map(w => w.window), [4800, 4801, 4802])
-  assert.match((schema.properties.systemChrome as { description?: string }).description ?? '', /above app windows.*status items.*open menus/)
+  assert.match((schema.properties.systemChrome as { description?: string }).description ?? '', /menu bar.*status items.*open menus/)
 
   // It narrows this one answer and nothing else. A prompt it left out is still named by desktop_health and on an intent.
   helper.extraWindows.push({ ...desk, window: 77, pid: 640, bundle: 'com.apple.UserNotificationCenter', app: 'UserNotificationCenter', title: '', frame: { x: 644, y: 220, width: 440, height: 300 }, system_chrome: true })
@@ -5156,7 +5164,7 @@ test('windows --orient lists the windows and reads the best one in the same call
   // The schema goes to every client on every connection: each option in a line, with the cap where the option is.
   for (const key of ['orient', 'look']) assert.ok(JSON.stringify(properties[key]).length < 140, key)
   assert.ok(properties.orient!.description.includes(`at most ${MAX_ORIENT_REPLY_BYTES} bytes`))
-  assert.match(tool.description, /orient: true with app or titleContains also reads the best window \(yours, else in front, else first on screen\)/)
+  assert.match(tool.description, /orient: true with app or titleContains also reads the best window \(yours, else front, else first\)/)
   assert.deepEqual([MAX_ORIENT_REPLY_BYTES, MAX_ORIENT_OTHERS], [12_288, 8])
 
   const { helper, rt, orient } = await ferry()
@@ -5368,15 +5376,8 @@ test('with no window of its own on screen an orient call reads the one in front 
   assert.deepEqual([many.orient.window, many.orient.rule, many.orient.others, many.orient.othersMore],
     [4820, 'own', [{ window: 4821, own: true }, ...[4810, 4811, 4812, 4813, 4814, 4815, 4816].map(window => ({ window }))], 3])
 
-  // The skill says what the fields mean, and what to do in a browser window that is not the caller's own.
-  const skill = skillSource.replace(/\s+/g, ' ')
-  for (const words of [
-    'a window you opened yourself when one fits, else the window in front when it fits, else the first on screen',
-    'With `front` or `first` it says `own: false`: you did not open that window. In a browser it is then the person\'s or another caller\'s, and so are the pages in it, so open a page of your own (`desktop_open` with `url`) and work there',
-    '`others` lists the rest that fit, yours first, each with its `window` number and `own: true` on one you opened',
-    '`held: true` means that you hold its lease and `heldBy` names another caller that does',
-    'An orient call for the browser reads a window of yours before the one in front (`rule: "own"`), and where it read another it says `own: false`',
-  ]) assert.ok(skill.includes(words), words)
+  // The skill says what to do in a browser window that is not the caller's own.
+  assert.ok(skillSource.includes('`own: false` in a browser: the person\'s window, so open your own (`desktop_open` with `url`)'))
   await rt.session.close()
 })
 
@@ -5596,13 +5597,7 @@ test('an orient call names the dialog the page in its window waits on, says when
   assert.deepEqual([none.orient.reason, none.orient.message, 'nativeError' in none], ['no_window', 'no window fits, so none was read. desktop_open starts an app that is not running', false])
   for (const made of [unreached, walled, locked]) await made.rt.session.close()
 
-  // The skill and the help say the fields.
-  const skill = skillSource.replace(/\s+/g, ' ')
-  for (const words of [
-    '`dialog` when the page in that window waits on a JavaScript dialog (answer it first: the page takes nothing else until then)',
-    '`wall` with an `error` where that page could not be asked whether it shows a verification wall',
-    '`not_listed` when the windows of the desktop could not be listed (`nativeError` says why, so do not start the app for it)',
-  ]) assert.ok(skill.includes(words), words)
+  // The help says the fields.
   const help = (await run('help')).out.replace(/\s+/g, ' ')
   for (const words of ['(not_listed: the windows could not be listed, and nativeError says why)', 'dialog is the JavaScript dialog the page in that window waits on, and wall has error where that page was not asked for a wall']) assert.ok(help.includes(words), words)
 })
@@ -5924,15 +5919,13 @@ test('over MCP an orient call with look attaches its picture, and the server and
   const none = await pictures({ tool: 'desktop_windows', args: { orient: true, app: 'Ferry' } }, { tool: 'desktop_windows', args: { app: 'Ferry', lines: true } }, oriented)
   assert.deepEqual([none.batch.structuredContent.ok, none.batch.structuredContent.results[2].result.orient.look.error.code, none.blocks, none.omitted], [true, 'no_grant', [], undefined])
   delete helper.refuse.capture
-  assert.ok(skillSource.includes('`look: true` (CLI `--look`) adds an annotated picture, attached over MCP, also when the orient call is a step of a batch.'))
 
   const init = await server.handle({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: MCP_PROTOCOL_VERSIONS[0] } })
   const { instructions } = init!.result as { instructions: string }
   assert.match(instructions, /Start with desktop_windows: with orient: true and an app or part of a title, that one call lists the windows and reads the best one, with any blocker and what policy lets you do there/)
   assert.match(instructions, /Then send the steps you have planned as one desktop_batch that ends with its check: an expect, a read or a look\. Read again when it stopped or lists a step as unverified\./)
-  // The skill says the same of both surfaces, and keeps the calls one by one for what orient leaves out.
-  const skill = skillSource.replace(/\s+/g, ' ')
-  for (const words of ['**Start with one orient call.** `desktop_windows` with `orient: true` and `app` or `titleContains` (CLI `windows --app "Ferry Desk" --orient`)', 'A part that could not be read has `error` in its place', 'End a batch with its own check: an `expect`', 'Read again in a call of its own only when the batch stopped or lists a step in `unverified`', '1. Call `desktop_windows` with `lines: true`', '2. Call `desktop_health`', '3. Call `desktop_policy`']) assert.ok(skill.includes(words), words)
+  // The skill teaches the same two calls.
+  for (const words of ['`desktop_windows` with `orient: true` and `app` or `titleContains`', 'one `desktop_batch` of the planned steps that ends with its check', 'inspect `unverified`']) assert.ok(skillSource.includes(words), words)
   await rt.session.close()
 })
 
@@ -5944,10 +5937,9 @@ test('over MCP, in a batch, from the tool table and in an orient call, an annota
   // The helper sends the window's tree with an annotated picture (FerryHelper): a line for each element.
   const OF_TREE = /AXButton|Sailing/
 
-  // The tool list names both keys where it says what annotate does, and the skill says what they are.
+  // The tool list names both keys where it says what annotate does.
   const annotate = (TOOLS.find(t => t.name === 'desktop_look')!.inputSchema.properties as Record<string, { description?: string }>).annotate!
   assert.match(annotate.description!, /\(ax, or axWithheld\)/)
-  assert.ok(skillSource.includes('The result has `ax`, the list of them, or `axWithheld`, which says why policy keeps that text from you'))
 
   // A caller that may read the tree gets the legend over MCP, as before.
   const reader = await ferry()
@@ -6376,9 +6368,9 @@ test('keys with no target do not follow a click of which only keyboard focus was
   const selected = await run([{ tool: 'desktop_act', args: { window: 11, act: 'press', target: 'ref:e3', method: 'ax' } }, keys], {})
   assert.deepEqual([selected.batch.failedAt, selected.followed, selected.error.retryable, selected.error.detail],
     [0, 0, false, { step: 0, effect: 'no_effect', reason: 'click_unseen', required: 'not_no_effect', already: true, methodUsed: 'ax' }])
-  // And where a batch is written: the tool's description and the skill name the reason.
-  assert.match(TOOLS.find(t => t.name === 'desktop_batch')!.description, /a click by point, or one sent to an element as a pointer event, that only moved keyboard focus.*detail\.reason click_unseen/)
-  assert.match(skillSource, /`error\.detail\.reason: "click_unseen"`/)
+  // And where a batch is written: the tool's description and the reference name the reason.
+  assert.match(TOOLS.find(t => t.name === 'desktop_batch')!.description, /click_unseen/)
+  assert.match(referenceSource, /`click_unseen`/)
   await rt.session.close()
 })
 
@@ -6487,9 +6479,6 @@ test('keys with no target do not follow a click at a point that was seen only el
     const pressed = await run([byRef, keys], { method_used: how, basis: ['title'], window_title: '* Budget' })
     assert.deepEqual([pressed.batch.ok, pressed.batch.completed, pressed.followed, pressed.batch.unverified], [true, 2, 1, undefined], how)
   }
-  // And where a batch is written: the skill names both.
-  assert.match(skillSource, /`basis: \["window_pixels"\]`/)
-  assert.match(skillSource, /`detail\.incidentalChange`/)
   await rt.session.close()
 })
 
@@ -6659,7 +6648,6 @@ test('keys with no target follow a right click by what the app says of its menu,
   // The caller's own word lets the keys follow a click of which nothing was seen, as after any click.
   const waived = await run({ ...click(right), requireEffect: false }, { effect: 'no_effect', basis: ['pixels'], context_menu: false })
   assert.deepEqual([waived.batch.ok, waived.batch.completed, waived.followed], [true, 2, 1])
-  assert.match(skillSource, /After a right click, keys with no target follow where the app names a menu of the window as open \(`contextMenu: true`, with `menu` in `basis`\), and such a click takes them over whatever `keyboard` says\. `contextMenu: false` says only that one bounded read found no menu, so it ends no batch: that reply, like one that does not say, is read as before, and a window that came up is the menu\./)
   await rt.session.close()
 })
 
@@ -6807,11 +6795,9 @@ test('keys with no target stay the click\'s to answer for past a step that leave
   const selected = await go([act({ act: 'press', target: 'ref:e3', method: 'ax' }), scroll, keys])
   assert.deepEqual([selected.batch.failedAt, selected.batch.results.length, selected.sent, selected.followed, selected.error.detail],
     [0, 1, ['press'], 0, { step: 0, effect: 'no_effect', reason: 'click_unseen', required: 'not_no_effect', already: true, methodUsed: 'ax' }])
-  // And where a batch is written: the help and the skill say what takes the keys over. The tool's description
-  // names a click or a press among the steps that place the keyboard, in the words it had.
-  assert.match(TOOLS.find(t => t.name === 'desktop_batch')!.description, /A step between the click and those keys changes nothing of this unless it places the keyboard itself: a click or a press, or a focus, type or keys on an element\. A type with method ax places none unless it says confirm: its text goes in through accessibility and no keyboard focus is written\./)
+  // And where a batch is written: the help and the reference say what takes the keys over.
+  assert.match(referenceSource, /Only a step that places the keyboard itself \(a click, a press, or `focus`, `type` or `keys` on an element\) takes the keys over\./)
   assert.match((await run('help')).out, /a step between the click and those keys changes nothing of it unless it places the keyboard:\n\s+a focus, type or keys on an element\. A scroll or a set_value takes none over\n\s+type with method ax takes none over either, unless it says confirm: it writes no keyboard focus\n\s+a click or a press between takes them over only by what it answers: keyboard target, or, with no\n\s+word on the keyboard, a pointer click or a focus write \(methodUsed other than ax\)\. Where none\n\s+does, a step before it that was not seen still holds the keys: the steps between are sent, the\n\s+keys are not, and their own step says so \(detail\.keysHeld, detail\.plannedOn names that step\)/)
-  assert.match(skillSource, /only a step that places the keyboard itself \(a `focus`, `type` or `keys` on an element\) takes the keys over, and a `type` with `method: "ax"` is none unless it says `confirm`, since it writes no keyboard focus\. A click or a press between takes them over only by what it answers: `keyboard: "target"`, or, where the reply has no word on the keyboard, a pointer click or a focus write \(`methodUsed` other than `ax`\)\./)
   await rt.session.close()
 })
 
@@ -7304,11 +7290,10 @@ test('a batch told to go on still holds keys with no target back for a click tha
     [false, 0, true, [false], 0, 'secure_field', false])
   // That stop is the batch's own for any step, and it says what it says: nothing of the keys is added to it.
   assert.deepEqual([secret.step.error.detail.keysHeld, secret.step.error.message.includes('The keys after')], [undefined, false])
-  // And where a batch is written: the description, the help and the skill say that the stop holds in either mode.
-  assert.match(TOOLS.find(t => t.name === 'desktop_batch')!.description, /and after a failed step that untargeted keys or type after it were planned on, whatever it sent: a click or a press, a focus, type or keys on an element, a set_value or a set_field, an action other than scroll_to, a choose or a menu command\. Those keys are held back with or without continueOnError, and the step's error says so \(detail\.keysHeld\): give them an element as target, or send that step in a call of its own\./)
+  // And where a batch is written: the argument, the help and the reference say that the stop holds in either mode.
+  assert.match((TOOLS.find(t => t.name === 'desktop_batch')!.inputSchema.properties.continueOnError as { description: string }).description, /detail\.keysHeld/)
+  assert.match(referenceSource, /`continueOnError` still stops after .*a failed step later untargeted keys were planned on \(`detail\.keysHeld`\)/)
   assert.match((await run('help')).out, /\(secure_field\) ends it too\n\s+so does a failed step that untargeted keys\/type after it were planned on \(a click, a press,\n\s+a focus, type or keys on an element, a set_value, a set_field, an action but scroll_to, a choose,\n\s+a menu command\), whatever it sent: those keys are held back with or without it, and its error\n\s+says so \(detail\.keysHeld\)\. Give them an element as target, or send that step in a call of its own/)
-  assert.match(skillSource, /The batch stops before the keys, with `continueOnError` too/)
-  assert.match(skillSource, /A batch told to go on \(`continueOnError`\) stops before such keys as well when a step they were planned on failed, whatever it sent: a click or a press, a `focus`, `type` or `keys` on an element, a `set_value` or a `set_field`, an `action` other than `scroll_to`, a `choose` or a `menu` command\./)
   await rt.session.close()
 })
 
@@ -7658,11 +7643,8 @@ test('an action, a choice or a menu command before keys with no target is held t
     assert.deepEqual([changed.batch.ok, changed.batch.completed, changed.followed], [true, 2, 1], name)
   }
 
-  // And where a batch is written: the description, the help and the skill say that such a step is held to the rule.
-  assert.match(TOOLS.find(t => t.name === 'desktop_batch')!.description, /An action before such keys \(a state verb, a press or any other, but not scroll_to\), a choose or a menu command is held to the rule as a click is: it stops with that reason when it read back the other state or changed nothing\./)
+  // And where a batch is written: the help says that such a step is held to the rule.
   assert.match((await run('help')).out, /an action before such keys \(not scroll_to\), a choose or a menu command is held to the rule as well:\n\s+it stops with that reason when it read back the other state, or changed nothing/)
-  assert.match(skillSource, /Before keys or text with no target such a step is held to that without the word, as a click is\./)
-  assert.match(skillSource, /A step that was to open or select something before such keys is held to the same rule: an `action` \(`expand`, `select`, a press, any other but `scroll_to`\), a `choose` and a `menu` command\./)
   await rt.session.close()
 })
 
@@ -7714,14 +7696,11 @@ test('a state verb that found nothing to do says already with the state it read,
   }
   assert.match(named, /already: true when it was so/)
   // What select is, where an agent might reach for it to pick from a dropdown.
-  assert.match(named, /select \(the element's own selected state: a row, a tab, a cell through its row; not a dropdown's option\)/)
+  assert.match(named, /select is not a dropdown option: use choose/)
   assert.match(help, /select is the element's own selected state: a row, a tab, a cell through its row\. It does not bring a dropdown to an option/)
   assert.match(help, /already: true means it was so: nothing needed doing/)
   assert.match(help, /scroll_to always asks the app to scroll, so it never says already/)
   assert.match(help, /the one it names passes both \(already: true,/)
-  // And where a batch is written: the step's own requireEffect says what passes it.
-  const gate = ((TOOLS.find(t => t.name === 'desktop_batch')!.inputSchema.properties.steps as { items: { properties: Record<string, { description: string }> } }).items.properties.requireEffect!).description
-  assert.match(gate, /the one it names passes both \(already: true,/)
   assert.deepEqual(toolCall(['act', 'action'], { window: '11', target: 'e3', name: 'check' }).args, { act: 'action', window: 11, target: { ref: 'e3' }, name: 'check' })
 })
 
@@ -7753,12 +7732,10 @@ test('a state verb step that read back the state it names passes requireEffect: 
   }
   await rt.session.close()
 
-  // Said where a batch is written, and in the skill.
-  const gate = ((TOOLS.find(t => t.name === 'desktop_batch')!.inputSchema.properties.steps as { items: { properties: Record<string, { description: string }> } }).items.properties.requireEffect!).description
+  // Said where a batch is written: the help, and the reference.
   const rule = /state verb goes by the state it read back(?: instead)?: the one it names passes both \(already: true,\s+or visible: true after scroll_to(?:, which always asks)?\), the other \(checked: false after check\) fails both/
-  assert.match(gate, rule)
   assert.match((await run('help')).out, rule)
-  assert.match(skillSource, /a step that read back the state its verb names passes `requireEffect`, and one that read back the other state fails it/)
+  assert.match(referenceSource, /A state verb passes when it read back the state it names\./)
 })
 
 test('a state verb step that read back no state goes by its effect, as any act does: a scroll_to that leaves visible out', async () => {
@@ -7851,8 +7828,6 @@ test('a state verb step that read back the other state does not pass requireEffe
   await rt.session.close()
 
   // Said where a batch is written.
-  const gate = ((TOOLS.find(t => t.name === 'desktop_batch')!.inputSchema.properties.steps as { items: { properties: Record<string, { description: string }> } }).items.properties.requireEffect!).description
-  assert.match(gate, /the other \(checked: false after check\) fails both/)
   assert.match((await run('help')).out, /the other \(checked: false after check\) fails both/)
 })
 
@@ -7976,8 +7951,8 @@ test('"$new" after an act in the menu bar\'s window is refused before that act, 
       assert.deepEqual([acts, leases], [[], []], 'no act and no lease reached the helper')
     }
   }
-  // The skill says so where it teaches "$new", in the words of its own steps for a status item.
-  for (const word of ['A `"$new"` step does not follow an act in the menu bar\'s window', 'as `no_window` with `error.detail.reason` `menu_bar`', 'read the same window with `desktop_ax`, `ref` set to the status item and `fresh: true`. Press the menu entry by its own ref.']) assert.ok(skillSource.includes(word), word)
+  // The reference says so where it teaches "$new".
+  for (const word of ['`"$new"` never follows an act in the menu bar\'s window (`no_window`, reason `menu_bar`)', 'read its menu in the same window with `ref` and `fresh: true`']) assert.ok(referenceSource.includes(word), word)
 })
 
 test('"$new" after an act in the menu bar\'s window is refused before that act, with the way to a status item\'s menu: a window listed with a bundle id', async () => {
@@ -8182,14 +8157,14 @@ test('a later step of a batch takes what a named step found: the one window of a
   // The schema says the key, and a step's keys are refused by it.
   const step = TOOLS.find(t => t.name === 'desktop_batch')!.inputSchema.properties.steps as { items: { properties: Record<string, { type?: string; description?: string }> } }
   assert.equal(step.items.properties.as!.type, 'string')
-  for (const word of ['"$w.window"', '"$w.opened"', '"$w.ref"', '"$w.value"', 'the one match of this desktop_ax search by exactName', 'fails its step with candidates and sends nothing', 'bound.target or bound.text', 'Keys or text with no target are not taken in a bound window']) assert.ok(step.items.properties.as!.description!.includes(word), word)
+  for (const word of ['"$w.window"', '"$w.opened"', '"$w.ref"', '"$w.value"', 'one exactName match', 'nothing sent']) assert.ok(step.items.properties.as!.description!.includes(word), word)
   // The command line's help says of a ref what the schema says.
   assert.ok((await run('--help')).out.includes('"$w.ref" as its target (the one match of that desktop_ax search by exactName) or "$w.value" as its text'))
-  // The skill teaches the same four and the rule for keys, and the batch it shows passes every check before step one:
+  // The reference teaches the same four and the rule for keys, and the batch it shows passes every check before step one:
   // on this desktop its app has no window, which is the first thing the batch finds out, at the step that asks.
-  for (const word of ['## Use what an earlier step found', '`"window": "$w.window"`', '`"window": "$w.opened"`', '`"target": "$pier.ref"`', '`"text": "$pier.value"`', 'the one match of the named `desktop_ax` search by `exactName`',
-    'A search by `query` or `role` names no one element, so a ref or a value asked of one is `bad_request` before step one', 'Keys and text with no target are not taken in a bound window']) assert.ok(skillSource.includes(word), word)
-  const shown = JSON.parse(/## Use what an earlier step found[^]*?```json\n([^]*?)```/.exec(skillSource)![1]!) as { steps: { as?: string; args: Record<string, unknown> }[] }
+  for (const word of ['## Use what an earlier step found', '`"window": "$w.window"`', '`"window": "$w.opened"`', '`"target": "$pier.ref"`', '`"text": "$pier.value"`', 'the one match of that `desktop_ax` search by `exactName`',
+    'A `query` or `role` search names no one element and is `bad_request` before step one', 'Keys and text with no target are not taken in a bound window']) assert.ok(referenceSource.includes(word), word)
+  const shown = JSON.parse(/## Use what an earlier step found[^]*?```json\n([^]*?)```/.exec(referenceSource)![1]!) as { steps: { as?: string; args: Record<string, unknown> }[] }
   // The step it takes a ref from searches for a whole name.
   assert.deepEqual([shown.steps[1]!.as, shown.steps[1]!.args.exactName, shown.steps[1]!.args.role, 'query' in shown.steps[1]!.args, shown.steps[2]!.args.target], ['pier', 'Pier', 'textfield', false, '$pier.ref'])
   const taught = await callTool(rt, 'desktop_batch', shown) as BoundBatch
@@ -8793,7 +8768,7 @@ test('desktop_lease release with no window gives back everything the caller hold
   const downs = (): unknown[] => helper.of('cursor').map(c => [c.agent, c.visible])
   const hold = (window: number) => callTool(rt, 'desktop_lease', { action: 'hold', window })
   // Where a caller reads of it: the tool's description, and the command line's help.
-  assert.match(TOOLS.find(t => t.name === 'desktop_lease')!.description, /A release with no window gives back everything this caller holds, answers released with how many that was, and takes its cursor off the screen at once/)
+  assert.match(TOOLS.find(t => t.name === 'desktop_lease')!.description, /Release with no window when done/)
   assert.ok((await run('help')).out.includes('release with no --window gives back everything the caller holds'))
   assert.deepEqual(toolCall(['lease', 'release'], {}).args, { action: 'release' })
 
@@ -9265,7 +9240,6 @@ test('ax --full lists whole text on a helper that can, and is refused on one tha
   assert.deepEqual(call, { name: 'desktop_ax', args: { window: 11, query: 'ferry', full: true } })
   const tool = TOOLS.find(t => t.name === 'desktop_ax')!
   assert.deepEqual(tool.inputSchema.properties.full, { type: 'boolean' })
-  assert.match(tool.description, /clipped counts those: read one by ref \(element has its label and value whole, line breaks and quotes kept\), or pass full to fit as much of each as maxBytes leaves \(no element is dropped; a text still cut is followed by its size, valueBytes=N\)/)
   const help = (await run('help')).out
   for (const words of ['[--full]', '--full gives those texts the bytes the listing leaves under --max-bytes', 'a text still cut says its size: valueBytes=2048', 'clipped counts those', '--ref e12 adds element']) assert.ok(help.includes(words), words)
 
@@ -9538,7 +9512,7 @@ test('ax --offscreen reads past the visible part of the window on a helper that 
     { name: 'desktop_ax', args: { window: 11, query: 'Roster ready', in: 'web', waitMs: 2000 } })
   const tool = TOOLS.find(t => t.name === 'desktop_ax')!
   assert.deepEqual([tool.inputSchema.properties.offscreen, tool.inputSchema.properties.in], [{ type: 'boolean' }, { type: 'string', enum: ['web'] }])
-  assert.match(tool.description, /offscreen counts what lies outside it.*offscreen: true reads and searches there too.*in: "web" keeps a read to the page/)
+  assert.match(tool.description, /offscreen counts the rest/)
   const help = (await run('help')).out
   for (const words of ['[--offscreen]', '[--in web]', 'offscreen counts what a read left outside', '--offscreen reads and searches there too', '--in web keeps a read to the page']) assert.ok(help.includes(words), words)
 
@@ -9597,7 +9571,7 @@ test('ax --offscreen reads past the visible part of the window on a helper that 
 
 test('a read says that its lines carry the state an element is in, and hands those lines on as the helper wrote them', async () => {
   const tool = TOOLS.find(t => t.name === 'desktop_ax')!
-  assert.match(tool.description, /A line says the state the app reports: selected, checked \(a menu item\), expanded or collapsed, level=N \(an outline row\), running \(a Dock item\)\./)
+  assert.match(tool.description, /state \(selected, checked, expanded, level=N\)/)
   const help = (await run('help')).out
   for (const words of ['a line says the state the app reports, after disabled and focused: selected,', 'checked (menu item), expanded or collapsed, level=2 (outline row), running (Dock)']) assert.ok(help.includes(words), words)
 
@@ -9625,7 +9599,6 @@ test('a read of the menu bar hands on the dialog that holds its commands back, a
   // disabled, with no window named. The helper names the dialog on its read of the menu bar, which a caller makes to
   // have a ref at all: it is in the answer, so that caller knows where to act first.
   const tool = TOOLS.find(t => t.name === 'desktop_ax')!
-  assert.match(tool.description, /A menubar read names in blockedBy the dialog of the app that holds its menu commands back from the window, while one is open: act in that window first\./)
   const help = (await run('help')).out
   for (const words of [
     'blockedBy in its answer names the dialog of the app that holds the menu',
@@ -9653,13 +9626,9 @@ test('a read of the menu bar hands on the dialog that holds its commands back, a
 })
 
 test('a read says how a page attached over DevTools is read, and its answer has the counts it names', async () => {
-  // What an agent on MCP is told of a page read. Each sentence is looked for, so that a merge cannot drop one unseen.
+  // What an agent on MCP is told of a page read.
   const tool = TOOLS.find(t => t.name === 'desktop_ax')!
-  for (const words of [
-    'A page attached over DevTools is read as an outline that takes query, role, exactName and maxBytes, in waits too.',
-    'Its lines have no ref (refs counts them) and say offscreen outside the viewport.',
-    'When it leaves elements out, truncated is true, omitted counts them and its last line says how many.',
-  ]) assert.ok(tool.description.includes(words), words)
+  assert.match(tool.description, /CDP pages read without refs/)
   const help = (await run('help')).out
   for (const words of ['takes --query, --role, --exact-name and --max-bytes, in waits too. Its lines have no', 'ref (refs counts them) and say offscreen outside the viewport; omitted counts what', '--max-bytes left out']) assert.ok(help.includes(words), words)
 
@@ -9763,7 +9732,6 @@ test('act on a named target that is not in view finds it past the visible part, 
   assert.deepEqual([taken.ok, taken.backendUsed, taken.detail?.ref, taken.detail?.offscreen, taken.detail?.scrolledIntoView], [true, 'ax', 'e9', true, true])
   assert.deepEqual(g.helper.of('ax_tree').map(t => t.offscreen ?? false), [false, true])
   assert.deepEqual(g.helper.of('act').map(x => [x.act, x.target.ref]), [['action', 'e9'], ['press', 'e9']])
-  assert.match(TOOLS.find(t => t.name === 'desktop_intent')!.description, /A named target is looked for once past the visible part of the window unless a control of that very name is in view \(an exactName: unless an element in view has it\); one match from a read that fell short comes back as a candidate, and one that stays out of view when asked to scroll there is refused with its ref \(reason out_of_view\)\./)
   g.rt.session.close()
 })
 
@@ -10645,9 +10613,9 @@ test('settleMs is refused for an act on a page, where no effect is read: it is n
   const takes = async (call: Record<string, unknown>) => (await refusal(callTool(rt3, 'desktop_act', call))).message.split('. It takes ')[1]!.split(', ')
   assert.deepEqual([(await takes({ act: 'click', window: paged, target: at(4, 5), name: 'Save' })).includes('settleMs'), (await takes({ act: 'click', window: 11, target: 'ref:e3', name: 'Save' })).includes('settleMs')], [false, true])
   await rt3.session.close()
-  // Where an agent reads it: the argument's description and the help.
-  // Both say which windows the wait is for, so that "a slow page" is not read as a page over DevTools, and what to do there.
-  assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.settleMs as { description: string }).description, /such as a browser window, reads no_effect\. Over DevTools \(method cdp, or a headless page\) no effect is read, so a wait is refused there: use expect with waitMs\.$/)
+  // Where an agent reads it: the argument's description and the help, which says which windows the wait is for, so
+  // that "a slow page" is not read as a page over DevTools, and what to do there.
+  assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.settleMs as { description: string }).description, /Not over CDP\.$/)
   assert.match((await run('help')).out, /--settle-ms n waits[^\n]*\n +to show a change, such as a browser window\. Over DevTools \(--method cdp, or a headless page\) no effect is\n +read, so a wait is refused there: wait with --expect and its waitMs, or with ax --wait-ms afterwards\n/)
 })
 
@@ -10746,10 +10714,9 @@ test('borrowFocus goes with a click or press on a window to a helper that reads 
   assert.equal(old.of('act').length, 1, 'without the word the same helper is sent the press')
   await rt2.session.close()
   // Where an agent reads it: the argument's description and the help. Both say what the call is with the word, an
-  // act in front, and that it goes with a plain click. The description says it in the bytes it had: the tool list
-  // is read whole before a first call, and has no room for more.
+  // act in front, and that it goes with a plain click.
   const description = (TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.borrowFocus as { description: string }).description
-  assert.match(description, /^For a plain click or press on a ref, method auto or ax\..*not_in_front.*true allows it as an act in front \(foreground permission and lease\).*tookFocus and focusRestored/)
+  assert.match(description, /^Plain click or press on a ref:.*not_in_front.*as a foreground act/)
   assert.ok(Buffer.byteLength(description) <= 391, `${Buffer.byteLength(description)} bytes`)
   const help = (await run('help')).out
   assert.match(help, /press, click --target P \[--button right\] \[--count 2\] \[--mods cmd,shift\] \[--borrow-focus\]/)
@@ -10846,7 +10813,7 @@ test('generation is refused for an act on a page, where nothing holds an act to 
   assert.deepEqual([(await takes({ act: 'click', window: paged, target: at(4, 5), name: 'Save' })).includes('generation'), (await takes({ act: 'click', window: 11, target: 'ref:e3', name: 'Save' })).includes('generation')], [false, true])
   await rt3.session.close()
   // Where an agent reads it: the argument's description.
-  assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.generation as { description: string }).description, / Refused over DevTools \(method cdp, or a headless page\), where no act is held to one\.$/)
+  assert.match((TOOLS.find(t => t.name === 'desktop_act')!.inputSchema.properties.generation as { description: string }).description, /stale_generation/)
 })
 
 test('a batch gives the generation of a window that opened to the helper\'s act there and not to a page\'s, which would refuse it', async () => {
@@ -12173,8 +12140,7 @@ test('changed on an act, an intent and a batch: what changed once it is done, on
   // The tool list says what an empty list is, where a caller reads it before its first call. It says it once, on
   // the act: the intent and the batch name that text, and the two limits are numbers with a range and no words.
   const keys = (tool: string) => TOOLS.find(t => t.name === tool)!.inputSchema.properties as Record<string, { description?: string; minimum?: number; maximum?: number }>
-  assert.match(keys('desktop_act').changed!.description!, /One read after the call: an empty list says that this read found no such line, never that nothing changed\./)
-  assert.match(keys('desktop_act').changed!.description!, /changedBytes \(default 1024\) and changedMs \(default 500\) are the most it takes\./)
+  assert.match(keys('desktop_act').changed!.description!, /Empty is no proof\./)
   for (const tool of ['desktop_act', 'desktop_intent', 'desktop_batch']) {
     if (tool !== 'desktop_act') assert.match(keys(tool).changed!.description!, /changed (in|on) the result, as on desktop_act/, tool)
     assert.deepEqual([keys(tool).changedBytes, keys(tool).changedMs], [{ type: 'integer', minimum: 256, maximum: 8192 }, { type: 'integer', minimum: 50, maximum: 5000 }], tool)

@@ -314,15 +314,16 @@ export async function createRuntime(options: RuntimeOptions = {}): Promise<Runti
 
 export interface ToolDef { name: string; description: string; inputSchema: { type: 'object'; properties: Record<string, unknown>; required?: string[]; additionalProperties: false } }
 
-const STATUS_ITEMS = 'For right-side status items (NSStatusItem or tray icons), find app: "Window Server", title: "Menubar" in desktop_windows. Use that window number in desktop_ax with query for the app or icon label.'
-const MENUBAR = 'On an app window, menubar: true reads the left-side main menu bar (File, Edit). ' + STATUS_ITEMS
-const WINDOW = { type: 'integer', description: 'Window number from desktop_windows. Pages attached over CDP have numbers below zero.' }
+const STATUS_ITEMS = 'Status items: app "Window Server", title "Menubar", then desktop_ax with query.'
+const MENUBAR = 'menubar: true reads the left-side main menu bar (File, Edit). For right-side status items read the "Window Server" window titled "Menubar" with desktop_ax and query.'
+const WINDOW = { type: 'integer', description: 'From desktop_windows (CDP pages are negative).' }
 const TARGET = {
-  description: 'What to act on: a name as a string ("Save"), or "ref:e12", "point:120,40" (window points), "shot:<id>:x,y" (pixels of a desktop_look image), "selector:#save", "text:Save", "role:button"; or an object with any of ref, role, name, exactName, text, within (card/row/dialog scope string or {ref?, role?, name?, text?}), selector, point {x,y}, shotPoint {shot,x,y}, description.',
+  description: 'A name ("Save"), "ref:e12", "point:x,y" (window points), "shot:<id>:x,y" (look pixels), "selector:#id", "text:Save" or "role:button"; or an object with any of ref, role, name, exactName, text, within, selector, point, shotPoint, description.',
   anyOf: [{ type: 'string' }, { type: 'object' }],
 }
+const AS_TARGET = { ...TARGET, description: 'As target: a string, or an object with any of its keys.' }
 const POINT_TARGET = {
-  description: 'An object: {ref} from desktop_ax, {point:{x,y}} in window points, or {shot,x,y} in the pixels of a desktop_look image. Or the same as a string: "ref:e12", "point:120,40", "shot:<id>:x,y".',
+  description: '{ref}, {point:{x,y}} in window points or {shot,x,y} in look pixels. Or the same as a string: "ref:e12", "point:120,40", "shot:<id>:x,y".',
   anyOf: [{ type: 'object' }, { type: 'string' }],
 }
 
@@ -354,11 +355,12 @@ export const MAX_ORIENT_OTHERS = 8
  */
 export const ORIENT_LOOK_BYTES = 512
 
+const AS_POINT_TARGET = { ...POINT_TARGET, description: 'As target: an object. Or the same as a string: "ref:e12".' }
 const WAIT = { type: 'integer', minimum: 0, maximum: 30000 }
 const BOOL = { type: 'boolean' }
 const VLA_CONTROLS = {
   roi: {
-    description: 'Magnify a sub-region of a native window for Dexter. Give x, y, width, height in window points from the top-left corner, as {"x":100,"y":40,"width":300,"height":200} or "100,40,300,200". Include both ends of a drag. Each run reports view.effectiveRoi, view.jpegSize and view.magnification. Unsupported on CDP pages.',
+    description: 'Magnify a region for Dexter: x, y, width, height in window points, as an object or "100,40,300,200". Include both drag ends.',
     anyOf: [
       { type: 'object', required: ['x', 'y', 'width', 'height'], properties: {
         x: { type: 'number', minimum: 0 }, y: { type: 'number', minimum: 0 },
@@ -367,31 +369,31 @@ const VLA_CONTROLS = {
       { type: 'string', description: 'x,y,w,h' },
     ],
   },
-  trace: { type: 'boolean', description: 'Include per-observation timing and pointer state in each model result, without images.' },
+  trace: { type: 'boolean', description: 'Per-observation timing and pointer state.' },
   noProgress: {
-    type: 'object', additionalProperties: false, description: 'For release tasks, stop a stalled model after both thresholds are met.',
+    type: 'object', additionalProperties: false, description: 'Stop a stalled release task.',
     properties: { windowMs: { type: 'number', exclusiveMinimum: 0, default: 2200 }, minCalls: { type: 'integer', minimum: 2, default: 10 } },
   },
 }
 const EXPECT = {
   type: 'object', additionalProperties: false, anyOf: [{ required: ['ax'] }, { required: ['window'] }, { required: ['heading'] }, { required: ['visual'] }],
-  description: 'Verify all requested conditions before continuing: give ax, window, heading, visual, or a combination. Returns verification.outcome verified, failed or inconclusive. Verification never replays input. Default waitMs 1000 (5000 on desktop_open).',
+  description: 'Check: give ax, window, heading, visual, or a combination.',
   properties: {
     waitMs: WAIT,
-    heading: { type: 'string', description: 'Wait for a visible heading whose text contains this substring (case-insensitive).' },
-    ax: { type: 'object', additionalProperties: false, minProperties: 1, description: 'Give exactName, nameContains or role, or use the named or ref target of the action.',
-      properties: { exactName: { type: 'string' }, nameContains: { type: 'string' }, role: { type: 'string' }, value: { type: ['string', 'number', 'boolean'], description: 'The value as text. A number is taken as its text, and true or false for a checkbox or switch that reads 1 or 0.' },
+    heading: { type: 'string' },
+    ax: { type: 'object', additionalProperties: false, minProperties: 1,
+      properties: { exactName: { type: 'string' }, nameContains: { type: 'string' }, role: { type: 'string' }, value: { type: ['string', 'number', 'boolean'], description: 'Text, or a number or true/false.' },
         valueChanged: BOOL, focused: BOOL, selected: BOOL, exists: BOOL } },
     window: { type: 'object', additionalProperties: false, minProperties: 1,
-      properties: { opened: BOOL, closed: BOOL, titleContains: { type: 'string' }, titleChanged: BOOL, urlContains: { type: 'string' }, dialog: { anyOf: [BOOL, { type: 'string' }], description: 'true/false for an open dialog, or text the dialog contains.' } } },
+      properties: { opened: BOOL, closed: BOOL, titleContains: { type: 'string' }, titleChanged: BOOL, urlContains: { type: 'string' }, dialog: { anyOf: [BOOL, { type: 'string' }], description: 'true/false for an open dialog, or text in it.' } } },
     visual: { type: 'object', additionalProperties: false, required: ['condition'],
       properties: { condition: { type: 'string' }, threshold: { type: 'number', minimum: 0.01, maximum: 1 }, includeAx: BOOL, model: { type: 'string' }, localOnly: BOOL } },
   },
 }
 const REQUIRE_EFFECT = [{ type: 'boolean' }, { type: 'string', enum: ['changed'] }]
-const AFTER_SHOT = { type: 'boolean', description: 'Take a picture of the window once this is done. afterShot in the result has its shot and path, or error when none could be taken; a refused act has it in error.detail. No image is attached and nobody is asked for it. None after a call that was refused before it was let through to the window.' }
-const CHANGED = { type: 'boolean', description: 'changed in the result: the lines of the window\'s outline (as desktop_ax writes them, refs included) that appeared, are gone or were updated since your last whole read of it or your last changed, windows the app opened, and focus. One read after the call: an empty list says that this read found no such line, never that nothing changed. more or timedOut: not all of it, read the window. replaced: not a difference, appeared is the outline from its top. error: no read was allowed or possible (nobody is asked for one), and the call\'s own answer stands. changedBytes (default 1024) and changedMs (default 500) are the most it takes. A refused act that sent input has it in error.detail.' }
-const CHANGED_AS_ACT = { type: 'boolean', description: 'changed in the result, as on desktop_act, read once the intent has ended.' }
+const AFTER_SHOT = { type: 'boolean', description: 'Record a picture after: afterShot has shot and path, no image.' }
+const CHANGED = { type: 'boolean', description: 'Outline lines appeared, gone or updated since your last full read, new windows, focus. Empty is no proof.' }
+const CHANGED_AS_ACT = { type: 'boolean', description: 'changed in the result, as on desktop_act.' }
 /** The most a `changed` block takes, in bytes as JSON and in time. What they are is said once, where `changed` is described. */
 const CHANGED_BYTES = { type: 'integer', minimum: 256, maximum: 8192 }
 const CHANGED_MS = { type: 'integer', minimum: 50, maximum: 5000 }
@@ -400,12 +402,12 @@ const AFTERWARDS: readonly string[] = ['changed', 'changedBytes', 'changedMs']
 const STEP = {
   type: 'object', additionalProperties: false, required: ['tool'],
   properties: {
-    tool: { type: 'string', description: 'Any other tool name. Use desktop_act with act, desktop_intent with verb, or desktop_vla with instruction. Put roi and trace in args as on the individual tools. Verify with desktop_ax or desktop_look.' },
-    args: { type: 'object', description: 'window "$new" is the new window that stays (one that closes again first is passed over), kept for later steps. Several that stay are refused with their numbers and titles.' },
+    tool: { type: 'string', description: 'Any other tool.' },
+    args: { type: 'object', description: 'The tool\'s arguments. window "$new": the one new window the last act opened.' },
     waitMs: WAIT, expect: EXPECT,
-    requireEffect: { description: 'true: fail this step as no_effect when its act changed nothing. "changed": fail it unless the act is known to have changed something. A state verb goes by the state it read back: the one it names passes both (already: true, or visible: true after scroll_to), the other (checked: false after check) fails both. expectChanged: true is the same as true.', anyOf: REQUIRE_EFFECT },
+    requireEffect: { description: 'true: fail on no_effect. "changed": fail unless known changed. false: opt out.', anyOf: REQUIRE_EFFECT },
     expectChanged: { description: 'Alias for requireEffect.', anyOf: REQUIRE_EFFECT },
-    as: { type: 'string', description: 'A name for this step, as "w". A later step may then write "$w.window" as its window (this step\'s window, the one an orient chose, or the one window a desktop_windows or desktop_open step listed), "$w.opened" as its window (the new window that stays after this act or intent, as "$new"), "$w.ref" as its target (the one match of this desktop_ax search by exactName, for that window) or "$w.value" as its text (the value of that match, read by its ref when that step runs). One that names nothing, or several, fails its step with candidates and sends nothing. The step\'s entry says what was bound: window, and bound.target or bound.text. Keys or text with no target are not taken in a bound window.' },
+    as: { type: 'string', description: 'Name this step "w"; later steps use "$w.window", "$w.opened", "$w.ref" or "$w.value" (one exactName match). None or several fails the step, nothing sent.' },
   },
 }
 
@@ -415,19 +417,19 @@ const STEP = {
 export const TOOL_TABLE: readonly ToolDef[] = [
   {
     name: 'desktop_intent',
-    description: `Do something to a window and let the engine pick how. Verbs: ${INTENT_VERBS.join(', ')}. Routes tried in order: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. Use {exactName, role?} for a whole label. Ambiguous matches return error.detail.candidates (reason target_ambiguous) before any route is tried. A named target is looked for once past the visible part of the window unless a control of that very name is in view (an exactName: unless an element in view has it); one match from a read that fell short comes back as a candidate, and one that stays out of view when asked to scroll there is refused with its ref (reason out_of_view). choose (not set_field) brings a dropdown to the option text names: exact, then ignoring case, then one unique part. One approval per route covers its focus, keys, presses, click and Escape. detail has chosen, valueAfter, verified, already (nothing was sent); no match, or several, is not_found with error.detail.options or candidates. Returns ok, backendUsed, triedBackends, skipped, blocker and error; blocker is set whenever a prompt only a person can clear is up, even when ok. A bad_request or a person refusing the foreground (user_denied) ends the intent at once. Only the pointer model uses roi and trace. Pin strategy to vla to require it. An unreachable model then fails as vla_unavailable.`,
+    description: `Porcelain: act by intent and let the engine pick the route. Verbs: ${INTENT_VERBS.join(', ')}. Routes: ${Object.entries(AUTO_ROUTES).map(([v, r]) => `${v}: ${r.join(' > ')}`).join('; ')}. A missing or ambiguous target fails before any route, with error.detail.candidates. Returns backendUsed, triedBackends and any blocker.`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['window'],
       properties: {
-        ...VLA_CONTROLS, expect: EXPECT, verb: { type: 'string', enum: [...INTENT_VERBS], description: 'Required unless intent is supplied.' },
-        intent: { type: 'string', enum: [...INTENT_VERBS], description: 'Alias for verb.' }, window: WINDOW, target: TARGET, from: TARGET, to: TARGET,
-        text: { type: 'string', description: 'set_field: the text to put in the field. choose: the option, as its list writes it. One line, at most 200 characters and 800 bytes.' },
-        path: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'menu: whole item titles from the menu bar down to a command, as ["File","Export","PNG"] or "File>Export>PNG" (› also separates). A trailing … may be left out. A path that stops short presses nothing and says where.' },
-        targetText: { type: 'string', description: 'scroll_until: text that must become visible.' },
-        visual: { type: 'string', description: 'scroll_until: visual/semantic target description judged by the decision model.' },
-        container: TARGET,
+        ...VLA_CONTROLS, expect: EXPECT, verb: { type: 'string', enum: [...INTENT_VERBS], description: 'Required unless intent is given.' },
+        intent: { type: 'string', enum: [...INTENT_VERBS], description: 'Alias for verb.' }, window: WINDOW, target: TARGET, from: AS_TARGET, to: AS_TARGET,
+        text: { type: 'string', description: 'set_field: the text. choose: the option. One line, at most 200 characters.' },
+        path: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'menu: whole titles from the menu bar down, as ["File","Export","PNG"] or "File>Export>PNG".' },
+        targetText: { type: 'string', description: 'scroll_until: text to bring into view.' },
+        visual: { type: 'string', description: 'scroll_until: a target the decision model judges.' },
+        container: AS_TARGET,
         strategy: { type: 'string', enum: [...STRATEGIES] },
-        hint: { type: 'string', description: 'The instruction for a pointer model, instead of one built from the target.' },
+        hint: { type: 'string', description: 'Pointer model instruction, in place of the target.' },
         button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' }, submit: { type: 'boolean' },
         direction: { type: 'string', enum: ['down', 'up'] }, maxSteps: { type: 'integer' }, step: { type: 'number' }, timeoutMs: { type: 'integer' }, decisionThreshold: { type: 'number', minimum: 0.01, maximum: 1 },
         afterShot: AFTER_SHOT,
@@ -437,73 +439,73 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   },
   {
     name: 'desktop_clipboard',
-    description: 'Read clipboard text, replace it with text, or copy the selection once from a native window and restore the previous items. Read and copy can include type names. Clipboard access needs separate permission. Never retry uncertain delivery.',
+    description: 'Read or write clipboard text, or copy a native window\'s selection and restore the prior items. Needs clipboard permission. Never retry uncertain delivery.',
     inputSchema: { type: 'object', required: ['action'], additionalProperties: false, properties: {
       action: { type: 'string', enum: ['read', 'write', 'copy'] },
-      text: { type: 'string', description: 'Required for write only.' },
-      window: { type: 'integer', minimum: 1, description: 'Required for copy only.' },
-      includeTypes: { type: 'boolean', description: 'Include type names on read or copy.' },
+      text: { type: 'string', description: 'For write.' },
+      window: { type: 'integer', minimum: 1, description: 'For copy.' },
+      includeTypes: { type: 'boolean' },
     } },
   },
   {
     name: 'desktop_windows',
-    description: 'List windows: number, app, bundle, title, frame. Start here. If only attached pages answered, nativeError says why. ' + STATUS_ITEMS + ' app keeps only windows whose app name, bundle id or Open/Save panel owner contains it (case-insensitive). orient: true with app or titleContains also reads the best window (yours, else in front, else first on screen) in this call: orient has window, others that fit, any blocker, down (backends), policy (may: what each action class may do there) and ax, a first desktop_ax read. A part that failed has error in its place.',
+    description: 'Start here. List windows: number, app, bundle, title, frame. orient: true with app or titleContains also reads the best window (yours, else front, else first): blocker, down backends, policy and a first desktop_ax read. ' + STATUS_ITEMS,
     inputSchema: { type: 'object', additionalProperties: false, properties: {
-      app: { type: 'string', description: 'Only windows of this app: a case-insensitive part of its name or bundle id.' },
-      titleContains: { type: 'string', description: 'Only titles containing this, in any case.' },
-      onScreenOnly: { type: 'boolean', description: 'Skip minimized and off-screen windows for a faster list.' },
-      waitMs: { ...WAIT, description: 'Wait this long for a window that fits app or titleContains. A timeout fails the call.' },
-      gone: { type: 'boolean', description: 'With waitMs: wait until none fits. neverSeen: none ever did.' },
-      lines: { type: 'boolean', description: 'A line per window instead of an object, in about a third of the bytes. No bundle id or pid.' }, systemChrome: { type: 'boolean', description: 'false leaves out what sits above app windows: the menu bar, the Dock, status items, open menus.' },
-      orient: { type: 'boolean', description: `Add orient. The listing is lines, the reply at most ${MAX_ORIENT_REPLY_BYTES} bytes.` },
-      look: { type: 'boolean', description: 'With orient: attach the annotated picture of that window.' },
+      app: { type: 'string', description: 'Part of the app name or bundle id, any case.' },
+      titleContains: { type: 'string', description: 'Part of the title, any case.' },
+      onScreenOnly: { type: 'boolean' },
+      waitMs: { ...WAIT, description: 'Wait for a match; a timeout fails.' },
+      gone: { type: 'boolean', description: 'With waitMs: wait until none fits.' },
+      lines: { type: 'boolean', description: 'A line per window, a third of the bytes; no bundle or pid.' }, systemChrome: { type: 'boolean', description: 'false omits the menu bar, Dock, status items and open menus.' },
+      orient: { type: 'boolean', description: `Reply at most ${MAX_ORIENT_REPLY_BYTES} bytes.` },
+      look: { type: 'boolean', description: 'With orient: attach an annotated picture.' },
     } },
   },
   {
     name: 'desktop_window',
-    description: 'Move, resize, close, minimize or restore a native app window in the background. Give action alone, or at least one coordinate, dimension or display. Global points start at the main display’s top left. A frame returns before, requested, after, moved, resized and effect. ok is false if the app adjusted or ignored the requested frame. A close that asks first, as about unsaved changes, is ok false: windows lists what it opened.',
+    description: 'Move, resize, close, minimize or restore a native window in the background, in global points from the main display\'s top left. ok false: the app adjusted the frame, or a close asked first (see windows).',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: {
-      window: { type: 'integer', minimum: 1, description: 'Native app window number from desktop_windows.' },
+      window: { type: 'integer', minimum: 1 },
       action: { type: 'string', enum: [...WINDOW_ACTIONS] },
-      x: { type: 'number', description: 'Global left edge, negative on displays to the left.' },
-      y: { type: 'number', description: 'Global top edge, increasing downwards.' },
-      width: { type: 'number', exclusiveMinimum: 0, description: 'New width in points. Omit to keep current width.' },
-      height: { type: 'number', exclusiveMinimum: 0, description: 'New height in points. Omit to keep current height.' },
+      x: { type: 'number' },
+      y: { type: 'number' },
+      width: { type: 'number', exclusiveMinimum: 0 },
+      height: { type: 'number', exclusiveMinimum: 0 },
       display: { anyOf: [{ type: 'string', enum: ['main', 'secondary'] }, { type: 'integer', minimum: 1 }],
-        description: 'Main display, first secondary display or numeric display id. Centers omitted coordinates and clamps the origin to the usable area, excluding the menu bar and Dock. Oversized windows align to the top or left.' },
+        description: '"main", "secondary" or numeric display id. Centers omitted axes in the work area.' },
     } },
   },
   {
     name: 'desktop_look',
-    description: 'Screenshot a window. Returns a shot id and the image path. When occluded is true, the windows in occludedBy cover the entire image region. Pixels may be stale, so prefer desktop_ax. Shot pixels can be used as targets in this process or a later one. edge sets the longest side in pixels, and the result\'s edge says when the image came back smaller (clamped). crop takes only part of the window, and the result\'s crop says whether it was applied. ms and bytes say what the picture cost: the helper\'s time and the file\'s size.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side of the image in pixels (default 1280; the helper has a ceiling).' }, crop: { description: 'Part of the window in window points from its top left: {x, y, width, height} or "x,y,w,h". Or a rectangle seen in an earlier look, in that image\'s pixels, whatever its crop and scale: {shot, x, y, width, height} or "shot:<id>:x,y,w,h". Past that image\'s edge it is cut, and the result\'s crop says cut.', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw element refs on the image (ax, or axWithheld).' }, image: { type: 'boolean', description: 'Attach the image itself (default true over MCP).' } } },
+    description: 'Screenshot a window: shot id, path, image. Prefer desktop_ax: pixels can be stale, and occluded windows frozen. Aim at pixels with shot:<id>:x,y.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side in pixels (default 1280).' }, crop: { description: 'Window points {x, y, width, height} or "x,y,w,h"; or a look\'s pixels {shot, x, y, width, height} or "shot:<id>:x,y,w,h".', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw refs on it (ax, or axWithheld).' }, image: { type: 'boolean' } } },
   },
   {
     name: 'desktop_read_text',
-    description: 'Read text drawn in a window that desktop_ax cannot see (canvas grid, chart, terminal, remote view), recognized on the Mac. Returns lines in reading order as [text, x, y, width, height], boxes in window points for point targets. With a crop in a look\'s pixels the boxes are in them too, for shot targets; unit says which. Reads Latin and Cyrillic. For Chinese, Japanese, Korean, Thai or Arabic pass languages; other scripts come back wrong. Look-alike characters (0 and O, 1 and l) can be misread. Read small text in a wide window from a crop.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: { type: 'integer', minimum: 1, description: 'Native app window number from desktop_windows.' }, crop: { description: 'Part to read, as desktop_look takes it: in window points, or in an earlier look\'s pixels with its shot id.', anyOf: [{ type: 'object' }, { type: 'string' }] }, languages: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 8, description: 'Languages to expect, most likely first: "ja-JP", "zh-Hans", "ko-KR", "th-TH", "ar-SA". With any, each line is read in the script it is detected as. Slower.' } } },
+    description: 'OCR text desktop_ax cannot see (canvas, chart, terminal). Lines are [text, x, y, width, height] in window points, or look pixels for a shot crop (unit). For CJK, Thai or Arabic pass languages. 0/O and 1/l can swap.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: { type: 'integer', minimum: 1 }, crop: { description: 'As desktop_look takes it.', anyOf: [{ type: 'object' }, { type: 'string' }] }, languages: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 8, description: 'Such as "ja-JP", "zh-Hans", "ko-KR". Slower.' } } },
   },
   {
     name: 'desktop_ax',
-    description: 'Read a window as text with element refs. A line says the state the app reports: selected, checked (a menu item), expanded or collapsed, level=N (an outline row), running (a Dock item). titlebar marks the close, minimize, zoom and full screen buttons of the window itself. A line cuts a long label or value, and clipped counts those: read one by ref (element has its label and value whole, line breaks and quotes kept), or pass full to fit as much of each as maxBytes leaves (no element is dropped; a text still cut is followed by its size, valueBytes=N). Only the visible part of the window is read, and offscreen counts what lies outside it (a page below the fold, rows scrolled away): offscreen: true reads and searches there too, each such line marked offscreen, within maxBytes. in: "web" keeps a read to the page in a browser window, without its toolbar and tabs. ' + MENUBAR + ' A menubar read names in blockedBy the dialog of the app that holds its menu commands back from the window, while one is open: act in that window first. If sheetInParentWindow is present, read that window for the sheet controls. Add waitMs to poll fresh reads for a query, role or exactName match. A timeout fails the step. A page attached over DevTools is read as an outline that takes query, role, exactName and maxBytes, in waits too. Its lines have no ref (refs counts them) and say offscreen outside the viewport. When it leaves elements out, truncated is true, omitted counts them and its last line says how many. ms is the helper\'s time and visited the elements it walked; a cached read has neither.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, within: { type: 'string', description: 'Scope results to a card, row, or dialog matching this text.' }, withinRole: { type: 'string' }, within_role: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, full: { type: 'boolean' }, offscreen: { type: 'boolean' }, in: { type: 'string', enum: ['web'] }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000, description: 'Polling budget in ms. A read already in progress may finish later.' }, maxBytes: { type: 'integer' },
-      gone: { type: 'boolean', description: 'With waitMs: wait until a fresh, complete read of what is in view has no match, or the window closes. neverSeen: no look matched. offscreen, omitted: elements and rows out of view that were not read, so what went may only have moved there.' } } },
+    description: 'Read a window as lines with refs and state (selected, checked, expanded, level=N). Visible part only: offscreen counts the rest. clipped: read by ref or full. waitMs polls for a query, role or exactName match; gone waits for none. CDP pages read without refs.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, within: { type: 'string', description: 'Scope to a card, row or dialog with this text.' }, withinRole: { type: 'string' }, within_role: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, full: { type: 'boolean' }, offscreen: { type: 'boolean' }, in: { type: 'string', enum: ['web'] }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000 }, maxBytes: { type: 'integer' },
+      gone: { type: 'boolean', description: 'With waitMs: until no match in view.' } } },
   },
   {
     name: 'desktop_act',
-    description: 'One low-level act. An auto command shortcut reports matchedMenu or refuses a disabled menu item with needs_foreground. Native drag needs method foreground. Native scroll with no target scrolls at the middle of the window. Page scroll takes a point and optional mods. For cells, one untargeted type with tabs and newlines sends real Tab and Return keys on macOS. method: auto, ax, event (background, window-targeted), foreground (real pointer; the foreground is taken for the act and given back, and a person who says no is user_denied), cdp (the attached page). Targets are objects or strings such as "point:120,40". A shot target is refused as stale_shot once its window changed, you scrolled it or its owner was seen using it. The owner is seen only while you hold the window, so no refusal does not prove the image is current. The result says how it was delivered (methodUsed) and, apart from that, what it did: effect is changed, no_effect (delivered, nothing moved) or unknown (nothing to watch, as on a canvas), and focusRestored says whether the window in front before is in front again. targetAlreadyFront flags a background action on an app already in front during user activity. A refusal names a blocker on the desktop in error.detail.blocker. A page act that had sent all its input when a JavaScript dialog opened returns it as dialog. One cut short is refused as dialog_open, with what went out in error.detail. Nothing else reaches that page until act dialog answers it with name accept or dismiss and optional text for a prompt. timing says where the time went, in ms: the helper\'s stages, their sum total, and call, the whole call. A refusal has none.',
+    description: 'Plumbing: one low-level act. method auto, ax, event (background), foreground (real pointer, front handed back) or cdp. Reply: sent, methodUsed, effect. Native drag needs foreground.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['act', 'window'],
       properties: {
-        expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back" or {exactName, role?} for a unique fresh AX match, and "text:back" or {name|text, role?} for the one element those words fit, as on desktop_intent. Either takes in:"web".' }, to: POINT_TARGET, path: { type: 'array', items: POINT_TARGET },
+        expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back", {exactName, role?}, "text:back" or {name|text, role?}.' }, to: AS_POINT_TARGET, path: { type: 'array', items: AS_POINT_TARGET },
         method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
         mods: { type: 'array', items: { type: 'string' } },
-        borrowFocus: { type: 'boolean', description: 'For a plain click or press on a ref, method auto or ax. A control in a page that a press leaves closed can need keyboard focus and its key. Behind other apps that way is left out (tried says ax_focus_key not_in_front). true allows it as an act in front (foreground permission and lease): the app may come forward, the front is handed back, and tookFocus and focusRestored say what was taken.' },
-        text: { type: 'string' }, keys: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'Keys in order, such as ["cmd+a","delete"]. A string is a list of one. Commas and spaces separate combinations. Write space for the space bar.' }, name: { type: 'string', description: 'For dialog: accept or dismiss. For act "action": choose with text for a dropdown option, an action the element lists, or a state verb that reaches a state and reads it back (already: true when it was so): check, uncheck, expand, collapse, clear, scroll_to, select (the element\'s own selected state: a row, a tab, a cell through its row; not a dropdown\'s option).' },
-        dialog: { type: 'string', enum: [...DIALOG_KINDS], description: 'For dialog: the kind the answer is for. With another kind open nothing is answered (dialog_changed).' },
+        borrowFocus: { type: 'boolean', description: 'Plain click or press on a ref: allow the focus-and-key way behind other apps (not_in_front) as a foreground act.' },
+        text: { type: 'string' }, keys: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'One combo per item: ["cmd+a","delete"]. A string is a list of one.' }, name: { type: 'string', description: 'dialog: accept or dismiss. action: an element action or a state verb (check, uncheck, expand, collapse, select, clear, scroll_to), already: true when it was so. select is not a dropdown option: use choose.' },
+        dialog: { type: 'string', enum: [...DIALOG_KINDS] },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
-        generation: { type: 'integer', description: 'The generation in the desktop_ax or desktop_look reply the target came from. Refused as stale_generation if the window was resized since. Refused over DevTools (method cdp, or a headless page), where no act is held to one.' },
-        settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Ms to wait before the effect is read (default 200). Raise it when a window that is slow to show a change, such as a browser window, reads no_effect. Over DevTools (method cdp, or a headless page) no effect is read, so a wait is refused there: use expect with waitMs.' },
+        generation: { type: 'integer', description: 'From the read the target came from: stale_generation after a resize.' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Before reading the effect (default 200). Not over CDP.' },
         afterShot: AFTER_SHOT,
         changed: CHANGED, changedBytes: CHANGED_BYTES, changedMs: CHANGED_MS,
       },
@@ -511,34 +513,34 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   },
   {
     name: 'desktop_vla',
-    description: 'Give Dexter-1 or another vla_protocol server one instruction or several for a window. Use roi to magnify small targets and trace to inspect each observation. Fails as vla_unavailable when none is configured or reachable.',
+    description: 'Plumbing: instruct the optional Dexter-1 pointer model. Name landmarks, never coordinates. vla_unavailable when unreachable.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { ...VLA_CONTROLS, window: WINDOW, instruction: { type: 'string' }, instructions: { type: 'array', items: { type: 'string' } }, endRule: { type: 'string', enum: ['release', 'status'] }, timeoutMs: { type: 'integer' }, foreground: { type: 'boolean' }, warmup: { type: 'boolean' } } },
   },
   {
     name: 'desktop_open',
-    description: 'Start an app by name and wait for its window. It opens in the background, behind whatever is in front; activate brings it forward (a foreground act). Returns the app\'s bundle id and windows, ready for the other tools; timedOut when none appeared in time. A just-started app\'s first window is given a moment, so a splash screen that closes is replaced by the window after it (settled); settling: the windows were still changing. unexpectedActivation flags a background launch that came forward. Check focusRestored for handback, even for menu-only apps. While an agent holds the foreground an app that is not running is started only with activate (busy with reason foreground_held): nothing watches a start under a hold. An app that policy hides or makes look-only is refused before it starts. With url it opens a web page in a browser window of your own instead: app is then the browser (Safari when left out; Safari Technology Preview, Chrome, Chromium, Edge and Brave also work, and another is refused with reason browser_unsupported). Without activate the browser is not asked to come forward. A new window can bring it forward all the same (by its source a Chromium-family browser does), so the call is refused user_active while the person is using that browser, or the Mac at all when the browser is of the Chromium family: send it again after five idle seconds. While an agent holds the foreground a new window is held back the same way (busy with reason foreground_held; in a Chromium-family browser in any case, in the Safari family while that browser is in front): send it again once the foreground is free, or with activate when the hold is your own. A browser that is not running is not started under a hold, nor a Chromium-family one while the person is active; error.detail.started says that a refused call had started the browser. unexpectedActivation says that the browser did come forward, and focusRestored, when it is there, whether the person\'s app has the front again. frontRestored: false: your window is in front of the browser\'s other windows; front says whether the browser is in front. The reply has window (desktop_windows marks it own), url as the browser was given it, and reused when the page went into a window you opened there before (reuse: false asks for a new one; 3 of your own at most unless the host set another number, then reason window_cap until one is closed). occluded: the window is wholly covered, and note says what that means for reading it. Only http and https addresses with no user name in them are opened (reason url_scheme_refused); this Mac, link-local addresses and the policy file\'s protectedHosts are refused (reason url_host_refused). The first page in a browser makes macOS ask a person whether Clara Screen may control it; until they allow it the call is no_grant with reason no_automation. inconclusive with reason open_url_unconfirmed: a window may have opened and is not yours. Do not open the page again: list the windows.',
-    inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'The app\'s name, such as "Numbers", its bundle id or the full path of its bundle. With url: the browser, Safari when left out.' }, url: { type: 'string', description: 'An http or https address to open in a browser window of your own, such as https://example.com/page.' }, reuse: { type: 'boolean', description: 'With url: false always opens a new window. Default: the page goes into the newest window you opened in that browser, when you have one.' }, newTab: { type: 'boolean', description: 'With url: open the page in a new tab of an existing browser window instead of spawning a new window, and verify the selected tab.' }, window: { type: 'integer', minimum: 0, description: 'With url and newTab: explicit existing browser window number to open the new tab in.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'How long to wait for a window (default 8000).' }, expect: EXPECT } },
+    description: 'Start an app (behind, unless activate) and wait for its windows. With url: open the page in a browser window of your own. Refusals: user_active, busy foreground_held, window_cap, url_scheme_refused, url_host_refused, no_automation, open_url_unconfirmed (never open again).',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'Name, its bundle id or the full path of its bundle. With url: the browser (Safari).' }, url: { type: 'string', description: 'http or https.' }, reuse: { type: 'boolean', description: 'false: a new window.' }, newTab: { type: 'boolean', description: 'With url: a new tab.' }, window: { type: 'integer', minimum: 0, description: 'With newTab: that window.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer' }, expect: EXPECT } },
   },
   {
     name: 'desktop_quit',
-    description: 'Ask an app to quit, by name, and wait for it to stop and its windows to go. The app is asked, never killed: one that stops to ask about unsaved changes is still there at the deadline, and the reply has quit: false, timedOut and the windows it shows (the sheet or Save panel to answer). An app that was not running is quit: true at once. running is whether its process is still there. An app that policy hides or makes look-only is refused.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['app'], properties: { app: { type: 'string', description: 'The app\'s name, such as "TextEdit", its bundle id or the full path of its bundle.' }, timeoutMs: { type: 'integer', description: 'How long to wait for it to go (default 3000).' } } },
+    description: 'Ask an app to quit (never killed) and wait. quit: false with windows when it asks about unsaved changes.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['app'], properties: { app: { type: 'string', description: 'Name, its bundle id or the full path of its bundle.' }, timeoutMs: { type: 'integer' } } },
   },
   {
     name: 'desktop_batch',
-    description: `Run planned steps in order on one connection. Use window "$new" or "$opened" in args after an act or intent for a unique new same-owner window, with optional waitMs. A step can carry expect or args.expect. Batch expect checks the last act or intent. Holds the foreground across steps that request it. For inline rename or popovers that dismiss when focus returns, use one batch with holdForeground true. tookFocus reports the initial focus change, focusHeld marks foreground steps under that hold, and focusRestored reports handback. A null means the helper did not report it. A click or press followed by untargeted keys or type in that window stops on no_effect by default, and so does a click by point, or one sent to an element as a pointer event, that only moved keyboard focus: the keys would go wherever the keyboard is. It stops too when the click says stillClosed, whatever effect stands beside it: the control still reads closed, so nothing shows where those keys would go. One that says already passes when it says focused too (the field had the keyboard), and stops when it says selected: nothing read says where the keys would go. Each of these stops names detail.reason click_unseen. An action before such keys (a state verb, a press or any other, but not scroll_to), a choose or a menu command is held to the rule as a click is: it stops with that reason when it read back the other state or changed nothing. Keys or type with a point in a window are untargeted too: the point is not clicked for them, so only an element as target says where they go. A step between the click and those keys changes nothing of this unless it places the keyboard itself: a click or a press, or a focus, type or keys on an element. A type with method ax places none unless it says confirm: its text goes in through accessibility and no keyboard focus is written. A scroll, a set_value, a set_field, an action, a drag or a menu command does not take them over. requireEffect false opts out, true rejects no_effect and incidental title or chrome changes, "changed" also rejects unknown. continueOnError runs later steps even after failures, except after a step whose input went out and is not known to have done what was asked (delivery_unknown, wrong_field, focus_changed, a count in typedChars or combosSent, or inconclusive) or that a password field stopped (secure_field), and after a failed step that untargeted keys or type after it were planned on, whatever it sent: a click or a press, a focus, type or keys on an element, a set_value or a set_field, an action other than scroll_to, a choose or a menu command. Those keys are held back with or without continueOnError, and the step's error says so (detail.keysHeld): give them an element as target, or send that step in a call of its own. ok means delivery and any requested checks succeeded. Check unverified step indexes and use desktop_ax or desktop_look to verify: steps with no observed change, clicks that said stillClosed, and choices that said verified false. A step with an unknown tool, a key or value its tool does not take, or a target it cannot read refuses the batch before step one: nothing runs. Over MCP a desktop_look step attaches its image, under a line naming its step, unless its args say image false. The newest is attached at any size, as a look alone is. Earlier ones are added newest first, up to ${MAX_BATCH_IMAGES} images in all and a ${MAX_BATCH_REPLY_BYTES / 1e6} MB reply. imagesOmitted lists the steps left out.`,
+    description: `Porcelain: run planned steps in one call and end with a check. Untargeted keys after a click that showed no effect stop it (click_unseen). ok is delivery and checks: inspect unverified. desktop_look steps attach images (${MAX_BATCH_IMAGES} max).`,
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['steps'],
       properties: {
         steps: { type: 'array', minItems: 1, items: STEP },
-        holdForeground: { type: 'boolean', description: 'Focus the first native target before step one and hold through reads and input. Keys and type on that target default to foreground. Hand back once at the end unless already held.' },
-        expect: EXPECT, compact: { type: 'boolean', description: 'Omit raw helper data and timing from successful acts.' }, continueOnError: { type: 'boolean', description: 'A step whose input went out and is not known to have done what was asked still ends the batch: delivery unknown (detail.reason delivery_unknown), a value that went into another field (detail.reason wrong_field), a check that could not be made (code inconclusive), or keys that stopped part-way (detail.reason focus_changed, or a count in detail.typedChars or detail.combosSent). A step that a password field stopped (detail.reason secure_field) ends it too. So does a failed step that keys or type naming no element after it in its window were planned on (a click or press, a focus, type or keys on an element, a set_value or set_field, an action other than scroll_to, a choose or a menu command), whatever it sent: those keys are not sent, and its error says so (detail.keysHeld). Read the window first.' },
-        afterShot: { type: 'boolean', description: 'One picture when the batch ends or stops, of the window its last act or intent step went to: afterShot on the result, as on desktop_act. Where the last step that ran took one for itself, it is that one. A step asks for its own in args.' },
-        changed: { type: 'boolean', description: 'changed on the result, as on desktop_act, once when the batch ends or stops: of the window its last act or intent step went to. A step asks for its own in args.' },
+        holdForeground: { type: 'boolean', description: 'Hold the front across steps; hand back once at the end.' },
+        expect: EXPECT, compact: { type: 'boolean' }, continueOnError: { type: 'boolean', description: 'Except after uncertain delivery, secure_field, or a failed step later untargeted keys relied on (detail.keysHeld).' },
+        afterShot: { type: 'boolean', description: 'One picture at the end, as on desktop_act.' },
+        changed: { type: 'boolean', description: 'changed on the result, as on desktop_act, once at the end.' },
         changedBytes: CHANGED_BYTES, changedMs: CHANGED_MS,
         guard: {
           type: 'object', additionalProperties: false,
-          description: 'Mid-batch decision-model guard between steps (text-only AX diff by default; set visual true for screenshots). Aborts remaining steps if plan_stale reaches threshold.',
+          description: 'Decision-model check between steps; stops at plan_stale.',
           properties: {
             visual: { type: 'boolean' },
             goal: { type: 'string' },
@@ -553,60 +555,60 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   },
   {
     name: 'desktop_cdp',
-    description: 'Send any Chrome DevTools Protocol method to the page attached to a window. A call that raises a JavaScript dialog returns dialog and no result: answer it with desktop_act dialog. When the browser came to the front for the call, the reply has tookFocus and focusRestored.',
+    description: 'Plumbing: send a Chrome DevTools Protocol method to the page attached to a window.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window', 'method'], properties: { window: WINDOW, method: { type: 'string' }, params: { type: 'object' } } },
   },
   {
     name: 'desktop_lease',
-    description: 'Window leases: list who holds what, hold a window before a run of calls, or release it when done. A release with no window gives back everything this caller holds, answers released with how many that was, and takes its cursor off the screen at once: the way to say the work is done. Input calls hold their window on their own. For inline rename or popovers that dismiss on focus loss, use a single desktop_batch with holdForeground true.',
-    inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['list', 'hold', 'release'] }, window: { description: 'A window number, or "foreground". Left out of a release: everything this caller holds.' } } },
+    description: 'List, hold or release window leases. Input calls hold their own. Release with no window when done.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['list', 'hold', 'release'] }, window: { description: 'A window number, or "foreground".' } } },
   },
   {
     name: 'desktop_decide',
-    description: 'Ask the optional fast decision model a batch of typed noul, choice, or score questions over a window AX outline and/or screenshot. Returns calibrated answers, frameHash, unchanged, and timings.',
+    description: 'Plumbing: ask the optional System One decision model typed questions (noul, choice, score) over a window\'s AX outline and screenshot.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['window', 'questions'],
       properties: {
         window: WINDOW,
-        questions: { type: 'object', description: 'Map of question ids to {type:"noul"|"choice"|"score", instructions, criteria?}.' },
-        includeAx: { type: 'boolean', description: 'Include window AX outline in state (default true).' },
-        includeShot: { type: 'boolean', description: 'Attach a fresh window screenshot (default true when annotate or crop is set).' },
-        annotate: { type: 'boolean', description: 'Draw AX ref labels on the screenshot (implies includeShot).' },
-        crop: { description: 'Part to inspect, as desktop_look takes it: in window points, or in an earlier look\'s pixels with its shot id.', anyOf: [{ type: 'object' }, { type: 'string' }] },
-        context: { description: 'Optional extra JSON object or string merged into state.', anyOf: [{ type: 'object' }, { type: 'string' }] },
-        model: { type: 'string', description: 'Override the configured decision model or alias.' },
-        localOnly: { type: 'boolean', description: 'Restrict this call to local decision endpoints.' },
+        questions: { type: 'object', description: 'id: {type, instructions, criteria?}' },
+        includeAx: { type: 'boolean' },
+        includeShot: { type: 'boolean' },
+        annotate: { type: 'boolean' },
+        crop: { description: 'As desktop_look takes it.', anyOf: [{ type: 'object' }, { type: 'string' }] },
+        context: { description: 'A JSON object or string.', anyOf: [{ type: 'object' }, { type: 'string' }] },
+        model: { type: 'string' },
+        localOnly: { type: 'boolean' },
         timeoutMs: { type: 'integer', minimum: 100 },
       },
     },
   },
   {
     name: 'desktop_drive',
-    description: 'Bounded fast decision-model micro-loop for short navigation sub-goals (click, scroll, back). Runs one batched forward pass per step (status, action, target_ref) with sparse-AX auto-OCR fallback, escalating immediately on needs_text, blocked, low_confidence, or no_progress.',
+    description: 'Porcelain: a short decision-model loop toward a navigation goal (click, scroll, back). Stops on needs_text, blocked, low_confidence or no_progress.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['window', 'goal'],
       properties: {
         window: WINDOW,
-        goal: { type: 'string', description: 'Short navigation sub-goal to reach in this window.' },
-        maxSteps: { type: 'integer', minimum: 1, maximum: 25, description: 'Max executed actions (default 8, max 25).' },
-        threshold: { type: 'number', minimum: 0.01, maximum: 1, description: 'Min decision score to execute or accept done (default 0.8).' },
-        includeShot: { type: 'boolean', description: 'true: always attach screenshot; false: text-only AX; omitted: auto (text-only on rich AX, screenshot on sparse AX or low confidence).' },
-        settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Pause after each action before re-observing (default 120).' },
-        model: { type: 'string', description: 'Override the configured decision model or alias.' },
-        localOnly: { type: 'boolean', description: 'Restrict decision calls to local endpoints.' },
+        goal: { type: 'string' },
+        maxSteps: { type: 'integer', minimum: 1, maximum: 25 },
+        threshold: { type: 'number', minimum: 0.01, maximum: 1 },
+        includeShot: { type: 'boolean' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 2000 },
+        model: { type: 'string' },
+        localOnly: { type: 'boolean' },
         timeoutMs: { type: 'integer', minimum: 100 },
       },
     },
   },
   {
     name: 'desktop_health',
-    description: 'Which backends work right now (ax, window_event, foreground_event, cdp, vla, decision), the helper version and buildVersion in backends.ax.detail, any blocker (locked, tcc_modal, auth_sheet, verification_gate), leases, the pointer model endpoints, and afterShot: true where the session takes a picture after every act and intent.',
-    inputSchema: { type: 'object', additionalProperties: false, properties: { force: { type: 'boolean', description: 'Probe again, ignoring cached results and open circuits.' } } },
+    description: 'Backends that work now, helper version, blockers, leases.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { force: { type: 'boolean' } } },
   },
   {
     name: 'desktop_policy',
-    description: 'Policy: show (the caller\'s profile, app rules, the hosts no page is opened on and the systemChrome preference), profiles (every profile and its effects), check (what policy decides for an action class, nobody asked: with window, as a call on that window is decided now; without, on the class, bundle and userActive given, and leftOut names what was left out: app, window, userActivity, target).',
-    inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['show', 'profiles', 'check'] }, actionClass: { type: 'string', enum: [...ACTION_CLASSES] }, window: { type: 'integer', description: 'With check: decide for this window, as a call on it. Then give no bundle and no userActive.' }, bundle: { type: 'string' }, userActive: { type: 'boolean' }, caller: { type: 'string' }, trustTier: { type: 'string' } } },
+    description: 'show your profile and app rules, list profiles, or check an action class.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['show', 'profiles', 'check'] }, actionClass: { type: 'string', enum: [...ACTION_CLASSES] }, window: { type: 'integer' }, bundle: { type: 'string' }, userActive: { type: 'boolean' }, caller: { type: 'string' }, trustTier: { type: 'string' } } },
   },
 ]
 
