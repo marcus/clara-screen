@@ -639,3 +639,55 @@ test('observeWindowUrl ignores Email address form fields and reports inconclusiv
   assert.equal(res.verification?.checks.urlContains, 'inconclusive')
   assert.equal(res.verification?.reason, 'no_url')
 })
+
+test('non-AX routes (VLA and decision) skip within-scoped targets even when healthy and card has no match', async () => {
+  let vlaCalls = 0
+  const fakeVla = {
+    configured: () => true,
+    health: async () => ({ available: true, status: 'ok' }),
+    run: async () => { vlaCalls++; return { ok: true, results: [] } },
+  } as any
+  const { client } = makeFakeHelper((op, p) => {
+    if (op === 'windows') return { ok: true, windows: [safariWindow(42, 'Shop')] }
+    if (op === 'window_info') return { ok: true, window: safariWindow(42, 'Shop') }
+    if (op === 'ax_tree') {
+      if (p.within === 'Out of Stock Yogurt') {
+        return { ok: true, window: 42, text: '', refs: 0, truncated: false, generation: 1 }
+      }
+      return { ok: true, window: 42, text: 'e21 AXButton "Add to cart" press', refs: 1, truncated: false, generation: 1 }
+    }
+    return { ok: true }
+  })
+  const registry = new CapabilityRegistry({ helper: client, vla: fakeVla })
+  const session = new DesktopSession({ registry })
+
+  // Auto mode on out-of-stock card: AX misses inside scope -> VLA MUST be skipped (never click another card).
+  const autoRes = await session.intent(alice, {
+    verb: 'click',
+    window: 42,
+    target: { name: 'Add to cart', role: 'button', within: 'Out of Stock Yogurt' },
+  })
+  assert.equal(autoRes.ok, false)
+  assert.equal(vlaCalls, 0, 'VLA must not be called for a within-scoped target')
+  assert.ok(autoRes.skipped.some(s => s.backend === 'vla' && /within/.test(s.reason)))
+
+  // Explicit strategy: 'vla' and 'decision' must refuse cleanly with within reason.
+  const vlaRes = await session.intent(alice, {
+    verb: 'click',
+    window: 42,
+    strategy: 'vla',
+    target: { name: 'Add to cart', role: 'button', within: { ref: 'e10' } },
+  })
+  assert.equal(vlaRes.ok, false)
+  assert.equal(vlaCalls, 0)
+  assert.ok(vlaRes.skipped.some(s => s.backend === 'vla' && /within/.test(s.reason)))
+
+  const decRes = await session.intent(alice, {
+    verb: 'click',
+    window: 42,
+    strategy: 'decision',
+    target: { name: 'Add to cart', role: 'button', within: 'Out of Stock Yogurt' },
+  })
+  assert.equal(decRes.ok, false)
+  assert.ok(decRes.skipped.some(s => s.backend === 'decision' && /within/.test(s.reason)))
+})

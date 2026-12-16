@@ -176,6 +176,18 @@ const characters = (text: string): number => [...GRAPHEMES.segment(text)].length
  */
 const aimsAt = (intent: Intent, step: RouteStep): boolean => intent.verb === 'scroll_until' ? step === 'window_event' || step === 'foreground' : intent.verb !== 'menu'
 /** Whether a route finds what a name stands for in the accessibility tree. A page over DevTools and a pointer model read no tree: each makes its own match of the words. */
+/** Routes whose target lookup enforces `within` container scoping via the accessibility tree. */
+const SCOPED_ROUTES: ReadonlySet<RouteStep> = new Set(['ax', 'window_event', 'foreground'])
+
+function intentHasWithin(intent: Intent): boolean {
+  const has = (t: TargetInput | undefined): boolean => typeof t === 'object' && t !== null && t.within !== undefined
+  if ('target' in intent && has(intent.target)) return true
+  if ('from' in intent && has(intent.from)) return true
+  if ('to' in intent && has(intent.to)) return true
+  if ('container' in intent && has(intent.container)) return true
+  return false
+}
+
 const readsTree = (step: RouteStep): boolean => step === 'ax' || step === 'window_event' || step === 'foreground'
 /** Why a route that reads the tree is passed over once a name was looked for in a read without the window's page, as `skipped` lists it. */
 const READ_WITHOUT_PAGE = "the window's page was missing from the read, and this route finds a name in the accessibility tree"
@@ -644,7 +656,10 @@ export class IntentRouter {
         skipped.push({ backend: step, reason: 'two activations were already delivered, leaving only the foreground click' })
         continue
       }
-      const skip = await route.skip()
+      const scopedIntent = intentHasWithin(intent)
+      const skip = (!SCOPED_ROUTES.has(step) && scopedIntent
+        ? { reason: `${step} does not support within container scoping`, code: 'bad_request' as const }
+        : undefined) ?? await route.skip()
       if (skip) {
         skipped.push({ backend: step, reason: skip.reason })
         // What an explicit strategy reports when its route cannot even be attempted.
@@ -1520,9 +1535,7 @@ export class IntentRouter {
       },
       cdp: {
         step: 'cdp',
-        skip: () => this.noCdp(window)
-          ?? (t.within !== undefined ? { reason: 'cdp does not support within container scoping', code: 'bad_request' as const } : undefined)
-          ?? (t.selector || words(t) || t.point ? undefined : { reason: 'cdp needs a selector, text or a point', code: 'bad_request' }),
+        skip: () => this.noCdp(window) ?? (t.selector || words(t) || t.point ? undefined : { reason: 'cdp needs a selector, text or a point', code: 'bad_request' }),
         run: async () => {
           const cdp = r.cdpFor(window)!
           const [query] = await this.cdpQueries(window, ctx, t)
@@ -1560,9 +1573,7 @@ export class IntentRouter {
     return {
       cdp: {
         step: 'cdp',
-        skip: () => this.noCdp(window)
-          ?? (from.within !== undefined || to.within !== undefined ? { reason: 'cdp does not support within container scoping', code: 'bad_request' as const } : undefined)
-          ?? (aim(from) && aim(to) ? undefined : { reason: 'cdp needs a selector, text or a point for both ends', code: 'bad_request' }),
+        skip: () => this.noCdp(window) ?? (aim(from) && aim(to) ? undefined : { reason: 'cdp needs a selector, text or a point for both ends', code: 'bad_request' }),
         run: async () => {
           const cdp = r.cdpFor(window)!
           const [start, end] = await this.cdpQueries(window, ctx, from, to)
@@ -2051,9 +2062,7 @@ export class IntentRouter {
       },
       cdp: {
         step: 'cdp',
-        skip: () => this.noCdp(window)
-          ?? (t.within !== undefined ? { reason: 'cdp does not support within container scoping', code: 'bad_request' as const } : undefined)
-          ?? (t.selector || words(t) || t.point ? undefined : { reason: 'cdp needs a selector, text or a point', code: 'bad_request' }),
+        skip: () => this.noCdp(window) ?? (t.selector || words(t) || t.point ? undefined : { reason: 'cdp needs a selector, text or a point', code: 'bad_request' }),
         run: async () => {
           const cdp = r.cdpFor(window)!
           const [query] = await this.cdpQueries(window, ctx, t)
@@ -2552,11 +2561,7 @@ export class IntentRouter {
           return this.acted(shown, { found: true, steps: 0, ref: node.ref, ...(node.offscreen ? { offscreen: true } : {}) })
         },
       },
-      cdp: {
-        step: 'cdp',
-        skip: () => needsText ?? this.noCdp(window) ?? (container?.within !== undefined ? { reason: 'cdp does not support within container scoping', code: 'bad_request' as const } : undefined),
-        run: () => cdpLoop(r.cdpFor(window)!, true),
-      },
+      cdp: { step: 'cdp', skip: () => needsText ?? this.noCdp(window), run: () => cdpLoop(r.cdpFor(window)!, true) },
       window_event: eventRoute('window_event', r.windowEvent),
       foreground: eventRoute('foreground', r.foreground),
       vla: {
