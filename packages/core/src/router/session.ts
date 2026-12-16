@@ -2868,7 +2868,7 @@ export class DesktopSession {
    * caller that holds the foreground itself gets `retryable: false`: it starts the app with `activate`.
    */
   async open(caller: Caller, request: OpenRequest): Promise<OpenResult> {
-    if (request.expect !== undefined) validateExpectation(request.expect)
+    if (request.expect !== undefined) this.validateOpenExpectation(request.expect)
     if (request.url !== undefined) return this.openPage(caller, request)
     if (request.reuse !== undefined) throw new ScreenRefusal('bad_request', 'reuse goes with url: it says whether a page may go into a window the caller has already')
     if (request.newTab !== undefined) throw new ScreenRefusal('bad_request', 'newTab goes with url: it opens a web page in a new tab of an existing browser window')
@@ -2887,7 +2887,10 @@ export class DesktopSession {
     const bundle = await launcher.bundleOf(app)
     if (!bundle) throw await this.noSuchApp(launcher, app)
     const actionClass: ActionClass = activate ? 'act.foreground' : 'act.background'
-    await this.authorize(caller, this.actionClassFor(actionClass, bundle), { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `open ${app}`)
+    const appTarget: WindowInfo = { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }
+    await this.authorize(caller, this.actionClassFor(actionClass, bundle), appTarget, `open ${app}`)
+    const approvedEarlier = new Set<ActionClass>()
+    if (request.expect !== undefined) await this.authorizeExpect(caller, appTarget, request.expect, approvedEarlier)
     const started = this.now()
     const hosts = new Map<string, boolean>()
     const matching = (): Promise<WindowInfo[]> => this.appWindows(bundle, app, launcher, hosts, true)
@@ -2928,11 +2931,11 @@ export class DesktopSession {
       ...(!activate && (front || restored !== undefined) ? { unexpectedActivation: true as const } : {}),
       ...(restored !== undefined ? { tookFocus: true, focusRestored: restored } : {}),
     }
+    this.record('screen.open', caller, { actionClass, bundle, effect: 'ok', detail: { app, activate, windows: windows.map(w => w.window), ...activation } })
     let verification: Verification | undefined
     if (request.expect !== undefined && windows.length) {
-      verification = await this.verifyOpenExpectation(caller, windows[0]!, request.expect)
+      verification = await this.verifyOpenExpectation(caller, windows[0]!, request.expect, {}, approvedEarlier)
     }
-    this.record('screen.open', caller, { actionClass, bundle, effect: 'ok', detail: { app, activate, windows: windows.map(w => w.window), ...activation } })
     return {
       app, bundle, activated: activate, ...activation, windows, waitedMs: this.now() - started,
       ...(windows.length ? {} : { timedOut: true }), ...(running !== undefined ? { running } : {}),
@@ -2997,7 +3000,7 @@ export class DesktopSession {
     const newTab = request.newTab === true
     if (newTab && request.reuse === false) throw new ScreenRefusal('bad_request', 'newTab opens in an existing window and cannot be combined with reuse: false')
     if (request.window !== undefined && !newTab) throw new ScreenRefusal('bad_request', 'window goes with newTab: true')
-    if (request.expect !== undefined) validateExpectation(request.expect)
+    if (request.expect !== undefined) this.validateOpenExpectation(request.expect)
     const helper = this.registry.helper
     if (!helper) throw new ScreenRefusal('unavailable', 'a page is opened through the Clara Screen helper, and this session has none', { retryable: false, detail: { reason: 'open_url_unsupported' } })
     if (this.registry.surface !== 'local-macos' && !this.options.launcher) throw new ScreenRefusal('unavailable', `a page cannot be opened in a browser on the ${this.registry.surface} surface from here`)
@@ -3054,8 +3057,9 @@ export class DesktopSession {
       })
     }
     // Pre-authorize any observe classes needed by `expect` before opening the page.
+    const approvedEarlier = new Set<ActionClass>()
     if (request.expect !== undefined) {
-      await this.authorizeExpect(caller, target, request.expect)
+      await this.authorizeExpect(caller, target, request.expect, approvedEarlier)
     }
     // So does an agent that holds the foreground and holds the page back. A person's yes is not kept from one
     // call to the next, so a page that the helper refused for the hold after they said yes would have them asked
@@ -3162,14 +3166,14 @@ export class DesktopSession {
       occluded: true as const, occludedBy: opened.occludedBy ?? [],
       ...((opened.family ?? browser.family) === 'chromium' ? { note: COVERED_CHROMIUM } : {}),
     } : {}
-    let verification: Verification | undefined
-    if (request.expect !== undefined) {
-      verification = await this.verifyOpenExpectation(caller, window, request.expect, { url: address.href })
-    }
     this.record('screen.open', caller, {
       actionClass, bundle, effect: 'ok',
       detail: { app, ...host, activate, window: window.window, reused: opened.reused, ...(opened.newTab ? { newTab: true } : {}), ...(browser.running ? {} : { started: true }), ...(opened.occluded && !activate ? { occluded: true } : {}), ...activation },
     })
+    let verification: Verification | undefined
+    if (request.expect !== undefined) {
+      verification = await this.verifyOpenExpectation(caller, window, request.expect, { url: address.href, newTab: opened.newTab, tab: opened.tab }, approvedEarlier)
+    }
     return {
       app, bundle, activated: activate, ...activation, windows: [window], waitedMs: this.now() - started,
       window: window.window, url: address.href, reused: opened.reused,
@@ -3179,6 +3183,14 @@ export class DesktopSession {
       ...(browser.running ? {} : { started: true as const }),
       ...(opened.frontRestored === false ? { frontRestored: false as const } : {}),
       ...covered,
+    }
+  }
+
+  /** Validates `expect` for `open` before launching or navigating, rejecting targetless `expect.ax` up front. */
+  private validateOpenExpectation(expect: Expectation): void {
+    validateExpectation(expect)
+    if (expect.ax && !expect.ax.exactName && !expect.ax.nameContains && !expect.ax.role) {
+      throw new ScreenRefusal('bad_request', 'expect.ax needs an exactName, nameContains or role when the action has no named or ref target.')
     }
   }
 
@@ -3192,18 +3204,30 @@ export class DesktopSession {
   }
 
   /** Polls `expect` against the window produced by `open` (defaulting `waitMs` to 5000 ms for slow page loads). */
-  private async verifyOpenExpectation(caller: Caller, info: WindowInfo, expect: Expectation, meta: { url?: string } = {}): Promise<Verification> {
+  private async verifyOpenExpectation(
+    caller: Caller,
+    info: WindowInfo,
+    expect: Expectation,
+    meta: { url?: string; newTab?: boolean; tab?: OpenTabInfo } = {},
+    approvedEarlier?: Set<ActionClass>,
+  ): Promise<Verification> {
     const withBudget: Expectation = expect.waitMs === undefined ? { ...expect, waitMs: 5000 } : expect
     const hadLease = this.leases.holds(info.window, caller.id)
     const lease = hadLease ? undefined : await this.lease(caller, info.window)
     try {
-      const verify = await this.prepareVerification(caller, info, withBudget, undefined)
+      const verify = await this.prepareVerification(caller, info, withBudget, undefined, approvedEarlier)
       const verification = await verify()
       if (verification.outcome !== 'verified') {
         const refusal = IntentRouter.notVerified(verification, { what: 'open', how: meta.url ? 'open_url' : 'open' })
         throw new ScreenRefusal(refusal.code, refusal.message, {
           retryable: false,
-          detail: { ...refusal.detail, window: info.window, ...(meta.url ? { url: meta.url } : {}), verification },
+          detail: {
+            ...refusal.detail, window: info.window,
+            ...(meta.url ? { url: meta.url, pageSent: true } : {}),
+            ...(meta.newTab ? { newTab: true } : {}),
+            ...(meta.tab ? { tab: meta.tab } : {}),
+            verification,
+          },
         })
       }
       return verification
@@ -5810,9 +5834,12 @@ export class DesktopSession {
       const bar = await ax.tree({ window: info.window, fresh: true, role: 'AXTextField', maxBytes: 8192 })
       if (bar.url) return bar.url
       for (const node of parseAxText(bar.text)) {
-        const candidate = node.value ?? node.label
-        if (candidate && (/^https?:\/\//i.test(candidate) || /address|url|location/i.test(node.label))) {
-          if (node.value) return node.value
+        const candidate = node.value?.trim()
+        if (!candidate) continue
+        const looksUrl = /^https?:\/\//i.test(candidate)
+        const addressBarLabel = /\b(address|url|location|smart search)\b/i.test(node.label) && !/\b(email|e-mail|mail|street|home|shipping|billing|postal|ip)\b/i.test(node.label)
+        if (looksUrl || (addressBarLabel && /[a-z0-9-]+\.[a-z]{2,}/i.test(candidate))) {
+          return candidate
         }
       }
     } catch { /* unavailable */ }
@@ -5938,7 +5965,7 @@ export class DesktopSession {
               } else {
                 const url = await this.observeWindowUrl(info)
                 const want = win.urlContains.trim().toLowerCase()
-                settle('urlContains', url === undefined ? 'failed' : url.toLowerCase().includes(want) ? 'verified' : 'failed', 'read_failed')
+                settle('urlContains', url === undefined ? 'inconclusive' : url.toLowerCase().includes(want) ? 'verified' : 'failed', 'no_url')
               }
             }
             if (win.dialog !== undefined) {
@@ -6547,9 +6574,11 @@ export class DesktopSession {
           try {
             result = await dispatchNative(points)
           } catch (actError) {
-            // Safe stale-ref auto-re-resolve: only when the first action was definitely unsent, single-ref target,
-            // no explicit generation pin, and a fresh whole in-view read finds one unique new ref by role and label.
-            const oldRef = resolved && 'ref' in resolved && !to && !path ? resolved.ref : undefined
+            // Safe stale-ref auto-re-resolve: only when the first action was definitely unsent, single-ref target
+            // without a container `within` scope, no explicit generation pin, and a fresh whole in-view read finds
+            // one unique new ref by role and label.
+            const targetHadWithin = isObject(target) && 'within' in target && (target as Record<string, unknown>).within !== undefined
+            const oldRef = !targetHadWithin && resolved && 'ref' in resolved && !to && !path ? resolved.ref : undefined
             const recovered = oldRef && !sentSoFar()
               ? await this.tryReResolveStaleRef(caller, info, oldRef, actError, { pinnedGeneration: rest.generation !== undefined }).catch(() => undefined)
               : undefined

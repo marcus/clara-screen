@@ -6,7 +6,7 @@ import { PolicyEngine } from '../src/policy/index.ts'
 import { DesktopSession } from '../src/router/index.ts'
 import type { AddressProbe, AppLauncher } from '../src/router/index.ts'
 import { ScreenRefusal } from '../src/types.ts'
-import type { Caller } from '../src/types.ts'
+import type { AuditEntry, Caller } from '../src/types.ts'
 
 const alice: Caller = { id: 'agent-a', name: 'Agent A', colour: '#e55' }
 
@@ -466,4 +466,176 @@ test('open expect requires observe.ax when waiting on URL, heading, or dialog', 
     session.open(alice, { url: 'https://example.com/', expect: { window: { urlContains: 'example.com' } } }),
     { code: 'policy_denied' },
   )
+})
+
+// 5. Regression guards from review R1
+
+test('CDP routes skip targets with within scope so scoped intents never fall back to a global page click', async () => {
+  const cdpCalls: string[] = []
+  const fakeCdp = {
+    locate: async () => { cdpCalls.push('locate'); return { x: 100, y: 100, role: 'button', name: 'Add to cart' } },
+    click: async () => { cdpCalls.push('click') },
+    pageInfo: async () => ({ url: 'https://shop.example/search', title: 'Shop' }),
+    isHealthy: () => true,
+  } as any
+  const { client } = makeFakeHelper((op, p) => {
+    if (op === 'windows') return { ok: true, windows: [safariWindow(42, 'Shop')] }
+    if (op === 'window_info') return { ok: true, window: safariWindow(42, 'Shop') }
+    if (op === 'ax_tree') {
+      if (p.within === 'Organic Greek Yogurt') {
+        return { ok: true, window: 42, text: 'e21 AXButton "Add to cart" press', refs: 1, truncated: false, generation: 1 }
+      }
+      return { ok: true, window: 42, text: 'e21 AXButton "Add to cart" press\ne31 AXButton "Add to cart" press', refs: 2, truncated: false, generation: 1 }
+    }
+    if (op === 'act') {
+      throw refusalFromHelper({ ok: false, error: 'failed', detail: 'AX press unsupported on this control', retryable: false, input_sent: false })
+    }
+    return { ok: true }
+  })
+  const registry = new CapabilityRegistry({ helper: client })
+  registry.attachCdp(fakeCdp, { window: 42 })
+  const session = new DesktopSession({ registry })
+
+  // Auto mode: AX fails unsent -> CDP MUST be skipped (never click globally on the page).
+  const autoRes = await session.intent(alice, {
+    verb: 'click', window: 42, target: { name: 'Add to cart', role: 'button', within: 'Organic Greek Yogurt' },
+  })
+  assert.equal(cdpCalls.length, 0, 'CDP must not be called for a within-scoped target')
+  assert.ok(autoRes.skipped.some(s => s.backend === 'cdp' && /within/.test(s.reason)))
+
+  // Explicit strategy cdp: must skip/refuse with within reason and never call CDP.
+  const cdpRes = await session.intent(alice, {
+    verb: 'click', window: 42, strategy: 'cdp', target: { name: 'Add to cart', role: 'button', within: 'Organic Greek Yogurt' },
+  })
+  assert.equal(cdpRes.ok, false)
+  assert.equal(cdpCalls.length, 0)
+  assert.ok(cdpRes.skipped.some(s => s.backend === 'cdp' && /within/.test(s.reason)))
+})
+
+test('stale-ref auto-re-resolve never drops within scope and refuses when an offscreen duplicate exists', async () => {
+  // Part A: scoped act hits stale_ref -> must NOT retry unscoped across the whole window.
+  let actCount = 0
+  const scoped = makeFakeHelper((op, p) => {
+    if (op === 'windows') return { ok: true, windows: [safariWindow(42, 'Shop')] }
+    if (op === 'window_info') return { ok: true, window: safariWindow(42, 'Shop') }
+    if (op === 'ax_tree') {
+      if (p.within === 'Organic Greek Yogurt') {
+        return { ok: true, window: 42, text: 'e21 AXButton "Add to cart" press', refs: 1, truncated: false, generation: 1 }
+      }
+      // Unscoped whole-window read shows a DIFFERENT product's Add to cart as the only visible match!
+      return { ok: true, window: 42, text: 'e99 AXButton "Add to cart" press', refs: 1, truncated: false, generation: 2 }
+    }
+    if (op === 'act') {
+      actCount++
+      throw refusalFromHelper({ ok: false, error: 'stale_ref', detail: 'e21 is no longer in the window', retryable: true, input_sent: false })
+    }
+    return { ok: true }
+  })
+  const scopedSession = new DesktopSession({ registry: new CapabilityRegistry({ helper: scoped.client }) })
+  await assert.rejects(
+    scopedSession.act(alice, { window: 42, act: 'press', target: { name: 'Add to cart', role: 'button', within: 'Organic Greek Yogurt' } }),
+    { code: 'stale_ref' },
+  )
+  assert.equal(actCount, 1, 'scoped act must not retry unscoped after stale_ref')
+
+  // Part B: unscoped ref act where viewport has 1 match (e99) and offscreen: true hides another duplicate (e12).
+  let dupActCount = 0
+  const dup = makeFakeHelper((op, p) => {
+    if (op === 'windows') return { ok: true, windows: [safariWindow(42, 'Shop')] }
+    if (op === 'window_info') return { ok: true, window: safariWindow(42, 'Shop') }
+    if (op === 'ax_tree') {
+      if (!p.exact_name) {
+        return { ok: true, window: 42, text: 'e12 AXButton "Add to cart" press', refs: 1, truncated: false, generation: 1 }
+      }
+      if (p.offscreen) {
+        return { ok: true, window: 42, text: 'e12 AXButton "Add to cart" press offscreen\ne99 AXButton "Add to cart" press', refs: 2, truncated: false, offscreen: 1, generation: 2 }
+      }
+      return { ok: true, window: 42, text: 'e99 AXButton "Add to cart" press', refs: 1, truncated: false, offscreen: 1, generation: 2 }
+    }
+    if (op === 'act') {
+      dupActCount++
+      throw refusalFromHelper({ ok: false, error: 'stale_ref', detail: 'e12 is no longer in the window', retryable: true, input_sent: false })
+    }
+    return { ok: true }
+  })
+  const dupSession = new DesktopSession({ registry: new CapabilityRegistry({ helper: dup.client }) })
+  await dupSession.ax(alice, { window: 42 })
+  await assert.rejects(dupSession.act(alice, { window: 42, act: 'press', target: { ref: 'e12' } }), { code: 'stale_ref' })
+  assert.equal(dupActCount, 1, 'must not auto-re-resolve when an offscreen duplicate exists')
+})
+
+test('open expect validates targetless expect.ax up front and audits the open even when expect fails', async () => {
+  const audits: AuditEntry[] = []
+  const { client, calls } = makeFakeHelper((op) => {
+    if (op === 'windows') return { ok: true, windows: [safariWindow(42, 'Still Loading')] }
+    if (op === 'window_info') return { ok: true, window: safariWindow(42, 'Still Loading') }
+    if (op === 'browser_info') return { ok: true, family: 'safari', running: true, pid: 100, launched: true }
+    if (op === 'open_url_guard') return { ok: true }
+    if (op === 'open_url') {
+      return {
+        ok: true,
+        window: safariWindow(42, 'Still Loading'),
+        reused: true,
+        new_tab: true,
+        tab: { index: 2, count: 2, url: 'https://example.com/slow', title: 'Still Loading', selected: true },
+        family: 'safari',
+      }
+    }
+    if (op === 'ax_tree') return { ok: true, window: 42, text: 'e1 AXStaticText "Loading..."', refs: 1, truncated: false, generation: 1 }
+    return { ok: true }
+  })
+  const session = new DesktopSession({
+    registry: new CapabilityRegistry({ helper: client }),
+    launcher: fakeLauncher,
+    addressProbe: PROBE,
+    audit: { record: entry => { audits.push(entry) } },
+  })
+
+  // Targetless expect.ax must fail up front BEFORE any open_url is sent.
+  await assert.rejects(
+    session.open(alice, { url: 'https://example.com/slow', expect: { ax: { exists: true } } }),
+    { code: 'bad_request' },
+  )
+  assert.equal(calls.filter(c => c.op === 'open_url').length, 0)
+
+  // Failed open expect still writes the screen.open audit entry and returns window/newTab/tab/pageSent in detail.
+  let thrown: unknown
+  try {
+    await session.open(alice, {
+      url: 'https://example.com/slow',
+      newTab: true,
+      window: 42,
+      expect: { heading: 'Never Appears', waitMs: 60 },
+    })
+  } catch (e) { thrown = e }
+  assert.ok(thrown instanceof ScreenRefusal)
+  assert.equal(thrown.detail?.window, 42)
+  assert.equal(thrown.detail?.newTab, true)
+  assert.equal(thrown.detail?.pageSent, true)
+  assert.deepEqual((thrown.detail?.tab as any)?.index, 2)
+  assert.ok(audits.some(a => a.event === 'screen.open' && a.effect === 'ok' && a.detail?.window === 42 && a.detail?.newTab === true))
+})
+
+test('observeWindowUrl ignores Email address form fields and reports inconclusive when no URL is readable', async () => {
+  const { client } = makeFakeHelper((op, p) => {
+    if (op === 'windows') return { ok: true, windows: [safariWindow(42, 'Sign In')] }
+    if (op === 'window_info') return { ok: true, window: safariWindow(42, 'Sign In') }
+    if (op === 'ax_tree') {
+      if (p.role === 'AXWebArea') return { ok: true, window: 42, text: 'e1 AXWebArea "Sign In"', refs: 1, truncated: false, generation: 1 }
+      if (p.role === 'AXTextField') return { ok: true, window: 42, text: 'e2 AXTextField "Email address" value="alice@shop.example"', refs: 1, truncated: false, generation: 1 }
+      return { ok: true, window: 42, text: 'e1 AXWebArea "Sign In"\ne2 AXTextField "Email address" value="alice@shop.example"', refs: 2, truncated: false, generation: 1 }
+    }
+    if (op === 'act') return { ok: true, method_used: 'ax', effect: 'changed' }
+    return { ok: true }
+  })
+  const session = new DesktopSession({ registry: new CapabilityRegistry({ helper: client }) })
+  const res = await session.act(alice, {
+    window: 42,
+    act: 'press',
+    target: { ref: 'e2' },
+    expect: { window: { urlContains: 'shop.example' }, waitMs: 50 },
+  })
+  assert.equal(res.verification?.outcome, 'inconclusive')
+  assert.equal(res.verification?.checks.urlContains, 'inconclusive')
+  assert.equal(res.verification?.reason, 'no_url')
 })

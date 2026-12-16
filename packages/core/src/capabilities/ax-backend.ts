@@ -1070,7 +1070,7 @@ export class AxBackend implements CapabilityBackend {
    */
   async again(window: number, role: string, label: string, options: { inViewOnly?: boolean } = {}): Promise<{ ref: string } | { gone: true } | undefined> {
     const like = normaliseRole(role)
-    const read = async (offscreen: boolean): Promise<{ refs: string[]; outside: boolean } | undefined> => {
+    const read = async (offscreen: boolean): Promise<{ matches: AxNode[]; outside: boolean } | undefined> => {
       const reply = await this.helper.axTree({ window, role, ...(label ? { exactName: label } : {}), fresh: true, maxBytes: 65536, ...(offscreen ? { offscreen: true } : {}) })
       if (reply.window !== window || reply.truncated || reply.raw.cached || reply.raw.timed_out || Number(reply.raw.omitted) > 0 || !Number.isInteger(reply.raw.refs)) return undefined
       if (reply.noPage) return undefined
@@ -1078,12 +1078,26 @@ export class AxBackend implements CapabilityBackend {
       if (nodes.length < reply.refs) return undefined
       // By name the helper keeps the elements whose whole label it is. A read for a role alone lists every element
       // of that role, and the ones with no label are picked out here.
-      return { refs: nodes.filter(n => normaliseRole(n.role) === like && (label !== '' || n.label === '')).map(n => n.ref), outside: Boolean(reply.offscreen) }
+      return { matches: nodes.filter(n => normaliseRole(n.role) === like && (label !== '' || n.label === '')), outside: Boolean(reply.offscreen) }
     }
     let seen = await read(false)
-    if (!options.inViewOnly && seen && !seen.refs.length && seen.outside) seen = await read(true)
-    if (!seen || seen.refs.length > 1) return undefined
-    if (seen.refs.length) return { ref: seen.refs[0]! }
+    if (!seen || seen.matches.length > 1) return undefined
+    if (options.inViewOnly) {
+      if (seen.matches.length === 1) {
+        // When elements were left out of view, confirm there is no offscreen duplicate of the same (role, label)
+        // before auto-re-resolving (e.g. a scrolled-off product card's identical "Add to cart" button).
+        if (seen.outside) {
+          const all = await read(true)
+          if (!all || all.matches.length !== 1 || all.matches[0]!.offscreen) return undefined
+          return { ref: all.matches[0]!.ref }
+        }
+        return { ref: seen.matches[0]!.ref }
+      }
+      return !seen.outside && this.helper.port.state().hello?.capabilities?.ax_offscreen === true ? { gone: true } : undefined
+    }
+    if (!seen.matches.length && seen.outside) seen = await read(true)
+    if (!seen || seen.matches.length > 1) return undefined
+    if (seen.matches.length) return { ref: seen.matches[0]!.ref }
     return !seen.outside && this.helper.port.state().hello?.capabilities?.ax_offscreen === true ? { gone: true } : undefined
   }
 

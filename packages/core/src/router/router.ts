@@ -705,7 +705,8 @@ export class IntentRouter {
       // Safe stale-ref auto-re-resolve: when an explicit ref went stale after a DOM re-render and ZERO input was sent,
       // recover automatically once if the target re-resolves to a unique fresh in-view match by role and label.
       if (!outcome.ok && outcome.code === 'stale_ref' && !sentBefore(thrownError) && !said() && !reResolved && ctx.reResolveRef
-          && 'target' in intent && typeof intent.target === 'object' && intent.target !== null && typeof intent.target.ref === 'string') {
+          && 'target' in intent && typeof intent.target === 'object' && intent.target !== null && typeof intent.target.ref === 'string'
+          && intent.target.within === undefined) {
         const oldRef = intent.target.ref
         const recovered = await ctx.reResolveRef({ window: intent.window, ref: oldRef, error: thrownError }).catch(() => undefined)
         if (recovered && recovered.ref !== oldRef) {
@@ -1519,7 +1520,9 @@ export class IntentRouter {
       },
       cdp: {
         step: 'cdp',
-        skip: () => this.noCdp(window) ?? (t.selector || words(t) || t.point ? undefined : { reason: 'cdp needs a selector, text or a point', code: 'bad_request' }),
+        skip: () => this.noCdp(window)
+          ?? (t.within !== undefined ? { reason: 'cdp does not support within container scoping', code: 'bad_request' as const } : undefined)
+          ?? (t.selector || words(t) || t.point ? undefined : { reason: 'cdp needs a selector, text or a point', code: 'bad_request' }),
         run: async () => {
           const cdp = r.cdpFor(window)!
           const [query] = await this.cdpQueries(window, ctx, t)
@@ -1557,7 +1560,9 @@ export class IntentRouter {
     return {
       cdp: {
         step: 'cdp',
-        skip: () => this.noCdp(window) ?? (aim(from) && aim(to) ? undefined : { reason: 'cdp needs a selector, text or a point for both ends', code: 'bad_request' }),
+        skip: () => this.noCdp(window)
+          ?? (from.within !== undefined || to.within !== undefined ? { reason: 'cdp does not support within container scoping', code: 'bad_request' as const } : undefined)
+          ?? (aim(from) && aim(to) ? undefined : { reason: 'cdp needs a selector, text or a point for both ends', code: 'bad_request' }),
         run: async () => {
           const cdp = r.cdpFor(window)!
           const [start, end] = await this.cdpQueries(window, ctx, from, to)
@@ -2046,7 +2051,9 @@ export class IntentRouter {
       },
       cdp: {
         step: 'cdp',
-        skip: () => this.noCdp(window) ?? (t.selector || words(t) || t.point ? undefined : { reason: 'cdp needs a selector, text or a point', code: 'bad_request' }),
+        skip: () => this.noCdp(window)
+          ?? (t.within !== undefined ? { reason: 'cdp does not support within container scoping', code: 'bad_request' as const } : undefined)
+          ?? (t.selector || words(t) || t.point ? undefined : { reason: 'cdp needs a selector, text or a point', code: 'bad_request' }),
         run: async () => {
           const cdp = r.cdpFor(window)!
           const [query] = await this.cdpQueries(window, ctx, t)
@@ -2545,7 +2552,11 @@ export class IntentRouter {
           return this.acted(shown, { found: true, steps: 0, ref: node.ref, ...(node.offscreen ? { offscreen: true } : {}) })
         },
       },
-      cdp: { step: 'cdp', skip: () => needsText ?? this.noCdp(window), run: () => cdpLoop(r.cdpFor(window)!, true) },
+      cdp: {
+        step: 'cdp',
+        skip: () => needsText ?? this.noCdp(window) ?? (container?.within !== undefined ? { reason: 'cdp does not support within container scoping', code: 'bad_request' as const } : undefined),
+        run: () => cdpLoop(r.cdpFor(window)!, true),
+      },
       window_event: eventRoute('window_event', r.windowEvent),
       foreground: eventRoute('foreground', r.foreground),
       vla: {

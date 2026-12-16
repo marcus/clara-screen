@@ -296,15 +296,21 @@ final class MacBrowserScripting: BrowserScripting {
       $0.setParam(atEnd, forKeyword: Term.insertionLoc)
       $0.setParam(properties, forKeyword: Term.properties)
     }
+    // Once `make` returned, the tab exists in the browser. Any follow-up error selecting or reading it
+    // must never throw `.refused` (which would falsely report that the window is unchanged); instead
+    // leave selection confirmation to `verifySelectedTab` (which fails as `new_tab_unconfirmed`).
     let count = try? tabCount(pid: pid, family: family, window: w)
     var madeIndex: Int?
+    var selectedOk = false
     if let made {
       if family == .safari {
         // Safari creates the new tab behind the current one unless current tab is updated to it.
-        let current = try property(Term.safariCurrentTab, of: w)
-        _ = try send(Term.set, to: pid, timeout: 4) {
-          $0.setParam(current, forKeyword: Term.direct)
-          $0.setParam(made, forKeyword: Term.data)
+        if let current = try? property(Term.safariCurrentTab, of: w),
+           (try? send(Term.set, to: pid, timeout: 4) {
+             $0.setParam(current, forKeyword: Term.direct)
+             $0.setParam(made, forKeyword: Term.data)
+           }) != nil {
+          selectedOk = true
         }
         if let idxProp = try? property(Term.index, of: made),
            let got = try? send(Term.get, to: pid, timeout: 3, { $0.setParam(idxProp, forKeyword: Term.direct) }),
@@ -313,17 +319,19 @@ final class MacBrowserScripting: BrowserScripting {
         }
       } else {
         if let count, count > 0 {
-          let activeIdx = try property(Term.activeTabIndex, of: w)
-          _ = try? send(Term.set, to: pid, timeout: 3) {
-            $0.setParam(activeIdx, forKeyword: Term.direct)
-            $0.setParam(NSAppleEventDescriptor(int32: Int32(count)), forKeyword: Term.data)
+          if let activeIdx = try? property(Term.activeTabIndex, of: w),
+             (try? send(Term.set, to: pid, timeout: 3) {
+               $0.setParam(activeIdx, forKeyword: Term.direct)
+               $0.setParam(NSAppleEventDescriptor(int32: Int32(count)), forKeyword: Term.data)
+             }) != nil {
+            selectedOk = true
           }
           madeIndex = count
         }
       }
     }
     if let idx = madeIndex ?? count, idx > 0 {
-      return TabInfo(index: idx, count: count, url: url, title: nil, selected: true)
+      return TabInfo(index: idx, count: count, url: url, title: nil, selected: selectedOk)
     }
     return nil
   }
