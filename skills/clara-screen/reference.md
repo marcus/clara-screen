@@ -1,6 +1,6 @@
 # Agent reference
 
-The on-demand companion to the `clara-screen` skill (`skills/clara-screen/SKILL.md`). The skill holds the workflow. This page holds the rules an agent reaches for when a reply surprises it: what a refusal means, and what to send next. How each rule is enforced is in [architecture.md](architecture.md). Permissions are in [security-and-policy.md](security-and-policy.md), OCR in [read-text.md](read-text.md), the pointer model in [vla-dexter.md](vla-dexter.md) and the clipboard in [clipboard.md](clipboard.md).
+The on-demand companion to the `clara-screen` skill, installed beside its `SKILL.md`. The skill holds the workflow. This page holds the rules an agent reaches for when a reply surprises it: what a refusal means, and what to send next. How each rule is enforced is in [architecture.md](https://github.com/marcus/clara-screen/blob/main/docs/architecture.md). Permissions are in [security-and-policy.md](https://github.com/marcus/clara-screen/blob/main/docs/security-and-policy.md), OCR in [read-text.md](https://github.com/marcus/clara-screen/blob/main/docs/read-text.md), the pointer model in [vla-dexter.md](https://github.com/marcus/clara-screen/blob/main/docs/vla-dexter.md) and the clipboard in [clipboard.md](https://github.com/marcus/clara-screen/blob/main/docs/clipboard.md).
 
 ## Refusals by reason
 
@@ -16,7 +16,7 @@ Read `sent` first, then `error.detail.reason`, then `retryable`. A count in `typ
 | `write_ignored` | A write the control ignored | Use the method or action the message names. |
 | `secure_field` | Nothing, or `typedChars` into a password field | Do not resend. Read the window; type into a password field only by its ref, and only when meant. |
 | `focus_elsewhere` | Nothing (`retryable: true`), or one click (`focusClick: true`) | Retry with `foreground`; after a click, read first. From `foreground` too: use `method: "ax"` or `set_value`. |
-| `focus_refused` | Nothing | Click the element, then send keys with no target. |
+| `focus_refused` | Nothing | Click the element, then send keys with no target. For a text field, `method: "ax"` or `set_value` needs no keyboard focus. |
 | `focus_unknown` | Nothing with `retryable: true` | Send again. With counts, read and send the rest. |
 | `takes_front` | Nothing | A WebKit page behind others. Click the field and resend, or use `foreground`. Intents switch route themselves. |
 | `no_text_focus` | Nothing | The keyboard is on a browser's page frame. Name the field by ref or click in the page. |
@@ -94,7 +94,7 @@ Name a step with `"as": "w"`. Later steps take:
 ]}
 ```
 
-A binding that names nothing or several fails its step with `candidates` and sends nothing. Keys and text with no target are not taken in a bound window. There is no arithmetic or condition: read and decide in a second call. Details: [Batch bindings](architecture.md#batch-bindings).
+A binding that names nothing or several fails its step with `candidates` and sends nothing. Keys and text with no target are not taken in a bound window. There is no arithmetic or condition: read and decide in a second call. Details: [Batch bindings](https://github.com/marcus/clara-screen/blob/main/docs/architecture.md#batch-bindings).
 
 ## Dropdowns
 
@@ -102,7 +102,7 @@ A binding that names nothing or several fails its step with `candidates` and sen
 - `options_unread`: the list could not be tied to the control or read whole. Open it, read the window, press the option by ref.
 - `nothing_listed`: the text went into the field and nothing matched. Read the control or send another text.
 - `delivery_unknown`: the option may have been chosen. Read before choosing again. `closed: false`: a list may still be open.
-- More: [Choose in a dropdown](architecture.md#choose-in-a-dropdown).
+- More: [Choose in a dropdown](https://github.com/marcus/clara-screen/blob/main/docs/architecture.md#choose-in-a-dropdown).
 
 ## Menus and status items
 
@@ -110,7 +110,7 @@ A binding that names nothing or several fails its step with `candidates` and sen
 - A disabled item is `needs_foreground` in the background. In front it is checked again; `validated: true` means the app itself disabled it.
 - A menu that fills only when open: press its opener by ref, read with `desktop_ax` (`menubar: true`, `fresh: true`, `ref`), press the entry by ref. Do this within your lease (a minute after your last act over MCP), or hold the foreground with `desktop_lease` (`hold`, `window: "foreground"`). The CLI releases after each command, so use two batches there.
 - Status items: `desktop_windows` `app: "Window Server"`, title `"Menubar"`; `desktop_ax` with `query` for the app or icon; press by ref; read its menu in the same window with `ref` and `fresh: true`.
-- More: [A menu that an act opened](architecture.md#a-menu-that-an-act-opened).
+- More: [A menu that an act opened](https://github.com/marcus/clara-screen/blob/main/docs/architecture.md#a-menu-that-an-act-opened).
 
 ## Web pages
 
@@ -119,11 +119,11 @@ A binding that names nothing or several fails its step with `candidates` and sen
 - `url_scheme_refused`, `url_host_refused`: never look for another way to that address. `no_automation`: only a person can allow it; say so. `open_url_unconfirmed`: a window may have opened and is not yours; do not open again, list windows and tell the person.
 - A JavaScript dialog blocks the page: answer with `desktop_act` `act: "dialog"`, `name` `accept` or `dismiss`. With `axWithheld` and no `message`, do not guess the question: ask the person.
 - `borrowFocus: true` lets a plain click or press by ref use focus and a key behind other apps, as a foreground act.
-- More: [Open a page](architecture.md#open-a-page), [Clicks in web content](architecture.md#clicks-in-web-content).
+- More: [Open a page](https://github.com/marcus/clara-screen/blob/main/docs/architecture.md#open-a-page), [Clicks in web content](https://github.com/marcus/clara-screen/blob/main/docs/architecture.md#clicks-in-web-content).
 
 ## Pointer model
 
-Give `desktop_vla` a tight `roi` in window points (aim for 2x magnification), keep landmarks and both drag ends inside, and exclude forbidden controls. Presses outside `effectiveRoi` are blocked. Describe landmarks in words, never coordinates. Setup: [vla-dexter.md](vla-dexter.md).
+Give `desktop_vla` a tight `roi` in window points (aim for 2x magnification), keep landmarks and both drag ends inside, and exclude forbidden controls. Presses outside `effectiveRoi` are blocked. Describe landmarks in words, never coordinates. Setup: [vla-dexter.md](https://github.com/marcus/clara-screen/blob/main/docs/vla-dexter.md).
 
 ## Results
 

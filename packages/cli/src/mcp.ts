@@ -355,7 +355,7 @@ export const MAX_ORIENT_OTHERS = 8
  */
 export const ORIENT_LOOK_BYTES = 512
 
-const AS_POINT_TARGET = { ...POINT_TARGET, description: 'As target: an object. Or the same as a string: "ref:e12".' }
+const AS_POINT_TARGET = { ...POINT_TARGET, description: 'As target: {ref}, {point:{x,y}} or {shot,x,y}. Or the same as a string: "ref:e12".' }
 const WAIT = { type: 'integer', minimum: 0, maximum: 30000 }
 const BOOL = { type: 'boolean' }
 const VLA_CONTROLS = {
@@ -379,9 +379,9 @@ const EXPECT = {
   type: 'object', additionalProperties: false, anyOf: [{ required: ['ax'] }, { required: ['window'] }, { required: ['heading'] }, { required: ['visual'] }],
   description: 'Check: give ax, window, heading, visual, or a combination.',
   properties: {
-    waitMs: WAIT,
-    heading: { type: 'string' },
-    ax: { type: 'object', additionalProperties: false, minProperties: 1,
+    waitMs: { ...WAIT, description: 'Default 1000; 5000 on open.' },
+    heading: { type: 'string', description: 'Heading text, any case.' },
+    ax: { type: 'object', additionalProperties: false, minProperties: 1, description: 'Default: the action target.',
       properties: { exactName: { type: 'string' }, nameContains: { type: 'string' }, role: { type: 'string' }, value: { type: ['string', 'number', 'boolean'], description: 'Text, or a number or true/false.' },
         valueChanged: BOOL, focused: BOOL, selected: BOOL, exists: BOOL } },
     window: { type: 'object', additionalProperties: false, minProperties: 1,
@@ -463,7 +463,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   },
   {
     name: 'desktop_window',
-    description: 'Move, resize, close, minimize or restore a native window in the background, in global points from the main display\'s top left. ok false: the app adjusted the frame, or a close asked first (see windows).',
+    description: 'Move, resize, close, minimize or restore a native window in the background. Give action alone, or a frame or display, in global points from the main display\'s top left. ok false: the app adjusted the frame, or a close asked first (see windows).',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: {
       window: { type: 'integer', minimum: 1 },
       action: { type: 'string', enum: [...WINDOW_ACTIONS] },
@@ -477,7 +477,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   },
   {
     name: 'desktop_look',
-    description: 'Screenshot a window: shot id, path, image. Prefer desktop_ax: pixels can be stale, and occluded windows frozen. Aim at pixels with shot:<id>:x,y.',
+    description: 'Screenshot a window: shot id, path, image. Prefer desktop_ax: pixels can be stale, and an occluded window\'s may be frozen. Aim at pixels with shot:<id>:x,y.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, out: { type: 'string' }, edge: { type: 'integer', description: 'Longest side in pixels (default 1280).' }, crop: { description: 'Window points {x, y, width, height} or "x,y,w,h"; or a look\'s pixels {shot, x, y, width, height} or "shot:<id>:x,y,w,h".', anyOf: [{ type: 'object' }, { type: 'string' }] }, quality: { type: 'number' }, annotate: { type: 'boolean', description: 'Draw refs on it (ax, or axWithheld).' }, image: { type: 'boolean' } } },
   },
   {
@@ -502,7 +502,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
         mods: { type: 'array', items: { type: 'string' } },
         borrowFocus: { type: 'boolean', description: 'Plain click or press on a ref: allow the focus-and-key way behind other apps (not_in_front) as a foreground act.' },
         text: { type: 'string' }, keys: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'One combo per item: ["cmd+a","delete"]. A string is a list of one.' }, name: { type: 'string', description: 'dialog: accept or dismiss. action: an element action or a state verb (check, uncheck, expand, collapse, select, clear, scroll_to), already: true when it was so. select is not a dropdown option: use choose.' },
-        dialog: { type: 'string', enum: [...DIALOG_KINDS] },
+        dialog: { type: 'string', enum: [...DIALOG_KINDS], description: 'The kind answered; another open: dialog_changed.' },
         dx: { type: 'number' }, dy: { type: 'number' }, unit: { type: 'string', enum: ['line', 'pixel'] }, confirm: { type: 'boolean' }, sensitive: { type: 'boolean' },
         generation: { type: 'integer', description: 'From the read the target came from: stale_generation after a resize.' },
         settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Before reading the effect (default 200). Not over CDP.' },
@@ -519,7 +519,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   {
     name: 'desktop_open',
     description: 'Start an app (behind, unless activate) and wait for its windows. With url: open the page in a browser window of your own. Refusals: user_active, busy foreground_held, window_cap, url_scheme_refused, url_host_refused, no_automation, open_url_unconfirmed (never open again).',
-    inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'Name, its bundle id or the full path of its bundle. With url: the browser (Safari).' }, url: { type: 'string', description: 'http or https.' }, reuse: { type: 'boolean', description: 'false: a new window.' }, newTab: { type: 'boolean', description: 'With url: a new tab.' }, window: { type: 'integer', minimum: 0, description: 'With newTab: that window.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer' }, expect: EXPECT } },
+    inputSchema: { type: 'object', additionalProperties: false, properties: { app: { type: 'string', description: 'Name, its bundle id or the full path of its bundle. With url: the browser (Safari).' }, url: { type: 'string', description: 'http or https.' }, reuse: { type: 'boolean', description: 'false: a new window.' }, newTab: { type: 'boolean', description: 'With url: a new tab.' }, window: { type: 'integer', minimum: 0, description: 'With newTab: that window.' }, activate: { type: 'boolean' }, timeoutMs: { type: 'integer', description: 'Default 8000.' }, expect: EXPECT } },
   },
   {
     name: 'desktop_quit',
@@ -590,9 +590,9 @@ export const TOOL_TABLE: readonly ToolDef[] = [
       properties: {
         window: WINDOW,
         goal: { type: 'string' },
-        maxSteps: { type: 'integer', minimum: 1, maximum: 25 },
-        threshold: { type: 'number', minimum: 0.01, maximum: 1 },
-        includeShot: { type: 'boolean' },
+        maxSteps: { type: 'integer', minimum: 1, maximum: 25, description: 'Default 8.' },
+        threshold: { type: 'number', minimum: 0.01, maximum: 1, description: 'Default 0.8.' },
+        includeShot: { type: 'boolean', description: 'Default auto: a picture when AX is sparse.' },
         settleMs: { type: 'integer', minimum: 0, maximum: 2000 },
         model: { type: 'string' },
         localOnly: { type: 'boolean' },
@@ -607,8 +607,8 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   },
   {
     name: 'desktop_policy',
-    description: 'show your profile and app rules, list profiles, or check an action class.',
-    inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['show', 'profiles', 'check'] }, actionClass: { type: 'string', enum: [...ACTION_CLASSES] }, window: { type: 'integer' }, bundle: { type: 'string' }, userActive: { type: 'boolean' }, caller: { type: 'string' }, trustTier: { type: 'string' } } },
+    description: 'Show your profile and app rules, list profiles, or check an action class.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['show', 'profiles', 'check'] }, actionClass: { type: 'string', enum: [...ACTION_CLASSES] }, window: { type: 'integer', description: 'With check: this window; omit bundle and userActive.' }, bundle: { type: 'string' }, userActive: { type: 'boolean' }, caller: { type: 'string' }, trustTier: { type: 'string' } } },
   },
 ]
 

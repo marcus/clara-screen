@@ -5,7 +5,7 @@ description: Use Clara Screen to inspect or drive macOS windows through desktop_
 
 # Clara Screen
 
-Drive macOS windows from the background (CLI: `clara-screen`). Edge cases: the repo's `docs/reference.md`, then `architecture.md`, `security-and-policy.md`, `read-text.md`, `vla-dexter.md`.
+Drive macOS windows from the background (CLI: `clara-screen`). Edge cases and refusals: [reference.md](reference.md), beside this file. Mechanics: [the docs](https://github.com/marcus/clara-screen/tree/main/docs).
 
 ## Four ways to see, cheapest first
 

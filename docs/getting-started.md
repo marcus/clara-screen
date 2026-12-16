@@ -70,7 +70,7 @@ clara-screen install-skill --dry-run
 clara-screen install-skill
 ```
 
-`--list` checks all four locations. `--dry-run` previews the paths and actions. Neither writes files. By default the installer looks for `~/.claude`, `~/.codex`, `~/.cursor` and `~/.agents`. It writes `skills/clara-screen/SKILL.md` under each existing directory, or under `~/.agents` if none exist.
+`--list` checks all four locations. `--dry-run` previews the paths and actions. Neither writes files. By default the installer looks for `~/.claude`, `~/.codex`, `~/.cursor` and `~/.agents`. It writes `skills/clara-screen/SKILL.md` and its `reference.md` under each existing directory, or under `~/.agents` if none exist.
 
 Use `--harness claude,codex` to choose destinations or `--all` for all four. Rerun after upgrades to update unedited copies. The installer checks a saved checksum and reports local edits as `skipped`. To replace a local copy intentionally, use `--harness` with `--force`.
 

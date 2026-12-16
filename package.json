@@ -30,6 +30,7 @@
     "dist/cli/src/*.js",
     "dist/cli/src/*.d.ts",
     "skills/clara-screen/SKILL.md",
+    "skills/clara-screen/reference.md",
     "docs/*.md",
     "!docs/oss-readiness.md",
     "SECURITY.md",
