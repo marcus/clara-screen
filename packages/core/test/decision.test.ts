@@ -890,8 +890,8 @@ test('Eval optimizations: deduplicated AX payload, passive readout split, and ad
     'e1 AXWindow "Calculator"',
     '  e2 AXStaticText "Display" value="42"',
     '  e3 AXButton "7" press (10,10 40x30)',
-    '  e4 AXButton "8" press (60,10 40x30)',
-    '  e5 AXButton "9" press (110,10 40x30)',
+    '  e4 AXRow "Appearance" selected level=1 (10,40 120x24)',
+    '  e5 AXButton "9" disabled press (110,10 40x30)',
     '  e6 AXButton "Multiply" press (160,10 40x30)',
     '  e7 AXButton "Equals" press (210,10 40x30)',
   ].join('\n')
@@ -957,6 +957,10 @@ test('Eval optimizations: deduplicated AX payload, passive readout split, and ad
     const critKeys = Object.keys(firstReq.questions.target_ref?.criteria ?? {})
     assert.equal(critKeys.includes('e2'), false, 'passive AXStaticText must not pollute target_ref criteria')
     assert.equal(critKeys.includes('e3'), true)
+    assert.match(firstReq.questions.target_ref?.criteria?.e4 ?? '', /\bselected\b.*\blevel=1\b/)
+    assert.match(firstReq.questions.target_ref?.criteria?.e5 ?? '', /\bdisabled\b/)
+    assert.ok((firstReq.state.elements as string[]).some(l => l.startsWith('e4 ') && l.includes('selected') && l.includes('level=1')))
+    assert.ok((firstReq.state.elements as string[]).some(l => l.startsWith('e5 ') && l.includes('disabled')))
 
     // 2. Adaptive visual retry: low-confidence text-only step automatically captures annotated screenshot and retries once before escalating.
     retryMode = true
@@ -969,6 +973,41 @@ test('Eval optimizations: deduplicated AX payload, passive readout split, and ad
     assert.equal(adaptive.steps[0]?.visualRetry, true)
     assert.equal(adaptive.steps[0]?.shotUsed, true)
     assert.deepEqual(helper.pressed.at(-1), 'e3')
+
+    // 3. Low confidence with includeShot: false or denied observe.pixels never captures or retries visually.
+    retryMode = true
+    helper.captureCalls = 0
+    const noShotLow = await rt.session.drive(ALICE, { window: 11, goal: 'Press 7', includeShot: false, maxSteps: 2, settleMs: 0 })
+    assert.equal(noShotLow.ok, false)
+    assert.equal(noShotLow.escalationReason, 'low_confidence')
+    assert.equal(helper.captureCalls, 0)
+
+    const denyPixelsSession = new DesktopSession({
+      registry: new CapabilityRegistry({ helper, decision }),
+      policy: new PolicyEngine({
+        defaultProfile: 'no_pixels',
+        profiles: {
+          no_pixels: {
+            name: 'no_pixels',
+            effects: {
+              'observe.metadata': 'allow',
+              'observe.ax': 'allow',
+              'observe.pixels': 'deny',
+              'act.background': 'allow',
+              'act.foreground': 'deny',
+              'act.sensitive': 'deny',
+            },
+          },
+        },
+      }),
+    })
+    retryMode = true
+    helper.captureCalls = 0
+    const deniedLow = await denyPixelsSession.drive(ALICE, { window: 11, goal: 'Press 7', maxSteps: 2, settleMs: 0 })
+    assert.equal(deniedLow.ok, false)
+    assert.equal(deniedLow.escalationReason, 'low_confidence')
+    assert.equal(helper.captureCalls, 0)
+    await denyPixelsSession.close()
 
     await rt.session.close()
   } finally {

@@ -4280,23 +4280,33 @@ export class DesktopSession {
     const passive: { ref: string; short: string; line: string }[] = []
     const readout: string[] = []
     let readoutChars = 0
-    const shortOf = (n: ReturnType<typeof parseAxText>[number]): string => {
+    const unquoted = (rest: string): string => rest.replace(/"(?:\\.|[^"\\])*"/g, ' ')
+    const stateTokens = (n: ReturnType<typeof parseAxText>[number], tail: string): string => {
+      const marks: string[] = []
+      if (n.disabled) marks.push('disabled')
+      for (const word of ['focused', 'selected', 'checked', 'expanded', 'collapsed', 'running']) {
+        if (new RegExp(`\\b${word}\\b`).test(tail)) marks.push(word)
+      }
+      const lvl = /\blevel=\d+\b/.exec(tail)
+      if (lvl) marks.push(lvl[0])
+      return marks.length ? ` ${marks.join(' ')}` : ''
+    }
+    const shortOf = (n: ReturnType<typeof parseAxText>[number], tail: string): string => {
       const role = n.role.replace(/^AX/, '')
       const lbl = n.label ? ` "${n.label.slice(0, 48)}"` : ''
       const val = n.value !== undefined && n.value !== '' ? ` val="${n.value.slice(0, 32)}"` : ''
-      return `${role}${lbl}${val}`.trim() || n.ref
+      return `${role}${lbl}${val}${stateTokens(n, tail)}`.trim() || n.ref
     }
     for (const n of nodes) {
       if (n.ref === 'e1' || n.role === 'AXWindow' || n.role === 'AXApplication') continue
       const line = axLine(n)
-      const short = shortOf(n)
-      const hasAction = /\b(press|menu|confirm|increment|decrement|showmenu|pick)\b/i.test(n.rest)
+      const tail = unquoted(n.rest)
+      const short = shortOf(n, tail)
+      const hasAction = /\b(press|menu|confirm|increment|decrement|showmenu|pick)\b/i.test(tail)
       const isPassive = PASSIVE_AX_ROLES.has(n.role) || (n.role === 'AXGroup' && !hasAction)
       if (!isPassive || (hasAction && n.role !== 'AXRuler' && n.role !== 'AXRulerMarker')) {
-        if (n.label || n.value || hasAction || n.role !== 'AXGroup') {
-          interactive.push({ ref: n.ref, short, line })
-          continue
-        }
+        interactive.push({ ref: n.ref, short, line })
+        continue
       }
       if ((n.label || n.value) && n.role !== 'AXRulerMarker' && n.role !== 'AXScrollBar') {
         passive.push({ ref: n.ref, short, line })
@@ -4855,8 +4865,8 @@ export class DesktopSession {
             ...(ocrFallback ? { ocrFallback: true } : {}),
           }
 
+          const stepFenceBefore = this.decisionFenceOf(info.window)
           const callDecision = async (attachedImage?: DecisionImage) => {
-            const fenceBefore = this.decisionFenceOf(info.window)
             const res = await decision.decide({
               ...(options.model ? { model: options.model } : {}),
               state: statePayload,
@@ -4873,7 +4883,7 @@ export class DesktopSession {
               inputTokens += res.usage.inputTokens ?? 0
               outputTokens += res.usage.outputTokens ?? 0
             }
-            return { res, fenceMoved: this.decisionFenceOf(info.window) !== fenceBefore }
+            return { res, fenceMoved: this.decisionFenceOf(info.window) !== stepFenceBefore }
           }
 
           const scoreOf = (ans?: DecisionAnswer): { choice: string; score?: number } => {
