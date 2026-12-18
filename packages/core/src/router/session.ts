@@ -115,8 +115,9 @@ export class DesktopSession extends SessionOpen {
       sent = acted.sent
       const pressed = { label, at }
       const gone = (list: WindowInfo[]) => !list.some(w => w.window === id)
-      const { result } = await poll(CLOSE_SETTLE_MS, visible, gone)
-      if (!sent || !gone(result) || (acted.error && acted.reason !== 'consent_unreachable')) {
+      const { result } = await poll(CLOSE_SETTLE_MS, () => this.matchingWindows(caller, {}, true), gone)
+      const intercepted = acted.blockedBy && acted.blockedBy.window !== id
+      if (!sent || intercepted || !gone(result) || (acted.error && acted.reason !== 'consent_unreachable')) {
         throw new ScreenRefusal('inconclusive', 'could not verify that the click closed the privacy prompt. Check the prompt before acting again', {
           retryable: false, sent, detail: { reason: 'consent_unreachable', pressed, methodUsed: acted.methodUsed, blockedBy: acted.blockedBy ?? blocker },
         })
@@ -559,7 +560,7 @@ export class DesktopSession extends SessionOpen {
       const late = this.lateFocusOf(caller)
       if (late) result.lateFocus = late
       this.leases.touch(request.window)
-      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? 'ok', detail: { ...actAudit(request, guarded, result), ...awayAudit(away()), ...focusAudit(result), ...pasteboardOf(result), ...shotAudit(result.afterShot) } })
+      this.record('screen.act', caller, { actionClass, ...(info.bundle ? { bundle: info.bundle } : {}), effect: result.verification?.outcome ?? (result.reason === 'consent_unreachable' ? 'inconclusive' : 'ok'), detail: { ...actAudit(request, guarded, result), ...awayAudit(away()), ...focusAudit(result), ...pasteboardOf(result), ...shotAudit(result.afterShot) } })
       return result
     } catch (thrown) {
       // What was thrown is held to the same rule first. What the session then says in its own words (a stop, the

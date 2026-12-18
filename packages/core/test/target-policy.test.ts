@@ -538,31 +538,31 @@ test('secure targets keep sensitive and foreground gates', async () => {
   await f.session.close()
 })
 
-test('a system prompt window stays sensitive whatever the classifier returns', async () => {
-  const CONSENT = 'com.apple.UserNotificationCenter'
+test('an authentication prompt stays sensitive whatever the classifier returns', async () => {
+  const AUTH = 'com.apple.SecurityAgent'
   // The classifier sees an ordinary control and allows it. The window is one of the system's own prompts, so the
   // session still asks about act.sensitive, with the same facts the classifier saw.
-  const f = fixture('allow', {}, false, CONSENT)
+  const f = fixture('allow', {}, false, AUTH)
   await f.session.act(caller, press)
-  assert.deepEqual(f.approvals.map(a => [a.actionClass, a.bundle, a.facts?.label]), [['act.sensitive', CONSENT, 'Send']])
+  assert.deepEqual(f.approvals.map(a => [a.actionClass, a.bundle, a.facts?.label]), [['act.sensitive', AUTH, 'Send']])
   assert.equal(f.classified.length > 0, true)
   assert.equal(f.acts.length, 1)
   await f.session.close()
-  // The same control in an ordinary app is not asked about.
-  const ordinary = fixture('allow')
-  await ordinary.session.act(caller, press)
-  assert.deepEqual([ordinary.approvals.length, ordinary.acts.length], [0, 1])
+  // The same control in an consent prompt follows the ordinary rule.
+  const ordinary = fixture('allow', {}, false, 'com.apple.UserNotificationCenter')
+  await ordinary.session.act(caller, { ...press, method: 'ax' })
+  assert.deepEqual([ordinary.approvals.length, ordinary.acts.length, ordinary.classified.length > 0], [0, 1, true])
   await ordinary.session.close()
   // A profile that denies sensitive acts refuses before the prompt is described or classified.
   const strict = fixture('allow', { defaultProfile: 'strict', profiles: { strict: { name: 'strict', effects: {
     'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'deny',
     'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow',
-  } } } }, false, CONSENT)
+  } } } }, false, AUTH)
   await assert.rejects(strict.session.act(caller, press), { code: 'policy_denied' })
   assert.deepEqual([strict.reads.length, strict.classified.length, strict.acts.length], [0, 0, 0])
   await strict.session.close()
   // A profile that allows them asks nobody, as before.
-  const unattended = fixture('allow', { defaultProfile: 'unattended' }, false, CONSENT)
+  const unattended = fixture('allow', { defaultProfile: 'unattended' }, false, AUTH)
   await unattended.session.act(caller, press)
   assert.deepEqual([unattended.approvals.length, unattended.acts.length], [0, 1])
   await unattended.session.close()

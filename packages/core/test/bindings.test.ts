@@ -70,7 +70,7 @@ test('a binding names a step before it and a field of that step, in the place th
 test('a bound value goes only to the tools and kinds that take one', () => {
   const w = windows('w'), email = search('email')
   assert.equal(said([w, { tool: 'desktop_cdp', args: { window: '$w.window', method: 'Page.reload' } }]),
-    'steps[1]: "$w.window" is a window for desktop_ax, desktop_look, desktop_read_text, desktop_window, desktop_act, desktop_intent, desktop_vla, not for desktop_cdp')
+    'steps[1]: "$w.window" is a window for desktop_ax, desktop_look, desktop_read_text, desktop_window, desktop_consent, desktop_act, desktop_intent, desktop_vla, not for desktop_cdp')
   assert.match(said([w, { tool: 'desktop_lease', args: { action: 'release', window: '$w.window' } }]), /^steps\[1\]: "\$w\.window" is a window for .*, not for desktop_lease$/)
   assert.match(said([press(11, 'ref:e3', 'p'), { tool: 'desktop_clipboard', args: { action: 'copy', window: '$p.opened' } }]), /^steps\[1\]: "\$p\.opened" is a window for .*, not for desktop_clipboard$/)
   assert.equal(said([email, { tool: 'desktop_vla', args: { window: 11, instruction: 'Press it', target: '$email.ref' } }]), 'steps[1]: "$email.ref" is a target for desktop_act and desktop_intent, not for desktop_vla')

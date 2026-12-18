@@ -203,7 +203,7 @@ export abstract class SessionCore {
     if (!this.audit) return
     try {
       // The trail names the class an act was decided under: sensitive for an app on the list, whichever class its caller names.
-      const actionClass = fields.actionClass && this.actionClassFor(fields.actionClass, fields.bundle)
+      const actionClass = fields.actionClass && this.actionClassFor(fields.actionClass, fields.bundle, event === 'screen.open' || event === 'screen.quit')
       const done = this.audit.record({ at: this.now(), event, caller: auditCaller(caller), ...fields, ...(actionClass ? { actionClass } : {}) })
       if (done instanceof Promise) done.catch(() => {})
     } catch { /* the audit trail never breaks a call */ }

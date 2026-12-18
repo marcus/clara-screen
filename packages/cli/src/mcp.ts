@@ -501,7 +501,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   },
   {
     name: 'desktop_act',
-    description: 'Plumbing: one low-level act. method auto, ax, event (background), foreground (real pointer, front handed back), hid (single left click without activating the app) or cdp. auto may use hid for a privacy prompt. Reply: sent, methodUsed, effect. Native drag needs foreground.',
+    description: 'Plumbing: one low-level act. method auto, ax, event (background), foreground (real pointer, front handed back), hid (single left click without activation) or cdp. auto may use hid on privacy prompts. Reply: sent, methodUsed, effect. Native drag needs foreground.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['act', 'window'],
       properties: {

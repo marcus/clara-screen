@@ -211,7 +211,7 @@ test('prompt turns allowed acts into approvals but never loosens a profile', () 
 
 test('drive leaves the profile in charge', () => {
   assert.deepEqual(effects(withProfile('supervised', { bundles: { [MAIL]: 'drive' } })), ['allow', 'allow', 'allow', 'allow', 'prompt', 'prompt', 'prompt'])
-  // So `drive` on a system prompt, where the session asks about act.sensitive, does not turn that prompt into an allow.
+  // A consent click follows the ordinary class. Explicitly sensitive acts and clipboard still need approval.
   const CONSENT = 'com.apple.UserNotificationCenter'
   assert.deepEqual(effects(withProfile('concurrent', { bundles: { [CONSENT]: 'drive' } }), agent, { bundle: CONSENT, userActive: false }), ['allow', 'allow', 'allow', 'allow', 'allow', 'prompt', 'prompt'])
 })

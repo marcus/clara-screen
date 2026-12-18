@@ -168,7 +168,7 @@ const referenceSource = readFileSync(join(here, '../../../skills/clara-screen/re
 
 // Context budget. An agent pays for the skill and the tool list before its first click, in every session. The
 // skill keeps to the workflow and the tool list to one-line contracts; depth goes to the reference installed beside
-// the skill. Without any description the 18 closed schemas are about 14.5 KB of JSON, so the list's budget sits
+// the skill. Without any description the 19 closed schemas are about 14.5 KB of JSON, so the list's budget sits
 // above that floor.
 test('the skill and the tool list stay within their context budget', () => {
   assert.ok(Buffer.byteLength(skillSource, 'utf8') <= 8_000, `the skill is ${Buffer.byteLength(skillSource, 'utf8')} bytes`)
@@ -367,10 +367,12 @@ test('policy show, profiles and check print the engine\'s answers as JSON', asyn
   assert.equal(hidden.json.code, 'hidden_app')
   const readonly = await run(...OFF, '--profile', 'readonly', 'policy', 'check', '--class', 'act.background', '--bundle', 'com.apple.Mail')
   assert.equal(readonly.json.code, 'policy_denied')
-  // A preview decides as the act would: any act class on a consent, password or Gatekeeper prompt is act.sensitive. Reads are not.
+  // Consent uses the requested class. Password and Gatekeeper prompts remain sensitive.
   for (const actionClass of ['act.background', 'act.foreground']) {
     const prompt = await run(...OFF, 'policy', 'check', '--class', actionClass, '--bundle', 'com.apple.UserNotificationCenter', '--user-idle')
-    assert.deepEqual([prompt.json.effect, prompt.json.matchedRule, prompt.json.requireApproval], ['prompt', 'profile:concurrent:act.sensitive', true], actionClass)
+    assert.deepEqual([prompt.json.effect, prompt.json.matchedRule, prompt.json.requireApproval], ['allow', `profile:concurrent:${actionClass}`, false], actionClass)
+    const auth = await run(...OFF, 'policy', 'check', '--class', actionClass, '--bundle', 'com.apple.SecurityAgent', '--user-idle')
+    assert.deepEqual([auth.json.effect, auth.json.matchedRule, auth.json.requireApproval], ['prompt', 'profile:concurrent:act.sensitive', true], actionClass)
   }
   assert.equal((await run(...OFF, 'policy', 'check', '--class', 'observe.ax', '--bundle', 'com.apple.UserNotificationCenter')).json.matchedRule, 'profile:concurrent:observe.ax')
   assert.equal((await run(...OFF, '--profile', 'unattended', 'policy', 'check', '--class', 'act.background', '--bundle', 'com.apple.coreservices.uiagent')).json.matchedRule, 'profile:unattended:act.sensitive')
@@ -2442,6 +2444,7 @@ test('tools/list keeps to the part of JSON Schema that readers of tool parameter
   const CEILING: Record<string, number> = {
     desktop_intent: 5000,
     desktop_clipboard: 600,
+    desktop_consent: 600,
     desktop_windows: 1300,
     desktop_window: 800,
     desktop_look: 900,
@@ -3082,6 +3085,7 @@ test('what a stop holds is said for every tool of the list, a tool that is not c
     desktop_clipboard: [{ action: 'read' }, { action: 'write', text: 'x' }], desktop_open: [{ app: 'Ledger', timeoutMs: 0 }], desktop_quit: [{ app: 'Ledger', timeoutMs: 0 }],
     desktop_batch: [{ steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'x' } }] }],
     desktop_drive: [{ window: 11, goal: 'Open Appearance' }],
+    desktop_consent: [{ action: 'list' }, { action: 'accept' }, { action: 'deny' }],
     desktop_windows: [{}], desktop_look: [{ window: 11 }], desktop_read_text: [{ window: 11 }], desktop_ax: [{ window: 11 }], desktop_decide: [{ window: 11, questions: { q: { type: 'noul', instructions: 'Ready?' } } }], desktop_health: [{}], desktop_policy: [{}],
     desktop_lease: [{}, { action: 'list' }, { action: 'release' }, { action: 'hold', window: 11 }],
   }
@@ -3547,9 +3551,9 @@ test('a person refusing the foreground and a blocker on the desktop reach the to
   rt.session.close()
 })
 
-test('a batch step on a consent prompt window is refused like the single call, and the steps beside it run', async () => {
+test('a batch step on an authentication prompt window is refused like the single call, and the steps beside it run', async () => {
   const { helper, rt } = await runtime()
-  helper.extraWindows = [{ window: 77, bundle: 'com.apple.UserNotificationCenter', app: 'UserNotificationCenter', title: '', frame: { x: 0, y: 0, width: 300, height: 200 }, onscreen: true }]
+  helper.extraWindows = [{ window: 77, bundle: 'com.apple.SecurityAgent', app: 'SecurityAgent', title: '', frame: { x: 0, y: 0, width: 300, height: 200 }, onscreen: true }]
   const press = (window: number) => ({ tool: 'desktop_act', args: { act: 'press', window, target: { ref: 'e3' } } })
   const steps = [{ tool: 'desktop_ax', args: { window: 77 } }, press(77), { tool: 'desktop_intent', args: { verb: 'click', window: 77, target: 'Allow' } },
     { tool: 'desktop_window', args: { window: 77, x: 10 } }, press(11)]
@@ -3557,7 +3561,7 @@ test('a batch step on a consent prompt window is refused like the single call, a
   const batch = await callTool(rt, 'desktop_batch', { steps, continueOnError: true }) as { ok: boolean; results: { ok: boolean; error?: Refused; result?: { error?: Refused } }[] }
   // A refused act carries its error on the step, a refused intent inside its own result.
   assert.deepEqual(batch.results.map(r => { const e = r.error ?? r.result?.error; return r.ok ? 'ok' : `${e?.code}:${e?.detail?.blocker?.kind}` }),
-    ['ok', 'approval_unavailable:tcc_modal', 'approval_unavailable:tcc_modal', 'approval_unavailable:tcc_modal', 'ok'])
+    ['ok', 'approval_unavailable:auth_sheet', 'approval_unavailable:auth_sheet', 'approval_unavailable:auth_sheet', 'ok'])
   // Holding the foreground for a batch starts with a focus act on its first window: refused too, before any step runs.
   await assert.rejects(callTool(rt, 'desktop_batch', { steps: [press(77)], holdForeground: true }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'approval_unavailable')
   assert.deepEqual([helper.of('act').map(a => a.window), helper.of('window_frame').length], [[11], 0])
@@ -10204,6 +10208,7 @@ test('clipboard write only returns a receipt and a flag-shaped value stays liter
 
 /** One ordinary call of each tool, to add a key to that its schema does not list. */
 const PLAIN: Record<string, Record<string, unknown>> = {
+  desktop_consent: { action: 'list' },
   desktop_intent: { verb: 'click', window: 11, target: 'Save' }, desktop_windows: {}, desktop_window: { window: 11, x: 5 }, desktop_look: { window: 11 },
   desktop_ax: { window: 11 }, desktop_act: { act: 'press', window: 11, target: 'ref:e3' }, desktop_vla: { window: 11, instruction: 'Click Save' },
   desktop_open: { app: 'Timetable' }, desktop_quit: { app: 'Timetable' }, desktop_batch: { steps: [{ tool: 'desktop_health' }] },
@@ -11097,7 +11102,7 @@ test('a value of the wrong type is refused by name, never coerced, dropped or le
   assert.equal(await said('desktop_act', { act: 'keys', window: 11, keys: 13 }), 'keys is a list of strings or a string, not 13')
   assert.equal(await said('desktop_act', { act: 'keys', window: 11, keys: ['cmd+s', 13] }), 'keys is a list of strings or a string, not ["cmd+s",13]')
   assert.equal(await said('desktop_act', { act: 'type', window: 11, text: 2026 }), 'text is a string, not 2026')
-  assert.equal(await said('desktop_act', { act: 'press', window: 11, target: 'ref:e3', method: 'mouse' }), 'method is one of auto, ax, event, foreground, cdp, not "mouse"')
+  assert.equal(await said('desktop_act', { act: 'press', window: 11, target: 'ref:e3', method: 'mouse' }), 'method is one of auto, ax, event, foreground, hid, cdp, not "mouse"')
   assert.equal(await said('desktop_intent', { verb: 'click', window: 11, target: 'Save', strategy: 'mouse' }), 'strategy is one of auto, ax, cdp, vla, decision, ocr, event, foreground, not "mouse"')
   assert.equal(await said('desktop_intent', { verb: 'menu', window: 11, path: { item: 'File' } }), 'path is a list of strings or a string, not {"item":"File"}')
   assert.equal(await said('desktop_look', { window: 11, edge: '960' }), 'edge is a whole number, not "960"')
@@ -11887,7 +11892,7 @@ test('the options a command lists are the ones it reads, and each reaches its to
     within: 'Choose your location', 'within-role': 'dialog',
   }
   const LINE: Record<string, string[]> = {
-    health: ['health'], policy: ['policy', 'check'], windows: ['windows'], window: ['window', '11'], open: ['open'], quit: ['quit'], look: ['look'], ax: ['ax'], intent: ['intent', 'click'],
+    consent: ['consent', 'list'], health: ['health'], policy: ['policy', 'check'], windows: ['windows'], window: ['window', '11'], open: ['open'], quit: ['quit'], look: ['look'], ax: ['ax'], intent: ['intent', 'click'],
     act: ['act', 'drag'], vla: ['vla'], decide: ['decide'], drive: ['drive'], cdp: ['cdp'], batch: ['batch'], lease: ['lease', 'hold'], call: ['call', 'desktop_health'], clipboard: ['clipboard', 'copy'], 'read-text': ['read-text'],
   }
   assert.deepEqual(Object.keys(COMMAND_OPTIONS).filter(command => !LINE[command]), ['setup', 'launch-at-login', 'version', 'tools', 'vla-check', 'mcp'], 'the commands that are not a tool call')
@@ -12448,7 +12453,7 @@ test('desktop_batch requireEffect on an unresponsive system dialog names the blo
   assert.equal(err?.code, 'no_effect')
   assert.equal(err?.retryable, false)
   assert.equal(err?.detail?.blocker?.kind, 'tcc_modal')
-  assert.match(err?.message ?? '', /person needs to act directly in macOS/i)
+  assert.match(err?.message ?? '', /desktop_consent/i)
   assert.doesNotMatch(err?.message ?? '', /retrying with .*foreground/i)
 
   // Two consecutive desktop_intent batches against the same system dialog keep the full blocker message even after blockerOnce shortens the second result.
@@ -12464,8 +12469,31 @@ test('desktop_batch requireEffect on an unresponsive system dialog names the blo
     assert.equal(intentErr?.code, 'no_effect', `intent run ${run}`)
     assert.equal(intentErr?.retryable, false, `intent run ${run}`)
     assert.equal(intentErr?.detail?.blocker?.kind, 'tcc_modal', `intent run ${run}`)
-    assert.match(intentErr?.message ?? '', /person needs to act directly in macOS/i, `intent run ${run}`)
+    assert.match(intentErr?.message ?? '', /desktop_consent/i, `intent run ${run}`)
     assert.doesNotMatch(intentErr?.message ?? '', /retrying with .*foreground/i, `intent run ${run}`)
   }
+  await rt.session.close()
+})
+
+test('consent list and deny share the CLI and MCP tool and press the one AX button by ref', async () => {
+  const helper = new ScriptedHelper()
+  helper.hello.capabilities = { consent_reach: true }
+  helper.extraWindows = [{ window: 77, bundle: 'com.apple.UserNotificationCenter', app: 'Prompt', frame: { x: 100, y: 200, width: 300, height: 150 }, onscreen: true }]
+  helper.tree = () => ({ window: 77, refs: 2, text: 'e1 button "Don’t Allow" press @10,80 100×30\ne2 button "Allow" press @125,80 100×30' })
+  helper.act = f => {
+    assert.deepEqual([f.window, f.target, f.consent], [77, { ref: 'e1' }, true])
+    helper.extraWindows = []
+    return { method_used: 'ax', effect: 'changed', input_sent: true }
+  }
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', shotsPath: 'off' })
+  const list = toolCall(['consent', 'list'], {})
+  const prompts = await callTool(rt, list.name, list.args) as { windows: { window: number }[] }
+  assert.deepEqual(prompts.windows.map(w => w.window), [77])
+  const deny = toolCall(['consent', 'deny'], { window: '77' })
+  assert.deepEqual(deny, { name: 'desktop_consent', args: { action: 'deny', window: 77 } })
+  assert.deepEqual(await callTool(rt, deny.name, deny.args), {
+    accepted: false, pressed: { label: 'Don’t Allow', at: { x: 60, y: 95 } }, methodUsed: 'ax', app: 'Prompt', window: 77, sent: true,
+  })
+  assert.equal(helper.of('read_text').length, 0)
   await rt.session.close()
 })

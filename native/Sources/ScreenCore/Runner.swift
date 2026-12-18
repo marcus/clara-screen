@@ -1557,7 +1557,7 @@ public final class Runner<P: Platform> {
         // Nothing was pressed, so the click goes to the point, and the reply names what is under it.
         acted = Self.underPoint(allCands, w)
         actedOn = Self.elementUnderPoint(allCands, w)
-        probeBefore()
+        if before == nil { probeBefore() }
         try sendPointer(a, w, p, start: start, foreground: false, d)
       }
     case .events where a.method == .hid:
@@ -2129,6 +2129,10 @@ public final class Runner<P: Platform> {
       if let b = Blocker.pick(before: blockersBefore, after: platform.blockers(w), target: w, effect: effect, input: input) {
         reply["blocked_by"] = b.json
       }
+    }
+    // Prefer the actual intercepting window. Otherwise the prompt itself is still blocking progress.
+    if reply["reason"] as? String == "consent_unreachable", reply["blocked_by"] == nil {
+      reply["blocked_by"] = ["window": Int(w.id), "app": w.app, "bundle": w.bundle] as JSON
     }
     // A menu holds the whole desktop's keyboard while it is up, whichever app stays in front: that is focus taken
     // too, and given back only once the menu is closed.

@@ -1235,7 +1235,17 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(mac.log.contains("perform ok AXPress"))
     XCTAssertEqual(r["method_used"] as? String, "hid")
     XCTAssertEqual(r["reason"] as? String, "consent_unreachable")
+    XCTAssertEqual((r["blocked_by"] as? JSON)?["window"] as? Int, 7)
     XCTAssertEqual(r["retryable"] as? Bool, false)
+  }
+
+  func testHIDChecksTheWindowAgainAfterThePointerMoves() throws {
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    mac.onPost = { [unowned self] _ in self.mac.windows.removeValue(forKey: 7) }
+    let refused = error { try self.act(.click, .point(CGPoint(x: 75, y: 65))) { $0.method = .hid } }
+    XCTAssertEqual(refused?.extra["reason"] as? String, "point_obstructed")
+    XCTAssertEqual(refused?.extra["input_sent"] as? Bool, false)
+    XCTAssertEqual(mac.posted.count, 1)
   }
 
   func testForegroundNeedsTheLeaseRaisesAndPutsThePointerBack() throws {
