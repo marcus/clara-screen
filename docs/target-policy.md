@@ -23,8 +23,10 @@ An `allow` keeps existing bundle and profile rules. A throw or invalid result
 denies delivery. A prompt needs an approving handler. Sensitive targets also
 have to pass the delivery class, including active-user foreground rules. Both
 checks can ask for approval. A window of the lock screen or of a macOS
-password, consent or Gatekeeper prompt is sensitive because of its app,
-whatever the classifier returns for a control in it. Existing sessions
+password, Touch ID or Gatekeeper prompt is sensitive because of its app,
+whatever the classifier returns for a control in it; a privacy consent prompt
+is ordinary by default, and a classifier that returns `act.sensitive` for a
+control in one asks the person again. Existing sessions
 without a classifier keep their original behavior and need no helper update.
 
 ## Scope
