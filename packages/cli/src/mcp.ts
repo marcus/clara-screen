@@ -449,7 +449,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   },
   {
     name: 'desktop_consent',
-    description: "list macOS privacy prompts, or press one visible button and verify the prompt closed. accept matches Allow, Open, Continue or OK. deny matches Don't Allow, Deny, Not Now or Cancel. missing or ambiguous labels leave the prompt untouched. the click may use the real pointer without raising the app.",
+    description: "list macOS privacy prompts, or press one visible button and verify the prompt closed. accept matches Allow, Open, Continue or OK. deny matches Don't Allow, Deny, Not Now or Cancel. missing or ambiguous labels leave the prompt untouched. background first, then the real pointer without raising the app.",
     inputSchema: { type: 'object', required: ['action'], additionalProperties: false, properties: {
       action: { type: 'string', enum: ['list', 'accept', 'deny'] },
       window: { type: 'integer', minimum: 1, description: 'the prompt to answer when several are up' },
@@ -501,7 +501,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   },
   {
     name: 'desktop_act',
-    description: 'Plumbing: one low-level act. method auto, ax, event (background), foreground (real pointer, front handed back), hid (single left click without activation) or cdp. auto may use hid on privacy prompts. Reply: sent, methodUsed, effect. Native drag needs foreground.',
+    description: 'Plumbing: one low-level act. method auto, ax, event (background), foreground (real pointer, front handed back), hid (single left click without activation) or cdp. auto retries an unanswered prompt by hid. Reply: sent, methodUsed, effect. Native drag needs foreground.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['act', 'window'],
       properties: {

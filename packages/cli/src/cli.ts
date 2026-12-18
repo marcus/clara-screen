@@ -156,7 +156,8 @@ Commands
                                         --in web keeps a read to the page in a browser window, without its toolbar and tabs
   consent <list|accept|deny> [--window N]
                                         list visible privacy prompts or press one matching button and check for closure
-                                        give --window when several are up. hid uses the real pointer without raising the app
+                                        give --window when several are up. the press goes in the background first, and by
+                                        the real pointer (act --method hid) only when that did nothing and the prompt is up
   intent <click|drag|set_field|menu|scroll_until|choose> --window N [--strategy auto|ax|cdp|vla|decision|event|foreground] [--hint s] [--timeout-ms n] [--decision-threshold n]
          click --target T [--button right] [--count 2]
          drag --from T --to T
@@ -194,6 +195,8 @@ Commands
          keys --keys cmd+s,return [--target P], or one key as --text s [--mods cmd]
          set_value --target P --text s [--confirm]
          focus [--target P], or --method foreground alone to bring the window forward
+         --method hid sends one plain left click or press by the real pointer without raising the app: a foreground
+         act, for a window that ignores the other ways, such as a privacy prompt
          each kind reads its own options, and one of another kind is refused, not dropped: --name is the
          action of act action or the answer to act dialog, never an aim. --confirm needs a ref or a name as its target
          native drag needs --method foreground. drag also takes --from P for --target. intent drag routes automatically
