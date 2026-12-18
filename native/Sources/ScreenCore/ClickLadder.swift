@@ -45,7 +45,7 @@ public enum ClickLadder {
   /// method leaves nothing to try.
   public static func plan(_ f: Facts) -> [Rung] {
     switch f.method {
-    case .foreground: return []
+    case .foreground, .hid: return []
     case .event: return [.pointer]
     case .auto, .ax:
       var rungs: [Rung] = []

@@ -277,6 +277,7 @@ final class Helper {
                              "open_url_guard": true,
                              // An act request's `paste: false` is read: such an act never puts text on the pasteboard.
                              "act_no_paste": true,
+                             "consent_reach": true,
                              // The helper closes a menu of the menu bar that an act opened, and `menu_release` asks it to.
                              "menu_release": true,
                              // An act request's `borrow_focus` is read: a click may send its control's key behind other apps.

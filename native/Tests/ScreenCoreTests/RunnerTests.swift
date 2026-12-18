@@ -1206,6 +1206,38 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(inDock["acted"] as? NSDictionary, ["role": "dockItem", "label": "Safari"] as NSDictionary)
   }
 
+  func testConsentUsesRealPointerOnlyAfterAnUnchangedClickWithoutRaising() throws {
+    mac.windows[7]!.bundle = "com.apple.UserNotificationCenter"
+    let point = Target.point(CGPoint(x: 75, y: 65))
+    XCTAssertEqual(code { try self.act(.click, point) { $0.method = .hid } }, .notLeased)
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    mac.picture = ([1], [1])
+    mac.activateWorks = false
+    mac.onPost = { [unowned self] event in
+      if case .mouse(.up, _, _, _, _, _) = event, self.mac.log.last == "fg-event" { self.mac.windows.removeValue(forKey: 7) }
+    }
+    let r = try act(.click, point) { $0.consent = true }
+    XCTAssertEqual(mac.log.filter { $0.hasSuffix("event") }, ["event", "event", "event", "fg-event", "fg-event", "fg-event"])
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") || $0.hasPrefix("raise") })
+    XCTAssertEqual(r["method_used"] as? String, "hid")
+    XCTAssertEqual(r["basis"] as? [String], ["window_closed"])
+    XCTAssertEqual(r["effect"] as? String, "changed")
+  }
+
+  func testConsentRejectsKeysAndReportsAnUnansweredPress() throws {
+    mac.windows[7]!.bundle = "com.apple.accessibility.universalAccessAuthWarn"
+    let refused = error { try self.act(.type, nil) { $0.text = "x" } }
+    XCTAssertEqual(refused?.extra["reason"] as? String, "keys_on_consent")
+    XCTAssertTrue(mac.posted.isEmpty)
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    mac.picture = ([1], [1])
+    let r = try act(.press, ref("ok"))
+    XCTAssertTrue(mac.log.contains("perform ok AXPress"))
+    XCTAssertEqual(r["method_used"] as? String, "hid")
+    XCTAssertEqual(r["reason"] as? String, "consent_unreachable")
+    XCTAssertEqual(r["retryable"] as? Bool, false)
+  }
+
   func testForegroundNeedsTheLeaseRaisesAndPutsThePointerBack() throws {
     XCTAssertEqual(code { try self.act(.click, .point(CGPoint(x: 10, y: 10))) { $0.method = .foreground } }, .notLeased)
     try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
