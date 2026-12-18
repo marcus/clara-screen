@@ -68,11 +68,10 @@ public enum SystemShortcuts {
   static let fnBit = Int(kEventKeyModifierFnMask)
 
   static let functionKeys: Set<UInt16> = Set((1...12).compactMap { Keys.named["f\($0)"] })
-  /// The keys whose events carry the function flag whether or not the Fn key is held: the function keys, the arrows
-  /// and the keys beside them. The list gives a shortcut on one of them with the Fn bit set, so there the bit names
-  /// no key that is pressed, and a combination matches with or without `fn`. On any other key the bit is the Fn key
-  /// itself, and only a combination that holds `fn` matches.
-  static let carryFn: Set<UInt16> = functionKeys.union(
+  /// Navigation keys whose events carry the function flag in Carbon's shortcut list when paired with Cmd, Ctrl or Opt
+  /// (such as Ctrl+Up for Mission Control), while an entry with no modifier beyond Shift carries the Fn bit for the
+  /// Globe/Fn key itself (such as Globe+Left/Right/Down/Up), never for plain or Shift navigation.
+  static let navKeys: Set<UInt16> = Set(
     ["left", "right", "up", "down", "home", "end", "pageup", "pagedown", "forwarddelete"].compactMap { Keys.named[$0] })
 
   /// The list as it was read, turned into the combinations it takes. `entries` is nil when the call failed.
@@ -88,7 +87,10 @@ public enum SystemShortcuts {
       guard let code = entry.keyCode, let bits = entry.modifiers else { return .unread }
       guard let keyCode = UInt16(exactly: code) else { continue }
       let mods = Set(held.filter { (bits & $0.bit) != 0 }.map { $0.modifier })
-      taken.insert(Shortcut(keyCode: keyCode, mods: mods, fn: (bits & fnBit) != 0 && !carryFn.contains(keyCode)))
+      // Function keys carry the Fn bit in CopySymbolicHotKeys even when bare (F11, F12). Arrow and navigation keys
+      // carry it alongside Cmd, Ctrl or Opt; with at most Shift the bit names the Globe/Fn key itself.
+      let carriesFn = functionKeys.contains(keyCode) || (navKeys.contains(keyCode) && !mods.isSubset(of: [.shift]))
+      taken.insert(Shortcut(keyCode: keyCode, mods: mods, fn: (bits & fnBit) != 0 && !carriesFn))
     }
     return .listed(taken)
   }

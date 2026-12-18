@@ -79,6 +79,21 @@ final class FrontShortcutTests: XCTestCase {
     XCTAssertTrue(cameForward)
   }
 
+  /// Plain arrow keys go in front even when the Mac lists Globe+Arrow shortcuts, while fn+arrow is refused.
+  func testPlainArrowKeysGoInFrontWhileGlobeArrowsAreRefused() throws {
+    for arrow in ["down", "up", "left", "right"] {
+      setUp()
+      _ = try keys(arrow)
+      XCTAssertEqual(keysDown, [code(arrow)], arrow)
+      XCTAssertEqual(Set(mac.log.filter { $0.hasSuffix("event") }), ["fg-event"], arrow)
+    }
+    setUp()
+    let e = refusal { try self.keys("fn+down") }
+    XCTAssertEqual(e?.code, .badRequest)
+    XCTAssertEqual(e?.extra["reason"] as? String, "system_shortcut")
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
   /// One of the Mac's anywhere in a sequence means that no key of the sequence goes, and the refusal says which.
   func testOneOfTheMacsInASequenceMeansThatNoKeyOfItGoes() {
     let e = refusal { try self.keys("x ctrl+f2 return") }

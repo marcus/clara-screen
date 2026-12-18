@@ -26,7 +26,8 @@ func shortcutEntry(_ keys: String, on: Bool? = true, fnBit: Bool = false) -> Sys
 /// a picture of the screen, the search, one that needs the Fn key, and one that is switched off.
 let usualShortcuts: [SystemShortcuts.Entry] = [
   shortcutEntry("ctrl+f2", fnBit: true), shortcutEntry("ctrl+f3", fnBit: true), shortcutEntry("ctrl+f8", fnBit: true),
-  shortcutEntry("ctrl+up", fnBit: true), shortcutEntry("cmd+shift+3"), shortcutEntry("cmd+space"), shortcutEntry("fn+q"),
+  shortcutEntry("ctrl+up", fnBit: true), shortcutEntry("f11", fnBit: true), shortcutEntry("cmd+shift+3"), shortcutEntry("cmd+space"),
+  shortcutEntry("fn+q"), shortcutEntry("fn+left"), shortcutEntry("fn+right"), shortcutEntry("fn+down"), shortcutEntry("fn+up"),
   shortcutEntry("cmd+shift+5", on: false),
 ]
 
@@ -71,6 +72,36 @@ final class SystemShortcutsTests: XCTestCase {
     XCTAssertEqual(verdict("fn+q"), .taken)
     XCTAssertEqual(verdict("q"), .goes, "a letter is not the Mac's because Fn with it is")
     XCTAssertEqual(verdict("shift+q"), .goes)
+  }
+
+  /// macOS lists Globe+Arrow shortcuts (0x20000 on left/right/down/up) with no Cmd, Ctrl or Opt modifier.
+  /// On navigation keys with at most Shift, the Fn bit means the Globe/Fn key itself, never plain or Shift arrow
+  /// navigation. Bare function keys (F11, F12) and arrows combined with Cmd/Ctrl/Opt still carry the Fn bit.
+  func testGlobeArrowEntriesRequireFnAndDoNotBlockPlainOrShiftArrows() {
+    XCTAssertEqual(SystemShortcuts.reading([shortcutEntry("fn+down")]),
+                   .listed([Shortcut(keyCode: combo("down").keyCode, mods: [], fn: true)]))
+    XCTAssertEqual(SystemShortcuts.reading([shortcutEntry("fn+shift+down")]),
+                   .listed([Shortcut(keyCode: combo("down").keyCode, mods: [.shift], fn: true)]))
+    XCTAssertEqual(SystemShortcuts.reading([shortcutEntry("f11", fnBit: true)]),
+                   .listed([Shortcut(keyCode: combo("f11").keyCode, mods: [])]))
+    XCTAssertEqual(SystemShortcuts.reading([shortcutEntry("shift+f11", fnBit: true)]),
+                   .listed([Shortcut(keyCode: combo("f11").keyCode, mods: [.shift])]))
+
+    let navEntries = ["left", "right", "up", "down", "home", "end", "pageup", "pagedown", "forwarddelete"]
+      .flatMap { [shortcutEntry("fn+\($0)"), shortcutEntry("fn+shift+\($0)")] }
+      + [shortcutEntry("ctrl+up", fnBit: true), shortcutEntry("f11", fnBit: true), shortcutEntry("shift+f11", fnBit: true)]
+
+    for nav in ["left", "right", "up", "down", "home", "end", "pageup", "pagedown", "forwarddelete"] {
+      XCTAssertEqual(verdict(nav, navEntries), .goes, nav)
+      XCTAssertEqual(verdict("shift+\(nav)", navEntries), .goes, "shift+\(nav)")
+      XCTAssertEqual(verdict("fn+\(nav)", navEntries), .taken, "fn+\(nav)")
+      XCTAssertEqual(verdict("fn+shift+\(nav)", navEntries), .taken, "fn+shift+\(nav)")
+    }
+    XCTAssertEqual(verdict("ctrl+up", navEntries), .taken)
+    XCTAssertEqual(verdict("fn+ctrl+up", navEntries), .taken)
+    XCTAssertEqual(verdict("f11", navEntries), .taken)
+    XCTAssertEqual(verdict("fn+f11", navEntries), .taken)
+    XCTAssertEqual(verdict("shift+f11", navEntries), .taken)
   }
 
   /// A list that could not be read, or that holds an entry nothing can be matched against, is not a Mac with no
