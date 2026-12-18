@@ -12418,3 +12418,37 @@ test('CLI flags map open --new-tab/--window/--expect, ax --within/--within-role,
     args: { act: 'press', window: 42, target: { text: 'Submit', within: { role: 'dialog', name: 'Location' } } },
   })
 })
+
+test('desktop_batch requireEffect on an unresponsive system dialog names the blocker and does not suggest retrying foreground', async () => {
+  const helper = new ScriptedHelper()
+  helper.extraWindows = [{
+    window: 77,
+    bundle: 'com.apple.UserNotificationCenter',
+    app: 'UserNotificationCenter',
+    title: '',
+    frame: { x: 120, y: 80, width: 410, height: 358 },
+    onscreen: true,
+  }]
+  helper.act = () => ({ ok: true, method_used: 'event', effect: 'no_effect', basis: ['pixels'], took_focus: false })
+  const rt = await createRuntime({ helper, policyPath: POLICY, caller: 'tester', profile: 'unattended', shotsPath: 'off' })
+  const batch = await callTool(rt, 'desktop_batch', {
+    steps: [{
+      tool: 'desktop_act',
+      args: { act: 'click', window: 77, target: 'point:200,200', method: 'event' },
+      requireEffect: true,
+    }],
+  }) as {
+    ok: boolean
+    failedAt?: number
+    results: { ok: boolean; error?: { code: string; message: string; retryable?: boolean; detail?: { blocker?: { kind?: string } } } }[]
+  }
+  assert.equal(batch.ok, false)
+  assert.equal(batch.failedAt, 0)
+  const err = batch.results[0]?.error
+  assert.equal(err?.code, 'no_effect')
+  assert.equal(err?.retryable, false)
+  assert.equal(err?.detail?.blocker?.kind, 'tcc_modal')
+  assert.match(err?.message ?? '', /person needs to act directly in macOS/i)
+  assert.doesNotMatch(err?.message ?? '', /retrying with .*foreground/i)
+  await rt.session.close()
+})

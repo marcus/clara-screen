@@ -32,6 +32,53 @@ public struct ScreenError: Error, Equatable, CustomStringConvertible {
   }
 }
 
+public enum NoAxOperation: Sendable {
+  case read
+  case frame
+  case manage(String)
+}
+
+extension ScreenError {
+  /// Refusal for a window that exists in the window server but exposes no accessibility window or elements.
+  /// Distinguishes a visible or listed no-AX window (`reason: "no_ax_window"`, `fallback: "look"`, frame included)
+  /// from a missing window (`window <id> is gone`).
+  public static func noAxWindow(_ w: WindowInfo, for operation: NoAxOperation) -> ScreenError {
+    var extra: JSON = [
+      "reason": "no_ax_window",
+      "window": Int(w.id),
+      "frame": rectJSON(w.frame),
+      "app": w.app,
+      "title": w.title,
+      "fallback": "look",
+    ]
+    if w.systemChrome { extra["system_chrome"] = true }
+    let state = w.onscreen ? "visible" : "listed"
+    let detail: String
+    switch operation {
+    case .read:
+      if w.systemChrome {
+        detail = "\(w.app) window \(w.id) is \(state) but exposes no accessibility elements; look at it instead (its frame is in this reply), or read an app's menus with menubar: true"
+      } else {
+        detail = "\(w.app) window \(w.id) is \(state) but exposes no accessibility window (helper windows cannot be read through accessibility); look at it instead (its frame is in this reply)"
+      }
+    case .frame:
+      detail = "\(w.app) window \(w.id) is \(state) but exposes no accessibility window, so it cannot be moved or resized (helper windows cannot be raised or managed through accessibility); look at it instead (its frame is in this reply)"
+    case .manage(let action):
+      let past: String
+      switch action {
+      case "restore": past = "restored"
+      case "minimize": past = "minimized"
+      case "close": past = "closed"
+      case "move": past = "moved"
+      case "resize": past = "resized"
+      default: past = "managed"
+      }
+      detail = "\(w.app) window \(w.id) is \(state) but exposes no accessibility window, so it cannot be \(past) or raised (helper windows cannot be raised or managed through accessibility); look at it instead (its frame is in this reply)"
+    }
+    return ScreenError(.noWindow, detail, retryable: false, extra: extra)
+  }
+}
+
 public typealias JSON = [String: Any]
 
 /// How a foreground hold was handed back, as the lease_clear reply says it. `restored` is nil when the hold took

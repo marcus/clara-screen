@@ -325,6 +325,8 @@ export interface SessionActResult extends ActResult {
   afterShot?: AfterShot
   /** How the window's outline differs from the last one this caller was given, when that was asked for. */
   changed?: Changed
+  /** The system dialog blocker this act targeted when the dialog did not respond. */
+  blocker?: BlockerInfo
   /** An app that came to the front after the reply of an earlier page act of this caller (`LateFocus`). */
   lateFocus?: LateFocus
   /**

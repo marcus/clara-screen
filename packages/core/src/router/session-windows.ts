@@ -2,6 +2,7 @@
 import type { CdpBackend } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
 import { windowFromHelper } from '../capabilities/helper-port.ts'
+import { blockerFromWindow } from '../capabilities/types.ts'
 import type { ActRequest, ActTarget, BlockerInfo } from '../capabilities/types.ts'
 import type { Lease, LeaseKey } from '../leases.ts'
 import { isActClass, refusalFor } from '../policy/index.ts'
@@ -15,7 +16,7 @@ import { dialogWithout } from './act-text.ts'
 import { pinAction } from './target-facts.ts'
 import type { TargetInput, TargetSpec } from './types.ts'
 import { SessionCore } from './session-core.ts'
-import { BORROW_HINT, CLOSE_SETTLE_MS, MOST_EXIT_DIALOGS, NEVER_SEEN_MS, USED_WINDOWS_MAX, WINDOW_ACTIONS, WINDOW_CACHE_MS, cancelledWait, fold, isObject, isShotPoint, isUnknownOp, leftNothing, openedSince, pause, poll, restAfter, titleFilter, titleHas, unidentified, waitBudget } from './session-support.ts'
+import { BORROW_HINT, CLOSE_SETTLE_MS, MOST_EXIT_DIALOGS, NEVER_SEEN_MS, USED_WINDOWS_MAX, WINDOW_ACTIONS, WINDOW_CACHE_MS, cancelledWait, fold, isObject, isShotPoint, isUnknownOp, leftNothing, openedSince, pause, poll, restAfter, titleFilter, titleHas, unidentified, unresponsiveBlockerHint, waitBudget } from './session-support.ts'
 import type { ClipboardRequest, ClipboardResult, ExitDialogs, PointInput, PolicyLeftOut, PolicyPreview, SessionActRequest, WindowActionRequest, WindowActionResult, WindowFrameRequest, WindowFrameResult, WindowsFilter, WindowsWait, WindowsWaitResult } from './session-types.ts'
 
 export abstract class SessionWindows extends SessionCore {
@@ -640,10 +641,21 @@ export abstract class SessionWindows extends SessionCore {
 
   /** A refusal with the blocker on the desktop named in its detail, so a failed act says what a person must clear. */
   protected async withBlocker(caller: Caller, error: unknown, window: number, info: WindowInfo): Promise<unknown> {
-    if (!(error instanceof ScreenRefusal) || error.detail?.blocker) return error
-    const blocker = await this.blockerNow(caller, window, info)
+    if (!(error instanceof ScreenRefusal)) return error
+    const targetBlocker = blockerFromWindow(info, this.registry.surface)
+    const unresponsive = targetBlocker !== undefined && error.detail?.helper === true && error.code === 'unavailable'
+    if (error.detail?.blocker && !unresponsive) return error
+    const blocker = (error.detail?.blocker as BlockerInfo | undefined) ?? targetBlocker ?? await this.blockerNow(caller, window, info)
     if (!blocker) return error
-    return new ScreenRefusal(error.code, error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: { ...error.detail, blocker } })
+    const message = unresponsive && !error.message.includes('a person needs to act')
+      ? `${error.message.replace(/[\s.]*$/, '')}. ${unresponsiveBlockerHint(targetBlocker)}`
+      : error.message
+    const retryable = unresponsive ? false : error.retryable
+    return new ScreenRefusal(error.code, message, {
+      ...(retryable !== undefined ? { retryable } : {}),
+      ...(error.sent !== undefined ? { sent: error.sent } : {}),
+      detail: { ...error.detail, blocker },
+    })
   }
 
   // Plumbing: observation

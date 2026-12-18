@@ -229,7 +229,7 @@ final class Helper {
       defer { invalidate(id) }
       return try runner.windowFrame(r, displays: Displays.current(offMain: true), cocoaVisibleFrames: Displays.visibleFrames()) { w, change in
         guard let el = AX.window(pid: w.pid, id: w.id) else {
-          throw ScreenError(.noWindow, "\(w.app) exposes no accessibility window for \(id)", extra: Self.pixelFallback(w))
+          throw ScreenError.noAxWindow(w, for: .frame)
         }
         let attr: String, value: AXValue?
         switch change {
@@ -701,12 +701,10 @@ final class Helper {
         hint["sheet_in_parent_window"] = Int(parent)
         return hint
       }
-      if w.systemChrome, !menubar {
-        throw ScreenError(.noWindow, "\(w.app) exposes no accessibility elements for window \(wid); look at it instead (its frame is in this reply), or read an app's menus with menubar: true",
-                          extra: Self.pixelFallback(w))
+      if !menubar {
+        throw ScreenError.noAxWindow(w, for: .read)
       }
-      throw ScreenError(.noWindow, "\(w.app) exposes no accessibility \(menubar ? "menu bar" : "window") for \(wid)\(menubar ? "" : "; look at it instead (its frame is in this reply)")",
-                        extra: menubar ? [:] : Self.pixelFallback(w))
+      throw ScreenError(.noWindow, "\(w.app) exposes no accessibility menu bar for \(wid)")
     }
     let focused = AX.focusedElement(pid: w.pid)
     // Menus report 0×0 frames while closed, and so does a background-launched app's whole menu bar.
@@ -867,7 +865,7 @@ final class Helper {
     _ = try leases.check(lease: r.string("lease"), window: wid, foreground: false, now: Date())
     // By its number alone, as window_frame finds it. A frame or title match is enough to read a window, and here
     // could close another one of the same app.
-    guard let el = AX.window(pid: w.pid, id: w.id) else { throw ScreenError(.noWindow, "\(w.app) exposes no accessibility window for \(wid)", extra: Self.pixelFallback(w)) }
+    guard let el = AX.window(pid: w.pid, id: w.id) else { throw ScreenError.noAxWindow(w, for: .manage(action)) }
     let focusBefore = Focus.focusedPid()
     func set(_ attr: String, _ v: CFTypeRef) throws {
       let err = AXUIElementSetAttributeValue(el, attr as CFString, v)

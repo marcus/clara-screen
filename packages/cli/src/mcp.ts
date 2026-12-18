@@ -1044,18 +1044,19 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
           const intercepted = call.tool === 'desktop_act' && isObject(result) && result.blockedBy
           const state = stateRead(call.tool, call.args, result)
           const rule = beforeKeys.get(call), wrote = asked.get(call)
+          const stepWindow = typeof resolved === 'number' ? resolved : typeof call.args.window === 'number' ? call.args.window : undefined
           let missed = intercepted
             ? new ScreenRefusal('no_effect', `steps[${i}] went to another window. Check blockedBy before continuing.`, { detail: { step: i, blockedBy: intercepted } })
-            : call.requireEffect ? effectMissed(i, result, call.requireEffect, state, rule, keysAfter.get(call), call.args.button === 'right', contextClick(call.args)) : undefined
+            : call.requireEffect ? effectMissed(i, result, call.requireEffect, state, rule, keysAfter.get(call), call.args.button === 'right', contextClick(call.args), stepWindow) : undefined
           // The keyboard in the element acted on answers for the keys after the step. What the caller wrote on the
           // step itself is still held against it, as on a step with no keys after it.
-          if (!missed && wrote && keyboardOf(result) === 'target') missed = effectMissed(i, result, wrote, state)
+          if (!missed && wrote && keyboardOf(result) === 'target') missed = effectMissed(i, result, wrote, state, undefined, 'bare', false, false, stepWindow)
           // A held step that a click or a press follows before its keys: what the rule has against it is kept
           // for those keys and the batch goes on, since that click may take them over. What the caller wrote on
           // the step itself ends the batch here, in the words of a step with no keys after it.
           let waits = false
           if (missed && !intercepted && rule && clickFollows.has(call)) {
-            const plain = wrote ? effectMissed(i, result, wrote, state) : undefined
+            const plain = wrote ? effectMissed(i, result, wrote, state, undefined, 'bare', false, false, stepWindow) : undefined
             if (plain) missed = plain
             else {
               if (!kept.has(windowKey(call.args.window))) kept.set(windowKey(call.args.window), { step: i, missed })
@@ -1617,7 +1618,7 @@ function aimsByPoint(tool: string, args: Args): boolean {
  * done what it is for. `right`: the step is a click with the right button, whose menu is a window above the app.
  * `context`: it is that, or a click with Control held, so the keys after it were written for its menu.
  */
-function effectMissed(step: number, result: unknown, required: true | 'changed', state?: StateRead, keysNext?: BeforeKeys, keys: Unaimed = 'bare', right = false, context = right): ScreenRefusal | undefined {
+function effectMissed(step: number, result: unknown, required: true | 'changed', state?: StateRead, keysNext?: BeforeKeys, keys: Unaimed = 'bare', right = false, context = right, targetWindow?: number): ScreenRefusal | undefined {
   const effect = effectOf(result) ?? 'unknown'
   const unseen = keysNext ? { reason: 'click_unseen' } : {}
   const click = keysNext === 'point' || keysNext === 'element'
@@ -1635,7 +1636,8 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
   // not do what the step was for, whatever moved: that is a miss under either form.
   if (state?.reached) return undefined
   const other = state?.reached === false
-  const r = (result ?? {}) as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown }
+  const r = (result ?? {}) as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown; blocker?: unknown }
+  const targetBlocker = isObject(r.blocker) && typeof r.blocker.message === 'string' && targetWindow !== undefined && r.blocker.window === targetWindow ? r.blocker : undefined
   const how = typeof r.methodUsed === 'string' ? r.methodUsed : typeof r.backendUsed === 'string' ? r.backendUsed : undefined
   // The app answered where its keyboard is on one side of this click and not on the other (focusUnread). The helper
   // calls the click unknown, and a click of unknown effect lets such keys follow. Not this one: nothing shows what
@@ -1701,13 +1703,15 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
     : closed
     ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and its control still reads closed${effect === 'changed' ? ': what else was seen to change does not show that it opened' : ''}. The keys after it ${unaimedSaid(keys)} and would go wherever the keyboard is. Look at the window first, or set requireEffect false on this step to let them follow.`
     : effect === 'no_effect'
-    ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing visible. Check the target before retrying with ${typeof r.backendUsed === 'string' ? 'strategy' : 'method'} foreground. Set requireEffect false for an already selected target.`
+    ? targetBlocker
+      ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and the system dialog did not respond (${targetBlocker.message}); a person needs to act directly in macOS.`
+      : `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing visible. Check the target before retrying with ${typeof r.backendUsed === 'string' ? 'strategy' : 'method'} foreground. Set requireEffect false for an already selected target.`
     : `steps[${step}] was delivered${how ? ` by ${how}` : ''} and nothing shows whether it changed anything, which requireEffect "changed" does not accept; look to check, or use requireEffect true to let it pass`
   // The step was delivered: nothing was seen to change, nothing shows what changed, its control still reads closed,
   // or a state verb read back the other state. The same call again would send its input a second time, so it is
   // never retryable. Nor is a press that found its target selected before keys with no target: the same batch would
   // stop at the same step.
-  return new ScreenRefusal('no_effect', message, { retryable: false, detail: { step, effect, ...unseen, required: required === true ? 'not_no_effect' : 'changed', ...(other ? { [state.field]: state.got } : {}), ...(blind ? { already: true } : {}), ...(closed ? { stillClosed: true } : {}), ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}) } })
+  return new ScreenRefusal('no_effect', message, { retryable: false, detail: { step, effect, ...unseen, required: required === true ? 'not_no_effect' : 'changed', ...(other ? { [state.field]: state.got } : {}), ...(blind ? { already: true } : {}), ...(closed ? { stillClosed: true } : {}), ...(how ? { methodUsed: how } : {}), ...(r.blockedBy ? { blockedBy: r.blockedBy } : {}), ...(targetBlocker ? { blocker: targetBlocker } : {}) } })
 }
 
 /**

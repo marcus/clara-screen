@@ -5,6 +5,7 @@ import { bounded, heldRole } from '../capabilities/helper-port.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { sentSoFar } from '../capabilities/sent.ts'
 import { BLOCKER_BUNDLE_IDS, blockerMessage } from '../capabilities/types.ts'
+import type { BlockerInfo } from '../capabilities/types.ts'
 import type { VlaRunResult } from '../capabilities/vla-backend.ts'
 import { leaseLabel } from '../leases.ts'
 import type { LeaseKey } from '../leases.ts'
@@ -394,6 +395,12 @@ export const PAGE_READS: ReadonlySet<string> = new Set([
 export function withFront(error: unknown, restored: boolean | undefined): unknown {
   if (!(error instanceof ScreenRefusal) || restored === undefined) return error
   return new ScreenRefusal(error.code, error.message, { ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), detail: { ...error.detail, tookFocus: true, focusRestored: restored } })
+}
+
+/** Guidance when an act targeted a macOS system dialog (a known blocker window) and the dialog did not respond. */
+export function unresponsiveBlockerHint(blocker: BlockerInfo): string {
+  const lead = blocker.message ? blocker.message[0]!.toUpperCase() + blocker.message.slice(1) : 'A macOS system dialog is waiting for a person'
+  return `${lead}. The system dialog did not respond; a person needs to act directly in macOS.`
 }
 
 /**

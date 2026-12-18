@@ -17203,3 +17203,125 @@ test('an intent says whether any of its routes put input into the app, whichever
   assert.equal((await router.click(MAIL, 'Save')).sent, false)
   assert.equal((await router.run({ verb: 'click', window: MAIL } as Parameters<IntentRouter['run']>[0])).sent, false, 'refused for what it asked')
 })
+
+test('unresponsive system dialogs identify the blocker, ask for human action, and do not invite retries while preserving contracts', async () => {
+  const PROMPT_WIN = 4291
+  const promptWindow = {
+    window: PROMPT_WIN,
+    pid: 2287,
+    bundle: 'com.apple.UserNotificationCenter',
+    app: 'UserNotificationCenter',
+    title: '',
+    frame: { x: 120, y: 80, width: 410, height: 358 },
+    onscreen: true,
+    layer: 8,
+  }
+
+  // Concurrent profile contract stays intact: sensitive prompt still requires approval handler.
+  const concurrent = sessionFor()
+  concurrent.desktop.windows.push(promptWindow)
+  await assert.rejects(
+    concurrent.session.act(alice, { act: 'click', window: PROMPT_WIN, target: { point: { x: 260, y: 250 } }, method: 'event' }),
+    (error: unknown) => error instanceof ScreenRefusal && error.code === 'approval_unavailable'
+      && (error.detail?.blocker as { kind?: string } | undefined)?.kind === 'tcc_modal',
+  )
+  assert.equal(concurrent.desktop.of('act').length, 0)
+  await concurrent.session.close()
+
+  // Under unattended, background event no_effect on a tcc_modal identifies the blocker and tells the caller a person must act.
+  const env = sessionFor({ config: { defaultProfile: 'unattended' } })
+  env.desktop.windows.push(promptWindow)
+  env.desktop.onAct = () => ({ ok: true, method_used: 'event', effect: 'no_effect', basis: ['pixels'], took_focus: false })
+  const bg = await env.session.act(alice, { act: 'click', window: PROMPT_WIN, target: { point: { x: 260, y: 250 } }, method: 'event' })
+  assert.equal(bg.sent, true)
+  assert.equal(bg.effect, 'no_effect')
+  assert.deepEqual(bg.blocker?.kind, 'tcc_modal')
+  assert.equal(bg.blocker?.window, PROMPT_WIN)
+  assert.match(bg.hint ?? '', /privacy consent prompt/i)
+  assert.match(bg.hint ?? '', /person needs to act directly in macOS/i)
+  assert.equal(env.desktop.of('act').length, 1, 'no automatic retry')
+  assert.ok(env.session.leases.get(PROMPT_WIN), 'lease contract preserved')
+
+  // Foreground activation failure on a tcc_modal names the blocker, is not retryable, and asks for human action.
+  env.desktop.onAct = () => {
+    throw refusalFromHelper({
+      ok: false,
+      error: 'failed',
+      detail: 'UserNotificationCenter (pid 2287) did not come forward; nothing was sent',
+      retryable: true,
+      input_sent: false,
+    })
+  }
+  await assert.rejects(
+    env.session.act(alice, { act: 'click', window: PROMPT_WIN, target: { point: { x: 260, y: 250 } }, method: 'foreground' }),
+    (error: unknown) => error instanceof ScreenRefusal
+      && error.code === 'unavailable'
+      && error.retryable === false
+      && error.sent === false
+      && (error.detail?.blocker as { kind?: string } | undefined)?.kind === 'tcc_modal'
+      && /did not come forward/i.test(error.message)
+      && /person needs to act directly in macOS/i.test(error.message),
+  )
+
+  // Intent targeting a tcc_modal with event no_effect surfaces blocker and human-action hint without retrying foreground.
+  env.desktop.onAct = () => ({ ok: true, method_used: 'event', effect: 'no_effect', basis: ['pixels'], took_focus: false })
+  const intentBg = await env.session.intent(alice, { verb: 'click', window: PROMPT_WIN, target: { point: { x: 260, y: 250 } }, strategy: 'event' })
+  assert.equal(intentBg.ok, true)
+  assert.equal(intentBg.blocker?.kind, 'tcc_modal')
+  assert.match(intentBg.hint ?? '', /person needs to act directly in macOS/i)
+  assert.deepEqual(intentBg.triedBackends, ['window_event'])
+
+  // Intent targeting a tcc_modal with foreground helper failure is non-retryable and names the blocker and human action.
+  env.desktop.onAct = () => {
+    throw refusalFromHelper({
+      ok: false,
+      error: 'failed',
+      detail: 'UserNotificationCenter (pid 2287) did not come forward; nothing was sent',
+      retryable: true,
+      input_sent: false,
+    })
+  }
+  const intentFg = await env.session.intent(alice, { verb: 'click', window: PROMPT_WIN, target: { point: { x: 260, y: 250 } }, strategy: 'foreground' })
+  assert.equal(intentFg.ok, false)
+  assert.equal(intentFg.blocker?.kind, 'tcc_modal')
+  assert.equal(intentFg.error?.retryable, false)
+  assert.match(intentFg.error?.message ?? '', /person needs to act directly in macOS/i)
+
+  // A visible helper window with no AX tree carries reason no_ax_window and look fallback, distinct from a missing window.
+  const baseRequest = env.desktop.request.bind(env.desktop)
+  env.desktop.request = async (op, fields, timeoutMs) => {
+    if ((op === 'ax_tree' || op === 'window_frame') && fields?.window === PROMPT_WIN) {
+      throw refusalFromHelper({
+        ok: false,
+        error: 'no_window',
+        reason: 'no_ax_window',
+        retryable: false,
+        detail: 'UserNotificationCenter window 4291 is visible but exposes no accessibility window (helper windows cannot be read through accessibility); look at it instead (its frame is in this reply)',
+        window: PROMPT_WIN,
+        frame: promptWindow.frame,
+        app: 'UserNotificationCenter',
+        title: '',
+        fallback: 'look',
+      })
+    }
+    return baseRequest(op, fields, timeoutMs)
+  }
+  await assert.rejects(
+    env.session.ax(alice, { window: PROMPT_WIN }),
+    (error: unknown) => error instanceof ScreenRefusal
+      && error.code === 'no_window'
+      && error.retryable === false
+      && error.detail?.reason === 'no_ax_window'
+      && error.detail?.fallback === 'look'
+      && error.detail?.window === PROMPT_WIN,
+  )
+  await assert.rejects(
+    env.session.windowFrame(alice, { window: PROMPT_WIN, x: 200, y: 120 }),
+    (error: unknown) => error instanceof ScreenRefusal
+      && error.code === 'no_window'
+      && error.retryable === false
+      && error.detail?.reason === 'no_ax_window'
+      && (error.detail?.blocker as { kind?: string } | undefined)?.kind === 'tcc_modal',
+  )
+  await env.session.close()
+})

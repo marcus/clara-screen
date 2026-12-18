@@ -20,6 +20,7 @@ import { HelperVlaSurface, showsElement } from '../capabilities/helper-port.ts'
 import type { FrontTaken } from '../capabilities/helper-port.ts'
 import { CapabilityRegistry } from '../capabilities/registry.ts'
 import { countingSent, sentSoFar } from '../capabilities/sent.ts'
+import { blockerFromWindow } from '../capabilities/types.ts'
 import type { ActRequest, ActResult, ActTarget, VlaSurface } from '../capabilities/types.ts'
 import type { VlaRunResult } from '../capabilities/vla-backend.ts'
 import type { Lease } from '../leases.ts'
@@ -33,7 +34,7 @@ import type { CheckedRoute } from './router.ts'
 import { guardedHelper } from './target-facts.ts'
 import type { Intent, IntentResult, RouteStep, TargetScope } from './types.ts'
 import { SessionOpen } from './session-open.ts'
-import { DIALOG_KINDS, LEASE_GONE, PAGE_GENERATION_ERROR, PAGE_READS, PAGE_SETTLE_ERROR, TO_FRONT, borrowRefused, focusAudit, forgetConfirmOption, heldActed, isForegroundStep, isObject, keptWhere, leftNothing, namesConfirmOption, namesInput, notAgainOnceSent, noteVlaHandback, pictured, pointAim, unidentified, waitsOnPage, wentOut, withChanged } from './session-support.ts'
+import { DIALOG_KINDS, LEASE_GONE, PAGE_GENERATION_ERROR, PAGE_READS, PAGE_SETTLE_ERROR, TO_FRONT, borrowRefused, focusAudit, forgetConfirmOption, heldActed, isForegroundStep, isObject, keptWhere, leftNothing, namesConfirmOption, namesInput, notAgainOnceSent, noteVlaHandback, pictured, pointAim, unidentified, unresponsiveBlockerHint, waitsOnPage, wentOut, withChanged } from './session-support.ts'
 import type { Described, Expectation, LateFocus, LeaveForeground, PointInput, SessionActRequest, SessionActResult, Verification, VlaRequest } from './session-types.ts'
 
 // Everything this module exported before its parts moved out, so importers keep their paths.
@@ -448,17 +449,24 @@ export class DesktopSession extends SessionOpen {
           : this.stoppedBeforeCheck(caller, result.verification, request.act, result.methodUsed, lease)
             ?? IntentRouter.notVerified(result.verification, { what: request.act, how: result.methodUsed, effect: result.effect })).toJSON()
       }
+      const targetBlocker = blockerFromWindow(info, this.registry.surface)
       // An act that answers `ok: false` names what a person must clear, where a refused one does.
       if (result.ok === false && result.error && !result.error.detail?.blocker) {
-        const blocker = await this.blockerNow(caller, request.window, info)
+        const blocker = targetBlocker ?? await this.blockerNow(caller, request.window, info)
         if (blocker) result.error = { ...result.error, detail: { ...result.error.detail, blocker } }
+      }
+      if (targetBlocker && result.effect === 'no_effect' && !result.already) {
+        result.blocker = targetBlocker
+        result.hint = unresponsiveBlockerHint(targetBlocker)
       }
       if (request.act === 'keys' && result.methodUsed === 'ax_menu') {
         const menu = result.raw.matched_menu ?? (!result.raw.menu_items ? result.raw.menu_item : undefined)
         if (typeof menu === 'string') result.matchedMenu = menu
       }
-      const hint = this.pointHint(caller, current, [target, to, ...(path ?? [])])
-      if (hint) result.hint = hint
+      if (!result.hint) {
+        const hint = this.pointHint(caller, current, [target, to, ...(path ?? [])])
+        if (hint) result.hint = hint
+      }
       // Taken while a foreground this act took is still held: what the act left may close when the front goes back.
       if (batchShot) batchShot.window = request.window
       if (wanted) result.afterShot = await this.lookAfter(caller, request.window)
@@ -976,9 +984,20 @@ export class DesktopSession extends SessionOpen {
     }), { now: this.options.now }) : this.router
     const openBefore = this.registry.cdpFor(intent.window)?.dialog
     const result = await untilStopped(() => this.pageInputEnded(caller, lease), () => router.run(routed, ctx))
+    const targetBlocker = blockerFromWindow(info, this.registry.surface)
     // A failed intent says nothing about its point and uses nothing up: the hint is for input that went through.
     const hint = result.ok ? this.pointHint(caller, current, [aims.target, aims.from, aims.to, aims.container]) : undefined
     if (hint) result.hint = hint
+    if (targetBlocker && result.ok && result.detail?.effect === 'no_effect' && result.detail?.already !== true) {
+      result.blocker ??= targetBlocker
+      result.hint = unresponsiveBlockerHint(targetBlocker)
+    } else if (targetBlocker && !result.ok && result.error && result.error.code === 'unavailable' && result.error.detail?.helper === true) {
+      result.blocker ??= targetBlocker
+      const message = result.error.message.includes('a person needs to act')
+        ? result.error.message
+        : `${result.error.message.replace(/[\s.]*$/, '')}. ${unresponsiveBlockerHint(targetBlocker)}`
+      result.error = { ...result.error, retryable: false, message }
+    }
     const dialog = this.registry.cdpFor(intent.window)?.dialog
     if (dialog) result.dialog = dialog
     // What a dialog says is the page's text. An intent that a person let read the tree keeps it, as an act that was
