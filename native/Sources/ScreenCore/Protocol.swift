@@ -59,10 +59,10 @@ extension ScreenError {
       if w.systemChrome {
         detail = "\(w.app) window \(w.id) is \(state) but exposes no accessibility elements; look at it instead (its frame is in this reply), or read an app's menus with menubar: true"
       } else {
-        detail = "\(w.app) window \(w.id) is \(state) but exposes no accessibility window (helper windows cannot be read through accessibility); look at it instead (its frame is in this reply)"
+        detail = "\(w.app) window \(w.id) is \(state) but exposes no accessibility window (helper windows or apps without accessibility support cannot be read through accessibility); look at it instead (its frame is in this reply)"
       }
     case .frame:
-      detail = "\(w.app) window \(w.id) is \(state) but exposes no accessibility window, so it cannot be moved or resized (helper windows cannot be raised or managed through accessibility); look at it instead (its frame is in this reply)"
+      detail = "\(w.app) window \(w.id) is \(state) but exposes no accessibility window, so it cannot be moved or resized (helper windows or apps without accessibility support cannot be raised or managed through accessibility); look at it instead (its frame is in this reply)"
     case .manage(let action):
       let past: String
       switch action {
@@ -73,7 +73,7 @@ extension ScreenError {
       case "resize": past = "resized"
       default: past = "managed"
       }
-      detail = "\(w.app) window \(w.id) is \(state) but exposes no accessibility window, so it cannot be \(past) or raised (helper windows cannot be raised or managed through accessibility); look at it instead (its frame is in this reply)"
+      detail = "\(w.app) window \(w.id) is \(state) but exposes no accessibility window, so it cannot be \(past) or raised (helper windows or apps without accessibility support cannot be raised or managed through accessibility); look at it instead (its frame is in this reply)"
     }
     return ScreenError(.noWindow, detail, retryable: false, extra: extra)
   }

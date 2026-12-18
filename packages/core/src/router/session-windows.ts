@@ -645,9 +645,11 @@ export abstract class SessionWindows extends SessionCore {
     const targetBlocker = blockerFromWindow(info, this.registry.surface)
     const unresponsive = targetBlocker !== undefined && error.detail?.helper === true && error.code === 'unavailable'
     if (error.detail?.blocker && !unresponsive) return error
-    const blocker = (error.detail?.blocker as BlockerInfo | undefined) ?? targetBlocker ?? await this.blockerNow(caller, window, info)
+    const existing = error.detail?.blocker as BlockerInfo | undefined
+    const desktopBlocker = existing ? undefined : await this.blockerNow(caller, window, info)
+    const blocker = existing ?? (desktopBlocker?.kind === 'locked' ? desktopBlocker : targetBlocker ?? desktopBlocker)
     if (!blocker) return error
-    const message = unresponsive && !error.message.includes('a person needs to act')
+    const message = unresponsive && blocker.kind !== 'locked' && !error.message.includes('a person needs to act')
       ? `${error.message.replace(/[\s.]*$/, '')}. ${unresponsiveBlockerHint(targetBlocker)}`
       : error.message
     const retryable = unresponsive ? false : error.retryable

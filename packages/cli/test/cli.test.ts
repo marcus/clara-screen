@@ -12450,5 +12450,22 @@ test('desktop_batch requireEffect on an unresponsive system dialog names the blo
   assert.equal(err?.detail?.blocker?.kind, 'tcc_modal')
   assert.match(err?.message ?? '', /person needs to act directly in macOS/i)
   assert.doesNotMatch(err?.message ?? '', /retrying with .*foreground/i)
+
+  // Two consecutive desktop_intent batches against the same system dialog keep the full blocker message even after blockerOnce shortens the second result.
+  const intentStep = {
+    tool: 'desktop_intent',
+    args: { verb: 'click', window: 77, target: 'point:200,200', strategy: 'event' },
+    requireEffect: true,
+  }
+  for (const run of [1, 2]) {
+    const intentBatch = await callTool(rt, 'desktop_batch', { steps: [intentStep] }) as typeof batch
+    assert.equal(intentBatch.ok, false, `intent run ${run}`)
+    const intentErr = intentBatch.results[0]?.error
+    assert.equal(intentErr?.code, 'no_effect', `intent run ${run}`)
+    assert.equal(intentErr?.retryable, false, `intent run ${run}`)
+    assert.equal(intentErr?.detail?.blocker?.kind, 'tcc_modal', `intent run ${run}`)
+    assert.match(intentErr?.message ?? '', /person needs to act directly in macOS/i, `intent run ${run}`)
+    assert.doesNotMatch(intentErr?.message ?? '', /retrying with .*foreground/i, `intent run ${run}`)
+  }
   await rt.session.close()
 })

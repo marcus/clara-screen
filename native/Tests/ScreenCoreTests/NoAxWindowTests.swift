@@ -31,7 +31,7 @@ final class NoAxWindowTests: XCTestCase {
     XCTAssertNil(readWire["system_chrome"])
     XCTAssertTrue(readErr.detail.contains("visible"), readErr.detail)
     XCTAssertTrue(readErr.detail.contains("exposes no accessibility window"), readErr.detail)
-    XCTAssertTrue(readErr.detail.contains("helper windows cannot be read"), readErr.detail)
+    XCTAssertTrue(readErr.detail.contains("cannot be read through accessibility"), readErr.detail)
 
     let frameErr = ScreenError.noAxWindow(dialog, for: .frame)
     let frameWire = Wire.failure(2, frameErr)
@@ -39,7 +39,7 @@ final class NoAxWindowTests: XCTestCase {
     XCTAssertEqual(frameWire["retryable"] as? Bool, false)
     XCTAssertTrue(frameErr.detail.contains("visible"), frameErr.detail)
     XCTAssertTrue(frameErr.detail.contains("moved or resized"), frameErr.detail)
-    XCTAssertTrue(frameErr.detail.contains("helper windows cannot be raised or managed"), frameErr.detail)
+    XCTAssertTrue(frameErr.detail.contains("cannot be raised or managed through accessibility"), frameErr.detail)
 
     let manageErr = ScreenError.noAxWindow(dialog, for: .manage("move"))
     let manageWire = Wire.failure(3, manageErr)

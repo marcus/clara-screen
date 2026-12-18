@@ -1637,7 +1637,8 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
   if (state?.reached) return undefined
   const other = state?.reached === false
   const r = (result ?? {}) as { methodUsed?: unknown; backendUsed?: unknown; blockedBy?: unknown; blocker?: unknown }
-  const targetBlocker = isObject(r.blocker) && typeof r.blocker.message === 'string' && targetWindow !== undefined && r.blocker.window === targetWindow ? r.blocker : undefined
+  const blocker = (isObject(result) ? BLOCKER_LEFT_OUT.get(result) : undefined) ?? r.blocker
+  const targetBlocker = isObject(blocker) && typeof blocker.message === 'string' && targetWindow !== undefined && blocker.window === targetWindow ? blocker : undefined
   const how = typeof r.methodUsed === 'string' ? r.methodUsed : typeof r.backendUsed === 'string' ? r.backendUsed : undefined
   // The app answered where its keyboard is on one side of this click and not on the other (focusUnread). The helper
   // calls the click unknown, and a click of unknown effect lets such keys follow. Not this one: nothing shows what

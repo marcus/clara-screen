@@ -452,7 +452,8 @@ export class DesktopSession extends SessionOpen {
       const targetBlocker = blockerFromWindow(info, this.registry.surface)
       // An act that answers `ok: false` names what a person must clear, where a refused one does.
       if (result.ok === false && result.error && !result.error.detail?.blocker) {
-        const blocker = targetBlocker ?? await this.blockerNow(caller, request.window, info)
+        const desktopBlocker = await this.blockerNow(caller, request.window, info)
+        const blocker = desktopBlocker?.kind === 'locked' ? desktopBlocker : targetBlocker ?? desktopBlocker
         if (blocker) result.error = { ...result.error, detail: { ...result.error.detail, blocker } }
       }
       if (targetBlocker && result.effect === 'no_effect' && !result.already) {
