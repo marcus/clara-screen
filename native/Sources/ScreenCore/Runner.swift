@@ -8,6 +8,8 @@ public struct WindowInfo: Equatable {
   public var id: UInt32
   public var pid: Int32
   public var bundle: String
+  /// One of the privacy consent prompts. The TypeScript side derives its list (`CONSENT_BUNDLE_IDS`) from the
+  /// blocker table, and a test there reads this case line, so neither side can add a prompt app alone.
   var consentPrompt: Bool {
     switch bundle.lowercased() {
     case "com.apple.usernotificationcenter", "com.apple.accessibility.universalaccessauthwarn": return true
@@ -929,18 +931,23 @@ public final class Runner<P: Platform> {
     }
     if w.minimized { throw ScreenError(.minimized, "window \(a.window) is minimized; restore it first") }
     if platform.isHidden(bundle: w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
-    if a.consent && !w.consentPrompt { throw ScreenError(.noWindow, "the privacy prompt is gone") }
-    if w.consentPrompt && (a.op == .keys || a.op == .type) {
+    if a.consent && !w.consentPrompt {
+      throw ScreenError(.noWindow, "window \(a.window) is not a privacy prompt this helper knows (\(w.bundle)): the prompt closed and its number went to another window, or this helper's list of prompt apps is older than the caller's. Nothing was sent")
+    }
+    // set_value can fall back to typing, so it is held to the rule for keys.
+    if w.consentPrompt && (a.op == .keys || a.op == .type || a.op == .setValue) {
       throw ScreenError(.badRequest, "Return picks the default button. Keystrokes reach the key window, which may be another window. Click the named button instead.",
                         retryable: false, extra: ["reason": "keys_on_consent"])
     }
-    let reach = w.consentPrompt && a.method == .auto && a.plainClick
+    // A plain click on a prompt by auto stays a background act. The caller sends it again by hid when it did
+    // nothing (the session's consentByPointer), so its picture is compared even where an AXPress said it worked.
+    let consentClick = w.consentPrompt && a.method == .auto && a.plainClick
     let foreground = a.method == .foreground
     // An act that may bring its app forward for a key (`borrow_focus`) is input in front to the lease, as an act
     // by method foreground is: it needs the foreground lease, and the person's input anywhere holds it, before it
     // begins and at every check while it runs (checkCancelled). In every other way it stays a background act:
     // where its events go, and that the front it took is handed back by the act itself.
-    let frontInput = foreground || a.borrowFocus || reach || a.method == .hid
+    let frontInput = foreground || a.borrowFocus || a.method == .hid
     let lease = try leases.check(lease: a.lease, window: a.window, foreground: frontInput, now: now())
     let gen = refs.observe(a.window, size: w.frame.size).generation
     if let g = a.generation, g != gen {
@@ -1159,7 +1166,7 @@ public final class Runner<P: Platform> {
     var typeTarget: TypeTarget?
     var pastedType = false
     var menuItems: [String?] = []   // per key combination: the menu item it pressed, or nil when sent as events
-    let pointerBefore = foreground || a.method == .hid || reach ? platform.pointer() : nil
+    let pointerBefore = foreground || a.method == .hid ? platform.pointer() : nil
     func sendHID() throws {
       guard let p = globalPoint else { throw ScreenError(.badRequest, "method hid needs a point or a ref with a frame") }
       var click = a
@@ -1258,7 +1265,7 @@ public final class Runner<P: Platform> {
       try checkCancelled(start, a, foreground)
     }
     // An AXPress on a prompt may report success without closing it. Compare the picture for that press too.
-    if reach && (plan == .axPress || plan == .pickThenEvents) { probeBefore() }
+    if consentClick && (plan == .axPress || plan == .pickThenEvents) { probeBefore() }
     timing.mark(.baselines)
     sent = true
     // A set_value that goes by the keyboard alone gets the keyboard onto its field itself (setValue).
@@ -2083,30 +2090,10 @@ public final class Runner<P: Platform> {
       } else { effect = .unknown }
       basis = effect == .unknown ? [] : [.sort]
     }
-    // Only repeat an input that demonstrably did nothing. A changed, unreadable or closed prompt ends the attempt.
-    if reach || a.method == .hid {
-      if platform.window(w.id) == nil {
-        evidence.changed(.windowClosed)
-      } else if reach, effect == .noEffect, let p = globalPoint {
-        if let aimed {
-          guard case .ok(let live) = platform.liveInfo(aimed.element), live.enabled, live.label == aimed.info.label,
-                live.frame == aimed.info.frame else { throw ScreenError(.staleRef, "the prompt button changed") }
-        }
-        if let expected = a.expectedFacts {
-          let current = try describe(a, expectedPid: Int(w.pid), expectedBundle: w.bundle)
-          guard Self.unchanged(current, since: expected) else { throw ScreenError(.staleRef, "target changed after classification") }
-        }
-        try refuseSecure(under(p, w).map(\.info))
-        probeBefore()
-        try sendHID()
-        reply["method_used"] = methodUsed
-        extra["fallback"] = methodUsed
-        platform.pause(a.settle)
-        restoreFocus()
-        evidence = Evidence()
-        comparePicture()
-        if platform.window(w.id) == nil { evidence.changed(.windowClosed) }
-      }
+    // A click on a prompt answers by what became of the prompt. One by hid that shows no change is
+    // `consent_unreachable`: never sent again here, and never read as an answer.
+    if consentClick || a.method == .hid {
+      if platform.window(w.id) == nil { evidence.changed(.windowClosed) }
       effect = evidence.effect
       basis = evidence.basis
       if w.consentPrompt, methodUsed == "hid", effect != .changed {

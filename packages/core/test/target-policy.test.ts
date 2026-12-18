@@ -24,7 +24,7 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
     endAway: undefined as boolean | undefined,
   }
   const helper: HelperPort = {
-    state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true, capabilities: { ax_offscreen: true, act_no_paste: true } } }),
+    state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true, capabilities: { ax_offscreen: true, act_no_paste: true, consent_reach: true } } }),
     onEvent: listener => { state.emit = listener; return () => {} },
     async request(op, fields = {}) {
       const window = { window: 1, pid: 2, bundle, frame: { x: 0, y: 0, width: 100, height: 80 } }
@@ -548,11 +548,18 @@ test('an authentication prompt stays sensitive whatever the classifier returns',
   assert.equal(f.classified.length > 0, true)
   assert.equal(f.acts.length, 1)
   await f.session.close()
-  // The same control in an consent prompt follows the ordinary rule.
-  const ordinary = fixture('allow', {}, false, 'com.apple.UserNotificationCenter')
-  await ordinary.session.act(caller, { ...press, method: 'ax' })
-  assert.deepEqual([ordinary.approvals.length, ordinary.acts.length, ordinary.classified.length > 0], [0, 1, true])
-  await ordinary.session.close()
+  // The same control in a consent prompt follows the ordinary rule, by ax and by auto alike.
+  for (const method of ['ax', undefined] as const) {
+    const ordinary = fixture('allow', {}, false, 'com.apple.UserNotificationCenter')
+    await ordinary.session.act(caller, { ...press, ...(method ? { method } : {}) })
+    assert.deepEqual([ordinary.approvals.length, ordinary.acts.length, ordinary.classified.length > 0], [0, 1, true], String(method))
+    await ordinary.session.close()
+  }
+  // A classifier that says act.sensitive for a control inside a consent prompt is asked about on the auto path too.
+  const raised = fixture('act.sensitive', {}, false, 'com.apple.UserNotificationCenter')
+  await raised.session.act(caller, press)
+  assert.deepEqual([raised.approvals.map(a => [a.actionClass, a.bundle]), raised.acts.length], [[['act.sensitive', 'com.apple.UserNotificationCenter']], 1])
+  await raised.session.close()
   // A profile that denies sensitive acts refuses before the prompt is described or classified.
   const strict = fixture('allow', { defaultProfile: 'strict', profiles: { strict: { name: 'strict', effects: {
     'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'deny',

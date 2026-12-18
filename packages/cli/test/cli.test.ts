@@ -12492,8 +12492,9 @@ test('consent list and deny share the CLI and MCP tool and press the one AX butt
   const deny = toolCall(['consent', 'deny'], { window: '77' })
   assert.deepEqual(deny, { name: 'desktop_consent', args: { action: 'deny', window: 77 } })
   assert.deepEqual(await callTool(rt, deny.name, deny.args), {
-    accepted: false, pressed: { label: 'Don’t Allow', at: { x: 60, y: 95 } }, methodUsed: 'ax', app: 'Prompt', window: 77, sent: true,
+    ok: true, accepted: false, closed: true, verified: true, pressed: { label: 'Don’t Allow', at: { x: 60, y: 95 } }, methodUsed: 'ax', app: 'Prompt', window: 77, sent: true,
   })
+  assert.deepEqual(helper.of('lease_set').filter(f => f.foreground), [], 'a press that lands in the background never takes the front')
   assert.equal(helper.of('read_text').length, 0)
   await rt.session.close()
 })

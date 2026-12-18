@@ -577,7 +577,10 @@ export class IntentRouter {
     const hit = hits[0]
     if (hits.length !== 1 || !hit?.at || hit.disabled) {
       const reason = hits.length > 1 ? 'label_ambiguous' : hit?.disabled ? 'disabled' : hit ? 'button_unlocated' : 'label_unmatched'
-      throw new ScreenRefusal('bad_request', `cannot ${action} the prompt without one visible, enabled button named ${labels.join(' or ')}`, {
+      // The tree names the prompt's buttons and none of them is on the list: its pixels show the same labels, so
+      // they are not read for another answer.
+      const why = reason === 'label_unmatched' && 'tree' in source && seen.length ? '. The accessibility tree names this prompt\'s buttons and none has one of these labels, so its pixels were not read for them' : ''
+      throw new ScreenRefusal('bad_request', `cannot ${action} the prompt without one visible, enabled button named ${labels.join(' or ')}${why}`, {
         retryable: false, sent: false, detail: { reason, seen: seen.slice(0, 20).map(text => text.slice(0, 100)) },
       })
     }

@@ -7,6 +7,7 @@ import {
 } from '../src/policy/index.ts'
 import type { ActionClass, Effect, PolicyConfig, RiskProfile } from '../src/policy/index.ts'
 import { ScreenRefusal, refuseUnknownKeys } from '../src/types.ts'
+import { CONSENT_BUNDLE_IDS } from '../src/capabilities/types.ts'
 import type { ApprovalRequest, AuditEntry, Caller } from '../src/types.ts'
 
 const agent: Caller = { id: 'agent-1', name: 'Agent One' }
@@ -1514,4 +1515,14 @@ test('idleOnlyForeground that is there and cannot be read keeps the restriction,
     assert.deepEqual([config.profiles.careful!.idleOnlyForeground, warnings.length], [read, warned], JSON.stringify(given))
   }
   assert.deepEqual(parsePolicyConfig({ profiles: { careful: { effects, idleOnlyForeground: 'false' } } }).warnings, ['profile careful: idleOnlyForeground is true or false; keeping the foreground for when the user is idle'])
+})
+
+test('the helper and the library name the same consent prompt apps', () => {
+  // The helper checks the live bundle of a window an act calls a prompt (WindowInfo.consentPrompt). A prompt app
+  // added on one side alone would be refused there or answered as an ordinary window here: this fails first.
+  const swift = readFileSync(new URL('../../../native/Sources/ScreenCore/Runner.swift', import.meta.url), 'utf8')
+  const body = swift.slice(swift.indexOf('var consentPrompt: Bool {'))
+  const line = body.slice(0, body.indexOf('return true')).split('\n').find(l => l.trim().startsWith('case '))
+  assert.ok(line, 'the case line of WindowInfo.consentPrompt')
+  assert.deepEqual([...line.matchAll(/"([^"]+)"/g)].map(m => m[1]).sort(), [...CONSENT_BUNDLE_IDS].sort())
 })

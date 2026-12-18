@@ -1206,7 +1206,21 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(inDock["acted"] as? NSDictionary, ["role": "dockItem", "label": "Safari"] as NSDictionary)
   }
 
-  func testConsentUsesRealPointerOnlyAfterAnUnchangedClickWithoutRaising() throws {
+  func testConsentClickByAutoStaysInTheBackgroundAndIsNotSentAgain() throws {
+    mac.windows[7]!.bundle = "com.apple.UserNotificationCenter"
+    let point = Target.point(CGPoint(x: 75, y: 65))
+    // No foreground lease: a plain click on a prompt by auto is a background act, and one that did nothing is
+    // answered as that. Sending it again by hid is the caller's decision, under the foreground lease.
+    mac.picture = ([1], [1])
+    let r = try act(.click, point) { $0.consent = true }
+    XCTAssertEqual(mac.log.filter { $0.hasSuffix("event") }, ["event", "event", "event"])
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") || $0.hasPrefix("raise") || $0 == "fg-event" })
+    XCTAssertEqual(r["method_used"] as? String, "event")
+    XCTAssertEqual(r["effect"] as? String, "no_effect")
+    XCTAssertNil(r["reason"])
+  }
+
+  func testHIDClosesAPromptWithoutRaisingItUnderTheForegroundLease() throws {
     mac.windows[7]!.bundle = "com.apple.UserNotificationCenter"
     let point = Target.point(CGPoint(x: 75, y: 65))
     XCTAssertEqual(code { try self.act(.click, point) { $0.method = .hid } }, .notLeased)
@@ -1214,10 +1228,10 @@ final class RunnerTests: XCTestCase {
     mac.picture = ([1], [1])
     mac.activateWorks = false
     mac.onPost = { [unowned self] event in
-      if case .mouse(.up, _, _, _, _, _) = event, self.mac.log.last == "fg-event" { self.mac.windows.removeValue(forKey: 7) }
+      if case .mouse(.up, _, _, _, _, _) = event { self.mac.windows.removeValue(forKey: 7) }
     }
-    let r = try act(.click, point) { $0.consent = true }
-    XCTAssertEqual(mac.log.filter { $0.hasSuffix("event") }, ["event", "event", "event", "fg-event", "fg-event", "fg-event"])
+    let r = try act(.click, point) { $0.method = .hid; $0.consent = true }
+    XCTAssertEqual(mac.log.filter { $0.hasSuffix("event") }, ["fg-event", "fg-event", "fg-event"])
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("activate") || $0.hasPrefix("raise") })
     XCTAssertEqual(r["method_used"] as? String, "hid")
     XCTAssertEqual(r["basis"] as? [String], ["window_closed"])
@@ -1228,15 +1242,32 @@ final class RunnerTests: XCTestCase {
     mac.windows[7]!.bundle = "com.apple.accessibility.universalAccessAuthWarn"
     let refused = error { try self.act(.type, nil) { $0.text = "x" } }
     XCTAssertEqual(refused?.extra["reason"] as? String, "keys_on_consent")
+    let written = error { try self.act(.setValue, ref("ok")) { $0.text = "x" } }
+    XCTAssertEqual(written?.extra["reason"] as? String, "keys_on_consent")
+    XCTAssertTrue(written?.detail.hasSuffix("instead.") == true)
     XCTAssertTrue(mac.posted.isEmpty)
-    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    // An AXPress that says it worked and changed nothing is no_effect, in the background, and not sent again.
     mac.picture = ([1], [1])
-    let r = try act(.press, ref("ok"))
+    let pressed = try act(.press, ref("ok"))
     XCTAssertTrue(mac.log.contains("perform ok AXPress"))
+    XCTAssertEqual(pressed["method_used"] as? String, "ax")
+    XCTAssertEqual(pressed["effect"] as? String, "no_effect")
+    XCTAssertNil(pressed["reason"])
+    XCTAssertTrue(mac.posted.isEmpty)
+    // The same press by hid that shows no change is consent_unreachable, not retried, with the prompt named.
+    try leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: ""), window: nil, expires: t0.addingTimeInterval(60)))
+    let r = try act(.press, ref("ok")) { $0.method = .hid }
     XCTAssertEqual(r["method_used"] as? String, "hid")
     XCTAssertEqual(r["reason"] as? String, "consent_unreachable")
     XCTAssertEqual((r["blocked_by"] as? JSON)?["window"] as? Int, 7)
     XCTAssertEqual(r["retryable"] as? Bool, false)
+  }
+
+  func testConsentFlagOnAnUnknownBundleSaysWhyAndSendsNothing() throws {
+    let refused = error { try self.act(.click, .point(CGPoint(x: 75, y: 65))) { $0.consent = true } }
+    XCTAssertEqual(refused?.code, .noWindow)
+    XCTAssertTrue(refused?.detail.contains("not a privacy prompt this helper knows") == true)
+    XCTAssertTrue(mac.posted.isEmpty)
   }
 
   func testHIDChecksTheWindowAgainAfterThePointerMoves() throws {

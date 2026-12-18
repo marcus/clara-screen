@@ -45,6 +45,12 @@ export { validateExpectation } from './session-verify.ts'
 export { launchEnvironment, commandRunner, createMacLauncher, macLauncher } from './session-launcher.ts'
 export type { Ran, Run } from './session-launcher.ts'
 
+/** A single left click or press without modifiers: the only act `hid` sends, and the only one a prompt is escalated for. */
+const plainClick = (r: SessionActRequest): boolean =>
+  (r.act === 'press' || r.act === 'click') && (r.button ?? 'left') === 'left' && (r.count ?? 1) === 1 && !r.mods?.length
+/** What a request for the foreground is refused with when the front is not free: the person, another caller, a no. */
+const FRONT_UNAVAILABLE: ReadonlySet<string> = new Set(['user_active', 'busy', 'others_waiting', 'user_denied'])
+
 export class DesktopSession extends SessionOpen {
   /**
    * What an act on an element that reported `no_effect` had nothing to do for: a plain press or click on the tab
@@ -63,19 +69,24 @@ export class DesktopSession extends SessionOpen {
     } catch { return {} }
   }
 
-  private requirePointer(window?: number) {
+  private requirePointer(window?: number, what = 'hid') {
     if (!this.registry.helper || (window !== undefined && window < 0) || !['local-macos', 'tart-vm'].includes(this.registry.surface)) {
-      throw new ScreenRefusal('unavailable', 'hid needs a native window and a macOS helper', { retryable: false, detail: { reason: 'consent_reach_unsupported' } })
+      throw new ScreenRefusal('unavailable', `${what} needs a native window and the macOS helper`, { retryable: false, detail: { reason: 'consent_reach_unsupported' } })
     }
     return this.registry.helper
   }
 
-  /** Answer one visible privacy prompt, with the same reads, policy and leases as a manual act. */
+  /**
+   * Answer one visible privacy prompt, with the same reads, policy and leases as a manual act. The click goes the
+   * way `act` sends a plain click on a prompt: in the background first, and by the real pointer only when that did
+   * nothing and the prompt is still up. Every answer, and every refusal after the prompt was found, writes one
+   * `screen.consent` line with the fields the caller is given.
+   */
   async consent(caller: Caller, { action, window }: ConsentIntent): Promise<ConsentResult> {
     if (action !== 'list' && action !== 'accept' && action !== 'deny') throw new ScreenRefusal('bad_request', 'consent needs list, accept or deny')
     if (window !== undefined && (!Number.isInteger(window) || window <= 0)) throw new ScreenRefusal('bad_request', 'consent takes a native window number')
     if (action !== 'list') this.refuseStopped(caller)
-    this.requirePointer(window)
+    this.requirePointer(window, action === 'list' ? 'listing privacy prompts' : 'answering a privacy prompt')
     await this.authorize(caller, 'observe.metadata')
     // Require a complete native listing. A lost helper beside a live page cannot prove a prompt has closed.
     const visible = () => this.matchingWindows(caller, { onScreenOnly: true }, true)
@@ -84,49 +95,93 @@ export class DesktopSession extends SessionOpen {
     const prompt = windows[0]
     if (!prompt) throw new ScreenRefusal('no_window', 'no matching privacy prompt is visible', { sent: false })
     const blocker = blockerFromWindow(prompt, this.registry.surface, 'consent_intent')
-    if (windows.length !== 1) throw new ScreenRefusal('bad_request', 'more than one privacy prompt is visible. Give its window number', {
-      sent: false, retryable: false, detail: { reason: 'prompt_ambiguous', windows: windows.map(w => w.window), blocker },
-    })
     const id = prompt.window
+    const verdict = (effect: string, detail: Record<string, unknown>, reason?: string) =>
+      this.record('screen.consent', caller, { ...(prompt.bundle ? { bundle: prompt.bundle } : {}), effect, ...(reason ? { reason } : {}), detail: { window: id, action, ...detail } })
     let sent = false
     try {
+      if (windows.length !== 1) throw new ScreenRefusal('bad_request', 'more than one privacy prompt is visible. Give its window number', {
+        sent: false, retryable: false, detail: { reason: 'prompt_ambiguous', windows: windows.map(w => w.window), blocker },
+      })
       let tree
       try { tree = await this.ax(caller, { window: id, fresh: true }) }
       catch (error) {
         if (!(error instanceof ScreenRefusal && error.detail?.reason === 'no_ax_window')) throw error
       }
       if (tree?.truncated) throw new ScreenRefusal('inconclusive', 'the button list is incomplete', { detail: { reason: 'label_ambiguous' } })
-      const pixels = tree?.refs ? undefined : await this.readText(caller, { window: id })
-      if (pixels?.dropped) throw new ScreenRefusal('inconclusive', 'some prompt lines could not be read', { detail: { reason: 'label_ambiguous' } })
-      const { label, at, target } = IntentRouter.consentButton(action, pixels ?? { tree: tree!.text })
+      let found: ReturnType<typeof IntentRouter.consentButton> | undefined
+      let pixels: Awaited<ReturnType<DesktopSession['readText']>> | undefined
+      // A tree that names buttons is the answer: its pixels show the same labels. One with no button at all says
+      // nothing of them, so the prompt's pixels are read instead, as for a prompt with no tree.
+      if (tree?.refs) {
+        try { found = IntentRouter.consentButton(action, { tree: tree.text }) } catch (error) {
+          if (!(error instanceof ScreenRefusal && error.detail?.reason === 'label_unmatched' && Array.isArray(error.detail.seen) && error.detail.seen.length === 0)) throw error
+        }
+      }
+      if (!found) {
+        pixels = await this.readText(caller, { window: id })
+        if (pixels.dropped) throw new ScreenRefusal('inconclusive', 'some prompt lines could not be read', { detail: { reason: 'label_ambiguous' } })
+        found = IntentRouter.consentButton(action, pixels)
+      }
+      const { label, at, target } = found
       const current = await visible()
       const live = current.find(w => w.window === id)
       if (!live || live.pid !== prompt.pid || live.bundle !== prompt.bundle || live.frame.width !== prompt.frame.width || live.frame.height !== prompt.frame.height) {
         throw new ScreenRefusal('stale_generation', 'the privacy prompt changed. Read it again')
       }
-      const x = live.frame.x + at.x, y = live.frame.y + at.y
-      const top = current.find(({ window, frame: f }) => window > 0 && x >= f.x && x < f.x + f.width && y >= f.y && y < f.y + f.height)
-      if (top?.window !== id) throw new ScreenRefusal('bad_point', 'the prompt is not visible at the button', {
-        retryable: false, detail: { reason: 'point_obstructed', ...(top ? { blockedBy: { window: top.window, app: top.app } } : {}) },
-      })
+      // A button from the accessibility tree is pressed through any window that covers it. One found only in the
+      // pixels is a point, and a point is checked for what is on top there.
+      if ('point' in target) {
+        const x = live.frame.x + at.x, y = live.frame.y + at.y
+        const top = current.find(({ window, frame: f }) => window > 0 && x >= f.x && x < f.x + f.width && y >= f.y && y < f.y + f.height)
+        if (top?.window !== id) throw new ScreenRefusal('bad_point', 'another window covers the prompt at the button. The button was found only in the prompt\'s pixels, so it can be pressed only at that point; a button the accessibility tree names is pressed through covering windows. Move the covering window or answer the prompt by hand', {
+          retryable: false, detail: { reason: 'point_obstructed', ...(top ? { blockedBy: { window: top.window, app: top.app } } : {}) },
+        })
+      }
       const generation = pixels?.generation ?? tree?.generation
-      const acted = await this.act(caller, { window: id, act: 'click', target, method: 'auto',
-        ...(generation !== undefined ? { generation } : {}), targetDescription: `press ${label} in ${prompt.app ?? 'the privacy prompt'}` })
+      let acted
+      try {
+        acted = await this.act(caller, { window: id, act: 'click', target, method: 'auto',
+          ...(generation !== undefined ? { generation } : {}), targetDescription: `press ${label} in ${prompt.app ?? 'the privacy prompt'}` })
+      } catch (error) {
+        // The act's own sentence for an older helper names ways a prompt cannot be answered by.
+        if (error instanceof ScreenRefusal && error.detail?.reason === 'consent_reach_unsupported') {
+          throw new ScreenRefusal(error.code, 'the running helper is too old to answer privacy prompts. Update the app', { retryable: false, sent: error.sent === true, detail: error.detail })
+        }
+        throw error
+      }
       sent = acted.sent
       const pressed = { label, at }
       const gone = (list: WindowInfo[]) => !list.some(w => w.window === id)
       const { result } = await poll(CLOSE_SETTLE_MS, () => this.matchingWindows(caller, {}, true), gone)
-      const intercepted = acted.blockedBy && acted.blockedBy.window !== id
-      if (!sent || intercepted || !gone(result) || (acted.error && acted.reason !== 'consent_unreachable')) {
-        throw new ScreenRefusal('inconclusive', 'could not verify that the click closed the privacy prompt. Check the prompt before acting again', {
-          retryable: false, sent, detail: { reason: 'consent_unreachable', pressed, methodUsed: acted.methodUsed, blockedBy: acted.blockedBy ?? blocker },
+      const closed = gone(result)
+      const intercepted = !!acted.blockedBy && acted.blockedBy.window !== id
+      // The real pointer was sent and nothing showed that it pressed the button: a prompt that is gone now may have
+      // been answered by a person, have timed out or have closed for some other reason. That is never an answer.
+      const unverified = acted.reason === 'consent_unreachable'
+      if (!sent || intercepted || !closed || (acted.error && !unverified)) {
+        throw new ScreenRefusal('inconclusive', intercepted
+          ? 'another window took the click, so the privacy prompt was not answered. Check the prompt before acting again'
+          : 'could not verify that the click closed the privacy prompt. Check the prompt before acting again', {
+          retryable: false, sent, detail: { reason: intercepted ? 'intercepted' : 'consent_unreachable', pressed, methodUsed: acted.methodUsed, closed, blockedBy: acted.blockedBy ?? blocker },
         })
       }
-      return { accepted: action === 'accept', pressed, methodUsed: acted.methodUsed, app: prompt.app, window: id, sent }
+      const answer: ConsentResult = unverified
+        ? { ok: false, accepted: false, closed: true, verified: false, reason: 'closed_unverified', pressed, methodUsed: acted.methodUsed, app: prompt.app, window: id, sent }
+        : { ok: true, accepted: action === 'accept', closed: true, verified: true, pressed, methodUsed: acted.methodUsed, app: prompt.app, window: id, sent }
+      verdict(unverified ? 'inconclusive' : 'ok', { label, methodUsed: acted.methodUsed, sent, accepted: answer.accepted, closed: true, verified: !unverified }, unverified ? 'closed_unverified' : undefined)
+      return answer
     } catch (error) {
       if (!(error instanceof ScreenRefusal)) throw error
-      throw new ScreenRefusal(error.code, error.message, { sent: sent || error.sent === true, retryable: sent ? false : error.retryable,
+      const refusal = new ScreenRefusal(error.code, error.message, { sent: sent || error.sent === true, retryable: sent ? false : error.retryable,
         detail: { window: id, blocker, ...error.detail } })
+      const d = refusal.detail ?? {}
+      verdict(refusal.sent ? 'inconclusive' : 'refused', {
+        sent: refusal.sent === true, accepted: false,
+        ...(typeof d.reason === 'string' ? { refusal: d.reason } : {}), ...(typeof d.methodUsed === 'string' ? { methodUsed: d.methodUsed } : {}),
+        ...(typeof d.closed === 'boolean' ? { closed: d.closed } : {}), ...(isObject(d.pressed) ? { label: (d.pressed as { label: string }).label } : {}),
+      }, refusal.code)
+      throw refusal
     }
   }
 
@@ -149,7 +204,8 @@ export class DesktopSession extends SessionOpen {
       let block: Awaited<ReturnType<DesktopSession['watchChanged']>>
       try {
         block = await this.watchChanged(caller, { changed, changedBytes, changedMs })
-        const result = await this.acted(caller, asked, batchShot)
+        let result = await this.acted(caller, asked, batchShot)
+        if (await this.promptStillUp(asked, result)) result = await this.consentByPointer(caller, asked, result, batchShot)
         const sent = said()
         // What changed is read last: after the act's settle and its checks, and after a front the act took has been
         // handed back. So it changes nothing the act answers, and keeps no app in front. An act that failed and sent
@@ -162,6 +218,44 @@ export class DesktopSession extends SessionOpen {
         throw block && thrown.sent ? withChanged(thrown, await block(request.window)) : thrown
       }
     }).catch((thrown: unknown) => { throw thrown instanceof ScreenRefusal ? notAgainOnceSent(thrown) : thrown })
+  }
+
+  /**
+   * Whether a plain click on a privacy prompt, sent in the background by `auto`, did nothing while the prompt is
+   * still up. Only an act that demonstrably did nothing is sent again: a change, an unreadable picture, another
+   * window that took it or a prompt that closed ends it.
+   */
+  private async promptStillUp(request: SessionActRequest, result: SessionActResult): Promise<boolean> {
+    if ((request.method ?? 'auto') !== 'auto' || !plainClick(request) || result.methodUsed === 'hid') return false
+    if (result.ok === false || result.error || result.effect !== 'no_effect' || result.blockedBy || result.already) return false
+    if (!isConsentWindow(await this.windowInfo(request.window).catch(() => undefined))) return false
+    return this.helperWindowGone(request.window).then(gone => !gone, () => false)
+  }
+
+  /**
+   * The second try at a prompt that ignored a background click: the real pointer, without raising the prompt
+   * (`method: hid`). It is decided as any act by `hid` is, `act.foreground`, and holds the foreground lease while
+   * it goes. Where the front cannot be had (the person is using the Mac, another caller holds it, the person said
+   * no), the refusal is `user_active` and names the prompt as the blocker that is still waiting.
+   */
+  private async consentByPointer(caller: Caller, request: SessionActRequest, first: SessionActResult, batchShot?: { window?: number }): Promise<SessionActResult> {
+    const firstTry = { methodUsed: first.methodUsed, effect: first.effect }
+    try {
+      const result = await this.acted(caller, { ...request, method: 'hid' }, batchShot)
+      result.raw = { ...result.raw, escalated_from: firstTry }
+      return result
+    } catch (error) {
+      if (!(error instanceof ScreenRefusal) || error.sent === true || namesInput(error) || error.detail?.input_sent === true) throw error
+      const info = await this.windowInfo(request.window).catch(() => undefined)
+      const blocker = info && blockerFromWindow(info, this.registry.surface)
+      const front = FRONT_UNAVAILABLE.has(error.code)
+      throw new ScreenRefusal(front ? 'user_active' : error.code, front
+        ? `the privacy prompt did not answer a background click, and the real pointer it needs is not free: ${error.message}. The prompt is still waiting. Try again once the Mac is idle, or ask the person to answer it`
+        : `${error.message}. The privacy prompt did not answer a background click and is still waiting`, {
+        retryable: front ? true : error.retryable === true, sent: true,
+        detail: { ...error.detail, reason: 'consent_needs_front', cause: error.code, firstTry, ...(blocker ? { blocker } : {}) },
+      })
+    }
   }
 
   protected async acted(caller: Caller, request: SessionActRequest, batchShot?: { window?: number }): Promise<SessionActResult> {
@@ -180,14 +274,18 @@ export class DesktopSession extends SessionOpen {
     if (request.method === 'hid') this.requirePointer(request.window)
     const info = await this.windowInfo(request.window)
     const consent = isConsentWindow(info)
-    if (request.act === 'keys' || request.act === 'type') this.checkKeyTarget(info)
-    const plain = (request.act === 'press' || request.act === 'click') && (request.button ?? 'left') === 'left' && (request.count ?? 1) === 1 && !request.mods?.length
+    // set_value can fall back to typing, so it is held to the rule for keys.
+    if (request.act === 'keys' || request.act === 'type' || request.act === 'set_value') this.checkKeyTarget(info)
+    const plain = plainClick(request)
     if (request.method === 'hid' && !plain) throw new ScreenRefusal('bad_request', 'hid needs a single left click or press without modifiers')
+    // A plain click on a prompt by auto may be followed by one by hid (consentByPointer), so it needs a helper that
+    // can send that. It is still decided and sent as a background act: only the hid one needs the front.
     const reach = request.method === 'hid' || (consent && plain && (request.method ?? 'auto') === 'auto')
     // Whether the helper may paste is the policy's to say (pasteRule). A request that states it is not read.
     const { sensitive, targetDescription, method, target, to, path, expect, afterShot, paste: _stated, dialog: meant, ...rest } = request as SessionActRequest & { paste?: unknown }
-    // Writing keyboard focus can raise the app even when the delivery method stays AX.
-    const foreground = reach || method === 'foreground' || request.borrowFocus === true
+    // Writing keyboard focus can raise the app even when the delivery method stays AX. The real pointer is the
+    // foreground's whether or not the app comes forward.
+    const foreground = method === 'hid' || method === 'foreground' || request.borrowFocus === true
     // A picture afterwards: this act asked for one, or the session takes one after every act. Only of an act that
     // was let through to the helper or the page (`handed`, below): one refused before that (its arguments, the
     // rules, a person, a window another caller holds) has changed nothing to take a picture of. Under a target

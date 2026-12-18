@@ -317,10 +317,10 @@ export abstract class SessionWindows extends SessionCore {
       .map(w => w.window >= 0 && this.registry.helper?.opened(w.window, caller.id) ? { ...w, own: true as const } : w)
   }
 
-  /** Copy sends Command+C and needs the same guard as an explicit key act. */
+  /** Keys, typing, a set_value that may type, and a copy (Command+C) are refused on a consent prompt. */
   protected checkKeyTarget(info: WindowInfo): void {
     if (isConsentWindow(info)) {
-      throw new ScreenRefusal('bad_request', 'Return picks the default button. Keystrokes reach the key window, which may be another window. Click the named button instead', {
+      throw new ScreenRefusal('bad_request', 'Return picks the default button. Keystrokes reach the key window, which may be another window. Click the named button instead.', {
         retryable: false, detail: { reason: 'keys_on_consent', blocker: blockerFromWindow(info, this.registry.surface) },
       })
     }
@@ -522,6 +522,9 @@ export abstract class SessionWindows extends SessionCore {
    * Under a host's target classifier a close is refused: the helper presses the close button itself, and can neither
    * describe it to the host nor pin the press to what was approved. Minimize and restore press nothing, and stay
    * with window geometry under the bundle and profile policy.
+   *
+   * Any of the three on a window of a prompt app, a privacy consent prompt included, is `act.sensitive`, as quitting
+   * the app is (`actionClassFor` with `gated`): an act on the prompt's buttons is ordinary, making it go unanswered is not.
    */
   async windowAction(caller: Caller, request: WindowActionRequest): Promise<WindowActionResult> {
     const { window, action } = request
@@ -536,7 +539,9 @@ export abstract class SessionWindows extends SessionCore {
       this.preflight(caller, info, false)
       this.unsupportedTarget()
     }
-    const actionClass = this.actClass(info, false)
+    // Closing, minimizing or restoring a prompt app's window is gated as quitting the app is: a consent prompt is
+    // answered by its buttons, and making it go away unanswered is a person's call.
+    const actionClass = this.actionClassFor(this.actClass(info, false), info.bundle, true)
     await this.authorize(caller, actionClass, info, `${action} window ${window}${info.app ? ` of ${info.app}` : ''}`)
     // A close reads the app's other windows too, to tell what it opened instead of closing.
     if (action === 'close') await this.authorize(caller, 'observe.metadata', info)
