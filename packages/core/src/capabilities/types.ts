@@ -39,7 +39,7 @@ export interface BlockerInfo {
   kind: BlockerKind
   message: string
   surface: SurfaceTarget
-  /** What noticed it: `helper.hello`, `window_list`, `refusal`, `blocked_by`, `page_text`. */
+  /** What noticed it: `helper.hello`, `window_list`, `refusal`, `blocked_by`, `page_text`, `consent_intent`. */
   detectedBy: string
   window?: number
   app?: string
@@ -64,8 +64,33 @@ const BLOCKER_BUNDLES: Readonly<Record<string, BlockerKind>> = {
   'com.apple.accessibility.universalaccessauthwarn': 'tcc_modal',
   'com.apple.coreservices.uiagent': 'verification_gate',
 }
-/** The bundle ids above, lower-cased: every window of one is a blocker, so every act on one is for a person to allow. */
+/** The bundle ids above, lower-cased: every window of one is reported as a blocker, whatever its class. */
 export const BLOCKER_BUNDLE_IDS: readonly string[] = Object.freeze(Object.keys(BLOCKER_BUNDLES))
+
+/**
+ * Which blocker kinds also raise an act on that app to `act.sensitive`. A privacy consent prompt is not among
+ * them: it is reported as a `tcc_modal` blocker and answered by an agent as an ordinary window, because an agent
+ * that was told to click one cannot do anything else until a person comes to the Mac. The lock screen, the
+ * password and Touch ID sheets and the Gatekeeper warning stay, because there no answer of ours is safe to send
+ * unasked and keystrokes can choose the default button.
+ */
+export const SENSITIVE_BLOCKER_KINDS: readonly BlockerKind[] = Object.freeze(['locked', 'auth_sheet', 'verification_gate'])
+/** The bundle ids that report windows of those kinds, lower-cased: the apps every act on is `act.sensitive` under. */
+export const SENSITIVE_BUNDLE_IDS: readonly string[] = Object.freeze(
+  BLOCKER_BUNDLE_IDS.filter(id => SENSITIVE_BLOCKER_KINDS.includes(BLOCKER_BUNDLES[id]))
+)
+/** The consent prompts, lower-cased: reported as blockers, driven as ordinary windows, and still gated on `open` and `quit`. */
+export const CONSENT_BUNDLE_IDS: readonly string[] = Object.freeze(
+  BLOCKER_BUNDLE_IDS.filter(id => BLOCKER_BUNDLES[id] === 'tcc_modal')
+)
+/** Every prompt app whose `open` or `quit` is `act.sensitive`: dismissing a prompt by quitting its agent is a person's call. */
+export const GATED_PROMPT_BUNDLE_IDS: readonly string[] = Object.freeze(
+  [...new Set([...SENSITIVE_BUNDLE_IDS, ...CONSENT_BUNDLE_IDS])]
+)
+/** Whether this window's app is one of the privacy consent prompts. Only a bundle id decides, as for a blocker. */
+export function isConsentWindow(window: Pick<WindowInfo, 'bundle'> | undefined): boolean {
+  return window?.bundle !== undefined && CONSENT_BUNDLE_IDS.includes(window.bundle.toLowerCase())
+}
 
 const BLOCKER_SENTENCE: Readonly<Record<BlockerKind, string>> = {
   locked: 'the screen is locked or asleep',
@@ -119,9 +144,9 @@ export function blockerFromError(error: unknown, surface: SurfaceTarget = 'local
 /** `dialog` answers a JavaScript dialog on a page attached over DevTools; the rest are the helper's acts. */
 export type ActKind = 'press' | 'action' | 'click' | 'drag' | 'scroll' | 'type' | 'keys' | 'set_value' | 'focus' | 'dialog'
 export const ACT_KINDS: readonly ActKind[] = ['press', 'action', 'click', 'drag', 'scroll', 'type', 'keys', 'set_value', 'focus', 'dialog']
-/** How the helper delivers an act: its own choice, accessibility, window-targeted events, or the real pointer. */
-export type ActMethod = 'auto' | 'ax' | 'event' | 'foreground'
-export const ACT_METHODS: readonly ActMethod[] = ['auto', 'ax', 'event', 'foreground']
+/** How the helper delivers an act: its own choice, accessibility, window-targeted events, the real pointer on an app it brings forward, or the real pointer sent without bringing the app forward (`hid`, for a window that swallows window-targeted events, such as a macOS consent prompt). */
+export type ActMethod = 'auto' | 'ax' | 'event' | 'foreground' | 'hid'
+export const ACT_METHODS: readonly ActMethod[] = ['auto', 'ax', 'event', 'foreground', 'hid']
 export type MouseButton = 'left' | 'right'
 
 /** An element ref from the window's last AX read, or a point in the window's own top-left coordinates. */
