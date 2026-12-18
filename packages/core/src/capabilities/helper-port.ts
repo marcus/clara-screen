@@ -1358,6 +1358,10 @@ export class HelperClient {
    * (`oneCharacter`).
    */
   protected async prepareAct(request: ActRequest): Promise<ActRequest> {
+    if (request.method === 'hid' || request.consent) {
+      const unsupported = await this.consentUnsupported()
+      if (unsupported) throw unsupported
+    }
     if (request.paste !== false || (request.act !== 'type' && request.act !== 'set_value')) return request
     const hello = await this.hello()
     if (hello.capabilities?.act_no_paste === true) return request
@@ -1385,6 +1389,15 @@ export class HelperClient {
     const version = typeof hello.helper_version === 'string' ? ` (${hello.helper_version})` : ''
     return new ScreenRefusal('unavailable', `the running Clara Screen helper${version} is older than borrowFocus and would drop it, so nothing was sent. Update the app, or send the click without it`, {
       retryable: false, detail: { reason: 'borrow_focus_unsupported', ...(typeof hello.helper_version === 'string' ? { helperVersion: hello.helper_version } : {}) },
+    })
+  }
+
+  /** An old helper would ignore consent and leave auto at window-targeted events. */
+  async consentUnsupported(): Promise<ScreenRefusal | undefined> {
+    const hello = await this.hello()
+    if (hello.capabilities?.consent_reach === true) return undefined
+    return new ScreenRefusal('unavailable', 'the running helper cannot deliver hid clicks or retry a consent click. Update the app, or use method event or foreground explicitly', {
+      retryable: false, detail: { reason: 'consent_reach_unsupported', ...(hello.helper_version ? { helperVersion: hello.helper_version } : {}) },
     })
   }
 
@@ -1438,6 +1451,7 @@ export class HelperClient {
       ...(typeof reply.selected === 'boolean' ? { selected: reply.selected } : {}),
       ...(typeof reply.visible === 'boolean' ? { visible: reply.visible } : {}),
       ...(typeof reply.reason === 'string' ? { reason: reply.reason } : {}),
+      ...(reply.reason === 'consent_unreachable' ? { retryable: false } : {}),
       methodUsed: String(reply.method_used ?? rest.method ?? 'auto'),
       ...(typeof reply.generation === 'number' ? { generation: reply.generation } : {}),
       ...(typeof reply.took_focus === 'boolean' ? { tookFocus: reply.took_focus } : {}),

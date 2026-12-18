@@ -27,7 +27,7 @@ export const BINDING_FIELDS = ['window', 'opened', 'ref', 'value'] as const
 export type BindingField = typeof BINDING_FIELDS[number]
 
 /** The tools that take a bound window: the ones that take `$new`. */
-export const BOUND_WINDOW_TOOLS: readonly string[] = ['desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_window', 'desktop_act', 'desktop_intent', 'desktop_vla']
+export const BOUND_WINDOW_TOOLS: readonly string[] = ['desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_window', 'desktop_consent', 'desktop_act', 'desktop_intent', 'desktop_vla']
 /**
  * The most bytes of a value that is given to a step as its text, and what the read by ref that it is taken from
  * asks for of each text. A longer value comes back cut and is refused, not written: half a value in a field reads

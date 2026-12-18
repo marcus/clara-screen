@@ -75,7 +75,7 @@ export function borrowRefused(request: { act: string; window: number; method?: s
   if (request.method === 'cdp' || request.window < 0 || request.act === 'dialog') return PAGE_BORROW_ERROR
   const aim = request.target
   const element = isObject(aim) && ('ref' in aim || 'exactName' in aim)
-  if ((request.act !== 'click' && request.act !== 'press') || request.method === 'event' || request.method === 'foreground' || !element) return BORROW_ELEMENT_ERROR
+  if ((request.act !== 'click' && request.act !== 'press') || request.method === 'event' || request.method === 'foreground' || request.method === 'hid' || !element) return BORROW_ELEMENT_ERROR
   // Left, once and no modifier are what a click is that names none of them, and what a client that writes every key out says.
   const { button, count, mods } = request
   if ((button ?? 'left') !== 'left' || (count ?? 1) !== 1 || !(mods == null || (Array.isArray(mods) && mods.length === 0))) return BORROW_PLAIN_ERROR
@@ -406,6 +406,7 @@ export function withFront(error: unknown, restored: boolean | undefined): unknow
 /** Guidance when an act targeted a macOS system dialog (a known blocker window) and the dialog did not respond. */
 export function unresponsiveBlockerHint(blocker: BlockerInfo): string {
   const lead = blocker.message ? blocker.message[0]!.toUpperCase() + blocker.message.slice(1) : 'A macOS system dialog is waiting for a person'
+  if (blocker.kind === 'tcc_modal') return `${lead}. Use desktop_consent to accept or deny it by button label.`
   return `${lead}. The system dialog did not respond; a person needs to act directly in macOS.`
 }
 

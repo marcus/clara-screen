@@ -1,3 +1,5 @@
+export { CONSENT_LABELS } from './consent.ts'
+export type { ConsentIntent, ConsentResult } from './consent.ts'
 export type {
   ActKind, ActMethod, ActRequest, ActResult, ActTarget, ActTiming, BackendHealth, BackendId, BlockedBy, BlockerInfo, BlockerKind, CapabilityBackend,
   CaptureRect, Choice, MouseButton, MouseState, SurfaceTarget, VlaSurface,

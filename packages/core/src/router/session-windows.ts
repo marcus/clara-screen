@@ -2,7 +2,7 @@
 import type { CdpBackend } from '../capabilities/cdp-backend.ts'
 import type { BrowserIdentity } from '../capabilities/cdp-browser.ts'
 import { windowFromHelper } from '../capabilities/helper-port.ts'
-import { blockerFromWindow } from '../capabilities/types.ts'
+import { blockerFromWindow, isConsentWindow } from '../capabilities/types.ts'
 import type { ActRequest, ActTarget, BlockerInfo } from '../capabilities/types.ts'
 import type { Lease, LeaseKey } from '../leases.ts'
 import { isActClass, refusalFor } from '../policy/index.ts'
@@ -317,6 +317,15 @@ export abstract class SessionWindows extends SessionCore {
       .map(w => w.window >= 0 && this.registry.helper?.opened(w.window, caller.id) ? { ...w, own: true as const } : w)
   }
 
+  /** Copy sends Command+C and needs the same guard as an explicit key act. */
+  protected checkKeyTarget(info: WindowInfo): void {
+    if (isConsentWindow(info)) {
+      throw new ScreenRefusal('bad_request', 'Return picks the default button. Keystrokes reach the key window, which may be another window. Click the named button instead', {
+        retryable: false, detail: { reason: 'keys_on_consent', blocker: blockerFromWindow(info, this.registry.surface) },
+      })
+    }
+  }
+
   /**
    * The same list, waited for: until a window matches `app` or `titleContains`, or with `gone` until none does. For
    * a window an act of the caller's did not open (`$new` is for those): a page that opens one by itself, a dialog
@@ -394,6 +403,7 @@ export abstract class SessionWindows extends SessionCore {
     await this.authorize(caller, 'clipboard', undefined, description)
     if (window) {
       const info = await this.windowInfo(window)
+      this.checkKeyTarget(info)
       if (info.systemChrome) throw invalid()
       if (this.policy.requiresFacts) {
         this.preflight(caller, info, false)

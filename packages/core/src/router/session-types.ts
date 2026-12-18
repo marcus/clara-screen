@@ -221,7 +221,7 @@ export type NamedActTarget =
   | { text: string; name?: never; role?: string; in?: 'web'; within?: TargetScope }
   | { role: string; name?: never; text?: never; in?: 'web'; within?: TargetScope }
 
-export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method' | 'paste'> {
+export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method' | 'paste' | 'consent'> {
   /**
    * A named target must resolve to one live AX ref in a fresh read. `exactName` is the whole label in the same case.
    * A NamedActTarget is the one element an intent's target of those words stands for.

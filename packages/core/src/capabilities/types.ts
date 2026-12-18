@@ -94,7 +94,7 @@ export function isConsentWindow(window: Pick<WindowInfo, 'bundle'> | undefined):
 
 const BLOCKER_SENTENCE: Readonly<Record<BlockerKind, string>> = {
   locked: 'the screen is locked or asleep',
-  tcc_modal: 'a macOS privacy consent prompt is waiting for a person',
+  tcc_modal: 'a macOS privacy consent prompt is waiting for an answer',
   auth_sheet: 'an authentication prompt is waiting for a password or Touch ID',
   verification_gate: 'a verification gate is waiting for a person',
 }
@@ -180,6 +180,8 @@ export interface ActRequest {
   dy?: number
   unit?: 'line' | 'pixel'
   confirm?: boolean
+  /** Expect the live target to be a privacy prompt. */
+  consent?: boolean
   method?: ActMethod
   /**
    * False keeps the pasteboard out of the act. On its own the helper pastes some text of a `type` or a `set_value`
@@ -286,6 +288,8 @@ export interface ActResult {
    * once the verb was sent. One thing was sent and nothing after it: read the element before sending anything again.
    */
   reason?: string
+  /** False when the prompt stayed up after the real pointer click. */
+  retryable?: boolean
   /** Whether the window that was in front before the act is in front again. Present when the act took the focus. */
   focusRestored?: boolean
   /**

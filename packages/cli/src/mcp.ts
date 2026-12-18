@@ -3,7 +3,7 @@
  * clara-screen as a stdio MCP server: JSON-RPC 2.0, one message per line, no SDK. The same tool table backs the
  * CLI (`clara-screen call <tool>` and its named commands), so neither surface can do something the other cannot.
  *
- * Porcelain: desktop_intent, desktop_open, desktop_quit, desktop_batch. Plumbing: desktop_windows, desktop_window, desktop_look, desktop_read_text,
+ * Porcelain: desktop_consent, desktop_intent, desktop_open, desktop_quit, desktop_batch. Plumbing: desktop_windows, desktop_window, desktop_look, desktop_read_text,
  * desktop_ax, desktop_clipboard, desktop_act, desktop_vla, desktop_cdp, desktop_lease, desktop_health, desktop_policy.
  */
 import { appendFileSync, lstatSync, readFileSync, statSync } from 'node:fs'
@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { isDeepStrictEqual } from 'node:util'
 import {
-  ACTION_CLASSES, ACT_KINDS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DecisionBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
+  ACTION_CLASSES, ACT_KINDS, ACT_METHODS, AUTO_ROUTES, CapabilityRegistry, CdpBackend, DecisionBackend, DesktopSession, INTENT_VERBS, OffHelperPort, PolicyEngine, STRATEGIES, SURFACE_TARGETS, ScreenRefusal,
   SocketHelperPort, VlaBackend, callerColour, countingSent, hexColour, listedAs, parsePolicyConfig, refuseUnknownKeys, strayKeys,
 } from '../../core/src/index.ts'
 import { DIALOG_KINDS, InitialFocusRefusal, PAGE_GENERATION_ERROR, PAGE_SETTLE_ERROR, WINDOW_ACTIONS, borrowRefused, validateExpectation, waitBudget, waitsOnPage } from '../../core/src/router/session.ts'
@@ -448,6 +448,14 @@ export const TOOL_TABLE: readonly ToolDef[] = [
     } },
   },
   {
+    name: 'desktop_consent',
+    description: "list macOS privacy prompts, or press one visible button and verify the prompt closed. accept matches Allow, Open, Continue or OK. deny matches Don't Allow, Deny, Not Now or Cancel. missing or ambiguous labels leave the prompt untouched. the click may use the real pointer without raising the app.",
+    inputSchema: { type: 'object', required: ['action'], additionalProperties: false, properties: {
+      action: { type: 'string', enum: ['list', 'accept', 'deny'] },
+      window: { type: 'integer', minimum: 1, description: 'the prompt to answer when several are up' },
+    } },
+  },
+  {
     name: 'desktop_windows',
     description: 'Start here. List windows: number, app, bundle, title, frame. orient: true with app or titleContains also reads the best window (yours, else front, else first): blocker, down backends, policy and a first desktop_ax read. ' + STATUS_ITEMS,
     inputSchema: { type: 'object', additionalProperties: false, properties: {
@@ -493,12 +501,12 @@ export const TOOL_TABLE: readonly ToolDef[] = [
   },
   {
     name: 'desktop_act',
-    description: 'Plumbing: one low-level act. method auto, ax, event (background), foreground (real pointer, front handed back) or cdp. Reply: sent, methodUsed, effect. Native drag needs foreground.',
+    description: 'Plumbing: one low-level act. method auto, ax, event (background), foreground (real pointer, front handed back), hid (single left click without activating the app) or cdp. auto may use hid for a privacy prompt. Reply: sent, methodUsed, effect. Native drag needs foreground.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['act', 'window'],
       properties: {
         expect: EXPECT, act: { type: 'string', enum: [...ACT_KINDS] }, window: WINDOW, target: { ...POINT_TARGET, description: POINT_TARGET.description + ' Also "name:Go Back", {exactName, role?}, "text:back" or {name|text, role?}.' }, to: AS_POINT_TARGET, path: { type: 'array', items: AS_POINT_TARGET },
-        method: { type: 'string', enum: ['auto', 'ax', 'event', 'foreground', 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
+        method: { type: 'string', enum: [...ACT_METHODS, 'cdp'] }, button: { type: 'string', enum: ['left', 'right'] }, count: { type: 'integer' },
         mods: { type: 'array', items: { type: 'string' } },
         borrowFocus: { type: 'boolean', description: 'Plain click or press on a ref: allow the focus-and-key way behind other apps (not_in_front) as a foreground act.' },
         text: { type: 'string' }, keys: { anyOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }], description: 'One combo per item: ["cmd+a","delete"]. A string is a list of one.' }, name: { type: 'string', description: 'dialog: accept or dismiss. action: an element action or a state verb (check, uncheck, expand, collapse, select, clear, scroll_to), already: true when it was so. select is not a dropdown option: use choose.' },
@@ -658,7 +666,7 @@ type Args = Record<string, unknown>
 
 /** Whether a tool's result reports a failure it did not throw: an intent that did not succeed, or a pointer model run that did not finish. */
 export function toolFailed(name: string, result: unknown): boolean {
-  if (name === 'desktop_intent' || name === 'desktop_act' || name === 'desktop_window' || name === 'desktop_drive') return (result as { ok?: boolean }).ok === false
+  if (name === 'desktop_consent' || name === 'desktop_intent' || name === 'desktop_act' || name === 'desktop_window' || name === 'desktop_drive') return (result as { ok?: boolean }).ok === false
   if (name === 'desktop_vla') return ((result as { results?: { ok?: boolean }[] }).results ?? []).some(r => r.ok === false)
   if (name === 'desktop_batch') return (result as { ok?: boolean }).ok === false
   return false
@@ -733,6 +741,7 @@ const isMutation = (tool: string) => tool === 'desktop_act' || tool === 'desktop
  * is not named here is held: one added to the list changes nothing after a stop until it is classed here as a read.
  */
 export const STOP_HOLDS: Readonly<Record<string, boolean | ((args: Args) => boolean)>> = {
+  desktop_consent: args => args.action !== 'list',
   desktop_intent: true, desktop_act: true, desktop_vla: true, desktop_cdp: true, desktop_window: true, desktop_clipboard: true,
   desktop_open: true, desktop_quit: true, desktop_batch: true, desktop_drive: true,
   desktop_windows: false, desktop_look: false, desktop_read_text: false, desktop_ax: false, desktop_decide: false, desktop_health: false, desktop_policy: false,
@@ -825,7 +834,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       input.expect = expectations[0]
     }
     if (isOpened(input.window)) {
-      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_decide', 'desktop_window', 'desktop_act', 'desktop_intent', 'desktop_vla'].includes(s.tool)) {
+      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_decide', 'desktop_window', 'desktop_consent', 'desktop_act', 'desktop_intent', 'desktop_vla'].includes(s.tool)) {
         throw bad(`steps[${i}]: $new needs a prior act or intent with a window number`)
       }
       if (s.waitMs !== undefined && input.waitMs !== undefined && s.waitMs !== input.waitMs) throw bad('conflicting window waits')
@@ -840,7 +849,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
   if (args.holdForeground !== undefined && typeof args.holdForeground !== 'boolean') throw bad('holdForeground must be boolean')
   let focusWindow: number | undefined
   if (args.holdForeground) {
-    const target = calls.find(c => ['desktop_act', 'desktop_intent', 'desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_decide', 'desktop_window', 'desktop_vla'].includes(c.tool))
+    const target = calls.find(c => ['desktop_act', 'desktop_intent', 'desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_decide', 'desktop_window', 'desktop_consent', 'desktop_vla'].includes(c.tool))
     if (!target) throw bad('holdForeground needs a step targeting a native window')
     focusWindow = windowOf(target.args)
     for (const { tool, args: input } of calls) {
@@ -1001,7 +1010,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         if (anchors.has(i)) {
           resolveOpened = undefined
           resolveOpened = await runtime.session.watchOpened(runtime.caller, windowOf(input), {
-            foreground: input.method === 'foreground' || input.strategy === 'foreground', sensitive: input.sensitive === true,
+            foreground: input.method === 'foreground' || input.method === 'hid' || input.strategy === 'foreground', sensitive: input.sensitive === true,
           })
         }
         if (isOpened(input.window)) {
@@ -1329,7 +1338,7 @@ function boundSteps(runtime: Runtime, steps: readonly unknown[], calls: readonly
       if (said.target !== undefined || said.text !== undefined) told.set(i, { ...told.get(i), bound: said })
       if (plan.openers.has(i)) {
         watches.set(i, watching ?? await runtime.session.watchOpened(runtime.caller, windowOf(input), {
-          foreground: input.method === 'foreground' || input.strategy === 'foreground', sensitive: input.sensitive === true,
+          foreground: input.method === 'foreground' || input.method === 'hid' || input.strategy === 'foreground', sensitive: input.sensitive === true,
         }))
       }
     },
@@ -1484,7 +1493,7 @@ const contextClick = (args: Args): boolean => args.button === 'right' || (Array.
  * (`ax`) is none: the app answers it, and neither a pointer click nor a focus write goes with it. A way that no
  * helper says (`auto`, `unknown`) is none either.
  */
-const PLACES: ReadonlySet<string> = new Set(['event', 'foreground', 'cdp', 'ax_focus_key', 'window_event', 'vla', 'vla+cdp', 'vla+foreground'])
+const PLACES: ReadonlySet<string> = new Set(['event', 'foreground', 'hid', 'cdp', 'ax_focus_key', 'window_event', 'vla', 'vla+cdp', 'vla+foreground'])
 /**
  * Whether a click or a press that was sent takes keys naming no element over from the steps before it, so that
  * nothing those steps failed to show holds the keys back. That is read from what the step answered, never from
@@ -1705,7 +1714,7 @@ function effectMissed(step: number, result: unknown, required: true | 'changed',
     ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and its control still reads closed${effect === 'changed' ? ': what else was seen to change does not show that it opened' : ''}. The keys after it ${unaimedSaid(keys)} and would go wherever the keyboard is. Look at the window first, or set requireEffect false on this step to let them follow.`
     : effect === 'no_effect'
     ? targetBlocker
-      ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and the system dialog did not respond (${targetBlocker.message}); a person needs to act directly in macOS.`
+      ? `steps[${step}] was delivered${how ? ` by ${how}` : ''} and the system dialog did not respond (${targetBlocker.message}). ${targetBlocker.kind === 'tcc_modal' ? 'Use desktop_consent to answer the prompt by button label.' : 'A person needs to act directly in macOS.'}`
       : `steps[${step}] was delivered${how ? ` by ${how}` : ''} and changed nothing visible. Check the target before retrying with ${typeof r.backendUsed === 'string' ? 'strategy' : 'method'} foreground. Set requireEffect false for an already selected target.`
     : `steps[${step}] was delivered${how ? ` by ${how}` : ''} and nothing shows whether it changed anything, which requireEffect "changed" does not accept; look to check, or use requireEffect true to let it pass`
   // The step was delivered: nothing was seen to change, nothing shows what changed, its control still reads closed,
@@ -2557,6 +2566,11 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
   checkValues(name, args)
   if (isMutation(name) && args.expect !== undefined) validateExpectation(args.expect)
   switch (name) {
+    case 'desktop_consent': {
+      const action = args.action
+      if (action !== 'list' && action !== 'accept' && action !== 'deny') throw bad('consent needs list, accept or deny')
+      return session.consent(caller, { action, ...(args.window !== undefined ? { window: windowOf(args) } : {}) })
+    }
     case 'desktop_intent': {
       args = intentArgs(args)
       if (!INTENT_VERBS.includes(args.verb as Intent['verb'])) throw bad(`verb is one of ${INTENT_VERBS.join(', ')}`)
