@@ -4,7 +4,7 @@ import { normaliseRole } from '../capabilities/ax-backend.ts'
 import { bounded, heldRole } from '../capabilities/helper-port.ts'
 import type { AxTreeOptions } from '../capabilities/helper-port.ts'
 import { sentSoFar } from '../capabilities/sent.ts'
-import { BLOCKER_BUNDLE_IDS, blockerMessage } from '../capabilities/types.ts'
+import { CONSENT_BUNDLE_IDS, GATED_PROMPT_BUNDLE_IDS, SENSITIVE_BUNDLE_IDS, blockerMessage } from '../capabilities/types.ts'
 import type { BlockerInfo } from '../capabilities/types.ts'
 import type { VlaRunResult } from '../capabilities/vla-backend.ts'
 import { leaseLabel } from '../leases.ts'
@@ -75,7 +75,7 @@ export function borrowRefused(request: { act: string; window: number; method?: s
   if (request.method === 'cdp' || request.window < 0 || request.act === 'dialog') return PAGE_BORROW_ERROR
   const aim = request.target
   const element = isObject(aim) && ('ref' in aim || 'exactName' in aim)
-  if ((request.act !== 'click' && request.act !== 'press') || request.method === 'event' || request.method === 'foreground' || !element) return BORROW_ELEMENT_ERROR
+  if ((request.act !== 'click' && request.act !== 'press') || request.method === 'event' || request.method === 'foreground' || request.method === 'hid' || !element) return BORROW_ELEMENT_ERROR
   // Left, once and no modifier are what a click is that names none of them, and what a client that writes every key out says.
   const { button, count, mods } = request
   if ((button ?? 'left') !== 'left' || (count ?? 1) !== 1 || !(mods == null || (Array.isArray(mods) && mods.length === 0))) return BORROW_PLAIN_ERROR
@@ -88,13 +88,19 @@ export const PAGE_GENERATION_ERROR = 'an act on a page over DevTools (method cdp
 export const TEXT_COLUMNS = ['text', 'x', 'y', 'width', 'height'] as const
 export const WINDOW_ACTIONS = ['close', 'minimize', 'restore'] as const
 /**
- * The lock screen and the system's own password, Touch ID, privacy consent and Gatekeeper prompts: every window
- * that is reported as a blocker, taken from that table so the two cannot drift apart. A prompt that waits for a
- * person is never one an agent answers unasked; reading it is not an act. System Settings is not here: it is
- * driven like any app, macOS guards the settings that matter with these prompts, and a person who wants to be
- * asked first sets `"com.apple.systempreferences": "prompt"` in the policy's `bundles`.
+ * The apps every act on is `act.sensitive` under: the lock screen and the system's own password, Touch ID and
+ * Gatekeeper prompts, from the blocker table so the two cannot drift apart. The privacy consent prompts
+ * (`CONSENT_BUNDLES`) are not here: a consent window is reported as a `tcc_modal` blocker and driven as an
+ * ordinary window, so an agent that was told to answer one can; its `open` and `quit` stay gated. Reading a
+ * prompt is not an act. System Settings is not here either: it is driven like any app, macOS guards the settings
+ * that matter with these prompts, and a person who wants to be asked first sets
+ * `"com.apple.systempreferences": "prompt"` in the policy's `bundles`.
  */
-export const SENSITIVE_BUNDLES: readonly string[] = BLOCKER_BUNDLE_IDS
+export const SENSITIVE_BUNDLES: readonly string[] = SENSITIVE_BUNDLE_IDS
+/** The privacy consent prompts: reported as blockers, answered as ordinary windows, gated on `open` and `quit`. */
+export const CONSENT_BUNDLES: readonly string[] = CONSENT_BUNDLE_IDS
+/** Prompt apps whose `open` or `quit` is `act.sensitive`: the sensitive ones plus the consent prompts. */
+export const GATED_PROMPT_BUNDLES: readonly string[] = GATED_PROMPT_BUNDLE_IDS
 export const OPEN_SETTLE_MS = 350
 /** How long the picture after an act may take while its caller holds the foreground (`SessionOptions.afterShotFrontMs`). */
 export const AFTER_SHOT_FRONT_MS = 2_000
@@ -400,6 +406,7 @@ export function withFront(error: unknown, restored: boolean | undefined): unknow
 /** Guidance when an act targeted a macOS system dialog (a known blocker window) and the dialog did not respond. */
 export function unresponsiveBlockerHint(blocker: BlockerInfo): string {
   const lead = blocker.message ? blocker.message[0]!.toUpperCase() + blocker.message.slice(1) : 'A macOS system dialog is waiting for a person'
+  if (blocker.kind === 'tcc_modal') return `${lead}. Use desktop_consent to accept or deny it by button label.`
   return `${lead}. The system dialog did not respond; a person needs to act directly in macOS.`
 }
 

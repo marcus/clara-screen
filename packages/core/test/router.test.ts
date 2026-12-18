@@ -46,7 +46,7 @@ const TREE = [
 class Desktop implements HelperPort {
   calls: { op: string; fields: Record<string, any> }[] = []
   /** A helper that reads `paste: false` on an act, as every one since the field does. A test of one from before it takes `act_no_paste` away. */
-  hello: Record<string, unknown> = { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true, act_no_paste: true } }
+  hello: Record<string, unknown> = { helper_version: '1.0.0', grants: { ax: true, screen: true }, armed: true, locked: false, capabilities: { skylight_post: true, act_no_paste: true, consent_reach: true } }
   windows: Record<string, unknown>[] = [
     { window: MAIL, pid: 1, bundle: 'com.apple.Mail', app: 'Mail', title: 'Inbox', frame: { x: 0, y: 0, width: 800, height: 600 }, onscreen: true },
     { window: NOTES, pid: 2, bundle: 'com.apple.Notes', app: 'Notes', title: 'Notes', frame: { x: 100, y: 100, width: 600, height: 400 }, onscreen: true },
@@ -6569,15 +6569,14 @@ test('System Settings opens and is driven under the default profile with nobody 
   assert.equal(launches.length, 2)
 })
 
-test('every act on the lock screen or on a password, consent or Gatekeeper prompt needs a person by default, and reading one does not', async () => {
+test('every act on the lock screen or on a password or Gatekeeper prompt needs a person by default, and reading one does not', async () => {
   // Every app whose windows are reported as a blocker, each id as its Info.plist spells it on macOS 26. Ids compare without regard to case.
   const prompts: [bundle: string, kind: string][] = [
     ['com.apple.loginwindow', 'locked'], ['com.apple.ScreenSaver.Engine', 'locked'],
     ['com.apple.SecurityAgent', 'auth_sheet'], ['com.apple.LocalAuthentication.UIAgent', 'auth_sheet'], ['com.apple.authorizationhost', 'auth_sheet'],
-    ['com.apple.UserNotificationCenter', 'tcc_modal'], ['com.apple.accessibility.universalAccessAuthWarn', 'tcc_modal'],
     ['com.apple.coreservices.uiagent', 'verification_gate'],
   ]
-  assert.deepEqual([...SENSITIVE_BUNDLES].sort(), prompts.map(([bundle]) => bundle.toLowerCase()).sort(), 'the default list is the blocker table, whole')
+  assert.deepEqual([...SENSITIVE_BUNDLES].sort(), prompts.map(([bundle]) => bundle.toLowerCase()).sort(), 'sensitive blockers exclude privacy prompts')
   // One prompt on the desktop at a time, each under a window number of its own.
   let last = 89
   const show = (desktop: Desktop, bundle: string): number => {
@@ -6589,7 +6588,7 @@ test('every act on the lock screen or on a password, consent or Gatekeeper promp
   const named = (code: string, kind: string, window: number) => (error: unknown) => {
     assert.ok(error instanceof ScreenRefusal)
     const blocker = error.detail?.blocker as { kind: string; window: number } | undefined
-    assert.deepEqual([error.code, blocker?.kind, blocker?.window], [code, kind, window], 'the refusal names the prompt that made the act sensitive')
+    assert.deepEqual([error.code, blocker?.kind, blocker?.window], [code, kind, window], 'the refusal names the prompt')
     return true
   }
 
@@ -6613,12 +6612,13 @@ test('every act on the lock screen or on a password, consent or Gatekeeper promp
   const asked: ApprovalRequest[] = []
   const supervised = sessionFor({ approvals: { requestApproval: async request => { asked.push(request); return { approved: request.bundle === 'com.apple.coreservices.uiagent' } } } })
   const consent = show(supervised.desktop, 'com.apple.UserNotificationCenter')
-  await assert.rejects(supervised.session.act(alice, press(consent)), named('approval_denied', 'tcc_modal', consent))
+  assert.equal((await supervised.session.act(alice, press(consent))).methodUsed, 'auto')
+  await assert.rejects(supervised.session.act(alice, { ...press(consent), sensitive: true }), named('approval_denied', 'tcc_modal', consent))
   assert.equal((await supervised.session.act(alice, press(show(supervised.desktop, 'com.apple.coreservices.uiagent')))).methodUsed, 'auto')
   assert.deepEqual(asked.map(r => [r.actionClass, r.bundle]), [['act.sensitive', 'com.apple.UserNotificationCenter'], ['act.sensitive', 'com.apple.coreservices.uiagent']])
-  assert.equal(supervised.desktop.of('act').length, 1)
+  assert.equal(supervised.desktop.of('act').length, 2)
 
-  // The profile's Sensitive column decides: readonly denies, unattended allows.
+  // The profile decides: readonly denies, unattended allows.
   const readonly = sessionFor({ config: { defaultProfile: 'readonly' } })
   const denied = show(readonly.desktop, 'com.apple.accessibility.universalAccessAuthWarn')
   await assert.rejects(readonly.session.act(alice, press(denied)), named('policy_denied', 'tcc_modal', denied))
@@ -6630,8 +6630,8 @@ test('every act on the lock screen or on a password, consent or Gatekeeper promp
   const gate = show(ruled.desktop, 'com.apple.coreservices.uiagent')
   await assert.rejects(ruled.session.act(alice, press(gate)), named('look_only', 'verification_gate', gate))
   const driven = show(ruled.desktop, 'com.apple.UserNotificationCenter')
-  await assert.rejects(ruled.session.act(alice, press(driven)), named('approval_unavailable', 'tcc_modal', driven))
-  assert.equal(ruled.desktop.of('act').length, 0)
+  assert.equal((await ruled.session.act(alice, press(driven))).methodUsed, 'auto')
+  assert.equal(ruled.desktop.of('act').length, 1)
   // A prompt rule asks even under a profile that allows sensitive acts, and a hidden app is neither driven nor read.
   const owner = sessionFor({ config: { defaultProfile: 'unattended', bundles: { 'com.apple.UserNotificationCenter': 'prompt', 'com.apple.SecurityAgent': 'hidden' } } })
   const asks = show(owner.desktop, 'com.apple.UserNotificationCenter')
@@ -6646,7 +6646,7 @@ test('every act on the lock screen or on a password, consent or Gatekeeper promp
     'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow', 'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'prompt', clipboard: 'allow',
   } } } } })
   const copied = show(clip.desktop, 'com.apple.UserNotificationCenter')
-  await assert.rejects(clip.session.clipboard(alice, { action: 'copy', window: copied }), named('approval_unavailable', 'tcc_modal', copied))
+  await assert.rejects(clip.session.clipboard(alice, { action: 'copy', window: copied }), named('bad_request', 'tcc_modal', copied))
   assert.deepEqual([clip.desktop.of('clipboard').length, clip.desktop.of('lease_set').length], [0, 0])
 
   // A host that passes its own list replaces the default one.
@@ -6655,7 +6655,7 @@ test('every act on the lock screen or on a password, consent or Gatekeeper promp
   await assert.rejects(host.session.act(alice, press(MAIL)), (error: unknown) => error instanceof ScreenRefusal && error.code === 'approval_unavailable' && error.detail?.blocker === undefined)
 })
 
-test('opening or quitting a prompt app, a pointer model and a page on its window are decided as sensitive like any act on it', async () => {
+test('opening and quitting prompt apps stay sensitive, as do pointer models and pages on authentication prompts', async () => {
   const did: string[] = []
   const ids: Record<string, string> = { UserNotificationCenter: 'com.apple.UserNotificationCenter', loginwindow: 'com.apple.loginwindow', ScreenSaverEngine: 'com.apple.ScreenSaver.Engine', TextEdit: 'com.apple.TextEdit' }
   const launcher = { bundleOf: async (app: string) => ids[app], launch: async (app: string) => { did.push(`launch ${app}`) }, quit: async (bundle: string) => { did.push(`quit ${bundle}`) }, isRunning: async () => false }
@@ -6679,7 +6679,7 @@ test('opening or quitting a prompt app, a pointer model and a page on its window
   assert.deepEqual(free.audit.filter(e => e.event === 'screen.quit').map(e => [e.actionClass, e.effect]), [['act.sensitive', 'ok']])
   // A host's own list decides opening and quitting too: its app is asked about, and a system prompt's agent no longer is.
   const mail = { ...launcher, bundleOf: async (app: string) => app === 'Mail' ? 'com.apple.Mail' : ids[app] }
-  const host = sessionFor({ launcher: mail, openSettleMs: 0, sensitiveBundles: ['com.apple.Mail'] })
+  const host = sessionFor({ launcher: mail, openSettleMs: 0, sensitiveBundles: ['com.apple.Mail'], gatedPromptBundles: [] })
   await assert.rejects(host.session.quit(alice, { app: 'Mail' }), unnamed)
   await assert.rejects(host.session.open(alice, { app: 'Mail' }), unnamed)
   assert.equal((await host.session.quit(alice, { app: 'UserNotificationCenter' })).quit, true)
@@ -6689,14 +6689,14 @@ test('opening or quitting a prompt app, a pointer model and a page on its window
   const { model, vla } = pointerModel()
   const page = fakePage()
   const bound = sessionFor({ vla, page: page.cdp })
-  bound.desktop.windows.find(w => w.window === MAIL)!.bundle = 'com.apple.UserNotificationCenter'
-  const refused = (error: unknown) => error instanceof ScreenRefusal && error.code === 'approval_unavailable' && (error.detail?.blocker as { kind: string } | undefined)?.kind === 'tcc_modal'
+  bound.desktop.windows.find(w => w.window === MAIL)!.bundle = 'com.apple.SecurityAgent'
+  const refused = (error: unknown) => error instanceof ScreenRefusal && error.code === 'approval_unavailable' && (error.detail?.blocker as { kind: string } | undefined)?.kind === 'auth_sheet'
   for (const foreground of [false, true]) await assert.rejects(bound.session.vla(alice, { window: MAIL, instruction: 'Click "Allow"', foreground }), refused)
   await assert.rejects(bound.session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 5, y: 5 } }, method: 'cdp' }), refused)
   await assert.rejects(bound.session.cdp(alice, { window: MAIL, method: 'Page.reload' }), refused)
   for (const strategy of ['vla', 'cdp'] as const) {
     const routed = await bound.session.intent(alice, { verb: 'click', window: MAIL, target: 'Allow', strategy })
-    assert.deepEqual([routed.ok, routed.error?.code, routed.blocker?.kind], [false, 'approval_unavailable', 'tcc_modal'], strategy)
+    assert.deepEqual([routed.ok, routed.error?.code, routed.blocker?.kind], [false, 'approval_unavailable', 'auth_sheet'], strategy)
   }
   assert.deepEqual([model.instructions, page.log, bound.desktop.of('act').length], [[], [], 0])
 })
@@ -17204,7 +17204,7 @@ test('an intent says whether any of its routes put input into the app, whichever
   assert.equal((await router.run({ verb: 'click', window: MAIL } as Parameters<IntentRouter['run']>[0])).sent, false, 'refused for what it asked')
 })
 
-test('unresponsive system dialogs identify the blocker, ask for human action, and do not invite retries while preserving contracts', async () => {
+test('unresponsive consent prompts name the blocker and the label-based command', async () => {
   const PROMPT_WIN = 4291
   const promptWindow = {
     window: PROMPT_WIN,
@@ -17217,18 +17217,14 @@ test('unresponsive system dialogs identify the blocker, ask for human action, an
     layer: 8,
   }
 
-  // Concurrent profile contract stays intact: sensitive prompt still requires approval handler.
   const concurrent = sessionFor()
   concurrent.desktop.windows.push(promptWindow)
-  await assert.rejects(
-    concurrent.session.act(alice, { act: 'click', window: PROMPT_WIN, target: { point: { x: 260, y: 250 } }, method: 'event' }),
-    (error: unknown) => error instanceof ScreenRefusal && error.code === 'approval_unavailable'
-      && (error.detail?.blocker as { kind?: string } | undefined)?.kind === 'tcc_modal',
-  )
-  assert.equal(concurrent.desktop.of('act').length, 0)
+  const click = { act: 'click', window: PROMPT_WIN, target: { point: { x: 260, y: 250 } }, method: 'event' } as const
+  assert.equal((await concurrent.session.act(alice, click)).methodUsed, 'event')
+  assert.equal(concurrent.audit.find(e => e.event === 'screen.act')?.actionClass, 'act.background')
   await concurrent.session.close()
 
-  // Under unattended, background event no_effect on a tcc_modal identifies the blocker and tells the caller a person must act.
+  // Explicit event stays window-targeted and names the next available command.
   const env = sessionFor({ config: { defaultProfile: 'unattended' } })
   env.desktop.windows.push(promptWindow)
   env.desktop.onAct = () => ({ ok: true, method_used: 'event', effect: 'no_effect', basis: ['pixels'], took_focus: false })
@@ -17238,11 +17234,11 @@ test('unresponsive system dialogs identify the blocker, ask for human action, an
   assert.deepEqual(bg.blocker?.kind, 'tcc_modal')
   assert.equal(bg.blocker?.window, PROMPT_WIN)
   assert.match(bg.hint ?? '', /privacy consent prompt/i)
-  assert.match(bg.hint ?? '', /person needs to act directly in macOS/i)
+  assert.match(bg.hint ?? '', /desktop_consent/i)
   assert.equal(env.desktop.of('act').length, 1, 'no automatic retry')
   assert.ok(env.session.leases.get(PROMPT_WIN), 'lease contract preserved')
 
-  // Foreground activation failure on a tcc_modal names the blocker, is not retryable, and asks for human action.
+  // Foreground activation failure on a tcc_modal names the blocker, is not retryable, and names the consent tool.
   env.desktop.onAct = () => {
     throw refusalFromHelper({
       ok: false,
@@ -17260,18 +17256,18 @@ test('unresponsive system dialogs identify the blocker, ask for human action, an
       && error.sent === false
       && (error.detail?.blocker as { kind?: string } | undefined)?.kind === 'tcc_modal'
       && /did not come forward/i.test(error.message)
-      && /person needs to act directly in macOS/i.test(error.message),
+      && /desktop_consent/i.test(error.message),
   )
 
-  // Intent targeting a tcc_modal with event no_effect surfaces blocker and human-action hint without retrying foreground.
+  // Intent targeting a tcc_modal with event no_effect surfaces blocker and consent hint without retrying foreground.
   env.desktop.onAct = () => ({ ok: true, method_used: 'event', effect: 'no_effect', basis: ['pixels'], took_focus: false })
   const intentBg = await env.session.intent(alice, { verb: 'click', window: PROMPT_WIN, target: { point: { x: 260, y: 250 } }, strategy: 'event' })
   assert.equal(intentBg.ok, true)
   assert.equal(intentBg.blocker?.kind, 'tcc_modal')
-  assert.match(intentBg.hint ?? '', /person needs to act directly in macOS/i)
+  assert.match(intentBg.hint ?? '', /desktop_consent/i)
   assert.deepEqual(intentBg.triedBackends, ['window_event'])
 
-  // Intent targeting a tcc_modal with foreground helper failure is non-retryable and names the blocker and human action.
+  // Intent targeting a tcc_modal with foreground helper failure is non-retryable and names the blocker and consent tool.
   env.desktop.onAct = () => {
     throw refusalFromHelper({
       ok: false,
@@ -17285,7 +17281,7 @@ test('unresponsive system dialogs identify the blocker, ask for human action, an
   assert.equal(intentFg.ok, false)
   assert.equal(intentFg.blocker?.kind, 'tcc_modal')
   assert.equal(intentFg.error?.retryable, false)
-  assert.match(intentFg.error?.message ?? '', /person needs to act directly in macOS/i)
+  assert.match(intentFg.error?.message ?? '', /desktop_consent/i)
 
   // A visible helper window with no AX tree carries reason no_ax_window and look fallback, distinct from a missing window.
   const baseRequest = env.desktop.request.bind(env.desktop)
@@ -17324,4 +17320,208 @@ test('unresponsive system dialogs identify the blocker, ask for human action, an
       && (error.detail?.blocker as { kind?: string } | undefined)?.kind === 'tcc_modal',
   )
   await env.session.close()
+})
+
+test('consent refuses keys, gates older helpers and keeps an unreachable prompt in the act result', async () => {
+  const { desktop, session, audit } = sessionFor()
+  desktop.windows.unshift(PROMPT)
+  desktop.hello.capabilities = {}
+  const window = PROMPT.window
+  const click = { window, act: 'click' as const, target: { point: { x: 77, y: 63 } } }
+  for (const act of ['type', 'keys'] as const) {
+    await assert.rejects(session.act(alice, { window, act, text: 'return' }), (e: unknown) => e instanceof ScreenRefusal
+      && e.code === 'bad_request' && e.sent === false && e.detail?.reason === 'keys_on_consent' && (e.detail.blocker as { kind: string }).kind === 'tcc_modal')
+  }
+  for (const method of ['auto', 'hid'] as const) {
+    await assert.rejects(session.act(alice, { ...click, method }), (e: unknown) => e instanceof ScreenRefusal && e.detail?.reason === 'consent_reach_unsupported'
+      && e.sent === false && e.retryable === false && /event or foreground/.test(e.message))
+  }
+  assert.deepEqual([desktop.of('act'), desktop.of('lease_set')], [[], []])
+  desktop.hello.capabilities = { consent_reach: true }
+  desktop.onAct = () => ({ method_used: 'hid', effect: 'no_effect', reason: 'consent_unreachable', input_sent: true })
+  const result = await session.act(alice, { ...click, method: 'hid' })
+  assert.deepEqual([result.sent, result.ok, result.reason, result.retryable, result.blockedBy?.window, result.blocker?.kind],
+    [true, false, 'consent_unreachable', false, window, 'tcc_modal'])
+  assert.equal(desktop.of('act')[0]?.method, 'hid')
+  assert.equal(audit.find(e => e.event === 'screen.act')?.actionClass, 'act.foreground')
+  await session.close()
+  const headless = new DesktopSession({ registry: new CapabilityRegistry({ surface: 'headless-cdp' }) })
+  await assert.rejects(headless.act(alice, { ...click, method: 'hid', window: -1 }), { code: 'unavailable', sent: false })
+  await headless.close()
+})
+
+test('consent accepts one whole OCR label, checks stacking and refuses partial or several matches', async () => {
+  const { desktop, session } = sessionFor()
+  desktop.windows.unshift({ ...PROMPT, frame: { ...PROMPT.frame, x: 100, y: 120 } })
+  desktop.tree = () => { throw refusalFromHelper({ error: 'no_window', reason: 'no_ax_window' }) }
+  const request = desktop.request.bind(desktop)
+  let labels = ['Don’t Allow', 'Allow access']
+  desktop.request = async (op, fields, ms) => op === 'read_text'
+    ? { window: PROMPT.window, lines: labels.map((label, i) => [label, 10, 10 + i * 30, 80, 20]), generation: 3 }
+    : request(op, fields, ms)
+  const answer = () => session.consent(alice, { action: 'accept' })
+  const refused = (reason: string) => (e: unknown) => e instanceof ScreenRefusal && e.sent === false
+    && e.detail?.reason === reason && (e.detail?.blocker as { kind: string }).kind === 'tcc_modal'
+  await assert.rejects(answer(), refused('label_unmatched'))
+  labels = ['Allow', 'OK']
+  await assert.rejects(answer(), refused('label_ambiguous'))
+  labels = ['Allow', 'ALLOW']
+  await assert.rejects(answer(), refused('label_ambiguous'))
+  labels = ['Don’t Allow', 'ALLOW']
+  desktop.windows.unshift({ window: 91, bundle: 'example.cover', frame: { x: 140, y: 165, width: 80, height: 60 } })
+  await assert.rejects(answer(), refused('point_obstructed'))
+  desktop.windows.shift()
+  assert.equal(desktop.of('act').length, 0)
+  desktop.onAct = f => {
+    assert.deepEqual([f.consent, f.target, f.method, f.generation], [true, { point: { x: 50, y: 50 } }, 'auto', 3])
+    desktop.windows.shift()
+    return { method_used: 'event', effect: 'changed', input_sent: true }
+  }
+  assert.deepEqual(await answer(), { ok: true, accepted: true, closed: true, verified: true, pressed: { label: 'Allow', at: { x: 50, y: 50 } }, methodUsed: 'event', window: 77, app: PROMPT.app, sent: true })
+  assert.equal(desktop.of('act').length, 1)
+  assert.equal(desktop.of('lease_set').some(l => l.foreground), false, 'a background click that closed the prompt never took the front')
+  await session.close()
+})
+
+test('a click on a consent prompt goes in the background while the person is active, and only the real pointer needs the front', async () => {
+  // The default profile allows the foreground only while the person is idle. The person is typing, nobody can be
+  // asked, and the caller holds no foreground lease.
+  const { desktop, session, audit } = managing({ userActive: () => true })
+  desktop.windows.unshift({ ...PROMPT })
+  const click = { act: 'click' as const, window: PROMPT.window, target: { point: { x: 50, y: 50 } } }
+  desktop.onAct = f => {
+    assert.equal(f.method, undefined, 'auto, as the caller asked')
+    desktop.windows.shift()
+    return { method_used: 'ax', effect: 'changed', input_sent: true }
+  }
+  const landed = await session.act(alice, click)
+  assert.deepEqual([landed.sent, landed.methodUsed, landed.effect], [true, 'ax', 'changed'])
+  assert.deepEqual(desktop.of('lease_set').filter(l => l.foreground), [])
+  assert.deepEqual(audit.filter(e => e.event === 'screen.act').map(e => [e.actionClass, e.effect]), [['act.background', 'ok']])
+
+  // The prompt ignores the background click and stays up. The real pointer it needs next is not free while the
+  // person is active: the act says so as user_active and names the prompt that is still waiting.
+  desktop.windows.unshift({ ...PROMPT })
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'no_effect', basis: ['pixels'], input_sent: true })
+  await assert.rejects(session.act(alice, click), (e: unknown) => e instanceof ScreenRefusal && e.code === 'user_active' && e.sent === true && e.retryable === true
+    && e.detail?.reason === 'consent_needs_front' && e.detail.cause === 'user_active' && (e.detail.blocker as { kind: string }).kind === 'tcc_modal'
+    && /still waiting/.test(e.message))
+  assert.deepEqual(desktop.acts(), ['click:undefined', 'click:undefined'], 'no hid click went out')
+  assert.deepEqual(desktop.of('lease_set').filter(l => l.foreground), [])
+
+  // desktop_consent inherits both: the same refusal, with the prompt named.
+  desktop.tree = 'e1 button "Allow" press @10,80 100×30'
+  await assert.rejects(session.consent(alice, { action: 'accept' }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'user_active'
+    && e.sent === true && e.retryable === true && (e.detail?.blocker as { kind: string }).kind === 'tcc_modal')
+  assert.deepEqual(audit.filter(e => e.event === 'screen.consent').map(e => [e.effect, e.reason, e.detail?.sent]), [['inconclusive', 'user_active', true]])
+  await session.close()
+})
+
+test('a consent click the background did not land is sent once by hid under the foreground lease, as act.foreground', async () => {
+  const { desktop, session, audit } = managing()
+  desktop.windows.unshift({ ...PROMPT })
+  desktop.onAct = f => {
+    if (f.method !== 'hid') return { method_used: 'event', effect: 'no_effect', basis: ['pixels'], input_sent: true }
+    assert.equal(f.consent, true)
+    desktop.windows.shift()
+    return { method_used: 'hid', effect: 'changed', basis: ['window_closed'], input_sent: true, took_focus: false }
+  }
+  const result = await session.act(alice, { act: 'click', window: PROMPT.window, target: { point: { x: 50, y: 50 } } })
+  assert.deepEqual([result.methodUsed, result.effect, result.raw.escalated_from], ['hid', 'changed', { methodUsed: 'event', effect: 'no_effect' }])
+  assert.deepEqual(desktop.acts(), ['click:undefined', 'click:hid'])
+  assert.equal(desktop.of('lease_set').filter(l => l.foreground).length, 1)
+  assert.deepEqual(audit.filter(e => e.event === 'screen.act').map(e => e.actionClass), ['act.background', 'act.foreground'])
+  // A click that changed something, or that another window took, is never sent again.
+  for (const reply of [{ effect: 'changed' }, { effect: 'unknown' }, { effect: 'no_effect', blocked_by: { window: 91, app: 'Cover' } }]) {
+    desktop.windows.unshift({ ...PROMPT })
+    desktop.calls = []
+    desktop.onAct = () => ({ method_used: 'event', input_sent: true, ...reply })
+    await session.act(alice, { act: 'click', window: PROMPT.window, target: { point: { x: 50, y: 50 } } })
+    assert.deepEqual(desktop.acts(), ['click:undefined'], JSON.stringify(reply))
+    desktop.windows.shift()
+  }
+  await session.close()
+})
+
+test('consent answers closed_unverified, never accepted, when an unverified press is followed by the prompt closing', async () => {
+  const { desktop, session, audit } = managing()
+  desktop.windows.unshift({ ...PROMPT })
+  desktop.tree = 'e1 button "Allow" press @10,80 100×30'
+  desktop.onAct = f => {
+    if (f.method !== 'hid') return { method_used: 'ax', effect: 'no_effect', input_sent: true }
+    // The press showed nothing, and the prompt went away after it: a person, a timeout, or the press.
+    desktop.windows.shift()
+    return { method_used: 'hid', effect: 'no_effect', reason: 'consent_unreachable', retryable: false, input_sent: true }
+  }
+  const answer = await session.consent(alice, { action: 'accept' })
+  assert.ok(!('windows' in answer))
+  assert.deepEqual([answer.ok, answer.accepted, answer.closed, answer.verified, answer.reason, answer.methodUsed], [false, false, true, false, 'closed_unverified', 'hid'])
+  const line = audit.filter(e => e.event === 'screen.consent')
+  assert.deepEqual(line.map(e => [e.effect, e.reason, e.detail?.accepted, e.detail?.verified, e.detail?.methodUsed]), [['inconclusive', 'closed_unverified', false, false, 'hid']])
+  assert.equal(audit.filter(e => e.event === 'screen.act').at(-1)?.effect, 'inconclusive', 'the act and the answer tell the same story')
+  await session.close()
+})
+
+test('consent refuses an accept when the prompt stays up, when another window took the click, and when two prompts are up', async () => {
+  const { desktop, session, audit } = managing()
+  desktop.windows.unshift({ ...PROMPT })
+  desktop.tree = 'e1 button "Allow" press @10,80 100×30'
+  // The press changed something, and the prompt is still there: not an answer.
+  desktop.onAct = () => ({ method_used: 'ax', effect: 'changed', input_sent: true })
+  await assert.rejects(session.consent(alice, { action: 'accept' }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'inconclusive'
+    && e.sent === true && e.retryable === false && e.detail?.reason === 'consent_unreachable' && e.detail.closed === false)
+  // Another window took the click: the prompt is not answered, whatever became of it.
+  desktop.onAct = () => { desktop.windows.shift(); return { method_used: 'event', effect: 'no_effect', blocked_by: { window: 91, app: 'Cover' }, input_sent: true } }
+  await assert.rejects(session.consent(alice, { action: 'accept' }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'inconclusive'
+    && e.detail?.reason === 'intercepted' && (e.detail.blockedBy as { window: number }).window === 91)
+  assert.deepEqual(desktop.acts(), ['click:auto', 'click:auto'], 'neither was sent again by hid')
+  // Two prompts: nothing is read or pressed until the caller says which.
+  desktop.windows.unshift({ ...PROMPT }, { ...PROMPT, window: 78 })
+  desktop.calls = []
+  await assert.rejects(session.consent(alice, { action: 'deny' }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'bad_request'
+    && e.sent === false && e.detail?.reason === 'prompt_ambiguous' && (e.detail.windows as number[]).join() === '77,78')
+  assert.deepEqual([desktop.of('ax_tree').length, desktop.of('act').length], [0, 0])
+  assert.deepEqual(audit.filter(e => e.event === 'screen.consent').map(e => [e.effect, e.detail?.refusal ?? e.reason]), [['inconclusive', 'consent_unreachable'], ['inconclusive', 'intercepted'], ['refused', 'prompt_ambiguous']])
+  await session.close()
+})
+
+test('consent presses a tree button through a covering window, reads pixels only when the tree has no button, and says why otherwise', async () => {
+  const { desktop, session } = managing()
+  desktop.windows.unshift({ window: 91, pid: 5, bundle: 'com.apple.Safari', app: 'Safari', frame: { x: 0, y: 0, width: 300, height: 300 }, onscreen: true }, { ...PROMPT })
+  const request = desktop.request.bind(desktop)
+  desktop.request = async (op, fields, ms) => op === 'read_text' ? (desktop.calls.push({ op, fields: fields ?? {} }), { window: PROMPT.window, lines: [['Allow', 10, 80, 100, 30]], generation: 3 }) : request(op, fields, ms)
+  // The tree names buttons, none on the list: the pixels show the same labels and are not read.
+  desktop.tree = 'e1 button "Open System Settings" press @10,80 100×30'
+  await assert.rejects(session.consent(alice, { action: 'accept' }), (e: unknown) => e instanceof ScreenRefusal && e.detail?.reason === 'label_unmatched'
+    && /accessibility tree names this prompt's buttons/.test(e.message))
+  assert.equal(desktop.of('read_text').length, 0)
+  // A tree with no button at all: the pixels are read, and their point is covered, so it is refused.
+  desktop.tree = 'e1 staticText "Terminal would like to access your Documents"'
+  await assert.rejects(session.consent(alice, { action: 'accept' }), (e: unknown) => e instanceof ScreenRefusal && e.detail?.reason === 'point_obstructed'
+    && /pressed through covering windows/.test(e.message))
+  assert.deepEqual([desktop.of('read_text').length, desktop.of('act').length], [1, 0])
+  // A button the tree names is pressed through the window over it.
+  desktop.tree = 'e1 button "Allow" press @10,80 100×30'
+  desktop.onAct = f => { assert.deepEqual(f.target, { ref: 'e1' }); desktop.windows.splice(1, 1); return { method_used: 'ax', effect: 'changed', input_sent: true } }
+  assert.equal((await session.consent(alice, { action: 'accept' }) as { accepted: boolean }).accepted, true)
+  await session.close()
+})
+
+test('closing, minimizing or restoring a consent prompt is gated as quitting its agent is, and set_value on one is refused as keys', async () => {
+  const { desktop, session, audit } = managing()
+  desktop.windows.unshift({ ...PROMPT })
+  for (const action of ['close', 'minimize', 'restore'] as const) {
+    await assert.rejects(session.windowAction(alice, { window: PROMPT.window, action }), (e: unknown) => e instanceof ScreenRefusal && e.code === 'approval_unavailable')
+  }
+  assert.equal(desktop.of('window_manage').length, 0)
+  const unattended = managing({ config: { defaultProfile: 'unattended' } })
+  unattended.desktop.windows.unshift({ ...PROMPT })
+  await unattended.session.windowAction(alice, { window: PROMPT.window, action: 'close' })
+  assert.deepEqual(unattended.audit.filter(e => e.event === 'screen.window').map(e => e.actionClass), ['act.sensitive'])
+  await unattended.session.close()
+  await assert.rejects(session.act(alice, { act: 'set_value', window: PROMPT.window, target: { ref: 'e1' }, text: 'x' }), (e: unknown) => e instanceof ScreenRefusal
+    && e.detail?.reason === 'keys_on_consent' && e.message.endsWith('instead.'))
+  assert.equal(desktop.of('act').length, 0)
+  assert.equal(audit.some(e => e.event === 'screen.window' && e.effect !== 'refused'), false)
+  await session.close()
 })

@@ -8,6 +8,14 @@ public struct WindowInfo: Equatable {
   public var id: UInt32
   public var pid: Int32
   public var bundle: String
+  /// One of the privacy consent prompts. The TypeScript side derives its list (`CONSENT_BUNDLE_IDS`) from the
+  /// blocker table, and a test there reads this case line, so neither side can add a prompt app alone.
+  var consentPrompt: Bool {
+    switch bundle.lowercased() {
+    case "com.apple.usernotificationcenter", "com.apple.accessibility.universalaccessauthwarn": return true
+    default: return false
+    }
+  }
   public var app: String
   public var title: String
   public var frame: CGRect      // global points
@@ -119,6 +127,7 @@ public protocol Platform: AnyObject {
   func policyHit(_ w: WindowInfo, at point: CGPoint) -> (element: Element, labels: [String])?
   func window(_ id: UInt32) -> WindowInfo?
   func topWindow(at global: CGPoint) -> WindowInfo?
+  func pointerWindow(at global: CGPoint) -> WindowInfo?
   /// Other apps' on-screen windows that overlap `w` and are in front of it (or, with `behind`, behind it), for telling
   /// whether an action raised it over them. Empty when `w` is not on screen.
   func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32>
@@ -465,6 +474,7 @@ public extension Platform {
   func caretToEnd(_ e: Element) -> Bool { false }
   func caretAtEnd(_ e: Element) -> Bool { false }
   func selectWholeText(_ e: Element) -> Bool { false }
+  func pointerWindow(at global: CGPoint) -> WindowInfo? { topWindow(at: global) }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
   func chromeWindows() -> Set<UInt32> { [] }
   func appWindows(pid: Int32) -> Set<UInt32> { [] }
@@ -921,12 +931,23 @@ public final class Runner<P: Platform> {
     }
     if w.minimized { throw ScreenError(.minimized, "window \(a.window) is minimized; restore it first") }
     if platform.isHidden(bundle: w.bundle) { throw ScreenError(.hiddenApp, "\(w.app) is hidden from agents") }
+    if a.consent && !w.consentPrompt {
+      throw ScreenError(.noWindow, "window \(a.window) is not a privacy prompt this helper knows (\(w.bundle)): the prompt closed and its number went to another window, or this helper's list of prompt apps is older than the caller's. Nothing was sent")
+    }
+    // set_value can fall back to typing, so it is held to the rule for keys.
+    if w.consentPrompt && (a.op == .keys || a.op == .type || a.op == .setValue) {
+      throw ScreenError(.badRequest, "Return picks the default button. Keystrokes reach the key window, which may be another window. Click the named button instead.",
+                        retryable: false, extra: ["reason": "keys_on_consent"])
+    }
+    // A plain click on a prompt by auto stays a background act. The caller sends it again by hid when it did
+    // nothing (the session's consentByPointer), so its picture is compared even where an AXPress said it worked.
+    let consentClick = w.consentPrompt && a.method == .auto && a.plainClick
     let foreground = a.method == .foreground
     // An act that may bring its app forward for a key (`borrow_focus`) is input in front to the lease, as an act
     // by method foreground is: it needs the foreground lease, and the person's input anywhere holds it, before it
     // begins and at every check while it runs (checkCancelled). In every other way it stays a background act:
     // where its events go, and that the front it took is handed back by the act itself.
-    let frontInput = foreground || a.borrowFocus
+    let frontInput = foreground || a.borrowFocus || a.method == .hid
     let lease = try leases.check(lease: a.lease, window: a.window, foreground: frontInput, now: now())
     let gen = refs.observe(a.window, size: w.frame.size).generation
     if let g = a.generation, g != gen {
@@ -993,7 +1014,7 @@ public final class Runner<P: Platform> {
     }
     // A plain left click on a ref inside web content is a ladder of ways rather than one (ClickLadder). Its control
     // is what gets pressed, focused and read for the effect: the ref, or the pressable element just above it.
-    let ladder = try webClick(a, element, elementInfo)
+    let ladder = try w.consentPrompt ? nil : webClick(a, element, elementInfo)
     var ladderBefore: AXState?
     var ladderWatched = false   // the control says it is closed, so the ladder watches it after each way
     var ladderSeen: ClickLadder.Seen?
@@ -1145,7 +1166,15 @@ public final class Runner<P: Platform> {
     var typeTarget: TypeTarget?
     var pastedType = false
     var menuItems: [String?] = []   // per key combination: the menu item it pressed, or nil when sent as events
-    let pointerBefore = foreground ? platform.pointer() : nil
+    let pointerBefore = foreground || a.method == .hid ? platform.pointer() : nil
+    func sendHID() throws {
+      guard let p = globalPoint else { throw ScreenError(.badRequest, "method hid needs a point or a ref with a frame") }
+      var click = a
+      click.method = .hid
+      defer { if let pointerBefore, !leases.userInputSince(start, window: a.window, foreground: true) { platform.warp(pointerBefore) } }
+      try sendPointer(click, w, p, start: start, foreground: true, d)
+      methodUsed = "hid"
+    }
 
     // An accessibility action on a ref reads the element's state before and after, for its effect.
     var header: (element: P.Element, before: ColumnHeaderState<P.Element>)?
@@ -1235,6 +1264,8 @@ public final class Runner<P: Platform> {
       }
       try checkCancelled(start, a, foreground)
     }
+    // An AXPress on a prompt may report success without closing it. Compare the picture for that press too.
+    if consentClick && (plan == .axPress || plan == .pickThenEvents) { probeBefore() }
     timing.mark(.baselines)
     sent = true
     // A set_value that goes by the keyboard alone gets the keyboard onto its field itself (setValue).
@@ -1533,9 +1564,12 @@ public final class Runner<P: Platform> {
         // Nothing was pressed, so the click goes to the point, and the reply names what is under it.
         acted = Self.underPoint(allCands, w)
         actedOn = Self.elementUnderPoint(allCands, w)
-        probeBefore()
+        if before == nil { probeBefore() }
         try sendPointer(a, w, p, start: start, foreground: false, d)
       }
+    case .events where a.method == .hid:
+      probeBefore()
+      try sendHID()
     case .events:
       methodUsed = "event"
       probeBefore()
@@ -1910,30 +1944,33 @@ public final class Runner<P: Platform> {
       evidence.add(Effect.ax(before: picked.before, after: platform.state(picked.element), targeted: false, focus: picked.focus), .state)
     }
     // A click or a drag sent as pointer events: the picture before and after.
-    if let before, let lp = probePoint {
-      if platform.window(w.id) == nil {
-        // The click closed its window (a popover's item, an alert's button): nothing is left to compare, and that is a change.
-        evidence.changed(.windowClosed)
-      } else if let after = platform.effectProbe(window: w, around: lp) {
-        var picture = Effect.picture(before: before, after: after)
-        // A view can paint its answer after the settle time: a picture that reads the same gets two more looks
-        // before it counts as no effect.
-        for _ in 0..<Effect.lateLooks where picture == .same {
-          platform.pause(Effect.lateLookGap)
-          guard let again = platform.effectProbe(window: w, around: lp) else { break }
-          picture = Effect.picture(before: before, after: again)
-        }
-        switch picture {
-        case .near, .window:
-          let kind: Basis = picture == .near ? .pixels : .windowPixels
-          // The release of a drag sent as window events may never reach the view, and a drag that started and is
-          // still held changes the picture too: it settles nothing. The real pointer's release always arrives.
-          if a.op == .drag, methodUsed == "event" { evidence.unsettled(kind) } else { evidence.changed(kind) }
-        case .same: evidence.same(.pixels)
-        case .unreadable: break
+    func comparePicture() {
+      if let before, let lp = probePoint {
+        if platform.window(w.id) == nil {
+          // The click closed its window (a popover's item, an alert's button): nothing is left to compare, and that is a change.
+          evidence.changed(.windowClosed)
+        } else if let after = platform.effectProbe(window: w, around: lp) {
+          var picture = Effect.picture(before: before, after: after)
+          // A view can paint its answer after the settle time: a picture that reads the same gets two more looks
+          // before it counts as no effect.
+          for _ in 0..<Effect.lateLooks where picture == .same {
+            platform.pause(Effect.lateLookGap)
+            guard let again = platform.effectProbe(window: w, around: lp) else { break }
+            picture = Effect.picture(before: before, after: again)
+          }
+          switch picture {
+          case .near, .window:
+            let kind: Basis = picture == .near ? .pixels : .windowPixels
+            // The release of a drag sent as window events may never reach the view, and a drag that started and is
+            // still held changes the picture too: it settles nothing. The real pointer's release always arrives.
+            if a.op == .drag, methodUsed == "event" { evidence.unsettled(kind) } else { evidence.changed(kind) }
+          case .same: evidence.same(.pixels)
+          case .unreadable: break
+          }
         }
       }
     }
+    comparePicture()
     // A drag that moved or resized its own window (by the title bar, by an edge) leaves the window's pixels as they
     // were: the frame says what changed.
     if a.op == .drag, let now = platform.window(w.id), now.frame != w.frame { evidence.changed(.windowFrame) }
@@ -2053,6 +2090,17 @@ public final class Runner<P: Platform> {
       } else { effect = .unknown }
       basis = effect == .unknown ? [] : [.sort]
     }
+    // A click on a prompt answers by what became of the prompt. One by hid that shows no change is
+    // `consent_unreachable`: never sent again here, and never read as an answer.
+    if consentClick || a.method == .hid {
+      if platform.window(w.id) == nil { evidence.changed(.windowClosed) }
+      effect = evidence.effect
+      basis = evidence.basis
+      if w.consentPrompt, methodUsed == "hid", effect != .changed {
+        reply["reason"] = "consent_unreachable"
+        reply["retryable"] = false
+      }
+    }
     reply["effect"] = effect.rawValue
     // What the verdict rests on, when it rests on anything.
     if !basis.isEmpty { reply["basis"] = basis.map(\.rawValue) }
@@ -2064,10 +2112,14 @@ public final class Runner<P: Platform> {
       // accessibility press reaches its element through any window in front, so only a modal one can block it.
       let input: Blocker.Input = (a.op == .keys || a.op == .type)
         ? .keyboard(keyWindow: platform.focusedWindow(pid: w.pid), keyboardPid: platform.keyboardFocusPid())
-        : .pointer(methodUsed == "event" || methodUsed == "foreground" ? globalPoint : nil)
+        : .pointer(methodUsed == "event" || methodUsed == "foreground" || methodUsed == "hid" ? globalPoint : nil)
       if let b = Blocker.pick(before: blockersBefore, after: platform.blockers(w), target: w, effect: effect, input: input) {
         reply["blocked_by"] = b.json
       }
+    }
+    // Prefer the actual intercepting window. Otherwise the prompt itself is still blocking progress.
+    if reply["reason"] as? String == "consent_unreachable", reply["blocked_by"] == nil {
+      reply["blocked_by"] = ["window": Int(w.id), "app": w.app, "bundle": w.bundle] as JSON
     }
     // A menu holds the whole desktop's keyboard while it is up, whichever app stays in front: that is focus taken
     // too, and given back only once the menu is closed.
@@ -3232,7 +3284,7 @@ public final class Runner<P: Platform> {
   /// way it always has. Under a guarded act policy saw the ref itself, so nothing above it is pressed in its place.
   private func webClick(_ a: ActRequest, _ element: P.Element?, _ info: NodeInfo?) throws -> WebClick? {
     guard let element, let info, a.op == .click || a.op == .press, a.button == .left, a.count == 1, a.mods.isEmpty,
-          a.method != .foreground, platform.isInsideWebArea(element) else { return nil }
+          a.method != .foreground, a.method != .hid, platform.isInsideWebArea(element) else { return nil }
     let (control, controlInfo, above) = clickControl(a, element, info)
     let caret = takesCaret(control, controlInfo)
     let key = ClickLadder.activationKey(role: controlInfo.role, subrole: controlInfo.subrole, takesCaret: caret).flatMap { Keys.named[$0] }
@@ -5606,6 +5658,16 @@ public final class Runner<P: Platform> {
 
   private func post(_ e: InputEvent, _ w: WindowInfo, _ start: Date, _ a: ActRequest, foreground: Bool, _ d: Delivery) throws {
     try checkCancelled(start, a, foreground)
+    // Recheck after the move primer, immediately before button down. A prompt can disappear or be covered
+    // while the first click settles. No activation or raise can make this point safe again.
+    if a.method == .hid, case .mouse(_, _, let p, _, _, _) = e {
+      let top = platform.pointerWindow(at: p)
+      guard top?.id == w.id, top?.pid == w.pid, top?.frame == w.frame, top?.bundle == w.bundle else {
+        var extra: JSON = ["reason": "point_obstructed"]
+        if let b = platform.blockers(w).first(where: { $0.window.id == top?.id }) { extra["blocked_by"] = b.json }
+        throw ScreenError(.failed, "the window moved, closed or is covered at the click point", retryable: false, extra: extra)
+      }
+    }
     // A pointer that moves with no button held presses nothing. It leads a click as a focus leads keys, so the act
     // has begun with it and no input has gone.
     if case .mouse(.move, _, _, _, _, _) = e { d.left = true } else { d.went() }

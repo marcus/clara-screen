@@ -17,7 +17,7 @@ import { Shots } from '../shots.ts'
 import { ScreenRefusal, auditCaller } from '../types.ts'
 import type { AuditSink, Caller, PageDialog, WindowInfo } from '../types.ts'
 import { IntentRouter } from './router.ts'
-import { CURSOR_DOWN_MS, FRONT_NOT_SAID, HELPER_LEASE_MS, InitialFocusRefusal, LEASE_GONE, SENSITIVE_BUNDLES, USED_WINDOWS_MAX, allStopped, calls, cancelledCall, givenBackUnderCall, heldByAnotherClient, sleep, stopHoldsBatch, stopIsOver, stopRefuses, unidentified, wentOut } from './session-support.ts'
+import { CURSOR_DOWN_MS, FRONT_NOT_SAID, GATED_PROMPT_BUNDLES, HELPER_LEASE_MS, InitialFocusRefusal, LEASE_GONE, SENSITIVE_BUNDLES, USED_WINDOWS_MAX, allStopped, calls, cancelledCall, givenBackUnderCall, heldByAnotherClient, sleep, stopHoldsBatch, stopIsOver, stopRefuses, unidentified, wentOut } from './session-support.ts'
 import type { Call, Described, ForegroundHold, HandbackFields, KeptOutline, LateFocus, LeaveForeground, SessionActRequest, SessionActResult, SessionHealth, SessionOptions, Verification } from './session-types.ts'
 
 export abstract class SessionCore {
@@ -68,6 +68,8 @@ export abstract class SessionCore {
   /** What this session gave the helper client to ask before an act that types: see `lastTheKeys`. */
   protected keepLease?: (lease: string, keysMs: number, foreground: boolean) => Promise<void>
   protected sensitive: Set<string>
+  /** Prompt apps whose `open` or `quit` is gated, the consent prompts included: see `actionClassFor`. */
+  protected gatedPrompts: Set<string>
   protected localDecisionBundles: Set<string>
   /** Last full-window frameHash seen per `${callerId}:${window}` for change-gated looks and decisions. */
   protected lastFrameHash = new Map<string, string>()
@@ -120,6 +122,7 @@ export abstract class SessionCore {
     this.shots = options.shots ?? new Shots({ ...(options.shotsPath ? { path: options.shotsPath } : {}), ...(options.now ? { now: options.now } : {}) })
     this.router = options.router ?? new IntentRouter(this.registry, options.now ? { now: options.now } : {})
     this.sensitive = new Set((options.sensitiveBundles ?? SENSITIVE_BUNDLES).map(b => b.toLowerCase()))
+    this.gatedPrompts = new Set((options.gatedPromptBundles ?? GATED_PROMPT_BUNDLES).map(b => b.toLowerCase()))
     this.localDecisionBundles = new Set((options.localDecisionBundles ?? []).map(b => b.toLowerCase()))
     const helper = this.registry.helper
     if (helper) {
@@ -200,7 +203,7 @@ export abstract class SessionCore {
     if (!this.audit) return
     try {
       // The trail names the class an act was decided under: sensitive for an app on the list, whichever class its caller names.
-      const actionClass = fields.actionClass && this.actionClassFor(fields.actionClass, fields.bundle)
+      const actionClass = fields.actionClass && this.actionClassFor(fields.actionClass, fields.bundle, event === 'screen.open' || event === 'screen.quit')
       const done = this.audit.record({ at: this.now(), event, caller: auditCaller(caller), ...fields, ...(actionClass ? { actionClass } : {}) })
       if (done instanceof Promise) done.catch(() => {})
     } catch { /* the audit trail never breaks a call */ }
@@ -244,9 +247,11 @@ export abstract class SessionCore {
       return
     }
     const refusal = refusalFor(decision)
-    // An act refused on one of the system's own prompts names it: the prompt is why the act was sensitive, and it is a person's to answer.
-    // Opening or quitting such an app names no window (window 0), so there is no prompt to point at.
-    const blocker = actionClass === 'act.sensitive' && info?.window ? blockerFromWindow(info, this.registry.surface) : undefined
+    // An act refused while one of the system's own prompts is up names it, whichever class it was decided under:
+    // the lock screen and the authentication sheets are sensitive, and a consent prompt is an ordinary window that
+    // is still a person's to notice. Opening or quitting such an app names no window (window 0), so there is no
+    // prompt to point at.
+    const blocker = info?.window ? blockerFromWindow(info, this.registry.surface) : undefined
     throw blocker ? new ScreenRefusal(refusal.code, refusal.message, { ...(refusal.retryable !== undefined ? { retryable: refusal.retryable } : {}), detail: { ...refusal.detail, blocker } }) : refusal
   }
 
@@ -272,9 +277,14 @@ export abstract class SessionCore {
     }
   }
 
-  /** The class an act on this app is decided under, for a preview as for the act: `act.sensitive` on a sensitive app, whatever was asked. */
-  actionClassFor(actionClass: ActionClass, bundle?: string): ActionClass {
-    return isActClass(actionClass) && bundle !== undefined && this.sensitive.has(bundle.toLowerCase()) ? 'act.sensitive' : actionClass
+  /**
+   * The class an act on this app is decided under, for a preview as for the act: `act.sensitive` on a sensitive
+   * app, whatever was asked. With `gated` it also holds for a prompt app whose `open` or `quit` is gated: a
+   * consent prompt is answered as an ordinary window, but dismissing it by quitting its agent stays a person's call.
+   */
+  actionClassFor(actionClass: ActionClass, bundle?: string, gated = false): ActionClass {
+    const lower = bundle?.toLowerCase()
+    return isActClass(actionClass) && lower !== undefined && (this.sensitive.has(lower) || (gated && this.gatedPrompts.has(lower))) ? 'act.sensitive' : actionClass
   }
 
   protected actClass(info: WindowInfo, foreground: boolean, sensitive = false): ActionClass {

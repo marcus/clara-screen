@@ -7,7 +7,7 @@
  *
  * The router holds no policy. A host passes a RouteContext whose gate runs before every attempt.
  */
-import { AX_CANDIDATES, AX_CHOICE_ROLES, awayFromView, axBounds, axLine, choiceTarget, normaliseAxScope, parseAxText, scopeAxContainers } from '../capabilities/ax-backend.ts'
+import { AX_CANDIDATES, AX_CHOICE_ROLES, awayFromView, axBounds, axLine, choiceTarget, normaliseAxScope, normaliseRole, parseAxText, scopeAxContainers } from '../capabilities/ax-backend.ts'
 import type { AxNode, AxReveal } from '../capabilities/ax-backend.ts'
 import { CdpVlaSurface, clickRefusal, controlRefusal, keyboardElsewhere, keyboardOnControl, noFieldWords, pagePoint, replyTaken, sentPartWay } from '../capabilities/cdp-backend.ts'
 import type { CdpBackend, CdpLocated, CdpQuery, PageFrame } from '../capabilities/cdp-backend.ts'
@@ -19,6 +19,7 @@ import type { CapabilityRegistry } from '../capabilities/registry.ts'
 import { countingSent } from '../capabilities/sent.ts'
 import { sentBefore } from '../capabilities/helper-port.ts'
 import { fieldHolds } from '../capabilities/ax-backend.ts'
+import { CONSENT_LABELS, consentLabel } from '../capabilities/consent.ts'
 import { blockerFromError, blockerFromWindow } from '../capabilities/types.ts'
 import type { ActResult, ActTarget, BlockerInfo, VlaSurface } from '../capabilities/types.ts'
 import type { VlaRunResult } from '../capabilities/vla-backend.ts'
@@ -549,6 +550,43 @@ function afterInput(thrown: unknown, sent: Parameters<typeof sentPartWay>[1]): u
 }
 
 export class IntentRouter {
+  /** Pick a single whole button label across the allow-list, never a word in a longer label. */
+  static consentButton(action: 'accept' | 'deny', source: { tree: string } | { lines: TextRow[] }) {
+    const labels = CONSENT_LABELS[action]
+    const seen: string[] = []
+    const hits: { label: string; at?: Point; ref?: string; disabled?: boolean }[] = []
+    if ('tree' in source) {
+      for (const node of parseAxText(source.tree)) {
+        if (normaliseRole(node.role) !== 'button' || node.titleBar || node.offscreen) continue
+        seen.push(node.label)
+        if (!labels.some(label => consentLabel(label) === consentLabel(node.label))) continue
+        const box = axBounds(node)
+        const at = box && box.width > 0 && box.height > 0 ? { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) } : undefined
+        hits.push({ label: node.label, ref: node.ref, ...(at ? { at } : {}), ...(node.disabled ? { disabled: true } : {}) })
+      }
+    } else {
+      const rows = source.lines.map(([text, ...box]): TextRow => [consentLabel(text), ...box])
+      seen.push(...source.lines.map(row => row[0]))
+      for (const label of labels) {
+        const wanted = consentLabel(label)
+        const match = matchOcrLines(rows.filter(row => row[0] === wanted), wanted)
+        if (match.kind === 'one') hits.push({ label, at: match.point })
+        if (match.kind === 'several') for (const item of match.candidates) hits.push({ label, at: item.point })
+      }
+    }
+    const hit = hits[0]
+    if (hits.length !== 1 || !hit?.at || hit.disabled) {
+      const reason = hits.length > 1 ? 'label_ambiguous' : hit?.disabled ? 'disabled' : hit ? 'button_unlocated' : 'label_unmatched'
+      // The tree names the prompt's buttons and none of them is on the list: its pixels show the same labels, so
+      // they are not read for another answer.
+      const why = reason === 'label_unmatched' && 'tree' in source && seen.length ? '. The accessibility tree names this prompt\'s buttons and none has one of these labels, so its pixels were not read for them' : ''
+      throw new ScreenRefusal('bad_request', `cannot ${action} the prompt without one visible, enabled button named ${labels.join(' or ')}${why}`, {
+        retryable: false, sent: false, detail: { reason, seen: seen.slice(0, 20).map(text => text.slice(0, 100)) },
+      })
+    }
+    return { label: hit.label, at: hit.at, target: hit.ref ? { ref: hit.ref } : { point: hit.at } }
+  }
+
   readonly registry: CapabilityRegistry
   private options: RouterOptions
   /** What the names of an intent stand for, as looked up ahead of its routes (settle), by the context it runs in. */

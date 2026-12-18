@@ -189,7 +189,9 @@ export abstract class SessionOpen extends SessionDrive {
    * Starts an app and waits for a window of it to be listed. In the background unless `activate` is set, which is
    * a foreground act. The app's bundle id is found first, without starting it, so policy decides as it does for any
    * act on that app: a hidden or look-only app is refused before it runs, and one the policy file marks `prompt` is
-   * asked about. An app on the sensitiveBundles list is act.sensitive. A caller whose profile denies
+   * asked about. An app on the sensitiveBundles list is act.sensitive, and so is opening or quitting one of the
+   * prompt apps, the privacy consent agents among them, even where an act on its window is ordinary. A caller whose
+   * profile denies
    * the act for every app is refused before lookup. Missing apps get suggestions that policy allows.
    *
    * An app that was not showing a window gets `openSettleMs` after its first one appears, and the list is read
@@ -225,7 +227,7 @@ export abstract class SessionOpen extends SessionDrive {
     if (!bundle) throw await this.noSuchApp(launcher, app)
     const actionClass: ActionClass = activate ? 'act.foreground' : 'act.background'
     const appTarget: WindowInfo = { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }
-    await this.authorize(caller, this.actionClassFor(actionClass, bundle), appTarget, `open ${app}`)
+    await this.authorize(caller, this.actionClassFor(actionClass, bundle, true), appTarget, `open ${app}`)
     const approvedEarlier = new Set<ActionClass>()
     if (request.expect !== undefined) await this.authorizeExpect(caller, appTarget, request.expect, approvedEarlier)
     const started = this.now()
@@ -375,7 +377,7 @@ export abstract class SessionOpen extends SessionDrive {
     if (targetWindowInfo?.bundle && targetWindowInfo.bundle.toLowerCase() !== bundle.toLowerCase()) {
       throw new ScreenRefusal('bad_request', `window ${request.window} belongs to ${targetWindowInfo.app ?? targetWindowInfo.bundle}, not ${app}`)
     }
-    const decided = this.actionClassFor(actionClass, bundle)
+    const decided = this.actionClassFor(actionClass, bundle, true)
     const target: WindowInfo = targetWindowInfo ?? { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }
     // An app policy keeps this caller out of is refused as any act on it is, before the helper is asked what it is.
     // So is a call that needs a person's yes where nothing is set up to ask, as under the stock command line and
@@ -596,8 +598,9 @@ export abstract class SessionOpen extends SessionDrive {
    * is. A launcher that cannot tell is refused too, with nothing sent: `unavailable` with `detail.reason:
    * "lock_unknown"`, and `retryable` only where the check ran out of time.
    *
-   * Quitting an app on the `sensitiveBundles` list is `act.sensitive`, as opening it is: the agent behind a system
-   * prompt is one by default, and quitting it would dismiss the prompt.
+   * Quitting a prompt app is `act.sensitive`, as opening it is: the agent behind a system prompt is one by
+   * default, and quitting it would dismiss the prompt. The privacy consent prompts are gated here even though an
+   * act on their windows is ordinary, so an agent cannot end a consent by closing its window.
    */
   async quit(caller: Caller, request: QuitRequest): Promise<QuitResult> {
     const app = this.appNamed(request.app, 'quit', 'TextEdit')
@@ -609,7 +612,7 @@ export abstract class SessionOpen extends SessionDrive {
     const bundle = await launcher.bundleOf(app)
     if (!bundle) throw await this.noSuchApp(launcher, app)
     const actionClass: ActionClass = 'act.background'
-    await this.authorize(caller, this.actionClassFor(actionClass, bundle), { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `quit ${app}`)
+    await this.authorize(caller, this.actionClassFor(actionClass, bundle, true), { window: 0, frame: { x: 0, y: 0, width: 0, height: 0 }, bundle }, `quit ${app}`)
     const started = this.now()
     const hosts = new Map<string, boolean>()
     // Without a launcher that can say whether the process runs, the app is there for as long as it shows a window.

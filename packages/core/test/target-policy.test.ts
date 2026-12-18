@@ -24,7 +24,7 @@ function fixture(effect: Effect | 'act.sensitive' | undefined, config: PolicyCon
     endAway: undefined as boolean | undefined,
   }
   const helper: HelperPort = {
-    state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true, capabilities: { ax_offscreen: true, act_no_paste: true } } }),
+    state: () => ({ connected: true, socket: 'fixture', hello: { grants: { ax: true, screen: false }, armed: true, capabilities: { ax_offscreen: true, act_no_paste: true, consent_reach: true } } }),
     onEvent: listener => { state.emit = listener; return () => {} },
     async request(op, fields = {}) {
       const window = { window: 1, pid: 2, bundle, frame: { x: 0, y: 0, width: 100, height: 80 } }
@@ -538,31 +538,38 @@ test('secure targets keep sensitive and foreground gates', async () => {
   await f.session.close()
 })
 
-test('a system prompt window stays sensitive whatever the classifier returns', async () => {
-  const CONSENT = 'com.apple.UserNotificationCenter'
+test('an authentication prompt stays sensitive whatever the classifier returns', async () => {
+  const AUTH = 'com.apple.SecurityAgent'
   // The classifier sees an ordinary control and allows it. The window is one of the system's own prompts, so the
   // session still asks about act.sensitive, with the same facts the classifier saw.
-  const f = fixture('allow', {}, false, CONSENT)
+  const f = fixture('allow', {}, false, AUTH)
   await f.session.act(caller, press)
-  assert.deepEqual(f.approvals.map(a => [a.actionClass, a.bundle, a.facts?.label]), [['act.sensitive', CONSENT, 'Send']])
+  assert.deepEqual(f.approvals.map(a => [a.actionClass, a.bundle, a.facts?.label]), [['act.sensitive', AUTH, 'Send']])
   assert.equal(f.classified.length > 0, true)
   assert.equal(f.acts.length, 1)
   await f.session.close()
-  // The same control in an ordinary app is not asked about.
-  const ordinary = fixture('allow')
-  await ordinary.session.act(caller, press)
-  assert.deepEqual([ordinary.approvals.length, ordinary.acts.length], [0, 1])
-  await ordinary.session.close()
+  // The same control in a consent prompt follows the ordinary rule, by ax and by auto alike.
+  for (const method of ['ax', undefined] as const) {
+    const ordinary = fixture('allow', {}, false, 'com.apple.UserNotificationCenter')
+    await ordinary.session.act(caller, { ...press, ...(method ? { method } : {}) })
+    assert.deepEqual([ordinary.approvals.length, ordinary.acts.length, ordinary.classified.length > 0], [0, 1, true], String(method))
+    await ordinary.session.close()
+  }
+  // A classifier that says act.sensitive for a control inside a consent prompt is asked about on the auto path too.
+  const raised = fixture('act.sensitive', {}, false, 'com.apple.UserNotificationCenter')
+  await raised.session.act(caller, press)
+  assert.deepEqual([raised.approvals.map(a => [a.actionClass, a.bundle]), raised.acts.length], [[['act.sensitive', 'com.apple.UserNotificationCenter']], 1])
+  await raised.session.close()
   // A profile that denies sensitive acts refuses before the prompt is described or classified.
   const strict = fixture('allow', { defaultProfile: 'strict', profiles: { strict: { name: 'strict', effects: {
     'act.background': 'allow', 'act.foreground': 'allow', 'act.sensitive': 'deny',
     'observe.metadata': 'allow', 'observe.ax': 'allow', 'observe.pixels': 'allow',
-  } } } }, false, CONSENT)
+  } } } }, false, AUTH)
   await assert.rejects(strict.session.act(caller, press), { code: 'policy_denied' })
   assert.deepEqual([strict.reads.length, strict.classified.length, strict.acts.length], [0, 0, 0])
   await strict.session.close()
   // A profile that allows them asks nobody, as before.
-  const unattended = fixture('allow', { defaultProfile: 'unattended' }, false, CONSENT)
+  const unattended = fixture('allow', { defaultProfile: 'unattended' }, false, AUTH)
   await unattended.session.act(caller, press)
   assert.deepEqual([unattended.approvals.length, unattended.acts.length], [0, 1])
   await unattended.session.close()

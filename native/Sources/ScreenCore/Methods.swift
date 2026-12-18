@@ -7,7 +7,7 @@ public enum ActOp: String, CaseIterable {
   /// Pointer and keyboard input, which a window in front of the target can take instead; not accessibility writes.
   public var isInput: Bool { [.click, .press, .keys, .type, .drag, .scroll].contains(self) }
 }
-public enum InputMethod: String { case auto, ax, event, foreground }
+public enum InputMethod: String { case auto, ax, event, foreground, hid }
 public enum Button: String { case left, right }
 public enum ScrollUnit: String { case line, pixel }
 
@@ -38,6 +38,9 @@ public struct ActRequest {
   public var dx: Double = 0, dy: Double = 0
   public var unit: ScrollUnit = .line
   public var method: InputMethod = .auto
+  /// The caller expects a privacy prompt. Check the live bundle before acting.
+  public var consent = false
+  var plainClick: Bool { (op == .press || op == .click) && button == .left && count == 1 && mods.isEmpty }
   public var generation: Int?
   public var expectedFacts: JSON?
   public var settle: Double = 0.2
@@ -99,7 +102,8 @@ public struct ActRequest {
     // The limit is on the text of any act, set_value's too, so the way on for a longer text is parts, each typed.
     if let t = a.text, t.count > Self.maxText { throw ScreenError(.badRequest, Self.textTooLong) }
     if let u = r.string("unit") { guard let v = ScrollUnit(rawValue: u) else { throw ScreenError(.badRequest, "unit is line or pixel") }; a.unit = v }
-    if let m = r.string("method") { guard let v = InputMethod(rawValue: m) else { throw ScreenError(.badRequest, "method is auto, ax, event or foreground") }; a.method = v }
+    if let m = r.string("method") { guard let v = InputMethod(rawValue: m) else { throw ScreenError(.badRequest, "method is auto, ax, event, foreground or hid") }; a.method = v }
+    a.consent = try r.flag("consent", default: false)
     a.generation = r.int("generation")
     if r.raw["expected_facts"] != nil {
       a.expectedFacts = try r.require(r.object("expected_facts"), "target facts")
@@ -130,6 +134,7 @@ public struct ActRequest {
     case .keys: try need(!keys.isEmpty, "keys needs keys")
     }
     if case .point = target, [.action, .setValue, .focus].contains(op) { throw ScreenError(.badRequest, "\(op.rawValue) needs an element ref, not a point") }
+    if method == .hid { try need(plainClick, "method hid needs a single left click or press without modifiers") }
     if confirm {
       guard op == .type || op == .setValue, case .ref = target else { throw ScreenError(.badRequest, "confirm needs type or set_value on an element ref") }
     }
@@ -173,7 +178,7 @@ public enum Methods {
       if a.method == .foreground { return .foreground }
       let plainLeft = a.button == .left && a.count == 1 && a.mods.isEmpty
       let plainRight = a.button == .right && a.count == 1 && a.mods.isEmpty
-      if a.method == .event { return .events }
+      if a.method == .event || a.method == .hid { return .events }
       // A right click is a window-targeted right-click event unless method ax asks for AXShowMenu: in TextEdit
       // AXShowMenu opened a modal context menu that stole focus, while the event works in the background.
       if isRef {

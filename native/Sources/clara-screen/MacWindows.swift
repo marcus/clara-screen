@@ -308,10 +308,10 @@ enum Windows {
 
   /// The topmost app window under a global point (a modal dialog or Open panel included), on screen, ignoring the
   /// helper's own overlay.
-  static func top(at p: CGPoint) -> WindowInfo? {
+  static func top(at p: CGPoint, includingChrome: Bool = false) -> WindowInfo? {
     let displays = displayFrames()
     for r in raw([.optionOnScreenOnly, .excludeDesktopElements]) where r.pid != selfPid && r.alpha > 0 && r.frame.contains(p) {
-      if isAppWindow(r, displays: displays) || hiddenApps.contains(bundle(r.pid)) {
+      if isAppWindow(r, displays: displays) || hiddenApps.contains(bundle(r.pid)) || (includingChrome && isSystemChrome(r, displays: displays)) {
         return WindowInfo(id: r.id, pid: r.pid, bundle: bundle(r.pid), app: r.app, title: r.title, frame: r.frame)
       }
     }

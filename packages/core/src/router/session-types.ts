@@ -34,11 +34,19 @@ export interface SessionOptions {
   /** Whether the helper asks the person before it hands the foreground over. Unset leaves it to the helper. */
   promptForeground?: boolean
   /**
-   * Apps where every act is `act.sensitive`, `open` and `quit` of the app included. Default: `SENSITIVE_BUNDLES`,
-   * the lock screen and the system's own password, consent and Gatekeeper prompts; a list given here replaces it.
-   * An app a person only wants to be asked about first is `prompt` in the policy's `bundles`.
+   * Apps where every act is `act.sensitive`. Default: `SENSITIVE_BUNDLES`, the lock screen and the system's own
+   * password, Touch ID and Gatekeeper prompts; a list given here replaces it. The privacy consent prompts are not
+   * on it: an act on one is decided as on any window, and answered by an agent that was told to. What stays gated
+   * for them is `open` and `quit` (`gatedPromptBundles`). An app a person only wants to be asked about first is
+   * `prompt` in the policy's `bundles`.
    */
   sensitiveBundles?: readonly string[]
+  /**
+   * Prompt apps whose `open` or `quit` is `act.sensitive`, the privacy consent agents among them: dismissing a
+   * system prompt by quitting the app behind it stays a person's call. Default: `GATED_PROMPT_BUNDLES` (the
+   * sensitive apps plus the consent prompts); a list given here replaces it.
+   */
+  gatedPromptBundles?: readonly string[]
   /**
    * Optional list of bundle ids whose decision-model calls stay restricted to local decision endpoints (`localOnly`).
    * Unset or empty lets configured decision endpoints run without extra friction.
@@ -213,7 +221,7 @@ export type NamedActTarget =
   | { text: string; name?: never; role?: string; in?: 'web'; within?: TargetScope }
   | { role: string; name?: never; text?: never; in?: 'web'; within?: TargetScope }
 
-export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method' | 'paste'> {
+export interface SessionActRequest extends Omit<ActRequest, 'lease' | 'target' | 'to' | 'path' | 'method' | 'paste' | 'consent'> {
   /**
    * A named target must resolve to one live AX ref in a fresh read. `exactName` is the whole label in the same case.
    * A NamedActTarget is the one element an intent's target of those words stands for.

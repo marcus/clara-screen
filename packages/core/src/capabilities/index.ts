@@ -1,9 +1,11 @@
+export { CONSENT_LABELS } from './consent.ts'
+export type { ConsentIntent, ConsentResult } from './consent.ts'
 export type {
   ActKind, ActMethod, ActRequest, ActResult, ActTarget, ActTiming, BackendHealth, BackendId, BlockedBy, BlockerInfo, BlockerKind, CapabilityBackend,
   CaptureRect, Choice, MouseButton, MouseState, SurfaceTarget, VlaSurface,
 } from './types.ts'
 export {
-  ACT_KINDS, ACT_METHODS, BACKEND_IDS, BLOCKER_KINDS, SURFACE_TARGETS, blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, blockerMessage,
+  ACT_KINDS, ACT_METHODS, BACKEND_IDS, BLOCKER_BUNDLE_IDS, BLOCKER_KINDS, CONSENT_BUNDLE_IDS, GATED_PROMPT_BUNDLE_IDS, SENSITIVE_BLOCKER_KINDS, SENSITIVE_BUNDLE_IDS, SURFACE_TARGETS, isConsentWindow, blockerFromError, blockerFromPageText, blockerFromWindow, blockerFromWindows, blockerMessage,
 } from './types.ts'
 export type {
   AxTreeOptions, AxTreeReply, BrowserInfo, CaptureOptions, CaptureReply, FrontTaken, FrontWatch, HelperEvent, HelperHello, HelperPort, HelperReply, HelperState, HelperVlaSurfaceOptions,

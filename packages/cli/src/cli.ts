@@ -154,6 +154,10 @@ Commands
                                         (a page below the fold, rows scrolled away); --offscreen reads and searches there too,
                                         each such line marked offscreen, within --max-bytes
                                         --in web keeps a read to the page in a browser window, without its toolbar and tabs
+  consent <list|accept|deny> [--window N]
+                                        list visible privacy prompts or press one matching button and check for closure
+                                        give --window when several are up. the press goes in the background first, and by
+                                        the real pointer (act --method hid) only when that did nothing and the prompt is up
   intent <click|drag|set_field|menu|scroll_until|choose> --window N [--strategy auto|ax|cdp|vla|decision|event|foreground] [--hint s] [--timeout-ms n] [--decision-threshold n]
          click --target T [--button right] [--count 2]
          drag --from T --to T
@@ -182,7 +186,7 @@ Commands
          leaves it closed and the foreground route opens it. A field of a WebKit page that needs the keyboard
          focus goes to the foreground route too. One approval per route covers what the route
          sends: a focus, the keys, the presses, a click and the Escape
-  act <press|action|click|drag|scroll|type|keys|set_value|focus|dialog> --window N [--method auto|ax|event|foreground|cdp] [--sensitive]
+  act <press|action|click|drag|scroll|type|keys|set_value|focus|dialog> --window N [--method auto|ax|event|foreground|hid|cdp] [--sensitive]
          press, click --target P [--button right] [--count 2] [--mods cmd,shift] [--borrow-focus]
          action --target P --name action
          drag --target P --to P [--button right] [--mods shift]
@@ -191,6 +195,8 @@ Commands
          keys --keys cmd+s,return [--target P], or one key as --text s [--mods cmd]
          set_value --target P --text s [--confirm]
          focus [--target P], or --method foreground alone to bring the window forward
+         --method hid sends one plain left click or press by the real pointer without raising the app: a foreground
+         act, for a window that ignores the other ways, such as a privacy prompt
          each kind reads its own options, and one of another kind is refused, not dropped: --name is the
          action of act action or the answer to act dialog, never an aim. --confirm needs a ref or a name as its target
          native drag needs --method foreground. drag also takes --from P for --target. intent drag routes automatically
@@ -407,13 +413,14 @@ const AIMS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
 }
 /** The word each command takes after its name. The others take none. */
 const WORDS: Readonly<Record<string, string>> = {
-  window: 'the window number', policy: 'show, profiles or check', lease: 'list, hold or release', intent: 'the verb', act: 'the kind of act',
+  consent: 'list, accept or deny', window: 'the window number', policy: 'show, profiles or check', lease: 'list, hold or release', intent: 'the verb', act: 'the kind of act',
   call: 'the tool', open: 'the app', quit: 'the app', clipboard: 'read, write or copy', 'launch-at-login': 'status, on or off',
 }
 /** The options each command reads, beside those. install-skill checks its own. */
 export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   setup: ['json'], 'launch-at-login': [], version: [], tools: [], 'vla-check': [], mcp: ['structured-content'],
   health: ['force'], policy: ['class', 'window', 'bundle', 'user-active', 'user-idle', 'for', 'trust-tier'],
+  consent: ['window'],
   windows: ['app', 'title-contains', 'on-screen-only', 'wait-ms', 'gone', 'lines', 'no-system-chrome', 'orient', 'look'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
   open: ['app', 'url', 'no-reuse', 'new-tab', 'window', 'activate', 'timeout-ms', 'expect'], quit: ['app', 'timeout-ms'],
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
@@ -595,6 +602,10 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
         display: display === 'main' || display === 'secondary' ? display : number(flags, 'display'), action: text(flags, 'action') }) }
     }
     case 'clipboard': return { name: 'desktop_clipboard', args: defined({ action: sub, window, text: text(flags, 'text'), includeTypes: flags.types }) }
+    case 'consent':
+      if (!sub || !['list', 'accept', 'deny'].includes(sub)) throw new UsageError('consent needs list, accept or deny')
+      if (flags.window !== undefined && window === undefined) throw new UsageError('consent needs a native window number')
+      return { name: 'desktop_consent', args: defined({ action: sub, window }) }
     case 'windows': return { name: 'desktop_windows', args: defined({ app: text(flags, 'app'), titleContains: text(flags, 'title-contains'), lines: flags.lines, systemChrome: flags['no-system-chrome'] ? false : undefined, onScreenOnly: flags['on-screen-only'], waitMs: number(flags, 'wait-ms'), gone: flags.gone, orient: flags.orient, look: flags.look }) }
     case 'policy': {
       const action = sub ?? 'show'

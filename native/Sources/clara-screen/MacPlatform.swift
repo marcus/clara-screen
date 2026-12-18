@@ -48,6 +48,7 @@ final class MacPlatform: Platform {
 
   func window(_ id: UInt32) -> WindowInfo? { Windows.info(id) }
   func topWindow(at p: CGPoint) -> WindowInfo? { Windows.top(at: p) }
+  func pointerWindow(at p: CGPoint) -> WindowInfo? { Windows.top(at: p, includingChrome: true) }
   func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> { Windows.overlapping(w, behind: behind) }
   func blockers(_ w: WindowInfo) -> [Blocker] { Windows.blockers(w) }
   func chromeWindows() -> Set<UInt32> { Windows.chromeWindows() }
@@ -393,7 +394,8 @@ final class MacPlatform: Platform {
   private let groupLock = NSLock()
 
   func post(_ ev: InputEvent, pid: Int32, window w: WindowInfo, foreground: Bool) {
-    if foreground { return postForeground(ev) }
+    // Both foreground and hid use the real pointer. Only the runner's foreground plan activates the app.
+    if foreground { return postHID(ev) }
     let src = CGEventSource(stateID: .hidSystemState)
     let skylight = slPostToPid != nil && AX.kind(pid: pid) != .appKit
     func send(_ e: CGEvent) {
@@ -428,7 +430,7 @@ final class MacPlatform: Platform {
     }
   }
 
-  private func postForeground(_ ev: InputEvent) {
+  private func postHID(_ ev: InputEvent) {
     let src = CGEventSource(stateID: .privateState)
     src?.userData = TapClassifier.tag
     let e: CGEvent?
