@@ -2010,7 +2010,7 @@ final class ValueWriteTests: XCTestCase {
   func testTheKeysOfAValueWriteNoFocusIntoAWebKitPageThatIsNotInFront() throws {
     let field = "\(AXTree.shortRole("AXTextField")) \"Cabin note\""
     let gate = "\(field) does not have the keyboard, and a keyboard focus written to an element of this page from the background brings Target to the front, "
-      + "so it was not written and no key was sent; retry with method foreground, or click the field first and send this again"
+      + "so it was not written and no key was sent; retry with method foreground"
     func untouched(_ what: String) {
       XCTAssertFalse(mac.log.contains("focus field"), "\(what): no focus was written")
       XCTAssertFalse(mac.log.contains("menu Edit > Select All"), what)
@@ -2117,7 +2117,7 @@ final class ValueWriteTests: XCTestCase {
       XCTAssertEqual(gate?.code, .needsForeground, c.what)
       XCTAssertEqual(gate?.retryable, true, c.what)
       XCTAssertEqual(gate?.extra["reason"] as? String, "takes_front", c.what)
-      XCTAssertTrue(gate?.detail.hasSuffix("retry with method foreground, or click the field first and send this again") == true, "\(c.what): \(gate?.detail ?? "")")
+      XCTAssertTrue(gate?.detail.hasSuffix("retry with method foreground") == true, "\(c.what): \(gate?.detail ?? "")")
       untouched(c.what)
     }
 

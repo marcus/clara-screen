@@ -371,8 +371,13 @@ final class ClickLadderRunnerTests: XCTestCase {
     mac.parents = ["text": "link", "link": "page", "note": "page", "port": "page", "book": "page", "trip": "page"]
     mac.webArea = ["link", "text", "note", "port", "book", "trip"]
     // Asked outright, a page answers "not expanded" for any element. Only the port picker lists the attribute.
-    for e in ["link", "text", "note", "port", "book", "trip"] { mac.states[e] = AXState(expanded: false) }
-    mac.listed["port"] = ["AXExpanded"]
+    // The fixture models a Chromium browser (ChromeAXNodeId), where background pointer events reach the page;
+    // WebKit first-mouse refusals are tested separately below.
+    for e in ["link", "text", "note", "port", "book", "trip"] {
+      mac.states[e] = AXState(expanded: false)
+      mac.listed[e] = ["ChromeAXNodeId"]
+    }
+    mac.listed["port"] = ["AXExpanded", "ChromeAXNodeId"]
     mac.values["trip"] = "0"
     mac.picture = (still, still)
     leases = LeaseTable()
@@ -813,7 +818,7 @@ final class ClickLadderRunnerTests: XCTestCase {
 
   func testAComboBoxThatTakesTextIsNotChased() throws {
     // It lists a text selection of its own: the click is for the caret, and Down would move the choice.
-    mac.listed["port"] = ["AXExpanded", "AXSelectedTextRange"]
+    mac.listed["port"] = ["AXExpanded", "AXSelectedTextRange", "ChromeAXNodeId"]
     mac.onPress = { [unowned self] e in mac.focused = e }
     let r = try click("port")
     XCTAssertEqual(presses, ["perform port AXPress"])
@@ -869,7 +874,7 @@ final class ClickLadderRunnerTests: XCTestCase {
   }
 
   func testARefusedPressOnAPlaceToTypeGoesToThePointerWithNoKey() throws {
-    mac.listed["port"] = ["AXExpanded", "AXSelectedTextRange"]
+    mac.listed["port"] = ["AXExpanded", "AXSelectedTextRange", "ChromeAXNodeId"]
     mac.performResults["AXPress"] = .unsupported("AXError -25206")
     inFront()
     let r = try click("port")
@@ -1570,7 +1575,7 @@ final class ClickLadderRunnerTests: XCTestCase {
     mac.parents["fares"] = "page"
     mac.webArea.insert("fares")
     mac.states["fares"] = AXState(expanded: false)
-    mac.listed["fares"] = ["AXExpanded"]
+    mac.listed["fares"] = ["AXExpanded", "ChromeAXNodeId"]
   }
 
   func testTheUserArrivingAfterTheFocusWriteStopsTheKey() {
@@ -1644,6 +1649,7 @@ final class ClickLadderRunnerTests: XCTestCase {
     mac.nodes["time"] = NodeInfo(role: "AXStaticText", label: "07:40", frame: CGRect(x: 340, y: 390, width: 40, height: 16))
     mac.parents["section"] = "page"
     mac.webArea.insert("section")
+    mac.listed["section"] = ["ChromeAXNodeId"]
     var above = "section"
     for i in 1...12 {
       mac.nodes["level\(i)"] = NodeInfo(role: "AXGroup", frame: mac.nodes["section"]!.frame)
@@ -2061,6 +2067,7 @@ final class ClickLadderRunnerTests: XCTestCase {
     mac.nodes["plan"] = plan
     mac.parents["plan"] = "page"
     mac.webArea.insert("plan")
+    mac.listed["plan"] = ["ChromeAXNodeId"]
     mac.candidates = [("plan", plan, false, false, 7), ("page", mac.nodes["page"]!, false, false, 7)]
     var a = ActRequest(op: .click, window: 7); a.lease = "L"
     a.target = .point(CGPoint(x: 400, y: 200))
@@ -2080,7 +2087,7 @@ final class ClickLadderRunnerTests: XCTestCase {
   func testAPictureOfAPageThatNamesItsSourceKeepsItsPress() throws {
     // An img with a click handler: it lists AXURL, which a canvas does not.
     let a = seat()
-    mac.listed["plan"] = ["AXURL"]
+    mac.listed["plan"] = ["AXURL", "ChromeAXNodeId"]
     let r = try runner.act(a)
     XCTAssertEqual(presses, ["perform plan AXPress"])
     XCTAssertTrue(mac.posted.isEmpty, "a pointer event is what a page in the background drops")
@@ -2104,5 +2111,51 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertTrue(mac.posted.isEmpty)
     XCTAssertEqual(r["method_used"] as? String, "ax")
     XCTAssertEqual(r["picked"] as? String, "image \"Seating plan\"")
+  }
+
+  // MARK: WebKit first-mouse gating on the pointer rung
+
+  func testAWebKitPageBehindSkipsThePointerRungAsFirstMouse() throws {
+    // Strip ChromeAXNodeId so the fixture models a WebKit browser (Safari) that is not in front.
+    for e in ["link", "text", "note", "port", "book", "trip"] { mac.listed[e]?.remove("ChromeAXNodeId") }
+
+    // 1. A non-pressable ref (e.g. staticText inside a React delegated div): only the pointer rung exists,
+    //    and under method auto it fails fast with needs_foreground (reason: first_mouse, retryable: true).
+    let noteErr = error { try self.click("note") }
+    XCTAssertEqual(noteErr?.code, .needsForeground)
+    XCTAssertEqual(noteErr?.extra["reason"] as? String, "first_mouse")
+    XCTAssertEqual(noteErr?.retryable, true)
+    XCTAssertEqual(noteErr?.extra["input_sent"] as? Bool, false)
+    XCTAssertEqual(mouseDowns, 0)
+
+    // 2. A pressable ref whose AXPress succeeds still works in the background with zero focus steal.
+    let ok = try click("book")
+    XCTAssertEqual(ok["method_used"] as? String, "ax")
+    XCTAssertEqual(presses, ["perform book AXPress"])
+    XCTAssertEqual(mouseDowns, 0)
+
+    // 3. A closed opening widget whose AXPress did nothing skips both focusKey (not_in_front) and pointer
+    //    (first_mouse), ending as still_closed without posting a doomed background click.
+    mac.log = []
+    let closedErr = error { try self.click("port") }
+    XCTAssertEqual(closedErr?.code, .needsForeground)
+    XCTAssertEqual(closedErr?.extra["reason"] as? String, "still_closed")
+    XCTAssertEqual(closedErr?.retryable, false, "a press was delivered")
+    XCTAssertEqual(tried(closedErr?.extra), ["ax no_change", "ax_focus_key not_in_front", "event first_mouse"])
+    XCTAssertEqual(delivered(closedErr?.extra), [true, false, false])
+    XCTAssertEqual(mouseDowns, 0)
+
+    // 4. Explicit method event still posts the pointer event (plumbing unchanged).
+    let ev = try click("note") { $0.method = .event }
+    XCTAssertEqual(ev["method_used"] as? String, "event")
+    XCTAssertEqual(mouseDowns, 1)
+
+    // 5. When the WebKit window is frontmost and key, method auto sends the pointer event normally.
+    setUp()
+    for e in ["link", "text", "note", "port", "book", "trip"] { mac.listed[e]?.remove("ChromeAXNodeId") }
+    inFront()
+    let front = try click("note")
+    XCTAssertEqual(front["method_used"] as? String, "event")
+    XCTAssertEqual(mouseDowns, 1)
   }
 }

@@ -24,9 +24,12 @@ final class FocusKeyLookTests: XCTestCase {
     mac.nodes["cabins"] = NodeInfo(role: "AXButton", label: "Cabins", frame: CGRect(x: 400, y: 250, width: 70, height: 24))
     mac.parents = ["pier": "page", "find": "page", "cabins": "page"]
     mac.webArea = ["pier", "find", "cabins"]
-    for e in ["pier", "find", "cabins"] { mac.states[e] = AXState(expanded: false) }
-    mac.listed["pier"] = ["AXExpanded"]
-    mac.listed["cabins"] = ["AXExpanded"]
+    for e in ["pier", "find", "cabins"] {
+      mac.states[e] = AXState(expanded: false)
+      mac.listed[e] = ["ChromeAXNodeId"]
+    }
+    mac.listed["pier"] = ["AXExpanded", "ChromeAXNodeId"]
+    mac.listed["cabins"] = ["AXExpanded", "ChromeAXNodeId"]
     mac.picture = (still, still)
     leases = LeaseTable()
     runner = Runner(platform: mac, leases: leases, refs: RefTable<String>())

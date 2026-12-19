@@ -2382,9 +2382,9 @@ test('set_field with submit into a page of a WebKit browser that is behind ends 
   // submit needs brings such a browser forward when it is written from the background, so the helper writes none on
   // any route, and says that the same call works with the window in front (`takes_front`). These are its sentences.
   const held = 'textField "Subject" does not have the keyboard, and a keyboard focus written to an element of this page from the background brings Mail to the front, '
-  const beforeTheValue = `${held}so it was not written and neither was the value, which is submitted only from a field that has the keyboard: nothing was sent; retry with method foreground, or click the field first and send this again`
-  const beforeTheKeys = `${held}so it was not written and no key was sent; retry with method foreground, or click the field first and send this again`
-  const beforeTheReturn = `nothing was submitted: the value is written, and the Return that submits it was not sent. ${held}so it was not written; retry with method foreground, or click the field first and send this again`
+  const beforeTheValue = `${held}so it was not written and neither was the value, which is submitted only from a field that has the keyboard: nothing was sent; retry with method foreground`
+  const beforeTheKeys = `${held}so it was not written and no key was sent; retry with method foreground`
+  const beforeTheReturn = `nothing was submitted: the value is written, and the Return that submits it was not sent. ${held}so it was not written; retry with method foreground`
   const takesFront = (detail: string, sent: boolean) => refusalFromHelper({ error: 'needs_foreground', detail, retryable: true, reason: 'takes_front', input_sent: sent })
   const asked = (desktop: Desktop) => desktop.of('lease_set').filter(l => l.foreground).map(l => l.reason)
   const submit = (session: DesktopSession) => session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'tide tables', submit: true })
@@ -2436,6 +2436,26 @@ test('set_field with submit into a page of a WebKit browser that is behind ends 
   assert.deepEqual([denied.ok, denied.error?.code, denied.triedBackends, denied.attempts.map(a => a.code), refused.desktop.acts(), refused.field.value],
     [false, 'user_denied', ['ax', 'window_event', 'foreground'], ['needs_foreground', 'needs_foreground', 'user_denied'], ['set_value:ax', 'set_value:event'], ''])
   await refused.session.close()
+})
+
+test('a click refused by the helper as first_mouse escalates cleanly to foreground without counting as sent', async () => {
+  const detail = 'Safari drops background left-clicks in a web page before they reach staticText "Deck 4" (first mouse); nothing was clicked. Retry with method foreground'
+  const firstMouse = refusalFromHelper({ error: 'needs_foreground', detail, retryable: true, reason: 'first_mouse', input_sent: false })
+  const { session, desktop } = sessionFor()
+  desktop.onAct = f => {
+    if (f.method !== 'foreground') throw firstMouse
+    return { method_used: 'foreground', effect: 'changed' }
+  }
+  const result = await session.intent(alice, { verb: 'click', window: MAIL, target: { point: { x: 120, y: 80 } } })
+  assert.deepEqual([result.ok, result.backendUsed, result.triedBackends, desktop.acts()],
+    [true, 'foreground', ['window_event', 'foreground'], ['click:event', 'click:foreground']])
+  assert.equal(result.attempts[0]?.code, 'needs_foreground')
+  assert.match(result.attempts[0]?.message ?? '', /first mouse/)
+  await assert.rejects(
+    session.act(alice, { act: 'click', window: MAIL, target: { point: { x: 120, y: 80 } } }),
+    (err: unknown) => err instanceof ScreenRefusal && err.code === 'needs_foreground' && err.retryable === true && err.detail?.reason === 'first_mouse',
+  )
+  await session.close()
 })
 
 test('set_field takes a field it could not read for neither empty nor filled: nothing is typed, and the answer is not ok', async () => {

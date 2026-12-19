@@ -83,6 +83,9 @@ public enum ClickLadder {
     case secureField = "secure_field"
     /// Another control is under the element's middle.
     case covered
+    /// The element is in a page of a WebKit browser that is not in front, where AppKit drops background single
+    /// left-clicks before WebKit sees them (WKWebView refuses first mouse).
+    case firstMouse = "first_mouse"
   }
 
   /// What was seen after a rung that was delivered.

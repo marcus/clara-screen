@@ -1223,7 +1223,7 @@ final class TypeArrivesTests: XCTestCase {
   /// that the same call works with the window in front.
   func testAFieldOfAWebKitPageThatIsNotInFrontGetsNoFocusWriteAndNoKey() {
     let sentence = "textField \"Cabin note\" does not have the keyboard, and a keyboard focus written to an element of this page from the background brings Target to the front, "
-      + "so it was not written and no key was sent; retry with method foreground, or click the field first and send this again"
+      + "so it was not written and no key was sent; retry with method foreground"
     for method in [InputMethod.auto, .event] {
       webKitPage()
       let e = error { try self.act(.type, self.ref("field")) { $0.text = "Deck 4"; $0.method = method } }
@@ -1306,7 +1306,7 @@ final class TypeArrivesTests: XCTestCase {
     webKitPage()
     let atField = error { try self.act(.keys, self.ref("field")) { $0.keys = try! Keys.parseSequence("return") } }
     XCTAssertEqual(atField?.extra["reason"] as? String, "takes_front")
-    XCTAssertEqual(atField?.detail, "textField \"Cabin note\" " + way + ", or click the field first and send this again")
+    XCTAssertEqual(atField?.detail, "textField \"Cabin note\" " + way)
     XCTAssertFalse(mac.log.contains("focus field"))
     XCTAssertTrue(mac.posted.isEmpty)
 

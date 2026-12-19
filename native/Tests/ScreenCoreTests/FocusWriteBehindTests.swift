@@ -134,7 +134,7 @@ final class FocusWriteBehindTests: XCTestCase {
         mac.nodes["field"]!.actions = actions
         let e = error { try self.act(.setValue, self.ref("field")) { $0.text = "Deck 4"; $0.confirm = true; $0.method = method } }
         let what = "\(method), \(actions)"
-        assertTakesFront(e, field + held + "so it was not written and neither was the value, " + submitted + ", or click the field first and send this again", what)
+        assertTakesFront(e, field + held + "so it was not written and neither was the value, " + submitted, what)
         assertNothingWent(what)
         XCTAssertEqual(mac.values["field"], "", what)
         // The words a host reads for a value that is written and only lacks its Return are not said of this one.
@@ -144,7 +144,7 @@ final class FocusWriteBehindTests: XCTestCase {
     // Text inserted through accessibility with a submit takes the same focus first.
     webKitPage()
     let inserted = error { try self.act(.type, self.ref("field")) { $0.text = "Deck 4"; $0.confirm = true; $0.method = .ax } }
-    assertTakesFront(inserted, field + held + "so it was not written and neither was the text, " + submitted + ", or click the field first and send this again", "a text by accessibility")
+    assertTakesFront(inserted, field + held + "so it was not written and neither was the text, " + submitted, "a text by accessibility")
     assertNothingWent("a text by accessibility")
     // A password field is only ever called that, and no click is named for it: it gets no pointer event.
     webKitPage()
@@ -292,7 +292,7 @@ final class FocusWriteBehindTests: XCTestCase {
     XCTAssertEqual(e?.extra["input_sent"] as? Bool, true, "the value went")
     XCTAssertEqual(e?.detail, "nothing was submitted: the value is written, and the Return that submits it was not sent. " + field
                    + " does not have the keyboard, and a keyboard focus written to an element of this page from the background brings Target to the front, so it was not written; "
-                   + "retry with method foreground, or click the field first and send this again")
+                   + "retry with method foreground")
     XCTAssertFalse(e?.detail.contains("nothing was sent") ?? true)
     XCTAssertEqual(mac.values["field"], "Deck 4", "the value is where the refusal says it is")
     XCTAssertEqual(returns, 0, "no Return went")
@@ -357,7 +357,7 @@ final class FocusWriteBehindTests: XCTestCase {
     XCTAssertEqual(bare.extra["reason"] as? String, "takes_front")
     XCTAssertEqual(bare.retryable, true)
     XCTAssertEqual(bare.detail, "nothing was submitted: no text was sent, and neither was the Return that submits what the field holds. " + field
-                   + " does not have the keyboard, and " + front + "; retry with method foreground, or click the field first and send this again")
+                   + " does not have the keyboard, and " + front + "; retry with method foreground")
     // Text that went without a key (an insert through accessibility) would go a second time as well.
     let inserted = Runner<FakeMac>.returnHeld(known, w, info, value: false, sent: true, byKeys: false)
     XCTAssertEqual(inserted.code, .failed)
@@ -404,7 +404,7 @@ final class FocusWriteBehindTests: XCTestCase {
   func testAFocusByRefIsNotWrittenIntoAWebKitPageThatIsNotInFront() throws {
     webKitPage()
     let e = error { try self.act(.focus, self.ref("field")) }
-    assertTakesFront(e, field + held + "so it was not written and nothing was sent; retry with method foreground, or click the field, which gives it the keyboard where it is", "a text field")
+    assertTakesFront(e, field + held + "so it was not written and nothing was sent; retry with method foreground", "a text field")
     assertNothingWent("a text field")
     // No click is named for what a click would press, or for a password field.
     webKitPage()
@@ -429,22 +429,26 @@ final class FocusWriteBehindTests: XCTestCase {
   // MARK: 4. a click by point that accessibility answers by focusing a field
 
   func testAClickByPointWritesNoFocusIntoAWebKitPageThatIsNotInFront() throws {
-    // The click goes to the point as an event, which gives the field the page's focus where it is.
+    // Under method auto, falling back to a background single left-click event inside an inactive WebKit page
+    // fails fast with needs_foreground (reason: first_mouse) because WKWebView refuses first mouse.
     webKitPage()
-    let r = try act(.click, point)
-    XCTAssertEqual(r["method_used"] as? String, "event")
-    XCTAssertNil(r["picked"], "accessibility answered nothing")
-    XCTAssertEqual(clicks, 1, "the click went to the point")
-    XCTAssertEqual(r["input_sent"] as? Bool, true)
+    let autoErr = error { try self.act(.click, self.point) }
+    XCTAssertEqual(autoErr?.code, .needsForeground)
+    XCTAssertEqual(autoErr?.extra["reason"] as? String, "first_mouse")
+    XCTAssertEqual(autoErr?.retryable, true)
+    assertNothingWent("method auto")
+    // Explicit method event still posts the pointer event (plumbing unchanged).
+    webKitPage()
+    let ev = try act(.click, point) { $0.method = .event }
+    XCTAssertEqual(ev["method_used"] as? String, "event")
+    XCTAssertEqual(clicks, 1, "explicit event still posts")
     XCTAssertEqual(focusWrites, 0)
     XCTAssertEqual(mac.front, 100)
-    XCTAssertFalse(mac.log.contains("activate 100"))
-    XCTAssertNotEqual(r["took_focus"] as? Bool, true)
-    // Method ax sends no event: nothing is clicked, and the refusal names the methods that click the point.
+    // Method ax sends no event: nothing is clicked, and the refusal names method foreground.
     webKitPage()
     let e = error { try self.act(.click, self.point) { $0.method = .ax } }
     assertTakesFront(e, field + held + "so the focus that a click by accessibility writes to it was not written and nothing was clicked; "
-                     + "retry with method auto or event, which send the click to the point where it is, or with method foreground", "method ax")
+                     + "retry with method foreground", "method ax")
     assertNothingWent("method ax")
     // A field the app already names has the keyboard: nothing is written and nothing is clicked, under either method.
     for method in [InputMethod.auto, .ax] {
@@ -456,6 +460,98 @@ final class FocusWriteBehindTests: XCTestCase {
       XCTAssertEqual(focusWrites, 0, "\(method)")
       XCTAssertTrue(mac.posted.isEmpty, "\(method)")
       XCTAssertEqual(mac.front, 100, "\(method)")
+    }
+  }
+
+  /// Non-AXPress web targets (such as delegated React divs or staticText) fail fast with first_mouse on a
+  /// background single non-Command left-click under method auto, while AXPress, right-click, Command-click,
+  /// double-click, native chrome, Chromium, frontmost WebKit, and explicit method event remain unchanged.
+  func testWebKitFirstMouseRefusalAndExemptions() throws {
+    let card = NodeInfo(role: "AXStaticText", label: "Deck 4", frame: CGRect(x: 150, y: 200, width: 80, height: 20))
+    let button = NodeInfo(role: "AXButton", label: "Book", actions: ["AXPress"], frame: CGRect(x: 150, y: 200, width: 100, height: 24))
+    func setupCard(inWeb: Bool = true, chromium: Bool = false, front: Int32 = 100) {
+      webKitPage()
+      mac.front = front
+      mac.nodes["card"] = card
+      mac.webArea = inWeb ? ["card"] : []
+      mac.listed["card"] = chromium ? ["ChromeAXNodeId"] : []
+      mac.candidates = [("card", card, false, false, 7)]
+    }
+
+    // Plain single left-click in background WebKit -> needs_foreground, reason: first_mouse, retryable: true.
+    setupCard()
+    let plain = error { try self.act(.click, self.point) }
+    XCTAssertEqual(plain?.code, .needsForeground)
+    XCTAssertEqual(plain?.extra["reason"] as? String, "first_mouse")
+    XCTAssertEqual(plain?.retryable, true)
+    assertNothingWent("plain WebKit background point click")
+
+    // Shift+click (non-Command single left-click) -> also refused as first_mouse.
+    setupCard()
+    let shifted = error { try self.act(.click, self.point) { $0.mods = [.shift] } }
+    XCTAssertEqual(shifted?.code, .needsForeground)
+    XCTAssertEqual(shifted?.extra["reason"] as? String, "first_mouse")
+    XCTAssertEqual(shifted?.retryable, true)
+    assertNothingWent("Shift+click WebKit background")
+
+    // AXPress target in background WebKit -> still succeeds via AX.
+    setupCard()
+    mac.nodes["btn"] = button
+    mac.webArea = ["btn"]
+    mac.candidates = [("btn", button, false, false, 7)]
+    let pressed = try act(.click, point)
+    XCTAssertEqual(pressed["method_used"] as? String, "ax")
+    XCTAssertEqual(clicks, 0)
+
+    // Right-click in background WebKit -> still posts event.
+    setupCard()
+    let right = try act(.click, point) { $0.button = .right }
+    XCTAssertEqual(right["method_used"] as? String, "event")
+    XCTAssertEqual(clicks, 1)
+
+    // Command-click in background WebKit -> still posts event.
+    setupCard()
+    let cmd = try act(.click, point) { $0.mods = [.cmd] }
+    XCTAssertEqual(cmd["method_used"] as? String, "event")
+    XCTAssertEqual(clicks, 1)
+
+    // Double-click in background WebKit -> still posts event.
+    setupCard()
+    let dbl = try act(.click, point) { $0.count = 2 }
+    XCTAssertEqual(dbl["method_used"] as? String, "event")
+    XCTAssertEqual(clicks, 2)
+
+    // Native chrome (outside AXWebArea) -> still posts event.
+    setupCard(inWeb: false)
+    let chrome = try act(.click, point)
+    XCTAssertEqual(chrome["method_used"] as? String, "event")
+    XCTAssertEqual(clicks, 1)
+
+    // Chromium page (lists ChromeAXNodeId) -> still posts event.
+    setupCard(chromium: true)
+    let chromium = try act(.click, point)
+    XCTAssertEqual(chromium["method_used"] as? String, "event")
+    XCTAssertEqual(clicks, 1)
+
+    // Frontmost key WebKit window -> still posts event.
+    setupCard(front: 200)
+    let front = try act(.click, point)
+    XCTAssertEqual(front["method_used"] as? String, "event")
+    XCTAssertEqual(clicks, 1)
+
+    // Explicit method event -> still posts event.
+    setupCard()
+    let explicit = try act(.click, point) { $0.method = .event }
+    XCTAssertEqual(explicit["method_used"] as? String, "event")
+    XCTAssertEqual(clicks, 1)
+
+    // Unreadable walk / attribute list on a non-pressable target -> does NOT falsely refuse as first_mouse.
+    for fail in [{ self.mac.walkUnread = ["card"] }, { self.mac.listUnread = ["card"] }] {
+      setupCard()
+      fail()
+      let fallback = try act(.click, point)
+      XCTAssertEqual(fallback["method_used"] as? String, "event")
+      XCTAssertEqual(clicks, 1)
     }
   }
 
@@ -615,20 +711,20 @@ final class FocusWriteBehindTests: XCTestCase {
     let focus = error { try self.act(.focus, self.ref("field")) }
     assertUnread(focus, "focus_unknown", unanswered + field + comes + "so it was not written and nothing was sent; " + again, "a focus by ref")
     assertNothingWent("a focus by ref")
-    // A click by point under method ax. Under auto the click goes to the point, which needs no such look.
+    // A click by point under method ax (focus_unknown) and under auto (first_mouse, since the page is known to be WebKit behind).
     webKitPage(focus: "field")
     mac.focusUnread = true
     let click = error { try self.act(.click, self.point) { $0.method = .ax } }
     assertUnread(click, "focus_unknown", unanswered + field + comes + "so the focus that a click by accessibility writes to it was not written and nothing was clicked; "
-                 + "Target may be busy, so send the call again, or retry with method auto or event, which send the click to the point where it is", "a click under ax")
+                 + again, "a click under ax")
     assertNothingWent("a click under ax")
     webKitPage(focus: "field")
     mac.focusUnread = true
-    let byPoint = try act(.click, point)
-    XCTAssertEqual(byPoint["method_used"] as? String, "event")
-    XCTAssertEqual(clicks, 1)
-    XCTAssertEqual(focusWrites, 0)
-    XCTAssertEqual(mac.front, 100)
+    let byPoint = error { try self.act(.click, self.point) }
+    XCTAssertEqual(byPoint?.code, .needsForeground)
+    XCTAssertEqual(byPoint?.extra["reason"] as? String, "first_mouse")
+    XCTAssertEqual(byPoint?.retryable, true)
+    assertNothingWent("a click under auto")
   }
 
   /// Whether a focus written to an element brings its app forward is read from the element: what it is inside,
@@ -673,7 +769,7 @@ final class FocusWriteBehindTests: XCTestCase {
       webKitPage(); f.arrange()
       let click = error { try self.act(.click, self.point) { $0.method = .ax } }
       assertUnread(click, "front_unknown", unknown + "so the focus that a click by accessibility writes to it was not written and nothing was clicked; "
-                   + "Target may be busy, so send the call again, or retry with method auto or event, which send the click to the point where it is", "\(f.what): a click under ax")
+                   + again, "\(f.what): a click under ax")
       assertNothingWent("\(f.what): a click under ax")
       webKitPage(); f.arrange()
       let byPoint = try act(.click, point)

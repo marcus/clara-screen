@@ -1372,6 +1372,9 @@ public final class Runner<P: Platform> {
           let under = platform.pickCandidates(pid: w.pid, at: p).filter { $0.window == nil || $0.window == w.id }
           try refuseSecure(under.map(\.info))
           if under.isEmpty || under.contains(where: { $0.element == element! }) {
+            if Self.gatedByFirstMouse(a, foreground: false), droppedByWebKitFirstMouse(element, in: w) {
+              throw Self.firstMouseRefusal(w, acted)
+            }
             var c = a; c.op = .click; c.button = .left; c.mods = []
             watchPointer()
             try sendPointer(c, w, p, start: start, foreground: false, d)
@@ -1530,10 +1533,9 @@ public final class Runner<P: Platform> {
         case .focus:
           // In a page of a WebKit browser that is not in front the write would bring the browser forward
           // (focusWrite), so there accessibility has no way to answer this click. A field the app already names
-          // has the keyboard: nothing is written and nothing is clicked. For any other the click goes to the point
-          // as an event, which gives the field the page's focus where it is and needs nothing read about the
-          // write. Method ax sends no event: it is refused, with nothing sent, and the refusal names the methods
-          // that click the point.
+          // has the keyboard: nothing is written and nothing is clicked. For any other, method ax refuses here
+          // with nothing sent; method auto falls through to the pointer path below, which refuses a confirmed
+          // inactive WebKit page as first_mouse and still lets an unread read fall back to a background event.
           switch focusWrite(to: e, cands[i].info, in: w, foreground: false) {
           case .there: break
           case .held(let why):
@@ -1564,6 +1566,9 @@ public final class Runner<P: Platform> {
         // Nothing was pressed, so the click goes to the point, and the reply names what is under it.
         acted = Self.underPoint(allCands, w)
         actedOn = Self.elementUnderPoint(allCands, w)
+        if Self.gatedByFirstMouse(a, foreground: false), droppedByWebKitFirstMouse(actedOn, in: w) {
+          throw Self.firstMouseRefusal(w, acted)
+        }
         if before == nil { probeBefore() }
         try sendPointer(a, w, p, start: start, foreground: false, d)
       }
@@ -1572,6 +1577,9 @@ public final class Runner<P: Platform> {
       try sendHID()
     case .events:
       methodUsed = "event"
+      if Self.gatedByFirstMouse(a, foreground: false), droppedByWebKitFirstMouse(actedOn ?? element, in: w) {
+        throw Self.firstMouseRefusal(w, acted)
+      }
       probeBefore()
       if a.op == .type {
         try checkKeyWindow(w)
@@ -3566,6 +3574,12 @@ public final class Runner<P: Platform> {
           // the look, so that a click which names what is over the place keeps that answer, and this one is for
           // where accessibility has nothing else there.
           guard !to.away else { return .skipped(.offscreen) }
+          // In a WebKit page whose window is not active/key, AppKit drops single non-Command left-clicks before
+          // WebKit sees them (WKWebView.acceptsFirstMouse returns false). Under method auto, stop here instead of
+          // posting a doomed event.
+          if Self.gatedByFirstMouse(a, foreground: false), droppedByWebKitFirstMouse(element, in: w) {
+            return .skipped(.firstMouse)
+          }
           // From here the click is a pointer event, judged by what shows afterwards: by the watch below where the
           // control says it is closed, and as any pointer click is where it does not. Either watch looks around the
           // place the event goes to.
@@ -3689,6 +3703,9 @@ public final class Runner<P: Platform> {
       case .skipped(.covered)?:
         let said = covered(cover, name, w, extra)
         throw refusal(.failed, said.text, retryable: false, said.extra)
+      case .skipped(.firstMouse)?:
+        let e = Self.firstMouseRefusal(w, c.info, extra: extra)
+        throw refusal(e.code, e.detail, retryable: e.retryable, e.extra)
       default:
         extra["reason"] = "unsupported_action"
         let ways = outcome.tried.map { "\($0.rung.rawValue) \($0.result.word)" }.joined(separator: ", ")
@@ -3835,6 +3852,35 @@ public final class Runner<P: Platform> {
     return platform.focusFront(e)
   }
 
+  /// Whether a click is a single left-click without Command under method auto, from the background. In a page of
+  /// a WebKit browser that is not in front, AppKit refuses first mouse (WKWebView.acceptsFirstMouse returns false)
+  /// and drops such clicks before WebKit sees them. Right-clicks, Command-clicks, multiple clicks, foreground
+  /// clicks and explicit method event are unaffected.
+  static func gatedByFirstMouse(_ a: ActRequest, foreground: Bool) -> Bool {
+    !foreground && a.method == .auto && (a.op == .click || a.op == .press)
+      && a.button == .left && a.count == 1 && !a.mods.contains(.cmd)
+  }
+
+  /// Whether a background single left-click on `e` in `w` would be dropped by WebKit's first-mouse check.
+  /// True only when `w` is not the front app's key window and `e` is confirmed to be inside a WebKit page
+  /// (FocusFront.comes). A failed read (FocusFront.unread) is never taken for a WebKit page, so a busy Chromium
+  /// or AppKit app keeps its event.
+  private func droppedByWebKitFirstMouse(_ e: P.Element?, in w: WindowInfo) -> Bool {
+    guard let e else { return false }
+    return focusWriteTakesFront(e, in: w) == .comes
+  }
+
+  /// The refusal when a background single left-click in an inactive WebKit page would fall through to pointer
+  /// events that WKWebView drops. Nothing was sent, and the same click works in front.
+  static func firstMouseRefusal(_ w: WindowInfo, _ info: NodeInfo?, extra: JSON = [:]) -> ScreenError {
+    var extra = extra
+    extra["reason"] = "first_mouse"
+    let target = info.map(Self.called) ?? "that target"
+    return ScreenError(.needsForeground,
+                       "\(w.app) drops background left-clicks in a web page before they reach \(target) (first mouse); nothing was clicked. Retry with method foreground",
+                       retryable: true, extra: extra)
+  }
+
   /// What an act does about a keyboard focus it is about to write. Every write of one asks here first, or asks
   /// focusWriteTakesFront itself where a ladder of its own has looked at the app's focus: the write for keys or
   /// text aimed at a ref, the one for a value or a text that is to be submitted, the one before the Return of a
@@ -3869,10 +3915,10 @@ public final class Runner<P: Platform> {
   ///
   /// `takesFront`: the element is in a page of a WebKit browser that is not in front and does not have the
   /// keyboard, and the write brings the browser forward. The same call is safe with the window in front, and the
-  /// reason is the one a choose gives for the same write. A text field can be clicked first: the page then gives it
-  /// the keyboard where it is, and the app names it. A password field cannot, since no pointer event is sent to
-  /// one, and it is only ever called that. Where the app names an element inside the one that was aimed at, the
-  /// refusal says so, and never what that element is. Keys with no target go to it, with the looks such keys get.
+  /// reason is the one a choose gives for the same write. Background left-clicks in a WebKit page are dropped by
+  /// first mouse, so the way on is method foreground. Where the app names an element inside the one that was aimed
+  /// at, the refusal says so, and never what that element is. Keys with no target go to it, with the looks such
+  /// keys get.
   ///
   /// `frontUnread` and `focusUnread`: a read failed, and the write is not sent on a guess. The app may have been
   /// busy and the same call reads again, so it is one to send again (`front_unknown`, `focus_unknown`).
@@ -3880,11 +3926,9 @@ public final class Runner<P: Platform> {
   /// `what` is what the focus was for, and the sentence says what else was held back with it. For a value or a
   /// text that is to be submitted that is the write itself: the field would submit it only from an editing session,
   /// so nothing is written to a field that has none. It never says that nothing was submitted, which are a host's
-  /// words for a value that is written. For a `focus` by ref the focus is the whole act, and a click on a text
-  /// field gives it the keyboard where it is. For a click by point under method ax the focus is all that
-  /// accessibility has for the field under the point: the methods that send the click to the point are the way.
+  /// words for a value that is written. For a `focus` by ref the focus is the whole act. For a click by point under
+  /// method ax the focus is all that accessibility has for the field under the point.
   static func focusHeld(_ why: FocusHeld, _ w: WindowInfo, _ info: NodeInfo?, for what: FocusFor = .keys) -> ScreenError {
-    let field = info.map { AXTree.textRoles.contains($0.role) && !$0.secure } == true
     let name = info.map(Self.called) ?? "the element"
     let comes = "a keyboard focus written to an element of this page from the background brings \(w.app) to the front"
     let because: String
@@ -3904,21 +3948,14 @@ public final class Runner<P: Platform> {
     case .focus: heldBack = "so it was not written and nothing was sent; "
     case .click: heldBack = "so the focus that a click by accessibility writes to it was not written and nothing was clicked; "
     }
-    let byPoint = "retry with method auto or event, which send the click to the point where it is"
     guard case .takesFront(let inside) = why else {
-      var way = "\(w.app) may be busy, so send the call again, or "
-      if case .click = what { way += byPoint } else { way += "retry with method foreground" }
+      let way = "\(w.app) may be busy, so send the call again, or retry with method foreground"
       return ScreenError(.failed, because + heldBack + way, retryable: true,
                          extra: ["reason": why == .frontUnread ? "front_unknown" : "focus_unknown"])
     }
     var way = "retry with method foreground"
-    switch what {
-    case .keys:
-      if inside { way += ", which gives it the keyboard, or send this with no target: it then goes to what has the keyboard" }
-      else if field { way += ", or click the field first and send this again" }
-    case .submission: if field { way += ", or click the field first and send this again" }
-    case .focus: if field { way += ", or click the field, which gives it the keyboard where it is" }
-    case .click: way = byPoint + ", or with method foreground"
+    if case .keys = what, inside {
+      way += ", which gives it the keyboard, or send this with no target: it then goes to what has the keyboard"
     }
     return ScreenError(.needsForeground, because + heldBack + way, retryable: true, extra: ["reason": "takes_front"])
   }
@@ -3935,7 +3972,6 @@ public final class Runner<P: Platform> {
   /// for a keyboard that moved midway where the field is known not to have the keyboard, and the one of the read
   /// that failed where that is not known.
   static func returnHeld(_ why: FocusHeld, _ w: WindowInfo, _ info: NodeInfo, value: Bool, sent: Bool, byKeys: Bool) -> ScreenError {
-    let field = AXTree.textRoles.contains(info.role) && !info.secure
     let name = Self.called(info)
     let comes = "a keyboard focus written to an element of this page from the background brings \(w.app) to the front"
     // Nothing went that the same call would send a second time: a value that accessibility wrote, or nothing at all.
@@ -3956,7 +3992,7 @@ public final class Runner<P: Platform> {
     }
     if safe {
       let holds = value ? "the value is written, and the Return that submits it was not sent" : "no text was sent, and neither was the Return that submits what the field holds"
-      let way = known ? "retry with method foreground" + (field ? ", or click the field first and send this again" : "")
+      let way = known ? "retry with method foreground"
                       : "\(w.app) may be busy, so send the call again, or retry with method foreground"
       return ScreenError(known ? .needsForeground : .failed, "nothing was submitted: \(holds). \(cause); \(way)",
                          retryable: true, extra: ["reason": reason])
