@@ -117,12 +117,16 @@ public enum ValueLadder {
     return ways
   }
 
+  /// Plain text controls that can safely take a background press or caret write to move a web page's focus.
+  /// Excludes combo boxes (whose press can open a list) and password fields.
+  public static let plainTextRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField"]
+
   /// Whether a field in web content is pressed before a value is written to it. WebKit sends a value written to an
   /// input to whichever field has the page's focus, or nowhere, and a press moves that focus to the field without
   /// bringing its app forward. Only a plain field that offers the press and does not say it has the focus: a combo
   /// box's press can open its list, and a password field is not touched here.
   public static func pressesFirst(role: String, secure: Bool, inWeb: Bool, focused: Bool?, actions: [String]) -> Bool {
-    inWeb && !secure && focused != true && ["AXTextField", "AXTextArea", "AXSearchField"].contains(role) && actions.contains("AXPress")
+    inWeb && !secure && focused != true && plainTextRoles.contains(role) && actions.contains("AXPress")
   }
 
   /// What to do about a control that kept its value, in a few words for the refusal.
@@ -460,10 +464,11 @@ extension Runner {
   /// reply, so nothing is typed or written on the strength of the earlier read, and nothing is read from it. The
   /// focus write, the click or the press is all that went. It is called a password field and nothing else, since
   /// its label can say whose password it is. A second look at the window shows it for what it is now.
-  static func becamePassword(written: Bool, clicked: Bool) -> ScreenError {
+  static func becamePassword(written: Bool, clicked: Bool, pressed: Bool = true) -> ScreenError {
     var extra: JSON = ["reason": "secure_field"]
     if clicked { extra["focus_click"] = true }
-    let what = written ? "the field became a password field when it was pressed for the page's focus, so nothing was written to it"
+    let what = written ? (pressed ? "the field became a password field when it was pressed for the page's focus, so nothing was written to it"
+                                  : "the field became a password field when it took the page's focus, so nothing was written to it")
                        : "the field became a password field when it took the keyboard, so nothing was typed into it"
     return ScreenError(.failed, "\(what). Read the window again, and send this again only if it is meant for a password field", retryable: false, extra: extra)
   }
@@ -481,6 +486,7 @@ extension Runner {
     let what: String
     switch step {
     case .pressed: what = "the field could not be read after it was pressed for the page's focus, so nothing was written to it"
+    case .focusedForValue: what = "the field could not be read after it was given the page's focus, so nothing was written to it"
     case .focusedForKeys, .clickedForKeys: what = "the field could not be read after it took the keyboard, so nothing was typed into it"
     case .focusedForSubmit(let typed): what = "the field could not be read after it took the keyboard, so nothing was \(typed ? "typed into" : "written to") it and nothing was submitted"
     }
@@ -512,6 +518,7 @@ extension Runner {
 /// The step that put the keyboard, or the page's focus, on a field before a look at the field failed.
 enum FocusStepTaken: Equatable {
   case pressed                       // pressed for the page's focus, before a value
+  case focusedForValue               // caret write for the page's focus, before a value
   case focusedForKeys                // a focus write, before keys or a paste
   case clickedForKeys                // a click, before keys or a paste
   case focusedForSubmit(typed: Bool) // the focus write before a value, or a text, that is submitted

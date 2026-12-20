@@ -314,6 +314,80 @@ final class ValueWriteTests: XCTestCase {
     }
   }
 
+  /// In WebKit, AXPress fires a click on contenteditable editors (AXTextArea) without focusing them, whereas
+  /// writing AXSelectedTextRange (caretToEnd) focuses the editor in the background so AXValue succeeds on the
+  /// first write without bringing the browser forward.
+  func testSetValueFocusesWebKitContentEditableViaCaretWhenPressDoesNotFocus() throws {
+    page(focus: nil, pressMoves: false)
+    mac.stealFocusOnFocus = true
+    mac.values["area"] = "\n"
+    mac.states["area"] = AXState(value: "\n", focused: false)
+    // Only writes into the focused web element stick (WebKit's page-focus rule).
+    mac.writesLandIn = { [unowned self] e in self.mac.states[e]?.focused == true ? e : nil }
+    mac.onCaretToEnd = { [unowned self] e in
+      self.mac.states[e] = AXState(value: self.mac.values[e], focused: true)
+      return true
+    }
+
+    let r = try set("area", "Prompt text")
+    XCTAssertEqual(r["effect"] as? String, "changed")
+    XCTAssertEqual(r["method_used"] as? String, "ax")
+    XCTAssertEqual(mac.values["area"], "Prompt text")
+    XCTAssertTrue(mac.log.contains("caret-to-end area"))
+    XCTAssertFalse(mac.log.contains("focus area"), "AXFocused must not be written")
+    XCTAssertEqual(mac.front, 100, "browser must stay in background")
+
+    // Works even when AXPress is not offered on the contenteditable editor.
+    setUp()
+    page(focus: nil, pressMoves: false)
+    mac.nodes["area"] = NodeInfo(role: "AXTextArea", label: "Body", value: "\n", actions: [], frame: CGRect(x: 150, y: 260, width: 200, height: 80))
+    mac.values["area"] = "\n"
+    mac.states["area"] = AXState(value: "\n", focused: false)
+    mac.writesLandIn = { [unowned self] e in self.mac.states[e]?.focused == true ? e : nil }
+    mac.onCaretToEnd = { [unowned self] e in
+      self.mac.states[e] = AXState(value: self.mac.values[e], focused: true)
+      return true
+    }
+    let noPress = try set("area", "Direct caret focus")
+    XCTAssertEqual(noPress["effect"] as? String, "changed")
+    XCTAssertEqual(noPress["method_used"] as? String, "ax")
+    XCTAssertNil(noPress["focus_press"])
+    XCTAssertEqual(mac.values["area"], "Direct caret focus")
+    XCTAssertEqual(mac.front, 100)
+
+    // Field turns into a password field when caretToEnd focuses it -> secure_field, nothing written.
+    setUp()
+    page(focus: nil, pressMoves: false)
+    mac.nodes["area"] = NodeInfo(role: "AXTextArea", label: "Body", value: "\n", actions: [], frame: CGRect(x: 150, y: 260, width: 200, height: 80))
+    mac.states["area"] = AXState(value: "\n", focused: false)
+    mac.onCaretToEnd = { [unowned self] e in
+      self.mac.nodes[e] = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", label: "Passphrase", frame: CGRect(x: 150, y: 260, width: 200, height: 80))
+      self.mac.states[e] = AXState(focused: true)
+      return true
+    }
+    let pw = error { try self.set("area", "secret") }
+    XCTAssertEqual(pw?.code, .failed)
+    XCTAssertEqual(pw?.extra["reason"] as? String, "secure_field")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("set area ") })
+
+    // Field becomes unreadable after caretToEnd without AXPress -> focus_unknown with accurate wording.
+    setUp()
+    page(focus: nil, pressMoves: false)
+    mac.nodes["area"] = NodeInfo(role: "AXTextArea", label: "Body", value: "\n", actions: [], frame: CGRect(x: 150, y: 260, width: 200, height: 80))
+    mac.states["area"] = AXState(value: "\n", focused: false)
+    mac.onCaretToEnd = { [unowned self] e in
+      self.mac.states[e] = nil
+      self.mac.nodes[e] = nil
+      return true
+    }
+    let unread = error { try self.set("area", "Draft") }
+    XCTAssertEqual(unread?.code, .failed)
+    XCTAssertEqual(unread?.extra["reason"] as? String, "focus_unknown")
+    XCTAssertEqual(unread?.retryable, false)
+    XCTAssertTrue(unread?.detail.contains("given the page's focus") == true, unread?.detail ?? "")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("set area ") })
+  }
+
   func testWithoutAPressThatWasTakenTheValueIsNotWrittenBesideAnotherFieldEither() {
     // A combo box is not pressed, since its press can open its list. A field can offer no press, and a press can
     // be refused or not answered. The field does not say that it has the page's focus, and the app names another

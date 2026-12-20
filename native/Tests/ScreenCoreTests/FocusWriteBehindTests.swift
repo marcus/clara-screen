@@ -909,4 +909,146 @@ final class FocusWriteBehindTests: XCTestCase {
     tree["app"]!.parent = (ok, "window")
     XCTAssertNil(walk(tree, from: "field"))
   }
+
+  /// In a background WebKit key window whose WKWebView holds first responder, AppKit reports no focused element
+  /// (.nothing). A plain non-password text field without confirm can move DOM focus via caretToEnd
+  /// (AXSelectedTextRange) without writing AXFocused or activating the browser.
+  func testBackgroundWebKitPlainTextFieldFocusesViaCaretWithoutTakingFront() throws {
+    webKitPage(focus: nil)
+    mac.nodes["area"] = NodeInfo(role: "AXTextArea", label: "Prompt box", value: "\n", frame: CGRect(x: 150, y: 240, width: 300, height: 40))
+    mac.webArea.insert("area")
+    mac.values["area"] = "\n"
+    mac.states["area"] = AXState(value: "\n", focused: false)
+    var domFocused: String?
+    mac.onCaretToEnd = { [unowned self] e in
+      domFocused = e
+      self.mac.states[e] = AXState(value: self.mac.values[e], focused: true)
+      return true
+    }
+    mac.onPost = { [unowned self] e in
+      if case .key(let k) = e, k.down, let s = k.unicode, let at = domFocused {
+        if self.mac.values[at] == "\n" { self.mac.values[at] = "" }
+        self.mac.values[at, default: ""] += s
+      }
+    }
+
+    let first = try act(.type, ref("area")) { $0.text = "Hello" }
+    XCTAssertEqual(first["method_used"] as? String, "event")
+    XCTAssertEqual(first["focus_confirmed"] as? Bool, false)
+    XCTAssertEqual(mac.values["area"], "Hello")
+    XCTAssertEqual(focusWrites, 0, "AXFocused must not be written")
+    XCTAssertEqual(mac.front, 100, "browser must stay in background")
+    XCTAssertTrue(mac.log.contains("caret-to-end area"))
+
+    // Once the field already reports AXFocused=true under .nothing, a follow-up type sends keys without moving the caret.
+    mac.log = []
+    let second = try act(.type, ref("area")) { $0.text = "!" }
+    XCTAssertEqual(second["method_used"] as? String, "event")
+    XCTAssertEqual(mac.values["area"], "Hello!")
+    XCTAssertEqual(focusWrites, 0)
+    XCTAssertFalse(mac.log.contains("caret-to-end area"), "already focused field keeps its caret")
+    XCTAssertEqual(mac.front, 100)
+  }
+
+  /// Every guard on the background WebKit caret-focus path stays strict: another focused element (such as an
+  /// address bar), NSWindow (.around), confirm, password/non-plain roles, a sheet over the field, disabled fields
+  /// that ignore caretToEnd, and fields that turn into password fields or vanish on focus.
+  func testBackgroundWebKitCaretFocusGatesStayStrict() {
+    func setupWebKitEditor() {
+      webKitPage(focus: nil)
+      mac.nodes["area"] = NodeInfo(role: "AXTextArea", label: "Prompt box", value: "", frame: CGRect(x: 150, y: 240, width: 300, height: 40))
+      mac.nodes["combo"] = NodeInfo(role: "AXComboBox", label: "Model", value: "", frame: CGRect(x: 150, y: 280, width: 200, height: 24))
+      mac.nodes["win"] = NodeInfo(role: "AXWindow", label: "Target", frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+      mac.webArea.formUnion(["area", "combo"])
+      mac.values["area"] = ""
+      mac.values["combo"] = ""
+      mac.states["area"] = AXState(value: "", focused: false)
+      mac.states["combo"] = AXState(value: "", focused: false)
+      mac.onCaretToEnd = { [unowned self] e in
+        self.mac.states[e] = AXState(value: self.mac.values[e], focused: true)
+        return true
+      }
+    }
+
+    // Address bar / another element focused (.elsewhere) -> takes_front, caretToEnd not called.
+    setupWebKitEditor()
+    mac.focused = "other"
+    let elsewhere = error { try self.act(.type, self.ref("area")) { $0.text = "Hello" } }
+    XCTAssertEqual(elsewhere?.code, .needsForeground)
+    XCTAssertEqual(elsewhere?.extra["reason"] as? String, "takes_front")
+    XCTAssertFalse(mac.log.contains("caret-to-end area"))
+    assertNothingWent("elsewhere")
+
+    // Window itself is first responder (.around) -> takes_front, caretToEnd not called.
+    setupWebKitEditor()
+    mac.parents["area"] = "win"
+    mac.focused = "win"
+    let around = error { try self.act(.type, self.ref("area")) { $0.text = "Hello" } }
+    XCTAssertEqual(around?.code, .needsForeground)
+    XCTAssertEqual(around?.extra["reason"] as? String, "takes_front")
+    XCTAssertFalse(mac.log.contains("caret-to-end area"))
+    assertNothingWent("around")
+
+    // Confirmed submit still refuses takes_front before typing.
+    setupWebKitEditor()
+    let confirmErr = error { try self.act(.type, self.ref("area")) { $0.text = "Hello"; $0.confirm = true } }
+    XCTAssertEqual(confirmErr?.code, .needsForeground)
+    XCTAssertEqual(confirmErr?.extra["reason"] as? String, "takes_front")
+    XCTAssertFalse(mac.log.contains("caret-to-end area"))
+    assertNothingWent("confirm")
+
+    // ComboBox is not a plain text role -> takes_front.
+    setupWebKitEditor()
+    let comboErr = error { try self.act(.type, self.ref("combo")) { $0.text = "Hello" } }
+    XCTAssertEqual(comboErr?.code, .needsForeground)
+    XCTAssertEqual(comboErr?.extra["reason"] as? String, "takes_front")
+    XCTAssertFalse(mac.log.contains("caret-to-end combo"))
+    assertNothingWent("combo")
+
+    // Sheet attached to the window owns keyboard focus -> takes_front.
+    setupWebKitEditor()
+    mac.windows[9] = WindowInfo(id: 9, pid: 200, bundle: "com.example.target", app: "Target", frame: CGRect(x: 150, y: 120, width: 300, height: 200))
+    mac.keyWindow = 9
+    mac.ownsFocused = true
+    mac.elementWindows["area"] = 7
+    let sheetErr = error { try self.act(.type, self.ref("area")) { $0.text = "Hello" } }
+    XCTAssertEqual(sheetErr?.code, .needsForeground)
+    XCTAssertEqual(sheetErr?.extra["reason"] as? String, "takes_front")
+    XCTAssertFalse(mac.log.contains("caret-to-end area"))
+    assertNothingWent("sheet")
+
+    // Disabled field: caretToEnd returns true but AXFocused stays false -> takes_front, no key sent.
+    setupWebKitEditor()
+    mac.onCaretToEnd = { _ in true }
+    let disabledErr = error { try self.act(.type, self.ref("area")) { $0.text = "Hello" } }
+    XCTAssertEqual(disabledErr?.code, .needsForeground)
+    XCTAssertEqual(disabledErr?.extra["reason"] as? String, "takes_front")
+    XCTAssertTrue(mac.posted.isEmpty)
+    XCTAssertEqual(mac.front, 100)
+
+    // Field turns into a password field on caretToEnd -> secure_field, no key sent.
+    setupWebKitEditor()
+    mac.onCaretToEnd = { [unowned self] e in
+      self.mac.nodes[e] = NodeInfo(role: "AXTextField", subrole: "AXSecureTextField", label: "Passphrase", frame: CGRect(x: 150, y: 240, width: 300, height: 40))
+      self.mac.states[e] = AXState(focused: true)
+      return true
+    }
+    let pwErr = error { try self.act(.type, self.ref("area")) { $0.text = "Hello" } }
+    XCTAssertEqual(pwErr?.code, .failed)
+    XCTAssertEqual(pwErr?.extra["reason"] as? String, "secure_field")
+    XCTAssertTrue(mac.posted.isEmpty)
+
+    // Field becomes unreadable after caretToEnd -> focus_unknown, not retryable, no key sent.
+    setupWebKitEditor()
+    mac.onCaretToEnd = { [unowned self] e in
+      self.mac.states[e] = nil
+      self.mac.nodes[e] = nil
+      return true
+    }
+    let unreadErr = error { try self.act(.type, self.ref("area")) { $0.text = "Hello" } }
+    XCTAssertEqual(unreadErr?.code, .failed)
+    XCTAssertEqual(unreadErr?.extra["reason"] as? String, "focus_unknown")
+    XCTAssertEqual(unreadErr?.retryable, false)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
 }

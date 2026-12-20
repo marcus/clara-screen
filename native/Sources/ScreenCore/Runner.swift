@@ -3807,10 +3807,22 @@ public final class Runner<P: Platform> {
         // write by coming to the front. From the background it is not written: nothing has been sent, and the
         // caller decides whether the window comes forward for it. It is not written either where what it would do
         // could not be read.
+        // In a background WebKit window whose WKWebView is already the first responder, AppKit reports no focused
+        // element (focus == .nothing) even for a focused web field, whereas native chrome (address bar, toolbar
+        // buttons) reports .elsewhere and NSWindow reports .around. For a plain non-password text field there
+        // without confirm, AXSelectedTextRange (caretToEnd) moves DOM focus without activating the browser.
         if !foreground {
           switch focusWriteTakesFront(e, in: w) {
           case .stays: break
-          case .comes: throw Self.focusHeld(.takesFront(inside: false), w, info)
+          case .comes:
+            if try focusWebKitFieldInBackground(a, w, e, info, focus: &focus, watch: &watch, start: start, &extra) {
+              d.look = { [self] in
+                guard fieldFocus(e, pid: w.pid, &watch) == .elsewhere else { return nil }
+                return watch.other.flatMap { platform.info($0) }.map(Self.called) ?? "another element"
+              }
+              return
+            }
+            throw Self.focusHeld(.takesFront(inside: false), w, info)
           case .unread: throw Self.focusHeld(.frontUnread, w, info)
           }
         }
@@ -3843,6 +3855,44 @@ public final class Runner<P: Platform> {
     let text = a.op == .type || a.keys.contains(where: Keys.isTextKey)
     let way = info?.secure == true && text ? "Use set_value, which needs no keyboard focus" : "Click it first: keys sent with no target then go to it"
     return ScreenError(.failed, "the element refused focus; no key was sent. \(way)", retryable: false, extra: ["reason": "focus_refused"])
+  }
+
+  /// Focuses a plain non-password text field inside a background WebKit page without writing AXFocused (which
+  /// activates Safari). Safe only when the app reports no focused element (.nothing, meaning WKWebView holds first
+  /// responder rather than an address bar, toolbar control, or NSWindow), the target window itself is the app's
+  /// key window with no sheet over the field, and the act is not a confirmed submission. Returns true only when
+  /// the field's own AXFocused reads true (already, or after caretToEnd) and app-level focus remains clear.
+  private func focusWebKitFieldInBackground(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo,
+                                            focus: inout FieldFocus, watch: inout FieldWatch<P.Element>,
+                                            start: Date, _ extra: inout JSON) throws -> Bool {
+    guard !a.confirm, !info.secure, ValueLadder.plainTextRoles.contains(info.role),
+          focus == .nothing, watch.other == nil,
+          platform.focusedWindow(pid: w.pid) == w.id, windowOver(e, in: w) == nil else {
+      return false
+    }
+    guard let beforeState = platform.state(e) else { return false }
+    if beforeState.secure { throw Self.becamePassword(written: false, clicked: extra["focus_click"] != nil) }
+    if beforeState.focused != true {
+      try holdTheWrite(start, a, false, behind: nil)
+      guard platform.caretToEnd(e) else { return false }
+      var state: AXState?
+      for i in 0..<4 {
+        if i > 0 { platform.pause(0.04) }
+        guard let current = platform.state(e) else { throw Self.fieldUnread(.focusedForKeys) }
+        if current.secure { throw Self.becamePassword(written: false, clicked: extra["focus_click"] != nil) }
+        state = current
+        if current.focused == true { break }
+      }
+      guard state?.focused == true else { return false }
+      focus = fieldFocus(e, pid: w.pid, &watch)
+      if focus == .unread { throw focusUnread(w, info, clicked: extra["focus_click"] != nil) }
+      guard focus == .onField || (focus == .nothing && watch.other == nil) else { return false }
+      guard platform.focusedWindow(pid: w.pid) == w.id, windowOver(e, in: w) == nil else { return false }
+      try checkCancelled(start, a, false)
+      if platform.isLocked() { throw ScreenError(.locked, "the screen is locked or asleep") }
+    }
+    if focus != .onField { extra["focus_confirmed"] = false }
+    return true
   }
 
   /// Whether a keyboard focus written to `e` now would bring the window's app to the front (Platform.focusFront),
@@ -4575,8 +4625,10 @@ public final class Runner<P: Platform> {
     var rival: (element: P.Element, info: NodeInfo, before: String?)?
     if inWeb, !info.secure, AXTree.textRoles.contains(info.role), ways.first != .keys {
       let focused = platform.state(e)?.focused
-      onPage = focused == true
+      var fieldFocused = focused == true
+      onPage = fieldFocused
       var pressed = false
+      var focusedByCaret = false
       if ValueLadder.pressesFirst(role: info.role, secure: info.secure, inWeb: inWeb, focused: focused, actions: info.actions) {
         d.left = true
         let press = d.went(platform.perform(e, action: "AXPress", timeout: 2))
@@ -4591,11 +4643,26 @@ public final class Runner<P: Platform> {
           // A field that does not answer after the press is not known to be no password field.
           guard let pressedField = platform.state(e) else { throw Self.fieldUnread(.pressed) }
           if pressedField.secure { throw Self.becamePassword(written: true, clicked: false) }
+          fieldFocused = pressedField.focused == true
         }
       }
       // Chromium writes a value to the element it was written to, and its elements list this attribute. Any other
       // engine is taken to send it to the field with the page's focus, as WebKit does.
       let followsFocus = !platform.listsAttribute(e, "ChromeAXNodeId")
+      // WebKit AXPress fires a click on contenteditable editors without focusing them. Writing AXSelectedTextRange
+      // (caretToEnd) moves page focus to both plain inputs and contenteditable editors without bringing the browser
+      // to the front.
+      if !fieldFocused, followsFocus, ValueLadder.plainTextRoles.contains(info.role) {
+        try holdTheWrite(start, a, foreground, behind: pressed ? Self.pressedNotWritten : nil)
+        if platform.caretToEnd(e) {
+          d.left = true
+          focusedByCaret = true
+          platform.pause(0.03)
+          guard let rangedField = platform.state(e) else { throw Self.fieldUnread(pressed ? .pressed : .focusedForValue) }
+          if rangedField.secure { throw Self.becamePassword(written: true, clicked: false, pressed: pressed) }
+          if rangedField.focused == true { onPage = true; fieldFocused = true }
+        }
+      }
       // What else the app names as its keyboard focus in this window. A look that failed is not a look that found
       // nothing there: where the write would follow the page's focus, nothing is written on one (focusBeside).
       func besideTheField() throws -> (element: P.Element, info: NodeInfo)? {
@@ -4608,8 +4675,8 @@ public final class Runner<P: Platform> {
           && platform.state(e)?.focused != true
       }
       var beside = try besideTheField()
-      // A press that was taken can take a moment to show, in what the field says or in what the app names.
-      if pressed {
+      // A press or caret write that was taken can take a moment to show, in what the field says or in what the app names.
+      if pressed || focusedByCaret {
         var looks = 6
         while let other = beside, wouldTakeTheWrite(other), looks > 0 {
           platform.pause(0.05)
