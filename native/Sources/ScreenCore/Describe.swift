@@ -49,11 +49,11 @@ extension Runner {
       if value.contains("://") || value.range(of: path, options: .regularExpression) != nil { return "" }
       return value
     }
-    func facts(_ element: P.Element, _ node: NodeInfo) throws -> JSON {
+    func facts(_ element: P.Element, _ node: NodeInfo, allowAttachedDialog: Bool = false) throws -> JSON {
       try checkTime()
       if let pid = platform.elementPid(element), pid != w.pid { throw ScreenError(.staleRef, "different element owner") }
       let windows = platform.elementWindowIDs(element)
-      if !belongsToWindow(element, windowIDs: windows, in: w) {
+      if !belongsToWindow(element, windowIDs: windows, in: w, allowAttachedDialog: allowAttachedDialog) {
         throw ScreenError(.staleRef, "different target window")
       }
       let label = try metadata(node.secure ? "" : AXTree.displayLabel(node))
@@ -72,7 +72,7 @@ extension Runner {
       switch t {
       case .ref(let ref):
         let (element, node) = try live(ref, window: w, generation: generation)
-        var result = try facts(element, node)
+        var result = try facts(element, node, allowAttachedDialog: true)
         result["ref"] = ref
         if let away = away(element, node) { result["offscreen"] = away }
         return result

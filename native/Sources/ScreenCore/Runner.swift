@@ -971,7 +971,7 @@ public final class Runner<P: Platform> {
     // That is a wait like the one for the lock, and the window is looked at again after it.
     let pageAwaited = platform.askForWebContent(in: w)
     if pageAwaited { w = try afterWait(a, w, start, foreground) }
-    let (element, elementInfo, targetWindows) = try resolveTarget(a.target, window: w, generation: a.generation)
+    let (element, elementInfo, targetWindows, attachedDialogWindow) = try resolveTarget(a.target, window: w, generation: a.generation)
     // Text that names no element goes to whatever has the keyboard, and a password field stops it: that is told by
     // reading the element the app names as its keyboard focus. With the page out of the tree the field that has the
     // keyboard is out of it too. The look then finds the frame around the page, or nothing, and a look that cannot
@@ -1023,6 +1023,17 @@ public final class Runner<P: Platform> {
     var ladderWatched = false   // the control says it is closed, so the ladder watches it after each way
     var ladderSeen: ClickLadder.Seen?
     var plan: Plan = try ladder == nil ? Methods.choose(a, actions: elementInfo?.actions ?? []) : .webClick
+    // A ref accepted only because its child-window dialog is attached inside `w`'s AX tree (for example Chromium's
+    // JS alert/confirm/prompt) can take accessibility actions directly, but pointer/keyboard events addressed to `w`
+    // would not reach the dialog window. Refuse those before gliding, focusing, or posting anything.
+    if let dialogWindow = attachedDialogWindow {
+      switch plan {
+      case .events, .foreground, .pickThenEvents, .focusThenEvents, .webClick:
+        throw attachedDialogPointerRefusal(dialogWindow: dialogWindow, host: w)
+      case .axPress, .axShowMenu, .axAction, .axSetValue, .axInsertText, .axFocus, .axCancelMenu:
+        break
+      }
+    }
     // A pointer event at a ref lands on whatever is drawn where it goes. So a click, a press or a drag by ref that
     // is about to send one aims at a place where the ref shows, and sends none at a ref that is out of view
     // (pointerAim): a row its list has scrolled away lies inside the window's frame, with something else
@@ -1371,7 +1382,12 @@ public final class Runner<P: Platform> {
         // click, after checking that no password field or covering control sits under that point. An uncertain or
         // delivered press is never sent again.
         // The pointer event that stands in for it is aimed as any is, and none goes to an element out of view.
-        if case .unsupported = r, a.method == .auto { try pointerMoves(to: aim(unpressed: "\(AXTree.shortAction(raw)) is not supported here")) }
+        if case .unsupported = r, a.method == .auto {
+          if let dialogWindow = attachedDialogWindow {
+            throw attachedDialogPointerRefusal(dialogWindow: dialogWindow, host: w)
+          }
+          try pointerMoves(to: aim(unpressed: "\(AXTree.shortAction(raw)) is not supported here"))
+        }
         if case .unsupported = r, a.method == .auto, elementInfo?.frame != nil, let p = globalPoint, inWindow(p, w) {
           let under = platform.pickCandidates(pid: w.pid, at: p).filter { $0.window == nil || $0.window == w.id }
           try refuseSecure(under.map(\.info))
@@ -3136,19 +3152,19 @@ public final class Runner<P: Platform> {
 
   // MARK: pieces
 
-  private func resolveTarget(_ t: Target?, window w: WindowInfo, generation: Int?) throws -> (P.Element?, NodeInfo?, Set<UInt32>) {
-    guard case let .ref(r)? = t else { return (nil, nil, []) }
+  private func resolveTarget(_ t: Target?, window w: WindowInfo, generation: Int?) throws -> (P.Element?, NodeInfo?, Set<UInt32>, UInt32?) {
+    guard case let .ref(r)? = t else { return (nil, nil, [], nil) }
     return try liveWithWindows(r, window: w, generation: generation)
   }
 
   /// A ref's element, checked at the moment of acting: under a minute old, still alive, and still the role and label
   /// the agent read. A ref that fails is dropped, so it never presses whatever took its place.
   func live(_ r: String, window w: WindowInfo, generation: Int?) throws -> (P.Element, NodeInfo) {
-    let (element, info, _) = try liveWithWindows(r, window: w, generation: generation)
+    let (element, info, _, _) = try liveWithWindows(r, window: w, generation: generation)
     return (element, info)
   }
 
-  private func liveWithWindows(_ r: String, window w: WindowInfo, generation: Int?) throws -> (P.Element, NodeInfo, Set<UInt32>) {
+  private func liveWithWindows(_ r: String, window w: WindowInfo, generation: Int?) throws -> (P.Element, NodeInfo, Set<UInt32>, UInt32?) {
     let entry = try refs.entry(r, window: w.id, generation: generation)
     let info: NodeInfo
     switch platform.liveInfo(entry.element) {
@@ -3167,9 +3183,14 @@ public final class Runner<P: Platform> {
     // System chrome's elements sit in no accessibility window of their own, so the check has nothing to say there.
     // A sheet's element answers to the sheet's own window and to the window it is attached to: either is this ref's.
     // A child-window dialog exposed in this window's own live AX tree (such as Chrome's JS alert/confirm/prompt)
-    // also answers to this window while it stays attached.
+    // also answers to this window while it stays attached, for accessibility actions only.
     let wids = w.systemChrome ? [] : platform.elementWindowIDs(entry.element)
-    if !belongsToWindow(entry.element, windowIDs: wids, in: w) {
+    let attachedDialog: UInt32?
+    if belongsToWindow(entry.element, windowIDs: wids, in: w, allowAttachedDialog: false) {
+      attachedDialog = nil
+    } else if platform.attachedDialogIn(entry.element, host: w) {
+      attachedDialog = wids.sorted().first
+    } else {
       refs.drop(r, window: w.id)
       throw ScreenError(.staleRef, "\(r) is no longer in window \(w.id); read it again")
     }
@@ -3185,15 +3206,27 @@ public final class Runner<P: Platform> {
       refs.drop(r, window: w.id)
       throw ScreenError(.staleRef, "\(r) changed since it was read: \(changed.joined(separator: "; ")); read it again")
     }
-    return (entry.element, info, wids)
+    return (entry.element, info, wids, attachedDialog)
   }
 
-  /// Whether `e` belongs to `w`: directly by window number, as an offscreen-backed sheet whose host is `w`, or as a
-  /// child-window dialog currently attached inside `w`'s own live accessibility tree.
-  func belongsToWindow(_ e: P.Element, windowIDs wids: Set<UInt32>, in w: WindowInfo) -> Bool {
+  /// Whether `e` belongs to `w`: directly by window number, as an offscreen-backed sheet whose host is `w`, or (when
+  /// `allowAttachedDialog` is true) as a child-window dialog currently attached inside `w`'s own live accessibility tree.
+  func belongsToWindow(_ e: P.Element, windowIDs wids: Set<UInt32>, in w: WindowInfo, allowAttachedDialog: Bool = true) -> Bool {
     if w.systemChrome || wids.isEmpty || wids.contains(w.id) { return true }
     if platform.sheetHost(e) == w.id { return true }
-    return platform.attachedDialogIn(e, host: w)
+    return allowAttachedDialog && platform.attachedDialogIn(e, host: w)
+  }
+
+  /// Refusal when a caller tries to send pointer or keyboard events addressed to host window `w` for a ref that
+  /// lives in an attached child-window dialog (`dialogWindow`). Names the dialog window so the caller can act there.
+  private func attachedDialogPointerRefusal(dialogWindow id: UInt32, host w: WindowInfo) -> ScreenError {
+    if let dialog = platform.window(id) {
+      let b = Blocker(window: dialog, modal: true)
+      return ScreenError(.failed, "\(b.phrase) is a child dialog of window \(w.id) and events sent to window \(w.id) do not reach it; act in window \(id) instead",
+                         retryable: false, extra: ["reason": "blocked", "blocked_by": b.json])
+    }
+    return ScreenError(.failed, "the target is in child dialog window \(id), not window \(w.id), so events sent to window \(w.id) do not reach it; act in window \(id) instead",
+                       retryable: false, extra: ["reason": "blocked", "blocked_by": ["window": Int(id), "app": w.app, "bundle": w.bundle] as JSON])
   }
 
   /// Whether `info` is a non-password search field in a non-Safari app. Safari's address field has
@@ -3217,6 +3250,7 @@ public final class Runner<P: Platform> {
   /// the point in this window. True when the click went.
   private func focusFieldByClick(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo, start: Date, foreground: Bool = false, _ d: Delivery) throws -> Bool {
     guard AXTree.textRoles.contains(info.role), !info.secure, let f = info.frame else { return false }
+    guard belongsToWindow(e, windowIDs: platform.elementWindowIDs(e), in: w, allowAttachedDialog: false) else { return false }
     // The click goes with a focus write, and a browser on WebKit comes forward for that write to a field of its
     // page. From the background neither is sent, and the caller's refusal stands. Neither is sent where what the
     // write would do could not be read, and that refusal is one to send again.
@@ -6383,7 +6417,8 @@ public final class Runner<P: Platform> {
       }
       return WindowSpace.toGlobal(p, frame: w.frame)
     case .ref(let r):
-      let (e, info) = try live(r, window: w, generation: generation)
+      let (e, info, _, attachedDialog) = try liveWithWindows(r, window: w, generation: generation)
+      if let dialogWindow = attachedDialog { throw attachedDialogPointerRefusal(dialogWindow: dialogWindow, host: w) }
       guard let f = info.frame else { throw ScreenError(.staleRef, "\(r) has no position in the window; read it again") }
       let to = pointerAim(e, info, frame: f, in: w)
       guard inWindow(to.point, w) else {

@@ -360,6 +360,53 @@ final class SheetRefTests: XCTestCase {
     XCTAssertEqual(code { try self.press("ok", window: 8, lease: "C") }, .staleRef)
   }
 
+  func testAttachedChildDialogRefRefusesPointerEventsAndPointDescribeStaysStrict() throws {
+    mac.windows[99] = WindowInfo(id: 99, pid: 200, bundle: "com.example.target", app: "Target", title: "This page says", frame: CGRect(x: 200, y: 150, width: 320, height: 140))
+    mac.nodes["ok"] = NodeInfo(role: "AXButton", label: "OK", actions: ["AXPress"], frame: CGRect(x: 320, y: 210, width: 76, height: 36))
+    mac.elementWindowSets["ok"] = [99]
+    mac.attachedDialogs["ok"] = [7]
+    mac.policyHitOverride = { _, _ in ("ok", ["OK"]) }
+
+    // Point describe must stay strict so an approved point click cannot land on host window 7.
+    var pointDescribe = ActRequest(op: .click, window: 7)
+    pointDescribe.target = .point(CGPoint(x: 258, y: 128))
+    XCTAssertEqual(code { try self.runner.describe(pointDescribe) }, .staleRef)
+
+    // Explicit method=event, double-click, right-click, and foreground on the dialog ref refuse without posting events to host 7.
+    try runner.leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+    let okRef = runner.refs.ref(for: "ok", window: 7)
+    for modify: (inout ActRequest) -> Void in [
+      { $0.method = .event },
+      { $0.count = 2 },
+      { $0.button = .right },
+      { $0.method = .foreground },
+    ] {
+      var req = ActRequest(op: .click, window: 7); req.lease = "A"; req.target = .ref(okRef)
+      modify(&req)
+      XCTAssertThrowsError(try runner.act(req)) { error in
+        let e = error as? ScreenError
+        XCTAssertEqual(e?.code, .failed)
+        XCTAssertEqual(e?.extra["reason"] as? String, "blocked")
+        let blocker = e?.extra["blocked_by"] as? JSON
+        XCTAssertEqual(blocker?["window"] as? Int, 99)
+      }
+    }
+    XCTAssertTrue(mac.log.filter { $0.hasPrefix("post ") }.isEmpty)
+
+    // If AXPress returns unsupported on an attached dialog control under method=auto, refuse instead of falling back to host pointer events.
+    mac.performResults["AXPress"] = .unsupported("not pressable")
+    var autoReq = ActRequest(op: .click, window: 7); autoReq.lease = "A"; autoReq.target = .ref(okRef)
+    XCTAssertThrowsError(try runner.act(autoReq)) { error in
+      let e = error as? ScreenError
+      XCTAssertEqual(e?.code, .failed)
+      XCTAssertEqual(e?.extra["reason"] as? String, "blocked")
+      let blocker = e?.extra["blocked_by"] as? JSON
+      XCTAssertEqual(blocker?["window"] as? Int, 99)
+    }
+    XCTAssertTrue(mac.log.filter { $0.hasPrefix("post ") }.isEmpty)
+  }
+
   func testAttachedDialogFallbackOnlyRunsWhenNormalAndSheetChecksMiss() throws {
     _ = try press("done", window: 55, lease: "B")
     _ = try press("done", window: 7, lease: "A")

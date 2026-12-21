@@ -219,6 +219,12 @@ final class FakeMac: Platform {
   var caretShown: ((String) -> Bool)?
   func caretAtEnd(_ e: String) -> Bool { log.append("caret? \(e)"); return caretShown.map { $0(e) } ?? caretsAtEnd.contains(e) }
   func pickCandidates(pid: Int32, at global: CGPoint) -> [(element: String, info: NodeInfo, selectable: Bool, focusable: Bool, window: UInt32?)] { candidates }
+  var policyHitOverride: ((WindowInfo, CGPoint) -> (element: String, labels: [String])?)?
+  func policyHit(_ w: WindowInfo, at point: CGPoint) -> (element: String, labels: [String])? {
+    if let policyHitOverride { return policyHitOverride(w, point) }
+    guard let hit = pickCandidates(pid: w.pid, at: point).first(where: { $0.window == w.id }) else { return nil }
+    return (hit.element, hit.info.secure ? [] : [AXTree.displayLabel(hit.info)])
+  }
   func post(_ e: InputEvent, pid: Int32, window: WindowInfo, foreground: Bool) {
     posted.append(e); log.append(foreground ? "fg-event" : "event")
     if case .mouse(.move, _, _, _, _, _) = e {} else { saw(.event(e)) }   // a move with no button held presses nothing
