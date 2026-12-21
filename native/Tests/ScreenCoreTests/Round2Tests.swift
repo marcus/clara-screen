@@ -407,6 +407,71 @@ final class SheetRefTests: XCTestCase {
     XCTAssertTrue(mac.log.filter { $0.hasPrefix("post ") }.isEmpty)
   }
 
+  func testAttachedChildDialogRefNeverPostsKeysPasteOrRaiseViaSetValueConfirmOrChoose() throws {
+    mac.windows[99] = WindowInfo(id: 99, pid: 200, bundle: "com.example.target", app: "Target", title: "This page says", frame: CGRect(x: 200, y: 150, width: 320, height: 180))
+    mac.nodes["prompt"] = NodeInfo(role: "AXTextField", label: "Synthetic prompt", value: "", actions: ["AXPress"], frame: CGRect(x: 220, y: 200, width: 280, height: 32))
+    mac.values["prompt"] = ""
+    mac.elementWindowSets["prompt"] = [99]
+    mac.attachedDialogs["prompt"] = [7]
+    mac.keyWindow = 7
+    mac.focused = "prompt"
+    try runner.leases.set(Lease(id: "F", agent: Agent(name: "clara", colour: "#0a0"), window: nil, expires: t0.addingTimeInterval(60)))
+    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+    let promptRef = runner.refs.ref(for: "prompt", window: 7)
+
+    func assertBlocked(_ req: ActRequest) {
+      XCTAssertThrowsError(try runner.act(req)) { error in
+        let e = error as? ScreenError
+        XCTAssertEqual(e?.code, .failed)
+        XCTAssertEqual(e?.extra["reason"] as? String, "blocked")
+        let blocker = e?.extra["blocked_by"] as? JSON
+        XCTAssertEqual(blocker?["window"] as? Int, 99)
+      }
+    }
+
+    // 1. set_value with method=event or foreground refuses up front without raising host 7 or posting keys.
+    for method: InputMethod in [.event, .foreground] {
+      var req = ActRequest(op: .setValue, window: 7); req.lease = "A"; req.target = .ref(promptRef); req.text = "hello"; req.method = method
+      assertBlocked(req)
+    }
+
+    // 2. set_value with confirm=true and no AXConfirm refuses before writing any value or sending Return.
+    var noConfirm = ActRequest(op: .setValue, window: 7); noConfirm.lease = "A"; noConfirm.target = .ref(promptRef); noConfirm.text = "hello"; noConfirm.confirm = true
+    assertBlocked(noConfirm)
+    XCTAssertEqual(mac.values["prompt"], "")
+
+    // 3. type with method=ax and confirm=true without AXConfirm refuses before inserting text or sending Return.
+    var typeConfirm = ActRequest(op: .type, window: 7); typeConfirm.lease = "A"; typeConfirm.target = .ref(promptRef); typeConfirm.text = "hello"; typeConfirm.method = .ax; typeConfirm.confirm = true
+    assertBlocked(typeConfirm)
+
+    // 4. set_value under method=auto when the field ignores the write does not fall back to paste or keyboard events.
+    mac.ignoreSetValue = true
+    mac.selectionResult = .unsupported("no selection write")
+    var ignored = ActRequest(op: .setValue, window: 7); ignored.lease = "A"; ignored.target = .ref(promptRef); ignored.text = "hello"
+    XCTAssertThrowsError(try runner.act(ignored))
+    mac.ignoreSetValue = false
+
+    // 5. set_value with confirm=true when AXConfirm is listed but returns unsupported does not fall back to Return.
+    mac.nodes["prompt"] = NodeInfo(role: "AXTextField", label: "Synthetic prompt", value: "", actions: ["AXPress", "AXConfirm"], frame: CGRect(x: 220, y: 200, width: 280, height: 32))
+    mac.performResults["AXConfirm"] = .unsupported("confirm rejected")
+    var unsupportedConfirm = ActRequest(op: .setValue, window: 7); unsupportedConfirm.lease = "A"; unsupportedConfirm.target = .ref(promptRef); unsupportedConfirm.text = "hello"; unsupportedConfirm.confirm = true
+    assertBlocked(unsupportedConfirm)
+
+    // 6. choose on an attached-dialog combo box never falls back to host typing or pointer clicks.
+    mac.nodes["combo"] = NodeInfo(role: "AXComboBox", label: "Choice", value: "", actions: ["AXPress"], frame: CGRect(x: 220, y: 250, width: 200, height: 28))
+    mac.values["combo"] = ""
+    mac.elementWindowSets["combo"] = [99]
+    mac.attachedDialogs["combo"] = [7]
+    mac.ignoreSetValue = true
+    let comboRef = runner.refs.ref(for: "combo", window: 7)
+    var chooseReq = ActRequest(op: .action, window: 7); chooseReq.lease = "A"; chooseReq.target = .ref(comboRef); chooseReq.action = "choose"; chooseReq.text = "Alpha"
+    assertBlocked(chooseReq)
+    mac.ignoreSetValue = false
+
+    // Assert zero posted events, zero pastes, and zero host raises across every case above.
+    XCTAssertTrue(mac.log.filter { $0.hasPrefix("post ") || $0.hasPrefix("paste") || $0.hasPrefix("activate") || $0.hasPrefix("raise") }.isEmpty, "unexpected host input: \(mac.log)")
+  }
+
   func testAttachedDialogFallbackOnlyRunsWhenNormalAndSheetChecksMiss() throws {
     _ = try press("done", window: 55, lease: "B")
     _ = try press("done", window: 7, lease: "A")

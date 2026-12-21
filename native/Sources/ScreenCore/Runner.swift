@@ -1025,8 +1025,14 @@ public final class Runner<P: Platform> {
     var plan: Plan = try ladder == nil ? Methods.choose(a, actions: elementInfo?.actions ?? []) : .webClick
     // A ref accepted only because its child-window dialog is attached inside `w`'s AX tree (for example Chromium's
     // JS alert/confirm/prompt) can take accessibility actions directly, but pointer/keyboard events addressed to `w`
-    // would not reach the dialog window. Refuse those before gliding, focusing, or posting anything.
+    // would not reach the dialog window. Refuse those before gliding, focusing, writing, or posting anything.
     if let dialogWindow = attachedDialogWindow {
+      if a.method == .event || a.method == .foreground || a.method == .hid {
+        throw attachedDialogPointerRefusal(dialogWindow: dialogWindow, host: w)
+      }
+      if a.confirm && elementInfo?.actions.contains("AXConfirm") != true {
+        throw attachedDialogPointerRefusal(dialogWindow: dialogWindow, host: w)
+      }
       switch plan {
       case .events, .foreground, .pickThenEvents, .focusThenEvents, .webClick:
         throw attachedDialogPointerRefusal(dialogWindow: dialogWindow, host: w)
@@ -1351,7 +1357,7 @@ public final class Runner<P: Platform> {
         focusReport.took = try bringForward(w, keyboard: true, d, agent: lease.agent.id, since: start)
       }
       defer { if let pointerBefore, !leases.userInputSince(start, window: a.window, foreground: true) { platform.warp(pointerBefore) } }
-      let r = try runChoose(a, element!, elementInfo!, window: w, start: start, foreground: foreground, d)
+      let r = try runChoose(a, element!, elementInfo!, window: w, start: start, foreground: foreground, attachedDialog: attachedDialogWindow, d)
       axEffect = r.effect; menuReleased = r.menuReleased
       if r.sentEvents, !foreground { methodUsed = "event" }
       for (k, v) in r.extra { extra[k] = v }
@@ -1418,7 +1424,7 @@ public final class Runner<P: Platform> {
       defer { if extra["focus_click"] != nil, let pointerBefore, !leases.userInputSince(start, window: a.window, foreground: true) { platform.warp(pointerBefore) } }
       let wrote: (method: String, effect: Effect?)
       do {
-        wrote = try setValue(a, w, element!, elementInfo, before: stateBefore, at: globalPoint, start: start, d, &extra) {
+        wrote = try setValue(a, w, element!, elementInfo, before: stateBefore, at: globalPoint, start: start, attachedDialog: attachedDialogWindow, d, &extra) {
           focusReport.took = try self.bringForward(w, keyboard: true, d, agent: lease.agent.id, since: start)
           if !w.systemChrome, let p = globalPoint, let top = self.platform.topWindow(at: p), top.pid != w.pid {
             throw ScreenError(.failed, "\(top.app) is still in front of the target after raising it", retryable: true)
@@ -1853,6 +1859,9 @@ public final class Runner<P: Platform> {
       // AXConfirm targets this exact field, even in a non-key window. Only a definite refusal can fall back to Return.
       let result = hasConfirm ? d.went(platform.perform(element, action: "AXConfirm", timeout: 2)) : .unsupported("no AXConfirm")
       if case .unsupported = result {
+        if let dialogWindow = attachedDialogWindow {
+          throw attachedDialogPointerRefusal(dialogWindow: dialogWindow, host: w)
+        }
         // The confirm action can take two seconds to be refused. The Return that stands in for it is held as it is.
         try holdTheWrite(start, a, foreground, behind: d.sent ? Self.sentNotSubmitted(a.op) : nil)
         if foreground {
@@ -4626,7 +4635,7 @@ public final class Runner<P: Platform> {
   /// check refuses it instead, before anything is submitted. `front` brings the window forward for the keys of
   /// method foreground. Returns the method the reply names, and the effect where the field's own value decides it.
   private func setValue(_ a: ActRequest, _ w: WindowInfo, _ e: P.Element, _ info: NodeInfo?, before: AXState?, at point: CGPoint?,
-                        start: Date, _ d: Delivery, _ extra: inout JSON, front: () throws -> Void) throws -> (method: String, effect: Effect?) {
+                        start: Date, attachedDialog: UInt32? = nil, _ d: Delivery, _ extra: inout JSON, front: () throws -> Void) throws -> (method: String, effect: Effect?) {
     let text = a.text ?? "", foreground = a.method == .foreground
     guard let info else {
       d.left = true
@@ -4636,7 +4645,11 @@ public final class Runner<P: Platform> {
     let inWeb = platform.isInsideWebArea(e)
     let compares = ValueMatch.compares(role: info.role, subrole: info.subrole, secure: info.secure)
     let was = compares ? before?.value : nil
-    let ways = ValueLadder.ways(method: a.method, role: info.role, secure: info.secure, inWeb: inWeb)
+    let rawWays = ValueLadder.ways(method: a.method, role: info.role, secure: info.secure, inWeb: inWeb)
+    let ways = attachedDialog == nil ? rawWays : rawWays.filter { $0 != .keys }
+    if let dialogWindow = attachedDialog, ways.isEmpty {
+      throw attachedDialogPointerRefusal(dialogWindow: dialogWindow, host: w)
+    }
     let already = was.map { ValueMatch.same($0, text, role: info.role, subrole: info.subrole) } ?? false
     // A field that holds the value already is left alone where a write is more than a write: in a web page it can
     // land in another field, through a text view's selection it counts as an edit, and by keys it is typed again.
@@ -5610,16 +5623,19 @@ public final class Runner<P: Platform> {
   /// the driver the runner's guards and senders. Method ax sends no key and no pointer event; method foreground has
   /// the window in front already and may open a menu, which takes the keyboard. Returns the reply's fields, whether
   /// events were sent, and whether a menu it put up is closed again (nil when none opened).
-  private func runChoose(_ a: ActRequest, _ e: P.Element, _ info: NodeInfo, window w: WindowInfo, start: Date, foreground: Bool, _ d: Delivery)
+  private func runChoose(_ a: ActRequest, _ e: P.Element, _ info: NodeInfo, window w: WindowInfo, start: Date, foreground: Bool, attachedDialog: UInt32? = nil, _ d: Delivery)
       throws -> (effect: Effect, extra: JSON, sentEvents: Bool, menuReleased: Bool?) {
     let want = try OptionFlow.wanted(a.text)
-    let events = a.method != .ax
+    let events = a.method != .ax && attachedDialog == nil
     /// Keys as their own acts, through the same guards. They go to whatever holds the keyboard in the window, so
     /// they are sent as keys with no target are: the sender then refuses text where a password field has the
     /// focus. An Escape is no text to the sender, so the driver asks that itself before it sends one. The counts
     /// of a type or keys act are not this verb's to report: its reply says how the option was chosen. `went` is
     /// called where a key of a typed text went down, whether the rest followed it or was refused.
     func send(_ edit: (inout ActRequest) throws -> Void, went: () -> Void = {}) throws {
+      if let dialogWindow = attachedDialog {
+        throw attachedDialogPointerRefusal(dialogWindow: dialogWindow, host: w)
+      }
       var c = a
       c.target = nil; c.mods = []; c.confirm = false
       try edit(&c)
@@ -5635,6 +5651,9 @@ public final class Runner<P: Platform> {
       didSend: { d.went() },
       refuseDenied: { try self.refuseDenied($0) },
       keysReach: {
+        if let dialogWindow = attachedDialog {
+          throw self.attachedDialogPointerRefusal(dialogWindow: dialogWindow, host: w)
+        }
         guard events else {
           throw ScreenError(.failed, "method ax sends no keys, so nothing was typed into the control. Send choose again without method ax",
                             retryable: false, extra: ["reason": "unsupported_action"])
