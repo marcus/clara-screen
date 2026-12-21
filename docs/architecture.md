@@ -308,6 +308,7 @@ A menu path that the helper cut short ends with the code its next press would ha
 | Open a page in a browser window of the caller's own | `open --url` | `desktop_open` with `url` | Session, policy and the helper's `open_url` |
 | Route an intent | `intent` | `desktop_intent` | Session and intent router |
 | Choose a primitive | `act`, `cdp`, `vla` | `desktop_act`, `desktop_cdp`, `desktop_vla` | Session input methods |
+| Show the person a subtitle or point at something | `note` | `desktop_note` | [Session notes](notes.md) |
 | Inspect or hold leases | `lease` | `desktop_lease` | Session and lease table |
 | Check readiness and rules | `health`, `policy` | `desktop_health`, `desktop_policy` | Registry and policy engine |
 | Run a sequence | `batch` | `desktop_batch` | Shared tool dispatcher |

@@ -64,6 +64,8 @@ final class InputTap {
   /// an act opened is closed at the first three, and looked at again at a move. It runs on the tap's thread, so
   /// whoever listens only notes it and works elsewhere.
   var onInput: (_ kind: String) -> Void = { _ in }
+  /// Where the person clicked or scrolled, for the notes on screen. On the tap's thread: it must only note it.
+  var onPointer: (_ kind: String, _ at: CGPoint) -> Void = { _, _ in }
   private var lastActivity = Date.distantPast
   var running: Bool { runningLock.withLock { _running } }
 
@@ -118,6 +120,7 @@ final class InputTap {
     }
     if type != .keyDown, onOwnControls(e.location) { return }
     onInput(kind)
+    if kind == "click" || kind == "scroll" { onPointer(kind, e.location) }
     if TapClassifier.couldSwitchApps(type, flags: e.flags) {
       let now = Date()
       onSwitchInput(now, type != .keyDown)

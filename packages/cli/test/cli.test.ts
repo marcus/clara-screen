@@ -174,7 +174,8 @@ test('the skill and the tool list stay within their context budget', () => {
   assert.ok(Buffer.byteLength(skillSource, 'utf8') <= 8_000, `the skill is ${Buffer.byteLength(skillSource, 'utf8')} bytes`)
   assert.match(skillSource, /^---\nname: clara-screen\ndescription: .+\n---\n/)
   const listed = Buffer.byteLength(JSON.stringify(TOOLS), 'utf8')
-  assert.ok(listed <= 27_000, `the tool list is ${listed} bytes`)
+  // 28 KB since desktop_note: under a kilobyte for the one tool that shows the person something.
+  assert.ok(listed <= 28_000, `the tool list is ${listed} bytes`)
   // The skill points at the reference by a path that resolves where it is installed, and every repository doc either
   // links is one that exists. An installed skill has no docs folder beside it, so those links are absolute.
   assert.ok(skillSource.includes('[reference.md](reference.md)'))
@@ -1703,6 +1704,57 @@ test('a crop is also given in the pixels of an earlier look: look at the whole w
   await rt.session.close()
 })
 
+// Notes
+
+test('a note goes from the CLI, a batch and the API to the helper with its targets resolved, and the trail never holds its words', async t => {
+  assert.deepEqual(toolCall(['note'], { say: 'Press Save', window: '11', marks: '[{"kind":"box","target":"ref:e3"}]', seconds: '30' }),
+    { name: 'desktop_note', args: { say: 'Press Save', window: 11, marks: [{ kind: 'box', target: 'ref:e3' }], seconds: 30 } })
+  assert.deepEqual(toolCall(['note'], { clear: true }).args, { clear: true })
+  const auditPath = join(scratch, 'note-audit')
+  const { helper, rt } = await runtime({ auditPath, profile: 'readonly' })
+  t.after(() => rt.session.close())
+  await assert.rejects(callTool(rt, 'desktop_note', { say: 'Hello' }), refusedAs('unavailable'), 'a helper from before notes')
+  helper.hello.capabilities = { act_no_paste: true, notes: true }
+  const plain = helper.request.bind(helper)
+  helper.request = async (op, fields = {}) => {
+    const reply = await plain(op, fields)
+    return op === 'note' ? { shown: true, marks: ((fields.marks ?? []) as unknown[]).map((_, i) => i ? { shown: false, reason: 'covered' } : { shown: true }) } : reply
+  }
+  const look = await callTool(rt, 'desktop_look', { window: 11 }) as { shot: string }
+  const marks = [{ kind: 'arrow', target: 'ref:e3', text: 'Click here', step: 1 }, { kind: 'circle', target: `shot:${look.shot}:200,100` }, { kind: 'box', region: `shot:${look.shot}:20,40,100,60` }]
+  // A caller that may only look can still point: nothing here is input.
+  assert.deepEqual(await callTool(rt, 'desktop_note', { say: 'Over to you', window: 11, marks }),
+    { shown: true, marks: [{ shown: true }, { shown: false, reason: 'covered' }, { shown: false, reason: 'covered' }] })
+  const sent = helper.of('note').at(-1)!
+  assert.deepEqual([sent.agent.id, sent.say, sent.window, sent.marks], ['tester', 'Over to you', 11, [
+    { kind: 'arrow', text: 'Click here', step: 1, target: { ref: 'e3' } }, { kind: 'circle', target: { point: { x: 100, y: 50 } } }, { kind: 'box', region: { x: 10, y: 20, width: 50, height: 30 } }]])
+  assert.deepEqual([helper.of('lease_set'), helper.of('act')], [[], []])
+  await callTool(rt, 'desktop_note', { window: 11, marks: [{ kind: 'box', target: { name: 'Save', role: 'button' } }] })
+  assert.deepEqual(helper.of('note').at(-1)!.marks, [{ kind: 'box', target: { ref: 'e3' } }])
+  await assert.rejects(callTool(rt, 'desktop_note', { window: 11, marks: [{ kind: 'box', target: 'text:Nowhere' }] }), refusedAs('stale_ref'))
+  const batch = await callTool(rt, 'desktop_batch', { steps: [{ tool: 'desktop_note', args: { say: 'Reading the inbox' } }, { tool: 'desktop_ax', args: { window: 11 } }] }) as { ok: boolean }
+  assert.equal(batch.ok, true)
+
+  const count = helper.of('note').length
+  for (const bad of [{}, { clear: true, say: 'x' }, { say: 'x'.repeat(201) }, { marks }, { say: 'x', seconds: 0 }, { window: 11, marks: [{ kind: 'star', target: 'ref:e3' }] }, { window: 11, marks: [{ kind: 'box' }] },
+    { window: 11, marks: [{ kind: 'box', target: 'ref:e3', region: '1,2,3,4' }] }, { window: 11, marks: [{ kind: 'box', target: 'ref:e3', colour: 'red' }] }, { window: 11, marks: Array(13).fill(marks[0]) }]) {
+    await assert.rejects(callTool(rt, 'desktop_note', bad), refusedAs('bad_request'), JSON.stringify(bad))
+  }
+  assert.equal(helper.of('note').length, count)
+  const audit = readFileSync(auditPath, 'utf8')
+  assert.match(audit, /screen\.note/); assert.doesNotMatch(audit, /Over to you|Click here/)
+})
+
+test('no note is drawn over a hidden app', async t => {
+  const policyPath = join(scratch, 'note-policy.json')
+  writeFileSync(policyPath, JSON.stringify({ version: 1, bundles: { 'com.apple.Mail': 'hidden' } }))
+  const { helper, rt } = await runtime({ policyPath })
+  t.after(() => rt.session.close())
+  helper.hello.capabilities = { notes: true }
+  await assert.rejects(callTool(rt, 'desktop_note', { window: 11, marks: [{ kind: 'box', target: 'ref:e3' }] }), (e: unknown) => e instanceof ScreenRefusal && ['hidden_app', 'policy_denied'].includes(e.code))
+  assert.deepEqual(helper.of('note'), [])
+})
+
 // Reading drawn text
 
 const TIMETABLE = [['Harbour', 20, 30, 64, 16], ['07:40', 120, 30, 40, 16]]
@@ -2411,6 +2463,8 @@ test('tools/list keeps to the part of JSON Schema that readers of tool parameter
     'desktop_window.display': ['string', / or numeric display id/],
     'desktop_batch.steps[].requireEffect': ['boolean', /"changed": /],
     'desktop_batch.steps[].expectChanged': ['boolean', /Alias for requireEffect/],
+    'desktop_note.marks[].target': ['object', /as an object or a string/],
+    'desktop_note.marks[].region': ['object', /as desktop_look takes crop/],
     // Text says both that a lease takes, the digits of a window and the word. The number is the other shape.
     'desktop_lease.window': ['string', /A window number, or "foreground"/],
   }
@@ -2458,6 +2512,7 @@ test('tools/list keeps to the part of JSON Schema that readers of tool parameter
     desktop_quit: 500,
     desktop_batch: 4900,
     desktop_cdp: 500,
+    desktop_note: 1200,
     desktop_lease: 500,
     desktop_health: 300,
     desktop_policy: 700,
@@ -3086,6 +3141,7 @@ test('what a stop holds is said for every tool of the list, a tool that is not c
     desktop_batch: [{ steps: [{ tool: 'desktop_act', args: { act: 'type', window: 11, text: 'x' } }] }],
     desktop_drive: [{ window: 11, goal: 'Open Appearance' }],
     desktop_consent: [{ action: 'list' }, { action: 'accept' }, { action: 'deny' }],
+    desktop_note: [{ say: 'Press Save' }, { clear: true }],
     desktop_windows: [{}], desktop_look: [{ window: 11 }], desktop_read_text: [{ window: 11 }], desktop_ax: [{ window: 11 }], desktop_decide: [{ window: 11, questions: { q: { type: 'noul', instructions: 'Ready?' } } }], desktop_health: [{}], desktop_policy: [{}],
     desktop_lease: [{}, { action: 'list' }, { action: 'release' }, { action: 'hold', window: 11 }],
   }
@@ -10214,7 +10270,7 @@ const PLAIN: Record<string, Record<string, unknown>> = {
   desktop_open: { app: 'Timetable' }, desktop_quit: { app: 'Timetable' }, desktop_batch: { steps: [{ tool: 'desktop_health' }] },
   desktop_cdp: { window: 11, method: 'Page.reload' }, desktop_lease: { action: 'hold', window: 11 }, desktop_health: {}, desktop_policy: {},
   desktop_clipboard: { action: 'read' }, desktop_read_text: { window: 11 }, desktop_decide: { window: 11, questions: { q1: { type: 'noul', instructions: 'Ready?' } } },
-  desktop_drive: { window: 11, goal: 'Open Appearance' },
+  desktop_drive: { window: 11, goal: 'Open Appearance' }, desktop_note: { say: 'Press Save' },
 }
 // No app by any name: a call that should have been refused never starts or stops a real one.
 const noApps = { launcher: { bundleOf: async () => undefined, launch: async () => {} } }
@@ -10234,10 +10290,11 @@ for (const tool of TOOLS) test(`${tool.name} refuses a key its schema does not l
   assert.deepEqual([(reply!.result as any).isError, (reply!.result as any).structuredContent.error], [true, refused.toJSON()])
   assert.deepEqual([helper.calls, rt.session.leases.all()], [[], []])
   // Without the stray key it is an ordinary call: no key of its own is refused, and the helper hears of it unless
-  // it only shows the rules, names an app there is none of, or needs a permission this profile does not give.
+  // it only shows the rules, names an app there is none of, needs a permission this profile does not give, or
+  // needs a helper that says it can (this one does not say notes).
   const error = await callTool(rt, tool.name, PLAIN[tool.name]).then(() => undefined, (e: unknown) => e)
   assert.equal((error as ScreenRefusal | undefined)?.detail?.unknown, undefined)
-  assert.equal(helper.calls.length > 0, !['desktop_open', 'desktop_quit', 'desktop_policy', 'desktop_clipboard', 'desktop_decide', 'desktop_drive'].includes(tool.name))
+  assert.equal(helper.calls.length > 0, !['desktop_open', 'desktop_quit', 'desktop_policy', 'desktop_clipboard', 'desktop_decide', 'desktop_drive', 'desktop_note'].includes(tool.name))
   await rt.session.close()
 })
 
@@ -11889,11 +11946,11 @@ test('the options a command lists are the ones it reads, and each reaches its to
     instruction: 'Click Save', 'end-rule': 'status', params: '{"ignoreCache":true}', steps: '[{"tool":"desktop_health"}]', args: '{"force":true}', class: 'act.background', bundle: 'com.example.timetable', for: 'agent-7', 'trust-tier': 'local', shot: 'shot_a1', languages: 'ja-JP,ko-KR',
     questions: '{"q1":{"type":"noul","instructions":"Ready?"}}', context: 'Settings view', model: 'systemone-gemini-2', 'decision-threshold': '0.8',
     visual: 'Dark Mode toggle', guard: '{"goal":"Save"}', goal: 'Switch to Dark mode', threshold: '0.85',
-    within: 'Choose your location', 'within-role': 'dialog',
+    within: 'Choose your location', 'within-role': 'dialog', say: 'Press Save', marks: '[{"kind":"box","target":"ref:e3"}]', seconds: '30',
   }
   const LINE: Record<string, string[]> = {
     consent: ['consent', 'list'], health: ['health'], policy: ['policy', 'check'], windows: ['windows'], window: ['window', '11'], open: ['open'], quit: ['quit'], look: ['look'], ax: ['ax'], intent: ['intent', 'click'],
-    act: ['act', 'drag'], vla: ['vla'], decide: ['decide'], drive: ['drive'], cdp: ['cdp'], batch: ['batch'], lease: ['lease', 'hold'], call: ['call', 'desktop_health'], clipboard: ['clipboard', 'copy'], 'read-text': ['read-text'],
+    note: ['note'], act: ['act', 'drag'], vla: ['vla'], decide: ['decide'], drive: ['drive'], cdp: ['cdp'], batch: ['batch'], lease: ['lease', 'hold'], call: ['call', 'desktop_health'], clipboard: ['clipboard', 'copy'], 'read-text': ['read-text'],
   }
   assert.deepEqual(Object.keys(COMMAND_OPTIONS).filter(command => !LINE[command]), ['setup', 'launch-at-login', 'version', 'tools', 'vla-check', 'mcp'], 'the commands that are not a tool call')
   for (const [command, line] of Object.entries(LINE)) {

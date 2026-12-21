@@ -1,6 +1,7 @@
 // The running helper: op handlers over the socket, and the watchers that push events.
 import AppKit
 import ScreenCore
+import ScreenNotes
 
 final class Helper {
   let leases = LeaseTable()
@@ -8,6 +9,7 @@ final class Helper {
   let refs = RefTable<El>()
   let overlay = Overlay()
   let tap = InputTap()
+  let notes = Notes(host: .helper)
   lazy var platform = MacPlatform(overlay: overlay)
   lazy var runner = Runner(platform: platform, leases: leases, refs: refs)
   /// The windows agents opened themselves (open_url). In memory: a helper that restarts has forgotten them.
@@ -75,6 +77,9 @@ final class Helper {
     tap.onInput = { [unowned self] kind in
       if kind == "move" { runner.menusPersonMoved() } else { runner.menusPersonActed(kind: kind) }
     }
+    tap.onPointer = { [unowned self] kind, p in if kind == "click" { notes.clicked(at: p) } else { notes.scrolled(at: p) } }
+    noteSettings = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: UserDefaults.standard,
+                                                          queue: nil) { [unowned self] _ in notes.preferencesChanged() }
     runner.trace = { log($0) }
     _ = opener   // made here, on one thread, before any request can ask for it
     // The watch an act leaves behind names the app that took focus. It is judged by that act's rules.
@@ -112,7 +117,7 @@ final class Helper {
     let grants = grantWatch.read()
     log("clara-screen \(reportedVersion) listening on \(socketPath); ax=\(grants.ax) screen=\(grants.screen) skylight=\(slPostToPid != nil) windowLocation=\(setWindowLocation != nil)")
   }
-  private var keep: Any?
+  private var keep: Any?, noteSettings: Any?
 
   // MARK: ops
 
@@ -192,7 +197,7 @@ final class Helper {
     case "act":
       let a = try ActRequest.parse(r)
       invalidate(a.window)
-      defer { invalidate(a.window) }
+      defer { invalidate(a.window); if a.op == .scroll { notes.scrolled(window: a.window) } }
       return try Clipboard().trackingChanges { try runner.act(a) }
     case "clipboard":
       guard leases.armed else { throw ScreenError(.stopped, "screen control is stopped") }
@@ -223,6 +228,7 @@ final class Helper {
       if let l = leases.clear(id) { return dropped([l]).json }
       return [:]
     case "cursor": return try cursor(r)
+    case "note": return try note(r)
     case "window_frame":
       guard AXIsProcessTrusted() else { throw ScreenError(.noGrant, "Accessibility is not granted") }
       let id = try r.require(r.windowID("window"), "window")
@@ -281,7 +287,9 @@ final class Helper {
                              // The helper closes a menu of the menu bar that an act opened, and `menu_release` asks it to.
                              "menu_release": true,
                              // An act request's `borrow_focus` is read: a click may send its control's key behind other apps.
-                             "borrow_focus": true]]
+                             "borrow_focus": true,
+                             // `note` is answered: subtitles and marks for the person (ScreenNotes).
+                             "notes": true]]
   }
 
   /// One window as `windows` lists it, without listing the rest: a caller that knows the number (before a look, a
@@ -976,6 +984,7 @@ final class Helper {
     // refused after that on the same connection, so its client can say why.
     let gone = leases.stop { server.broadcast(["event": "stop_key", "reason": reason]) }
     overlay.stopped(true)
+    notes.clear()
     runner.foregroundStopped()
     // After the stop's own work: the menus that acts opened are closed from a worker, so the stop waits for no app.
     runner.menusStopped()
@@ -997,6 +1006,7 @@ final class Helper {
     // Every client is told before the leases end, so the input that ends with them is explained as the stop it is.
     let gone = leases.stop(agent: id) { held in server.broadcast(["event": "agent_stop", "agent": id, "leases": held.map(\.id)]) }
     overlay.hide(agent: id, linger: false)
+    notes.clear(agent: id)
     runner.revokeForegroundGrant(agent: id)
     // Before its leases are dropped, so that its menus are closed for the stop and not for a lease that ended.
     runner.menusStopped(agent: id)

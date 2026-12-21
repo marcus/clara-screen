@@ -1,6 +1,7 @@
 // What the user sees: each driving agent's cursor in its colour with a pill naming the action, an outline around each
 // held window, a border round every display while the foreground lease is held, and a banner while stopped.
-// Every overlay window sets sharingType = .none and the helper excludes its own app from captures, so agents never see them.
+// The helper excludes its own app from captures, so agents never see any of it. Every overlay window also sets
+// sharingType = .none, except that a person can have the cursors in their own recordings (PreferencesState.inRecordings).
 import AppKit
 import ScreenCore
 
@@ -138,8 +139,9 @@ final class Overlay {
     CursorPath.lingerSeconds(UserDefaults.standard.object(forKey: PreferencesState.cursorLingerSeconds) as? Double)
   }
   private var outlinesVisible: Bool { UserDefaults.standard.object(forKey: PreferencesState.windowOutlinesVisible) as? Bool ?? true }
-  private typealias Preferences = (cursorVisible: Bool, lingerSeconds: TimeInterval, outlinesVisible: Bool)
-  private var preferences: Preferences { (cursorVisible, lingerSeconds, outlinesVisible) }
+  private var cursorSharing: NSWindow.SharingType { UserDefaults.standard.bool(forKey: PreferencesState.inRecordings) ? .readOnly : .none }
+  private typealias Preferences = (cursorVisible: Bool, lingerSeconds: TimeInterval, outlinesVisible: Bool, cursorSharing: NSWindow.SharingType)
+  private var preferences: Preferences { (cursorVisible, lingerSeconds, outlinesVisible, cursorSharing) }
   private var lastPreferences: Preferences?
   private var isStopped = false
   private var preferencesObserver: NSObjectProtocol?
@@ -202,6 +204,7 @@ final class Overlay {
     let id = a.id
     pv.onClose = { [weak self] in self?.onStopAgent(id) }
     p.contentView = pv
+    c.sharingType = cursorSharing; p.sharingType = cursorSharing
     let v = AgentViews(cursor: c, arrow: arrow, pill: p, pillView: pv, at: .zero)
     agents[a.id] = v
     return v
@@ -366,6 +369,9 @@ final class Overlay {
       if preferencesOnly, let lastPreferences, current == lastPreferences { return }
       let lingerChanged = lastPreferences?.lingerSeconds != current.lingerSeconds
       lastPreferences = current
+      for v in agents.values where v.cursor.sharingType != current.cursorSharing {
+        v.cursor.sharingType = current.cursorSharing; v.pill.sharingType = current.cursorSharing
+      }
       if !current.cursorVisible {
         for (id, v) in agents where v.cursor.isVisible { dismiss(id) }
       } else if lingerChanged {

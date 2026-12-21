@@ -7,6 +7,8 @@ export type { RouterOptions } from './router.ts'
 export { IntentRouter, describeIntent, describeTarget, matchOcrLines } from './router.ts'
 export type { AppLauncher, BatchGuardCheck, BatchGuardOptions, ClipboardRequest, ClipboardResult, AxElement, AxOptions, AxResult, DecideOptions, DecideResult, DriveEscalationReason, DriveOptions, DriveResult, DriveStepRecord, ExitDialog, ExitDialogs, LookOptions, LookResult, OpenRequest, OpenResult, PointInput, PolicyLeftOut, PolicyPreview, QuitRequest, QuitResult, ReadTextOptions, ReadTextResult, SessionActRequest, SessionHealth, SessionOptions, VerificationVisual, VlaRequest, WindowsFilter, WindowsWait, WindowsWaitResult } from './session.ts'
 export { DesktopSession, SENSITIVE_BUNDLES, TEXT_COLUMNS, macLauncher } from './session.ts'
+export type { NoteMark, NoteRequest, NoteResult } from './session-notes.ts'
+export { MAX_NOTE_LABEL, MAX_NOTE_MARKS, MAX_NOTE_SECONDS, MAX_NOTE_TEXT, NOTE_KINDS } from './session-notes.ts'
 export type { AddressProbe, HostRefusal, WebAddress } from './web-address.ts'
 export { WEB_ADDRESS_MAX, machineAddresses, refuseHost, webAddress } from './web-address.ts'
 // The launcher and its parts, for a host that hands the session a launcher of its own: `launchEnvironment` is what

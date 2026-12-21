@@ -333,6 +333,14 @@ Commands
                                         waitMs is bounded to 30000. AX also takes exact_name, wait_ms and max_bytes
                                         --compact-steps omits raw data and timing from successful acts. Failures keep their evidence
                                         use desktop_intent with verb and e.g. path "File>Export"
+  note [--say "Press Save when ready"] [--window N --marks '[{"kind":"arrow","target":"ref:e12","text":"Click here","step":1}]']
+       [--seconds n] | --clear
+                                        show the person a subtitle, or marks (box, circle, arrow) that point at
+                                        things in a window. no input is sent and no focus taken, and no look shows
+                                        them. a mark's target is an act's, or "region":"x,y,w,h" as look's --crop.
+                                        each call replaces this caller's last subtitle or marks. a mark follows its
+                                        window and goes when its target is clicked, or after --seconds (60)
+                                        shown: false says why the person cannot see a mark now, such as covered
   lease list|hold|release [--window N|foreground]
                                         release with no --window gives back everything the caller holds and answers
                                         released with how many that was. The caller's cursor then comes down at once,
@@ -400,7 +408,7 @@ A value follows its option or is joined to it with =. The name of an option the 
 joined, as in --query=--offscreen: after a space it is that option, and the one before it is refused for want of a value.
 `
 
-const BOOLEAN = new Set(['types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'orient', 'look', 'no-reuse', 'new-tab', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground', 'borrow-focus', 'shot', 'no-shot', 'no-ax', 'local-only'])
+const BOOLEAN = new Set(['clear', 'types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'orient', 'look', 'no-reuse', 'new-tab', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground', 'borrow-focus', 'shot', 'no-shot', 'no-ax', 'local-only'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
 const EVERYWHERE = [...RUNTIME_OPTIONS, 'pretty', 'compact', 'help']
@@ -431,7 +439,7 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   decide: ['window', 'questions', 'shot', 'annotate', 'no-ax', 'crop', 'context', 'model', 'local-only', 'timeout-ms'],
   drive: ['window', 'goal', 'max-steps', 'threshold', 'shot', 'no-shot', 'settle-ms', 'model', 'local-only', 'timeout-ms'],
   cdp: ['window', 'method', 'params'], batch: ['steps', 'expect', 'guard', 'continue-on-error', 'hold-foreground', 'compact-steps'],
-  lease: ['window'], call: ['args'], clipboard: ['window', 'text', 'types'],
+  note: ['say', 'marks', 'window', 'seconds', 'clear'], lease: ['window'], call: ['args'], clipboard: ['window', 'text', 'types'],
 }
 
 class UsageError extends Error {}
@@ -726,6 +734,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       return { name: 'desktop_batch', args: defined({ steps, expect, guard, compact: flags['compact-steps'], holdForeground: flags['hold-foreground'], continueOnError: flags['continue-on-error'] }) }
     }
     case 'cdp': { const params = text(flags, 'params'); return { name: 'desktop_cdp', args: defined({ window, method: text(flags, 'method'), params: params ? json(params, 'params') : undefined }) } }
+    case 'note': { const marks = text(flags, 'marks'); return { name: 'desktop_note', args: defined({ say: text(flags, 'say'), marks: marks === undefined ? undefined : json(marks, 'marks'), window, seconds: number(flags, 'seconds'), clear: flags.clear }) } }
     case 'lease': { const w = text(flags, 'window'); return { name: 'desktop_lease', args: defined({ action: sub ?? 'list', window: w === 'foreground' ? w : window }) } }
     case 'call': {
       if (!sub) throw new UsageError(`call needs a tool: ${TOOLS.map(t => t.name).join(', ')}`)

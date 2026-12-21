@@ -65,6 +65,8 @@ example, `defaults write com.opentangle.clara-screen ClaraScreen.cursorLingerSec
 | `ClaraScreen.cursorVisible` | Boolean | true |
 | `ClaraScreen.cursorLingerSeconds` | Seconds, one of 1.5, 5, 15, 30, 60 | 15 |
 | `ClaraScreen.windowOutlinesVisible` | Boolean | true |
+| `ClaraScreen.notesVisible` | Boolean | true |
+| `ClaraScreen.overlaysInRecordings` | Boolean, notes and agent cursors in screen recordings and sharing | false |
 
 ## Build and verify
 

@@ -79,7 +79,7 @@ Ask the agent to check `desktop_policy`, run `desktop_health` and list TextEdit 
 
 Run **`clara-screen install-skill`** or choose **Install Agent Skill…** in **Settings → Agents & MCP**. The [installer](docs/getting-started.md#install-the-agent-skill) detects Claude Code, Codex, Cursor and the shared `~/.agents/skills` directory. It leaves MCP settings and macOS grants unchanged.
 
-In Settings, **General** controls the agent cursor overlay, **Permissions** checks access, **Agents & MCP** shows client setup and **Updates** manages Sparkle 2 updates when the build has a configured feed. See the [macOS release guide](packaging/macos/RELEASE.md) for verification and Launch at Login.
+In Settings, **General** controls the agent cursor overlay and notes, **Permissions** checks access, **Agents & MCP** shows client setup and **Updates** manages Sparkle 2 updates when the build has a configured feed. See the [macOS release guide](packaging/macos/RELEASE.md) for verification and Launch at Login.
 
 ## How it works
 
@@ -97,6 +97,8 @@ The first command can fall back to the foreground. The second requests Accessibi
 [Clipboard commands](docs/clipboard.md) read or replace text and copy a selection from a leased window. They require separate clipboard permission.
 
 [Text recognition](docs/read-text.md) reads text drawn in a window that accessibility does not expose, such as a canvas grid or a terminal. It runs on the Mac and counts as looking.
+
+[Notes](docs/notes.md) let an agent show you a subtitle or point at a control, without sending any input.
 
 Ordinary control needs no model server. You can attach Chrome DevTools Protocol for browser targets or [configure Dexter](docs/vla-dexter.md) for visual gestures. The [Dexter server](https://github.com/Steelman-Labs/dexter) receives frames and instructions, so choose a trusted endpoint.
 

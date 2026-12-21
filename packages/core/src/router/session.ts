@@ -9,7 +9,7 @@
  * The class is built up in parts, each a module of its own that extends the one before it:
  * SessionCore (state, policy, leases and stops), SessionWindows, SessionObserve (look, readText, ax),
  * SessionDecision (decide), SessionVerify (changed, opened windows, expect), SessionDrive, SessionOpen (open,
- * quit), and DesktopSession here (act, cdp, vla, intent). Their shared types are in session-types.ts, their
+ * quit), SessionNotes (note), and DesktopSession here (act, cdp, vla, intent). Their shared types are in session-types.ts, their
  * shared helpers in session-support.ts, and the app launcher in session-launcher.ts.
  */
 import { awayFromView, exactAxTarget, leftOutOfView, normaliseAxScope } from '../capabilities/ax-backend.ts'
@@ -34,7 +34,7 @@ import { CDP_ROI_ERROR, IntentRouter, clickEvidence, deliveryUnknown, describeIn
 import type { CheckedRoute } from './router.ts'
 import { guardedHelper } from './target-facts.ts'
 import type { Intent, IntentResult, RouteStep, TargetScope } from './types.ts'
-import { SessionOpen } from './session-open.ts'
+import { SessionNotes } from './session-notes.ts'
 import { CLOSE_SETTLE_MS, poll, DIALOG_KINDS, LEASE_GONE, PAGE_GENERATION_ERROR, PAGE_READS, PAGE_SETTLE_ERROR, TO_FRONT, borrowRefused, focusAudit, forgetConfirmOption, heldActed, isForegroundStep, isObject, keptWhere, leftNothing, namesConfirmOption, namesInput, notAgainOnceSent, noteVlaHandback, pictured, pointAim, unidentified, unresponsiveBlockerHint, waitsOnPage, wentOut, withChanged } from './session-support.ts'
 import type { Described, Expectation, LateFocus, LeaveForeground, PointInput, SessionActRequest, SessionActResult, Verification, VlaRequest } from './session-types.ts'
 
@@ -51,7 +51,7 @@ const plainClick = (r: SessionActRequest): boolean =>
 /** What a request for the foreground is refused with when the front is not free: the person, another caller, a no. */
 const FRONT_UNAVAILABLE: ReadonlySet<string> = new Set(['user_active', 'busy', 'others_waiting', 'user_denied'])
 
-export class DesktopSession extends SessionOpen {
+export class DesktopSession extends SessionNotes {
   /**
    * What an act on an element that reported `no_effect` had nothing to do for: a plain press or click on the tab
    * that is already selected or the field that already has the keyboard, a write of the text the field already

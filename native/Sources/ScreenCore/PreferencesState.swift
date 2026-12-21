@@ -6,12 +6,17 @@ public enum PreferencesState {
   public static let cursorVisible = "ClaraScreen.cursorVisible"
   public static let cursorLingerSeconds = "ClaraScreen.cursorLingerSeconds"
   public static let windowOutlinesVisible = "ClaraScreen.windowOutlinesVisible"
+  public static let notesVisible = "ClaraScreen.notesVisible"
+  /// Whether screen recordings and screen sharing show notes and agent cursors. Clara Screen's own captures leave
+  /// the helper's windows out either way (Capture.excluded).
+  public static let inRecordings = "ClaraScreen.overlaysInRecordings"
   public static let defaultLinger = 15.0
   public static let lingerOptions = [1.5, 5, defaultLinger, 30, 60]
 
   public static func register(in defaults: UserDefaults = .standard) {
     defaults.register(defaults: [
       cursorVisible: true, cursorLingerSeconds: defaultLinger, windowOutlinesVisible: true,
+      notesVisible: true, inRecordings: false,
     ])
   }
 }

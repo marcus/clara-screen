@@ -122,6 +122,8 @@ private struct GeneralPreferences: View {
   @AppStorage(PreferencesState.cursorVisible) private var cursorVisible = true
   @AppStorage(PreferencesState.cursorLingerSeconds) private var linger = PreferencesState.defaultLinger
   @AppStorage(PreferencesState.windowOutlinesVisible) private var outlines = true
+  @AppStorage(PreferencesState.notesVisible) private var notes = true
+  @AppStorage(PreferencesState.inRecordings) private var inRecordings = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 15) {
@@ -149,6 +151,8 @@ private struct GeneralPreferences: View {
         }.labelsHidden().fixedSize()
       }.disabled(!cursorVisible)
       preferenceSwitch("Outline leased windows", isOn: $outlines)
+      preferenceSwitch("Show agent notes", isOn: $notes)
+      preferenceSwitch("Include notes and agent cursor in recordings", isOn: $inRecordings)
       Text("Press ⌃⌥⌘. (Control-Option-Command-Period) to stop all agents.")
         .font(.callout).foregroundStyle(.secondary)
     }

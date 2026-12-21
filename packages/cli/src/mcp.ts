@@ -4,7 +4,7 @@
  * CLI (`clara-screen call <tool>` and its named commands), so neither surface can do something the other cannot.
  *
  * Porcelain: desktop_consent, desktop_intent, desktop_open, desktop_quit, desktop_batch. Plumbing: desktop_windows, desktop_window, desktop_look, desktop_read_text,
- * desktop_ax, desktop_clipboard, desktop_act, desktop_vla, desktop_cdp, desktop_lease, desktop_health, desktop_policy.
+ * desktop_ax, desktop_clipboard, desktop_act, desktop_vla, desktop_cdp, desktop_note, desktop_lease, desktop_health, desktop_policy.
  */
 import { appendFileSync, lstatSync, readFileSync, statSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
@@ -22,6 +22,8 @@ import { chooses, optionText } from '../../core/src/router/target-facts.ts'
 import { MAX_BOUND_TEXT_BYTES, bindingForm, planBindings, refOfRead, standIn, unbound, unreadValue, valueOfRead, windowOfListing, windowOfOpen } from '../../core/src/router/bindings.ts'
 import type { BindingUse } from '../../core/src/router/bindings.ts'
 import { ELSEWHERE, HINTED_VERBS, vlaFocus } from '../../core/src/router/router.ts'
+import { MAX_NOTE_LABEL, MAX_NOTE_MARKS, MAX_NOTE_SECONDS, MAX_NOTE_TEXT, NOTE_KINDS } from '../../core/src/router/session-notes.ts'
+import type { NoteMark, NoteRequest } from '../../core/src/router/session-notes.ts'
 import type { ExitDialog, ExitDialogs, Verification, WindowAction, WindowsWait } from '../../core/src/router/session.ts'
 import type { ActKind, ActionClass, AddressProbe, AfterShot, AppLauncher, AuditSink, BatchGuardCheck, BatchGuardOptions, BlockerInfo, Caller, Changed, ClipboardRequest, DecisionDialect, DecisionEndpointConfig, DecisionLocality, DecisionQuestion, HelperPort, Intent, IntentVerb, PolicyConfig, SessionActRequest, SurfaceTarget, VlaControls } from '../../core/src/index.ts'
 
@@ -567,6 +569,17 @@ export const TOOL_TABLE: readonly ToolDef[] = [
     inputSchema: { type: 'object', additionalProperties: false, required: ['window', 'method'], properties: { window: WINDOW, method: { type: 'string' }, params: { type: 'object' } } },
   },
   {
+    name: 'desktop_note',
+    description: 'Show the person something without input: say is a subtitle, marks point at things in a window ("click here"). Each replaces your last; clear removes both. Use when asked to narrate, or to point something out. shown: false: they cannot see it now.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+      say: { type: 'string', description: 'One short line, up to 200 characters.' }, window: { type: 'integer', minimum: 1 },
+      marks: { type: 'array', maxItems: MAX_NOTE_MARKS, items: { type: 'object', additionalProperties: false, required: ['kind'], properties: {
+        kind: { type: 'string', enum: [...NOTE_KINDS] }, target: { ...POINT_TARGET, description: 'As desktop_act takes it, as an object or a string.' },
+        region: { description: 'In place of target: as desktop_look takes crop.', anyOf: [{ type: 'object' }, { type: 'string' }] },
+        text: { type: 'string' }, step: { type: 'integer', minimum: 1, maximum: 99 } } } },
+      seconds: { type: 'number', minimum: 1, maximum: MAX_NOTE_SECONDS, description: 'Default 60 for marks.' }, clear: { type: 'boolean' } } },
+  },
+  {
     name: 'desktop_lease',
     description: 'List, hold or release window leases. Input calls hold their own. Release with no window when done.',
     inputSchema: { type: 'object', additionalProperties: false, properties: { action: { type: 'string', enum: ['list', 'hold', 'release'] }, window: { description: 'A window number, or "foreground".' } } },
@@ -744,6 +757,8 @@ export const STOP_HOLDS: Readonly<Record<string, boolean | ((args: Args) => bool
   desktop_consent: args => args.action !== 'list',
   desktop_intent: true, desktop_act: true, desktop_vla: true, desktop_cdp: true, desktop_window: true, desktop_clipboard: true,
   desktop_open: true, desktop_quit: true, desktop_batch: true, desktop_drive: true,
+  // A stop takes the notes down, and none goes up after it.
+  desktop_note: true,
   desktop_windows: false, desktop_look: false, desktop_read_text: false, desktop_ax: false, desktop_decide: false, desktop_health: false, desktop_policy: false,
   // Holding a window is where input in it begins. Listing who holds what reads, and a release only gives back.
   desktop_lease: args => !['list', 'release'].includes(String(args.action ?? 'list')),
@@ -834,7 +849,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
       input.expect = expectations[0]
     }
     if (isOpened(input.window)) {
-      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_decide', 'desktop_window', 'desktop_consent', 'desktop_act', 'desktop_intent', 'desktop_vla'].includes(s.tool)) {
+      if (anchor < 0 || !['desktop_ax', 'desktop_look', 'desktop_read_text', 'desktop_decide', 'desktop_window', 'desktop_consent', 'desktop_act', 'desktop_intent', 'desktop_vla', 'desktop_note'].includes(s.tool)) {
         throw bad(`steps[${i}]: $new needs a prior act or intent with a window number`)
       }
       if (s.waitMs !== undefined && input.waitMs !== undefined && s.waitMs !== input.waitMs) throw bad('conflicting window waits')
@@ -2019,6 +2034,36 @@ export function cropOf(value: unknown, name: 'crop' | 'roi' = 'crop'): Region | 
   return { shot, x, y, width, height }
 }
 
+/** A note as the session takes it, its marks read as an act's target and a look's crop are. */
+export function noteOf(args: Args): NoteRequest {
+  const has = (key: string): boolean => given(args, key)
+  if (args.clear === true ? has('say') || has('marks') : !has('say') && !has('marks')) throw bad('a note needs say, marks or both, or clear alone')
+  if (has('say') && [...String(args.say)].length > MAX_NOTE_TEXT) throw bad(`say takes at most ${MAX_NOTE_TEXT} characters`)
+  const list = has('marks') ? args.marks as unknown[] : undefined
+  if (list && list.length > MAX_NOTE_MARKS) throw bad(`marks takes at most ${MAX_NOTE_MARKS}`)
+  if (list?.length && !has('window')) throw bad('marks need the window they are in')
+  const marks = list?.map((mark, i): NoteMark => {
+    const at = `marks[${i}]`
+    if (!isObject(mark)) throw bad(`${at} is {kind, target, text}`)
+    refuseUnknownKeys(at, mark, ['kind', 'target', 'region', 'text', 'step'])
+    const { kind, target, region, text, step } = mark
+    if (!NOTE_KINDS.includes(kind as never)) throw bad(`${at}.kind is one of ${NOTE_KINDS.join(', ')}`)
+    if (text !== undefined && (typeof text !== 'string' || [...text].length > MAX_NOTE_LABEL)) throw bad(`${at}.text is a text of at most ${MAX_NOTE_LABEL} characters`)
+    if (step !== undefined && (!Number.isInteger(step) || (step as number) < 1 || (step as number) > 99)) throw bad(`${at}.step is a whole number from 1 to 99`)
+    if ((target === undefined) === (region === undefined)) throw bad(`${at} needs a target or a region, one of the two`)
+    const aim = ((): Partial<NoteMark> => {
+      try { return region !== undefined ? { region: cropOf(region) } : { target: actTargetOf(target) as NoteMark['target'] & object } } catch (error) {
+        throw error instanceof ScreenRefusal ? bad(`${at}: ${error.message}`) : error
+      }
+    })()
+    return { kind: kind as NoteMark['kind'], ...aim, ...(text ? { text } : {}), ...(step !== undefined ? { step: step as number } : {}) }
+  })
+  return {
+    ...(args.clear === true ? { clear: true } : {}), ...(has('say') ? { say: String(args.say) } : {}), ...(marks ? { marks } : {}),
+    ...(has('window') ? { window: windowOf(args) } : {}), ...(has('seconds') ? { seconds: args.seconds as number } : {}),
+  }
+}
+
 export function vlaControls({ roi, trace, noProgress }: Args): VlaControls {
   if (trace !== undefined && typeof trace !== 'boolean') throw bad('trace must be a boolean')
   if (noProgress !== undefined) {
@@ -2700,6 +2745,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       const dialog = await session.dialogOn(caller, window)
       return { ...(result !== undefined ? { result } : {}), ...(dialog ? { dialog } : {}), ...front }
     }
+    case 'desktop_note': return session.note(caller, noteOf(args))
     case 'desktop_lease': {
       const action = args.action ?? 'list'
       // A host can put several callers in one session, so a holder is listed as another caller may read it.

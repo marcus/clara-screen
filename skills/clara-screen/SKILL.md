@@ -78,6 +78,10 @@ On any `blocker` (also `error.detail.blocker`), permission prompt (`tcc_modal`),
 
 When AX lacks the text or `effect` is `unknown`, use `desktop_look` with `crop` (window points, or a look's pixels as `shot:<id>:x,y,w,h`) and `annotate: true` for refs. Aim only at `shot:<id>:x,y` of that image; a bare `point:x,y` is window points. Never convert coordinates. Look again after scrolling or change (`stale_shot`). OCR can swap 0/O and 1/l: verify codes and amounts.
 
+## Show the person
+
+`desktop_note` draws over the screen and sends no input: `say` is a subtitle, `marks` (`box`, `circle`, `arrow`) point at a target with a short `text` and a `step` number. Use it when asked to narrate, or when something is the person's to do ("Click here"). In a batch it is a step of its own. `shown: false`: they cannot see it, so say it in words too.
+
 ## Verify and finish
 
 - Delivery, batch `ok` and `effect: "unknown"` are not success. End with an `expect`, `desktop_ax` or `desktop_look` step, and inspect `unverified`.
