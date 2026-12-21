@@ -2245,7 +2245,7 @@ test('initialize negotiates a version and names the server; notifications get no
   const result = init!.result as { protocolVersion: string; capabilities: unknown; serverInfo: unknown; instructions: string }
   assert.equal(result.protocolVersion, '2024-11-05')
   assert.deepEqual(result.capabilities, { tools: { listChanged: false } })
-  assert.deepEqual(result.serverInfo, { name: 'clara-screen', version: '0.11.4' })
+  assert.deepEqual(result.serverInfo, { name: 'clara-screen', version: '0.11.5' })
   assert.match(result.instructions, /desktop_windows/)
   assert.match(result.instructions, /menubar: true.*left-side.*Window Server.*Menubar.*desktop_ax.*query/)
   const newer = await server.handle({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2099-01-01' } })
