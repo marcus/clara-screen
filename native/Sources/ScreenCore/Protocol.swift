@@ -16,19 +16,41 @@ public enum ErrorCode: String, Sendable {
 }
 
 public struct ScreenError: Error, Equatable, CustomStringConvertible {
+  /// Refusal reasons that reflect Clara Screen enforcing its documented contract (disabled controls, password
+  /// guards, out-of-view targets, modal blockers) rather than an unexpected runtime failure.
+  public static let expectedReasons: Set<String> = [
+    "disabled", "secure_field", "offscreen", "outside_window", "blocked", "no_position",
+  ]
   public let code: ErrorCode
   public let detail: String
   /// Whether the same call may work if it is sent again. A refusal that knows says so itself. nil: not said, and an
   /// act fills it in from whether input left the helper (never from the code).
   public var retryable: Bool?
+  /// Explicit override for whether this refusal is expected contract behavior rather than an unexpected failure.
+  /// When nil, `isExpected` derives it from `code` and `extra["reason"]`.
+  public var expected: Bool?
   /// More fields for the failure reply, such as typed_chars. Never the text an agent tried to type.
   public var extra: JSON
-  public init(_ code: ErrorCode, _ detail: String = "", retryable: Bool? = nil, extra: JSON = [:]) {
-    self.code = code; self.detail = detail; self.retryable = retryable; self.extra = extra
+  public init(_ code: ErrorCode, _ detail: String = "", retryable: Bool? = nil, expected: Bool? = nil, extra: JSON = [:]) {
+    self.code = code; self.detail = detail; self.retryable = retryable; self.expected = expected; self.extra = extra
+  }
+  /// True when this refusal represents Clara Screen enforcing its normal contract (user active/denied, stop/lock,
+  /// policy/grant gates, stale refs, bad requests, missing windows, disabled/secure/offscreen/blocked targets).
+  /// External refusal monitors use this attribute on the wire to avoid false-positive wakes.
+  public var isExpected: Bool {
+    if let expected { return expected }
+    if let reason = extra["reason"] as? String, Self.expectedReasons.contains(reason) { return true }
+    switch code {
+    case .notLeased, .staleRef, .staleGeneration, .minimized, .locked, .stopped,
+         .userActive, .userDenied, .hiddenApp, .noGrant, .badRequest, .noWindow:
+      return true
+    case .needsForeground, .timeout, .failed:
+      return false
+    }
   }
   public var description: String { detail.isEmpty ? code.rawValue : "\(code.rawValue): \(detail)" }
   public static func == (a: ScreenError, b: ScreenError) -> Bool {
-    a.code == b.code && a.detail == b.detail && a.retryable == b.retryable && NSDictionary(dictionary: a.extra).isEqual(to: b.extra)
+    a.code == b.code && a.detail == b.detail && a.retryable == b.retryable && a.expected == b.expected && NSDictionary(dictionary: a.extra).isEqual(to: b.extra)
   }
 }
 
@@ -153,6 +175,7 @@ public enum Wire {
   public static func failure(_ id: Any?, _ e: ScreenError) -> JSON {
     var r: JSON = e.extra
     if let retryable = e.retryable { r["retryable"] = retryable }
+    if e.isExpected { r["expected"] = true } else { r.removeValue(forKey: "expected") }
     r["id"] = id ?? NSNull(); r["ok"] = false; r["error"] = e.code.rawValue; r["detail"] = e.detail
     return r
   }

@@ -281,7 +281,7 @@ function sentInPlaceOfAuto(error: unknown, method: string, typesOver: boolean): 
   if (!(error instanceof ScreenRefusal) || error.detail?.helper !== true) return error
   const way = method === 'ax' && typesOver ? '. Method event types the value over what the field holds' : ''
   return new ScreenRefusal(error.code, `${error.message}. It was sent with method ${method} in place of auto: under auto the running helper can paste, and this caller's policy does not allow the clipboard${way}`, {
-    ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), ...(error.sent !== undefined ? { sent: error.sent } : {}), detail: { ...error.detail, pasteWithheld: true },
+    ...(error.retryable !== undefined ? { retryable: error.retryable } : {}), ...(error.sent !== undefined ? { sent: error.sent } : {}), ...(error.expected !== undefined ? { expected: error.expected } : {}), detail: { ...error.detail, pasteWithheld: true },
   })
 }
 
@@ -353,7 +353,7 @@ function heldBackAfterAWrite(error: unknown, request: Pick<ActRequest, 'act' | '
   const may = value ? 'the value may be in the field by then, and the same call writes it again'
     : 'the text may be in the field by then, so read the window before sending anything again'
   return new ScreenRefusal(error.code, `${error.message}. The running Clara Screen helper is older than sent on its refusals and says this after a write as well: ${may}`, {
-    retryable: value, sent: true, detail: error.detail,
+    retryable: value, sent: true, ...(error.expected !== undefined ? { expected: error.expected } : {}), detail: error.detail,
   })
 }
 
@@ -376,6 +376,7 @@ export function refusalFromHelper(message: HelperReply): ScreenRefusal {
     // Whether input went out before an act was refused. On the wire it is `input_sent`: a refused key sequence has
     // a count named `sent` there already, which stays in `detail`.
     ...(typeof message.input_sent === 'boolean' ? { sent: message.input_sent } : {}),
+    ...(typeof message.expected === 'boolean' ? { expected: message.expected } : {}),
     detail: {
       ...(reason !== undefined ? { reason } : {}),
       helper: true, helperCode,
@@ -1702,7 +1703,7 @@ export class HelperVlaSurface implements VlaSurface {
     } catch (error) {
       if (options.method !== 'foreground' || !(error instanceof ScreenRefusal)) throw error
       throw new ScreenRefusal(error.code, error.message, {
-        retryable: error.retryable, detail: { tookFocus: false, focusRestored: null, ...error.detail },
+        retryable: error.retryable, ...(error.expected !== undefined ? { expected: error.expected } : {}), detail: { tookFocus: false, focusRestored: null, ...error.detail },
       })
     }
     const live = (options.livePointer ?? helper.port.state().hello?.capabilities?.pointer_step === true) && options.method === 'foreground' && Boolean(options.foregroundLease)

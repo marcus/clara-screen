@@ -222,6 +222,7 @@ export function refusalWithoutTreeText(error: unknown, word: string | undefined)
   return new ScreenRefusal(error.code, held.message, {
     ...(error.retryable !== undefined ? { retryable: error.retryable } : {}),
     ...(error.sent !== undefined ? { sent: error.sent } : {}),
+    ...(error.expected !== undefined ? { expected: error.expected } : {}),
     ...(held.detail ? { detail: held.detail } : {}),
   })
 }
@@ -238,6 +239,7 @@ export function refusalWithoutDialogWords(error: unknown, word: string | undefin
   return new ScreenRefusal(error.code, held.message, {
     ...(error.retryable !== undefined ? { retryable: error.retryable } : {}),
     ...(error.sent !== undefined ? { sent: error.sent } : {}),
+    ...(error.expected !== undefined ? { expected: error.expected } : {}),
     ...(held.detail ? { detail: held.detail } : {}),
   })
 }

@@ -950,7 +950,12 @@ final class SafetyCoreTests: XCTestCase {
   func testFailuresCarryRetryableAndExtrasBesideTheUsualFields() {
     let plain = Wire.failure(1, ScreenError(.locked, "x"))
     XCTAssertNil(plain["retryable"])
-    XCTAssertEqual(Set(plain.keys), ["id", "ok", "error", "detail"])
+    XCTAssertEqual(plain["expected"] as? Bool, true)
+    XCTAssertEqual(Set(plain.keys), ["id", "ok", "error", "detail", "expected"])
+    let unexpected = Wire.failure(1, ScreenError(.failed, "x"))
+    XCTAssertNil(unexpected["retryable"])
+    XCTAssertNil(unexpected["expected"])
+    XCTAssertEqual(Set(unexpected.keys), ["id", "ok", "error", "detail"])
     let e = ScreenError(.userActive, "stopped", retryable: false, extra: ["typed_chars": 4, "error": "spoof", "ok": true])
     let f = Wire.failure(2, e)
     XCTAssertEqual(f["error"] as? String, "user_active"); XCTAssertEqual(f["detail"] as? String, "stopped")

@@ -20,7 +20,7 @@ import type { BrowserIdentity, BrowserProbe } from '../src/capabilities/cdp-brow
 import { DesktopSession, IntentRouter } from '../src/router/index.ts'
 import { AX_CANDIDATES, AX_CHOICE_ROLES, bestAxNodes, exactAxTarget } from '../src/capabilities/ax-backend.ts'
 import type { AxUnresolved } from '../src/capabilities/ax-backend.ts'
-import { ScreenRefusal } from '../src/types.ts'
+import { ScreenRefusal, isExpectedRefusal } from '../src/types.ts'
 import type { WindowInfo } from '../src/types.ts'
 import { matchMenuItems } from '../src/capabilities/ax-backend.ts'
 import { readMenuBar } from './menu-bar.ts'
@@ -6027,4 +6027,30 @@ test('oversized clipboard write stays off the socket and a subsequent request su
     port.close()
     await helper.close()
   }
+})
+
+test('refusalFromHelper propagates expected and isExpectedRefusal classifies contract refusals', () => {
+  const fromWireExpected = refusalFromHelper({ error: 'user_active', detail: 'The user is using this window', expected: true })
+  assert.equal(fromWireExpected.expected, true)
+  assert.equal(fromWireExpected.toJSON().expected, true)
+  assert.equal(isExpectedRefusal(fromWireExpected), true)
+
+  const fromWireUnexpected = refusalFromHelper({ error: 'failed', detail: 'open failed (AXError -25205)' })
+  assert.equal(fromWireUnexpected.expected, undefined)
+  assert.equal('expected' in fromWireUnexpected.toJSON(), false)
+  assert.equal(isExpectedRefusal(fromWireUnexpected), false)
+
+  const disabled = refusalFromHelper({ error: 'failed', detail: 'e101 (button "Upload") is disabled', reason: 'disabled', expected: true })
+  assert.equal(disabled.expected, true)
+  assert.equal(isExpectedRefusal(disabled), true)
+
+  const coreGuard = new ScreenRefusal('unavailable', 'disabled target', { detail: { reason: 'disabled' } })
+  assert.equal(isExpectedRefusal(coreGuard), true)
+
+  const coreUnexpected = new ScreenRefusal('needs_foreground', 'takes front', { detail: { reason: 'takes_front' } })
+  assert.equal(isExpectedRefusal(coreUnexpected), false)
+
+  const explicitFalse = new ScreenRefusal('user_active', 'override', { expected: false })
+  assert.equal(isExpectedRefusal(explicitFalse), false)
+  assert.equal(explicitFalse.toJSON().expected, false)
 })

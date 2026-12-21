@@ -26,7 +26,23 @@ export type ScreenErrorCode =
   // infrastructure
   | 'unavailable' | 'no_grant' | 'vla_unavailable' | 'decision_unavailable'
 
-export interface ScreenRefusalOptions { retryable?: boolean; sent?: boolean; detail?: Record<string, unknown> }
+export interface ScreenRefusalOptions { retryable?: boolean; sent?: boolean; expected?: boolean; detail?: Record<string, unknown> }
+
+/** Error codes that reflect Clara Screen enforcing its normal contract rather than an unexpected failure. */
+export const EXPECTED_REFUSAL_CODES: ReadonlySet<ScreenErrorCode> = new Set([
+  'busy', 'others_waiting', 'not_held', 'not_leased',
+  'stale_shot', 'stale_ref', 'stale_generation',
+  'user_active', 'minimized',
+  'stopped', 'locked',
+  'hidden_app', 'look_only', 'policy_denied', 'approval_denied', 'user_denied',
+  'no_window', 'no_shot', 'bad_point', 'bad_request', 'bad_config',
+  'dialog_open', 'no_grant',
+])
+
+/** Helper refusal reasons that reflect documented target guards rather than an unexpected failure. */
+export const EXPECTED_REFUSAL_REASONS: ReadonlySet<string> = new Set([
+  'disabled', 'secure_field', 'offscreen', 'outside_window', 'blocked', 'no_position',
+])
 
 /** A refusal: a code agents act on, a sentence for people, and details such as who holds a window. */
 export class ScreenRefusal extends Error {
@@ -39,6 +55,8 @@ export class ScreenRefusal extends Error {
    * (a read, a lease) leaves it out.
    */
   sent?: boolean
+  /** Explicit flag from the helper or caller when a refusal is expected contract behavior. */
+  readonly expected?: boolean
   readonly detail?: Record<string, unknown>
   constructor(code: ScreenErrorCode, message: string, options: ScreenRefusalOptions = {}) {
     super(message)
@@ -46,16 +64,26 @@ export class ScreenRefusal extends Error {
     this.code = code
     if (options.retryable !== undefined) this.retryable = options.retryable
     if (options.sent !== undefined) this.sent = options.sent
+    if (options.expected !== undefined) this.expected = options.expected
     if (options.detail !== undefined) this.detail = options.detail
   }
-  toJSON(): { code: ScreenErrorCode; message: string; retryable?: boolean; sent?: boolean; detail?: Record<string, unknown> } {
+  toJSON(): { code: ScreenErrorCode; message: string; retryable?: boolean; sent?: boolean; expected?: boolean; detail?: Record<string, unknown> } {
     return {
       code: this.code, message: this.message,
       ...(this.retryable !== undefined ? { retryable: this.retryable } : {}),
       ...(this.sent !== undefined ? { sent: this.sent } : {}),
+      ...(this.expected !== undefined ? { expected: this.expected } : {}),
       ...(this.detail !== undefined ? { detail: this.detail } : {}),
     }
   }
+}
+
+/** Whether a refusal is expected contract behavior (explicit flag, expected code, or expected helper reason). */
+export function isExpectedRefusal(error: ScreenRefusal): boolean {
+  if (error.expected !== undefined) return error.expected
+  const reason = typeof error.detail?.reason === 'string' ? error.detail.reason : undefined
+  if (reason && EXPECTED_REFUSAL_REASONS.has(reason)) return true
+  return EXPECTED_REFUSAL_CODES.has(error.code)
 }
 
 /** How many letters are added, dropped, changed or swapped with a neighbour to turn one word into the other. */
