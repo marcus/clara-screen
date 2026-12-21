@@ -62,7 +62,7 @@ export abstract class SessionNotes extends SessionOpen {
       ...(window !== undefined ? { window } : {}), ...(seconds !== undefined ? { seconds } : {}),
     })
     // What was said is not kept: the trail has that a note went up and over which app.
-    this.record('screen.note', caller, { actionClass: 'observe.metadata', ...(info?.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { ...(window !== undefined ? { window } : {}), say: Boolean(say), marks: placed.length } })
+    this.record('screen.note', caller, { actionClass: 'observe.metadata', ...(info?.bundle ? { bundle: info.bundle } : {}), effect: 'ok', detail: { ...(window !== undefined ? { window } : {}), say: Boolean(say), marks: placed.length, shown: reply.shown === true } })
     return {
       shown: reply.shown === true, ...(typeof reply.reason === 'string' ? { reason: reply.reason } : {}),
       ...(Array.isArray(reply.marks) && placed.length ? { marks: reply.marks as NonNullable<NoteResult['marks']> } : {}),

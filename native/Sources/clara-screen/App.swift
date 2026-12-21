@@ -197,7 +197,7 @@ final class Helper {
     case "act":
       let a = try ActRequest.parse(r)
       invalidate(a.window)
-      defer { invalidate(a.window); if a.op == .scroll { notes.scrolled(window: a.window) } }
+      defer { invalidate(a.window); if a.op == .scroll || a.action.flatMap(Semantic.parse) == .scrollTo { notes.scrolled(window: a.window) } }
       return try Clipboard().trackingChanges { try runner.act(a) }
     case "clipboard":
       guard leases.armed else { throw ScreenError(.stopped, "screen control is stopped") }
@@ -209,7 +209,9 @@ final class Helper {
         if reply["blocked_by"] != nil { throw ScreenError(.failed, "Copy intercepted") }
       }
     case "pointer_step":
-      return try runner.pointerStep(lease: r.string("lease"), window: try r.require(r.windowID("window"), "window"),
+      let window = try r.require(r.windowID("window"), "window")
+      defer { if (r.int("scroll_dy") ?? 0) != 0 { notes.scrolled(window: window) } }
+      return try runner.pointerStep(lease: r.string("lease"), window: window,
                                     x: try r.require(r.double("x"), "numeric x"), y: try r.require(r.double("y"), "numeric y"),
                                     left: try r.flag("left", default: false), right: try r.flag("right", default: false),
                                     scrollDY: r.raw["scroll_dy"] == nil ? 0 : try r.require(r.int("scroll_dy"), "integer scroll_dy"),

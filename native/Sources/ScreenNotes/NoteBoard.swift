@@ -22,8 +22,8 @@ public struct NoteMark {
   public enum Place {
     /// A rectangle in window points, good for as long as the window keeps this size and is not scrolled.
     case fixed(CGRect, size: CGSize)
-    /// An element, asked where it is while the mark is up. nil when it cannot say.
-    case live(() -> NoteSpot?)
+    /// An element, asked where it is while the mark is up. nil when it has no place, and it throws when its app gives no answer.
+    case live(() throws -> NoteSpot?)
   }
   public let kind: NoteRequest.Kind, text: String?, step: Int?, window: UInt32, place: Place
   /// The windows it may show over: its own, and a sheet or dialog of that window that holds the element.
@@ -137,7 +137,7 @@ public struct NoteBoard {
 
   public var windows: Set<UInt32> { Set(scenes.values.flatMap { $0.marks.map(\.mark.window) }) }
   /// The elements to ask, by mark. Asked by the caller, outside any lock: an app that hangs answers late.
-  public var elements: [(id: Int, ask: () -> NoteSpot?)] {
+  public var elements: [(id: Int, ask: () throws -> NoteSpot?)] {
     scenes.values.flatMap(\.marks).compactMap { p in if case .live(let ask) = p.mark.place { return (p.id, ask) }; return nil }
   }
 

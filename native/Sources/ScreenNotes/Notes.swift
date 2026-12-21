@@ -23,7 +23,7 @@ public final class Notes: @unchecked Sendable {
   private let lock = NSLock()
   private var board = NoteBoard()
   private var timer: DispatchSourceTimer?
-  private var hurry: TimeInterval = 0
+  private var hurry: TimeInterval = 0, looking = false
   private let queue = DispatchQueue(label: "clara-screen.notes", qos: .userInitiated)
   private lazy var panels = NotePanels(made: host.madePanel)
   private var ticks = 0
@@ -40,7 +40,8 @@ public final class Notes: @unchecked Sendable {
       if !board.isEmpty { start() }
       return ids
     }
-    let showing = refresh(asking: true)
+    // Only its own marks: another agent's can be on an app that hangs.
+    let showing = refresh(asking: Set(ids))
     return ids.map { showing[$0] ?? .gone }
   }
 
@@ -50,8 +51,14 @@ public final class Notes: @unchecked Sendable {
   public func scrolled(window: UInt32) { change { $0.scrolled(window: window) }; follow() }
   /// The person scrolled at a point: over which window is looked up only when marks are up.
   public func scrolled(at p: CGPoint) {
-    guard lock.withLock({ !board.windows.isEmpty }) else { return }
+    // One look at a time: a scroll is many events.
+    guard lock.withLock({ () -> Bool in
+      guard !looking, !board.windows.isEmpty else { return false }
+      looking = true
+      return true
+    }) else { return }
     queue.async { [self] in
+      lock.withLock { looking = false }
       guard let top = host.desk([]).windows.first(where: { $0.frame.contains(p) }) else { return }
       scrolled(window: top.id)
     }
@@ -60,7 +67,7 @@ public final class Notes: @unchecked Sendable {
   public func preferencesChanged() {
     if !host.visible() { clear() }
     guard lock.withLock({ !board.isEmpty }) else { return }
-    queue.async { [self] in _ = refresh(asking: false) }
+    queue.async { [self] in _ = refresh(asking: []) }
   }
 
   /// Elements are asked at every tick for a second, so that marks keep up with a scroll.
@@ -69,7 +76,7 @@ public final class Notes: @unchecked Sendable {
   private func change(_ f: (inout NoteBoard) -> Void) {
     let changed = lock.withLock { () -> Bool in let before = board.revision; f(&board); return board.revision != before }
     // Not on `queue`, which can be waiting for an app that hangs: a stop takes the notes down at once.
-    if changed { DispatchQueue.global(qos: .userInteractive).async { [self] in _ = refresh(asking: false) } }
+    if changed { DispatchQueue.global(qos: .userInteractive).async { [self] in _ = refresh(asking: []) } }
   }
 
   /// Under the lock.
@@ -84,20 +91,25 @@ public final class Notes: @unchecked Sendable {
 
   private func tick() {
     ticks += 1
+    // Everything that takes a note down comes before the refresh, which draws the board without it.
+    if ticks % 20 == 0 {
+      for w in lock.withLock({ board.windows }) where !host.exists(w) { lock.withLock { board.closed(window: w) } }
+    }
     let ask = lock.withLock { () -> Bool in
       board.expire(now: now)
       return now < hurry || ticks % 3 == 0
     }
-    _ = refresh(asking: ask)
-    if ticks % 20 == 0 {
-      for w in lock.withLock({ board.windows }) where !host.exists(w) { lock.withLock { board.closed(window: w) } }
-    }
+    _ = refresh(asking: ask ? nil : [])
     lock.withLock { if board.isEmpty { timer?.cancel(); timer = nil } }
   }
 
-  private func refresh(asking: Bool) -> [Int: NoteShowing] {
-    let elements = asking ? lock.withLock { board.elements } : []
-    let spots = Dictionary(uniqueKeysWithValues: elements.map { ($0.id, $0.ask()) })
+  /// `asking`: the marks whose elements are asked where they are, nil for all of them.
+  private func refresh(asking: Set<Int>?) -> [Int: NoteShowing] {
+    var spots: [Int: NoteSpot?] = [:]
+    for e in lock.withLock({ board.elements }) where asking?.contains(e.id) ?? true {
+      // An app that gives no answer in time leaves its mark where it was.
+      do { spots[e.id] = .some(try e.ask()) } catch { continue }
+    }
     let desk = host.desk(lock.withLock { board.windows })
     let (drawing, showing, revision) = lock.withLock { () -> (NoteDrawing, [Int: NoteShowing], Int) in
       board.found(spots, desk: desk)

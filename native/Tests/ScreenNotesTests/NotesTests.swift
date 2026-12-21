@@ -84,6 +84,35 @@ final class NotesTests: XCTestCase {
     XCTAssertEqual(state(NoteSpot(rect: spot), [(8, frame), (7, frame)]), .covered)
   }
 
+  /// The controller on a desktop without displays, so that nothing is drawn.
+  private func controller(exists: @escaping () -> Bool = { true }, looked: @escaping (Set<UInt32>) -> Void = { _ in }) -> Notes {
+    let windows = [NoteDesk.Window(id: 7, frame: frame)]
+    return Notes(host: NotesHost(desk: { looked($0); return NoteDesk(displays: DisplayMap([]), windows: exists() ? windows : []) },
+                                 exists: { _ in exists() }, visible: { true }, inRecordings: { false }, madePanel: { _ in }))
+  }
+
+  func testAClosedWindowsMarkIsDrawnAway() {
+    let lock = NSLock(), away = expectation(description: "the desktop is drawn without the mark")
+    var open = true, done = false
+    let notes = controller(exists: { lock.withLock { open } }) { named in
+      if named.isEmpty, lock.withLock({ () -> Bool in defer { done = true }; return !open && !done }) { away.fulfill() }
+    }
+    _ = notes.show(agent: pane, say: nil, marks: [fixed()], window: 7, seconds: nil)
+    lock.withLock { open = false }
+    wait(for: [away], timeout: 5)
+  }
+
+  func testAnAgentsNoteWaitsForNoOtherAgentsApp() {
+    let notes = controller(), lock = NSLock()
+    var asked = 0
+    let slow = NoteMark(kind: .box, window: 7, place: .live({ lock.withLock { asked += 1 }; return nil }))
+    _ = notes.show(agent: other, say: nil, marks: [slow], window: 7, seconds: nil)
+    XCTAssertEqual(lock.withLock { asked }, 1)
+    _ = notes.show(agent: pane, say: "Hello", marks: nil, window: nil, seconds: nil)
+    XCTAssertEqual(lock.withLock { asked }, 1)
+    notes.clear()
+  }
+
   func testAClickOnTheTargetTakesTheMarkDown() {
     var b = NoteBoard()
     let point = NoteMark(kind: .arrow, window: 7, place: .fixed(CGRect(x: 300, y: 300, width: 0, height: 0), size: frame.size))

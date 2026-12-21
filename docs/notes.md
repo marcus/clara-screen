@@ -28,7 +28,8 @@ A new subtitle replaces the caller's last one, and new marks replace its last ma
 
 - It moves with its window. A mark on a ref or a name also moves with the element as the window scrolls.
 - It is hidden while its target is covered, scrolled out of view, minimized or on another Space, and comes back after.
-- A mark on a point or a region goes when the window is scrolled or resized, since it would point at something else.
+- A mark on a point or a region goes when the window is resized, or scrolled by an agent, a wheel or a trackpad, since it would point at something else. Scrolling with the keyboard or by dragging the scroll bar is not noticed: use a ref or a name where that matters.
+- While the app gives no answer, a mark on a ref or a name stays where it last was in the window.
 - It goes when the person clicks its target.
 - The stop key and the button that stops one agent take notes down at once. Ending a session does not: a note often outlives the command that made it, and goes when its time is up.
 
