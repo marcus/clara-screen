@@ -822,6 +822,26 @@ enum AX {
     return WindowMatch.sheetHost(backing: backing, parent: parent, frame: frame, windows: siblings)
   }
 
+  /// Verify live that `e` sits inside a child-window dialog currently attached inside `w`'s own accessibility tree.
+  static func attachedDialogIn(_ e: AXUIElement, host w: WindowInfo) -> Bool {
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(e, &pid) == .success, pid == w.pid else { return false }
+    guard let hostRoot = window(pid: w.pid, id: w.id) else { return false }
+    return WindowMatch.attachedDialog(
+      element: El(e: e),
+      hostRoot: El(e: hostRoot),
+      hostWindowID: w.id,
+      parent: { element(attr($0.e, kAXParentAttribute)).map(El.init) },
+      role: {
+        guard let values = copyAttributes($0.e, roleAttrs, roleNames), values.count == 2,
+              let r = values[0] as? String else { return nil }
+        return (r, values[1] as? String ?? "")
+      },
+      windowID: { windowID($0.e) },
+      children: { children($0.e).map(El.init) }
+    )
+  }
+
   private static func findWindow(pid: pid_t, id: UInt32, matching w: WindowInfo?) -> AXUIElement? {
     let a = app(pid)
     let wins = attr(a, kAXWindowsAttribute) as? [AXUIElement] ?? []

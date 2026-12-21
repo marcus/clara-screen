@@ -430,6 +430,12 @@ final class FakeMac: Platform {
   var sheetHostID: UInt32?
   var sheetHostReads = 0
   func sheetHost(_ e: String) -> UInt32? { sheetHostReads += 1; return sheetHostID }
+  var attachedDialogs: [String: Set<UInt32>] = [:]
+  var attachedDialogReads = 0
+  func attachedDialogIn(_ e: String, host w: WindowInfo) -> Bool {
+    attachedDialogReads += 1
+    return attachedDialogs[e]?.contains(w.id) == true
+  }
   func elementWindowIDs(_ e: String) -> Set<UInt32> { elementWindowSets[e] ?? elementWindows[e].map { [$0] } ?? [] }
   /// The app's focused element; nil when it cannot be read.
   var focused: String?

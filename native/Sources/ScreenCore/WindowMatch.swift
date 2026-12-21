@@ -139,6 +139,79 @@ public enum WindowMatch {
     let titled = open.filter { $0.element.title == title }
     return titled.count == 1 ? titled[0].offset : nil
   }
+
+  /// Whether `element` sits inside a dialog surface (`AXTree.isDialog`) that is currently attached
+  /// inside `hostRoot`'s own live accessibility tree (outside web content).
+  ///
+  /// Chromium Views (Chrome, Electron) exposes tab-modal dialogs (`window.alert`, `window.confirm`,
+  /// `window.prompt`) as an `AXGroup` with subrole `AXApplicationDialog` directly in the parent
+  /// browser window's `AXChildren`, while upward `AXParent` and `AXWindow` point only to the
+  /// dialog's own child `AXWindow` (`AXUnknown`) and then `AXApplication`. Because the downward
+  /// tree read emits refs for those controls under the host window, liveness checks verify live
+  /// that the element's enclosing dialog is still attached under `hostRoot`.
+  public static func attachedDialog<E: Hashable>(
+    element: E,
+    hostRoot: E,
+    hostWindowID: UInt32,
+    parent: (E) -> E?,
+    role: (E) -> (role: String, subrole: String)?,
+    windowID: (E) -> UInt32?,
+    children: (E) -> [E]
+  ) -> Bool {
+    // 1. Walk up from `element` to its enclosing dialog surface. Stop at any web area, menu,
+    //    popover, application, or non-dialog window so an ordinary element of another window
+    //    (or an ARIA dialog inside another window's web page) is never accepted.
+    var cur: E? = element
+    var seenUp: Set<E> = []
+    var dialog: E?
+    for _ in 0..<32 {
+      guard let e = cur, seenUp.insert(e).inserted else { break }
+      guard let rs = role(e) else { return false }
+      if rs.role == "AXWebArea" || rs.role == "AXApplication"
+        || rs.role == "AXMenu" || rs.role == "AXMenuItem" || rs.role == "AXMenuBar"
+        || rs.role == "AXPopover" || rs.subrole == "AXPopover" {
+        return false
+      }
+      if AXTree.isDialog(NodeInfo(role: rs.role, subrole: rs.subrole)) {
+        dialog = e
+        break
+      }
+      if rs.role == "AXWindow" { return false }
+      cur = parent(e)
+    }
+    guard let dialog else { return false }
+    // Verify the dialog itself is not inside a web area.
+    var above: E? = parent(dialog)
+    for _ in 0..<16 {
+      guard let e = above, seenUp.insert(e).inserted else { break }
+      guard let rs = role(e) else { break }
+      if rs.role == "AXWebArea" { return false }
+      if rs.role == "AXWindow" || rs.role == "AXApplication" { break }
+      above = parent(e)
+    }
+    let dialogWid = windowID(dialog)
+    // 2. Bounded shallow BFS downward from `hostRoot` (never descending into web content,
+    //    menus, scrollable containers, tab strips, or unrelated windows) to confirm `dialog`
+    //    is live in `hostRoot`'s tree right now.
+    let skipDescend: Set<String> = [
+      "AXWebArea", "AXMenu", "AXMenuBar", "AXScrollArea", "AXTable", "AXOutline", "AXList", "AXBrowser", "AXTabGroup",
+    ]
+    var seenDown: Set<E> = [hostRoot]
+    var queue: [(e: E, depth: Int)] = [(hostRoot, 0)]
+    var head = 0
+    while head < queue.count, head < 64 {
+      let (node, depth) = queue[head]; head += 1
+      guard depth < 6 else { continue }
+      for child in children(node).prefix(48) {
+        if child == dialog { return true }
+        guard seenDown.count < 64, seenDown.insert(child).inserted else { continue }
+        if let wid = windowID(child), wid != hostWindowID, wid != dialogWid { continue }
+        guard let rs = role(child), !skipDescend.contains(rs.role) else { continue }
+        queue.append((child, depth + 1))
+      }
+    }
+    return false
+  }
 }
 
 /// The optional `app` filter of the `windows` op: a trimmed, case-insensitive substring of an app's name, its bundle

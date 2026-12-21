@@ -53,7 +53,7 @@ extension Runner {
       try checkTime()
       if let pid = platform.elementPid(element), pid != w.pid { throw ScreenError(.staleRef, "different element owner") }
       let windows = platform.elementWindowIDs(element)
-      if !w.systemChrome && !windows.isEmpty && !windows.contains(w.id) && platform.sheetHost(element) != w.id {
+      if !belongsToWindow(element, windowIDs: windows, in: w) {
         throw ScreenError(.staleRef, "different target window")
       }
       let label = try metadata(node.secure ? "" : AXTree.displayLabel(node))

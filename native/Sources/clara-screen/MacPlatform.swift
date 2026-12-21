@@ -218,6 +218,9 @@ final class MacPlatform: Platform {
     guard case .element(let surface) = surface(of: e) else { return nil }
     return AX.sheetHost(surface)
   }
+  func attachedDialogIn(_ e: El, host w: WindowInfo) -> Bool {
+    AX.attachedDialogIn(e.e, host: w)
+  }
   func focusedElement(pid: Int32) -> El? { AX.focusedElement(pid: pid).map(El.init) }
   /// The same read with its error kept: only an app that answers that it has no focused element names nothing, and
   /// a timeout or any other failure is unread (FocusReading.read).

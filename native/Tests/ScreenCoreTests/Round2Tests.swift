@@ -334,6 +334,116 @@ final class SheetRefTests: XCTestCase {
     XCTAssertEqual(One().elementWindowIDs("unknown"), [])
     XCTAssertNil(One().focusedElement(pid: 1), "focus is unknown unless the platform reads it")
   }
+
+  func testAttachedChildDialogRefIsLiveAndDescribableOnHostWindow() throws {
+    // Chromium JS alert/confirm/prompt: element reports only its own dialog window ID (99),
+    // while its AXApplicationDialog surface is attached inside host window 7's AX tree.
+    mac.nodes["ok"] = NodeInfo(role: "AXButton", label: "OK", actions: ["AXPress"], frame: CGRect(x: 320, y: 210, width: 76, height: 36))
+    mac.elementWindowSets["ok"] = [99]
+    mac.attachedDialogs["ok"] = [7]
+
+    // Press and describe both succeed on host window 7.
+    runner.refs.observe(7, size: mac.windows[7]!.frame.size)
+    let okRef = runner.refs.ref(for: "ok", window: 7)
+    var describeReq = ActRequest(op: .click, window: 7); describeReq.target = .ref(okRef)
+    let facts = try runner.describe(describeReq)
+    XCTAssertEqual(facts["role"] as? String, "AXButton")
+    XCTAssertEqual(facts["label"] as? String, "OK")
+    XCTAssertEqual(try press("ok", window: 7, lease: "A")["method_used"] as? String, "ax")
+    XCTAssertTrue(mac.log.contains("perform ok AXPress"))
+
+    // Unrelated window 8 must still reject the dialog ref in both act and describe.
+    runner.refs.observe(8, size: mac.windows[8]!.frame.size)
+    let otherRef = runner.refs.ref(for: "ok", window: 8)
+    var badDescribe = ActRequest(op: .click, window: 8); badDescribe.target = .ref(otherRef)
+    XCTAssertEqual(code { try self.runner.describe(badDescribe) }, .staleRef)
+    XCTAssertEqual(code { try self.press("ok", window: 8, lease: "C") }, .staleRef)
+  }
+
+  func testAttachedDialogFallbackOnlyRunsWhenNormalAndSheetChecksMiss() throws {
+    _ = try press("done", window: 55, lease: "B")
+    _ = try press("done", window: 7, lease: "A")
+    XCTAssertEqual(mac.attachedDialogReads, 0)
+    mac.sheetHostID = 8
+    _ = try press("done", window: 8, lease: "C")
+    XCTAssertEqual(mac.attachedDialogReads, 0)
+  }
+
+  func testWindowMatchAttachedDialogMatchesChromiumAsymmetricTreeAndRejectsUnrelated() {
+    // Upward parents (Chromium JS dialog): ok -> box -> dialog(AXGroup/AXApplicationDialog, wid 99) -> dialogWin(AXWindow/AXUnknown, wid 99) -> app.
+    // Downward children from hostWin(wid 7): hostWin -> rootGroup(wid 7) -> [contentGroup(wid 7), dialog(wid 99)].
+    // Second browser window otherWin(wid 8): otherWin -> otherRoot(wid 8).
+    let parents: [String: String] = [
+      "ok": "box",
+      "box": "dialog",
+      "dialog": "dialogWin",
+      "dialogWin": "app",
+      "plainBtn": "otherWin",
+      "otherWin": "app",
+      "ariaBtn": "ariaDialog",
+      "ariaDialog": "webArea",
+      "webArea": "contentGroup",
+      "contentGroup": "rootGroup",
+    ]
+    let roles: [String: (String, String)] = [
+      "app": ("AXApplication", ""),
+      "hostWin": ("AXWindow", "AXStandardWindow"),
+      "rootGroup": ("AXGroup", ""),
+      "contentGroup": ("AXGroup", ""),
+      "webArea": ("AXWebArea", ""),
+      "ariaDialog": ("AXGroup", "AXApplicationDialog"),
+      "ariaBtn": ("AXButton", ""),
+      "dialogWin": ("AXWindow", "AXUnknown"),
+      "dialog": ("AXGroup", "AXApplicationDialog"),
+      "box": ("AXGroup", ""),
+      "ok": ("AXButton", ""),
+      "otherWin": ("AXWindow", "AXStandardWindow"),
+      "otherRoot": ("AXGroup", ""),
+      "plainBtn": ("AXButton", ""),
+    ]
+    let wids: [String: UInt32] = [
+      "hostWin": 7, "rootGroup": 7, "contentGroup": 7, "webArea": 7,
+      "dialogWin": 99, "dialog": 99, "box": 99, "ok": 99,
+      "otherWin": 8, "otherRoot": 8, "plainBtn": 8,
+      "ariaDialog": 99, "ariaBtn": 99,
+    ]
+    var children: [String: [String]] = [
+      "hostWin": ["rootGroup"],
+      "rootGroup": ["contentGroup", "dialog"],
+      "contentGroup": ["webArea"],
+      "webArea": ["ariaDialog"],
+      "otherWin": ["otherRoot"],
+    ]
+
+    func check(_ el: String, host: String, hostID: UInt32) -> Bool {
+      WindowMatch.attachedDialog(
+        element: el, hostRoot: host, hostWindowID: hostID,
+        parent: { parents[$0] }, role: { roles[$0] }, windowID: { wids[$0] }, children: { children[$0] ?? [] }
+      )
+    }
+
+    // Button inside Chrome JS dialog and the dialog node itself match hostWin (7).
+    XCTAssertTrue(check("ok", host: "hostWin", hostID: 7))
+    XCTAssertTrue(check("dialog", host: "hostWin", hostID: 7))
+
+    // Same dialog does NOT match unrelated browser window otherWin (8).
+    XCTAssertFalse(check("ok", host: "otherWin", hostID: 8))
+
+    // Ordinary button in another standard window (no dialog ancestor) is rejected.
+    XCTAssertFalse(check("plainBtn", host: "hostWin", hostID: 7))
+
+    // ARIA dialog inside an AXWebArea is rejected even if under hostWin.
+    XCTAssertFalse(check("ariaBtn", host: "hostWin", hostID: 7))
+
+    // Detached/closed dialog no longer in hostWin's children is rejected.
+    children["rootGroup"] = ["contentGroup"]
+    XCTAssertFalse(check("ok", host: "hostWin", hostID: 7))
+
+    // Wrapped under a child-window container of the same dialog ID still matches.
+    children["rootGroup"] = ["contentGroup", "dialogWin"]
+    children["dialogWin"] = ["dialog"]
+    XCTAssertTrue(check("ok", host: "hostWin", hostID: 7))
+  }
 }
 
 /// The least a Platform must have, for checking the protocol's own defaults.

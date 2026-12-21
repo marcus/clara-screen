@@ -287,6 +287,9 @@ public protocol Platform: AnyObject {
   func elementWindowIDs(_ e: Element) -> Set<UInt32>
   /// A separate visible host for an offscreen sheet. Only needed if the normal window IDs disagree.
   func sheetHost(_ e: Element) -> UInt32?
+  /// Whether `e` sits inside a child-window dialog currently attached inside `w`'s own live accessibility tree
+  /// (such as Chromium's JS alert/confirm/prompt dialogs). Only called when normal window-ID checks disagree.
+  func attachedDialogIn(_ e: Element, host w: WindowInfo) -> Bool
   /// The app's focused element, for telling whether a click by point moved the keyboard focus; nil when unknown.
   func focusedElement(pid: Int32) -> Element?
   /// The app's own windows on screen (ordinary ones, sheets, floating panels and dialogs), for telling whether an
@@ -466,6 +469,7 @@ public extension Platform {
   func elementWindowID(_ e: Element) -> UInt32? { nil }
   func elementWindowIDs(_ e: Element) -> Set<UInt32> { elementWindowID(e).map { [$0] } ?? [] }
   func sheetHost(_ e: Element) -> UInt32? { nil }
+  func attachedDialogIn(_ e: Element, host w: WindowInfo) -> Bool { false }
   func focusedElement(pid: Int32) -> Element? { nil }
   func focusReading(pid: Int32) -> FocusReading<Element> { focusedElement(pid: pid).map(FocusReading.named) ?? .nothing }
   func ownedElements(_ e: Element) -> [Element] { [] }
@@ -3162,8 +3166,10 @@ public final class Runner<P: Platform> {
     // is in another window is not this ref. Follows vercel-labs/agent-desktop (Apache-2.0), tree/resolve/retained_window.rs.
     // System chrome's elements sit in no accessibility window of their own, so the check has nothing to say there.
     // A sheet's element answers to the sheet's own window and to the window it is attached to: either is this ref's.
+    // A child-window dialog exposed in this window's own live AX tree (such as Chrome's JS alert/confirm/prompt)
+    // also answers to this window while it stays attached.
     let wids = w.systemChrome ? [] : platform.elementWindowIDs(entry.element)
-    if !wids.isEmpty, !wids.contains(w.id), platform.sheetHost(entry.element) != w.id {
+    if !belongsToWindow(entry.element, windowIDs: wids, in: w) {
       refs.drop(r, window: w.id)
       throw ScreenError(.staleRef, "\(r) is no longer in window \(w.id); read it again")
     }
@@ -3180,6 +3186,14 @@ public final class Runner<P: Platform> {
       throw ScreenError(.staleRef, "\(r) changed since it was read: \(changed.joined(separator: "; ")); read it again")
     }
     return (entry.element, info, wids)
+  }
+
+  /// Whether `e` belongs to `w`: directly by window number, as an offscreen-backed sheet whose host is `w`, or as a
+  /// child-window dialog currently attached inside `w`'s own live accessibility tree.
+  func belongsToWindow(_ e: P.Element, windowIDs wids: Set<UInt32>, in w: WindowInfo) -> Bool {
+    if w.systemChrome || wids.isEmpty || wids.contains(w.id) { return true }
+    if platform.sheetHost(e) == w.id { return true }
+    return platform.attachedDialogIn(e, host: w)
   }
 
   /// Whether `info` is a non-password search field in a non-Safari app. Safari's address field has
