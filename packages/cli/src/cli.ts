@@ -123,7 +123,7 @@ Commands
                                         most likely first (ja-JP, zh-Hans, ko-KR, th-TH, ar-SA): with it each
                                         line is read in the script it is detected as, which takes longer
   ax --window N [--query text] [--role r] [--exact-name s] [--within text] [--within-role r] [--menubar] [--ref e12] [--skeleton] [--full] [--offscreen] [--in web]
-     [--fresh] [--max-bytes n] [--wait-ms n] [--gone]
+     [--fresh] [--max-bytes n] [--wait-ms n] [--gone] [--loaded]
                                         --menubar reads the left-side main menu (File, Edit) of an app window.
                                         blockedBy in its answer names the dialog of the app that holds the menu
                                         commands back from the window, while one is open: act in that window first.
@@ -142,6 +142,8 @@ Commands
                                         offscreen and omitted beside gone: elements outside the view, and rows scrolled out of
                                         it, that were not read. What went may only have moved there
                                         A timeout says what is still there
+                                        --loaded holds the read until the window's page has loaded, --wait-ms at most.
+                                        loading in an answer: the page is still loading, also when that time is up
                                         --max-bytes is the budget for the text (512 to 65536)
                                         a line says the state the app reports, after disabled and focused: selected,
                                         checked (menu item), expanded or collapsed, level=2 (outline row), running (Dock)
@@ -408,7 +410,7 @@ A value follows its option or is joined to it with =. The name of an option the 
 joined, as in --query=--offscreen: after a space it is that option, and the one before it is refused for want of a value.
 `
 
-const BOOLEAN = new Set(['clear', 'types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'lines', 'no-system-chrome', 'orient', 'look', 'no-reuse', 'new-tab', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground', 'borrow-focus', 'shot', 'no-shot', 'no-ax', 'local-only'])
+const BOOLEAN = new Set(['clear', 'types', 'json', 'force', 'all', 'list', 'dry-run', 'on-screen-only', 'gone', 'loaded', 'lines', 'no-system-chrome', 'orient', 'look', 'no-reuse', 'new-tab', 'annotate', 'menubar', 'submit', 'confirm', 'foreground', 'user-active', 'user-idle', 'compact', 'pretty', 'help', 'skeleton', 'full', 'offscreen', 'fresh', 'warmup', 'trace', 'sensitive', 'activate', 'continue-on-error', 'compact-steps', 'hold-foreground', 'borrow-focus', 'shot', 'no-shot', 'no-ax', 'local-only'])
 const REPEATED = new Set(['vla-url', 'harness'])
 /** The options every command takes: the runtime's (runtimeOptionsFromArgv) and how the reply is printed. */
 const EVERYWHERE = [...RUNTIME_OPTIONS, 'pretty', 'compact', 'help']
@@ -432,7 +434,7 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
   windows: ['app', 'title-contains', 'on-screen-only', 'wait-ms', 'gone', 'lines', 'no-system-chrome', 'orient', 'look'], window: ['x', 'y', 'width', 'height', 'display', 'action'],
   open: ['app', 'url', 'no-reuse', 'new-tab', 'window', 'activate', 'timeout-ms', 'expect'], quit: ['app', 'timeout-ms'],
   look: ['window', 'out', 'annotate', 'edge', 'crop', 'quality'], 'read-text': ['window', 'crop', 'languages'],
-  ax: ['window', 'query', 'role', 'exact-name', 'within', 'within-role', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone'],
+  ax: ['window', 'query', 'role', 'exact-name', 'within', 'within-role', 'menubar', 'ref', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'max-bytes', 'wait-ms', 'gone', 'loaded'],
   intent: ['window', 'target', 'from', 'to', 'text', 'path', 'target-text', 'visual', 'container', 'strategy', 'hint', 'button', 'count', 'submit', 'direction', 'max-steps', 'step', 'timeout-ms', 'decision-threshold', 'expect', 'within', ...POINTER_MODEL],
   act: ['window', 'target', 'from', 'to', 'method', 'text', 'keys', 'name', 'dialog', 'dx', 'dy', 'unit', 'button', 'count', 'mods', 'confirm', 'sensitive', 'expect', 'settle-ms', 'borrow-focus', 'within'],
   vla: ['window', 'instruction', 'end-rule', 'foreground', 'timeout-ms', 'warmup', ...POINTER_MODEL],
@@ -631,7 +633,7 @@ export function toolCall(positional: readonly string[], flags: Parsed['flags']):
       if (flags.languages !== undefined && !languages?.length) throw new UsageError('--languages needs language names such as ja-JP,ko-KR')
       return { name: 'desktop_read_text', args: defined({ window, crop: crop === undefined ? undefined : usage(() => cropOf(crop.startsWith('{') ? json(crop, 'crop') : crop)), languages }) }
     }
-    case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), within: text(flags, 'within'), withinRole: text(flags, 'within-role'), menubar: flags.menubar, skeleton: flags.skeleton, full: flags.full, offscreen: flags.offscreen, in: text(flags, 'in'), gone: flags.gone, fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
+    case 'ax': return { name: 'desktop_ax', args: defined({ window, query: text(flags, 'query'), role: text(flags, 'role'), ref: text(flags, 'ref'), exactName: text(flags, 'exact-name'), within: text(flags, 'within'), withinRole: text(flags, 'within-role'), menubar: flags.menubar, skeleton: flags.skeleton, full: flags.full, offscreen: flags.offscreen, in: text(flags, 'in'), gone: flags.gone, loaded: flags.loaded, fresh: flags.fresh, waitMs: number(flags, 'wait-ms'), maxBytes: number(flags, 'max-bytes') }) }
     case 'intent': {
       if (!sub) throw new UsageError('intent needs a verb: click, drag, set_field, menu, scroll_until or choose')
       const path = text(flags, 'path')

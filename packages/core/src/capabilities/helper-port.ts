@@ -787,6 +787,8 @@ export interface AxTreeOptions {
   withinRole?: string
   inline?: boolean
   fresh?: boolean
+  /** Refuses a helper that cannot say whether a page is loading (`capabilities.ax_loading`): its silence would read as loaded. */
+  loaded?: boolean
   maxBytes?: number
   maxDepth?: number
   /**
@@ -856,6 +858,8 @@ export interface AxTreeReply {
   noPage?: NoPage
   /** Sanitized URL of the window's active web area, when available. */
   url?: string
+  /** The page in the window says that it is still loading. A helper whose hello lacks `capabilities.ax_loading` never says it. */
+  loading?: true
   raw: HelperReply
 }
 export interface LeaseSetOptions {
@@ -1309,6 +1313,7 @@ export class HelperClient {
       [options.full, 'ax_full_text', 'full', 'would cut long labels and values all the same. Read one element by ref for its whole text'],
       [options.offscreen, 'ax_offscreen', 'offscreen', 'would read only the visible part of the window all the same. Scroll and read again'],
       [options.in, 'ax_web_scope', 'in', 'would read the whole window all the same. Read the web area by its ref'],
+      [options.loaded, 'ax_loading', 'loaded', 'cannot say whether a page is still loading. Wait for an element of the page instead'],
       [options.within || options.withinRole, 'ax_within', 'within', 'would search the whole window instead of the requested card or dialog'],
     ]
     for (const [value, capability, name, why] of asked) {
@@ -1340,6 +1345,7 @@ export class HelperClient {
       ...(appleMenu ? { appleMenu } : {}),
       ...(noPage ? { noPage } : {}),
       ...(typeof reply.url === 'string' && reply.url ? { url: reply.url } : {}),
+      ...(reply.loading === true ? { loading: true as const } : {}),
       raw: reply,
     }
   }

@@ -1314,3 +1314,32 @@ final class WebContentActTests: XCTestCase {
     XCTAssertEqual(keysDown, 1)
   }
 }
+
+final class PageLoadingTests: XCTestCase {
+  private struct Page: AXSource {
+    var loading: Set<Int>
+    func info(_ e: Int) -> NodeInfo {
+      NodeInfo(role: e == 0 ? "AXWindow" : e < 3 ? "AXWebArea" : "AXButton", label: "n\(e)", actions: e < 3 ? [] : ["AXPress"],
+               frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+    }
+    // The page holds a button and an embedded page.
+    func children(_ e: Int) -> [Int] { e == 0 ? [1] : e == 1 ? [3, 2] : e == 2 ? [4] : [] }
+    func isLoading(_ e: Int) -> Bool { loading.contains(e) }
+  }
+  private func read(_ loading: Set<Int>, within: String? = nil) -> AXTree.Result {
+    AXTree.render(root: 0, source: Page(loading: loading), clip: nil, maxBytes: 4096, maxDepth: 40,
+                  options: AXTree.Options(within: within)) { e, _ in "e\(e)" }
+  }
+
+  func testAReadSaysThatThePageIsLoadingAndIsNotKept() {
+    XCTAssertTrue(read([1]).loading)
+    XCTAssertFalse(read([1]).cacheable)
+    XCTAssertFalse(read([]).loading)
+    XCTAssertTrue(read([]).cacheable)
+    XCTAssertTrue(read([1], within: "n1").loading)
+  }
+
+  func testAnEmbeddedPageThatLoadsDoesNotHoldThePage() {
+    XCTAssertFalse(read([2]).loading)
+  }
+}

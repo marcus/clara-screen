@@ -272,7 +272,7 @@ final class Helper {
                              // `keys_reach` is answered: whether keys sent to a window from behind would reach it.
                              "keys_reach": true,
                              "ax_window_id": AX.available, "event_tap": tap.running, "window_info": true, "window_frame": true, "clipboard": true, "pointer_step": true, "foreground_restore": true,
-                             "set_value_keys": true, "watch_launch": true, "watch_front": true, "watch_front_window": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_web_scope": true, "ax_max_ms": true,
+                             "set_value_keys": true, "watch_launch": true, "watch_front": true, "watch_front_window": true, "read_text": true, "ax_full_text": true, "ax_excerpt": true, "ax_offscreen": true, "ax_loading": true, "ax_web_scope": true, "ax_max_ms": true,
                              "ax_menubar_dialog": true, "open_url": true, "open_url_tab": true, "ax_within": true, "changes": true,
                              // The change log logs nothing an app posts while its keyboard is in a password field or
                              // cannot be read (ChangeLog.keyboard). A helper that says `changes` without this word
@@ -828,6 +828,7 @@ final class Helper {
     // bar, so a caller that follows a path of names keeps out of the same item whatever it is titled.
     if let appleMenu = res.appleMenu { reply["apple_menu"] = appleMenu }
     if let pageURL = res.pageURL { reply["url"] = pageURL }
+    if res.loading { reply["loading"] = true }
     reply.merge(beside()) { _, said in said }
     if let status, let statusShift {
       reply["status_items"] = status.items.count

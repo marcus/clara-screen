@@ -1105,6 +1105,7 @@ struct LiveAX: AXSource {
     if let s = v as? String { return s }
     return nil
   }
+  func isLoading(_ e: El) -> Bool { AX.attr(e.e, "AXLoaded") as? Bool == false }
 }
 
 /// What a live source makes of the three reads a walk asks of an element, in the order it asks them: its

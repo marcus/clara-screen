@@ -499,7 +499,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
     name: 'desktop_ax',
     description: 'Read a window as lines with refs and state (selected, checked, expanded, level=N). Visible part only: offscreen counts the rest. clipped: read by ref or full. waitMs polls for a query, role or exactName match; gone waits for none. CDP pages read without refs.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, within: { type: 'string', description: 'Scope to a card, row or dialog with this text.' }, withinRole: { type: 'string' }, within_role: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, full: { type: 'boolean' }, offscreen: { type: 'boolean' }, in: { type: 'string', enum: ['web'] }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000 }, maxBytes: { type: 'integer' },
-      gone: { type: 'boolean', description: 'With waitMs: until no match in view.' } } },
+      gone: { type: 'boolean', description: 'With waitMs: until no match in view.' }, loaded: { type: 'boolean', description: 'With waitMs: read once the page loaded, or at timeout.' } } },
   },
   {
     name: 'desktop_act',
@@ -1038,7 +1038,7 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
             // An act on a page takes none: it is the helper's act that is held to the window as it was bound.
             if (!(toPage(input) || input.act === 'dialog')) input.generation = child.generation
           }
-          if (call.tool !== 'desktop_ax' || !(input.exactName || input.query || input.role || input.gone)) delete input.waitMs
+          if (call.tool !== 'desktop_ax' || !(input.exactName || input.query || input.role || input.gone || input.loaded)) delete input.waitMs
           else input.waitMs = Math.max(0, waitBudget(input.waitMs) - (Date.now() - t0))
           // A wait that goes on in the window is counted from when the window showed. Binding it (watching that it
           // stays, then taking it) is the batch's time, not the match's, so what the line above took off for it is
@@ -2664,7 +2664,7 @@ async function runTool(runtime: Runtime, name: string, args: Args, cancelled?: A
       args = axArgs(args)
       // The caller reads these lines itself, so a search shows the part of a cut text that matched. Lookups inside the session never ask.
       const excerpt = typeof args.query === 'string' && args.query.trim() !== ''
-      return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'within', 'withinRole', 'ref', 'menubar', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'waitMs', 'gone', 'maxBytes']), ...(cancelled ? { signal: cancelled } : {}), ...(excerpt ? { excerpt } : {}) })
+      return session.ax(caller, { window: windowOf(args), ...pick(args, ['query', 'role', 'exactName', 'within', 'withinRole', 'ref', 'menubar', 'skeleton', 'full', 'offscreen', 'in', 'fresh', 'waitMs', 'gone', 'loaded', 'maxBytes']), ...(cancelled ? { signal: cancelled } : {}), ...(excerpt ? { excerpt } : {}) })
     }
     case 'desktop_act': {
       if (!ACT_KINDS.includes(args.act as never)) throw bad(`act is one of ${ACT_KINDS.join(', ')}`)

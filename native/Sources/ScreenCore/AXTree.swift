@@ -89,6 +89,8 @@ public protocol AXSource {
   func countSelectedRows(_ e: Element) -> Int?
   /// The element's URL (e.g. AXURL on an AXWebArea), when available.
   func url(_ e: Element) -> String?
+  /// Whether a web area says that its page is still loading. False where it says nothing.
+  func isLoading(_ e: Element) -> Bool
 }
 
 /// Sources that read every child at once (test fakes, menus) leave these out; collections are then read whole.
@@ -99,6 +101,7 @@ public extension AXSource {
   func countRows(_ e: Element) -> Int? { nil }
   func countSelectedRows(_ e: Element) -> Int? { nil }
   func url(_ e: Element) -> String? { nil }
+  func isLoading(_ e: Element) -> Bool { false }
   func children(_ e: Element, from index: Int, maxCount: Int) -> [Element]? { nil }
   func visibleRows(_ e: Element) -> [Element]? { nil }
   func visibleRowPage(_ e: Element) -> AXRowPage<Element>? {
@@ -228,14 +231,17 @@ public enum AXTree {
     public var webAreas: Int = 0
     /// Sanitized URL of the first web area visited during the walk, when available (userinfo stripped).
     public var pageURL: String? = nil
+    /// The first web area visited says that its page is still loading, so more may come. What a page fetches once it
+    /// has loaded is not known here, and a page can load without end.
+    public var loading = false
     /// The ref of the menu bar item a read with `Options.collapseAppleMenu` kept shut as the Apple menu, by its
     /// title or by standing first in the bar: the one its listing or its closing line tells the caller to read by
     /// ref. A caller that follows a path of names holds that item to be the Apple menu whatever it is titled. Nil
     /// when the read gave the item no ref (a skeleton, a listing the byte limit ended before it).
     public var appleMenu: String?
     /// A window that is still loading can have a root but no children. Never keep that miss for the cache TTL, nor a
-    /// read the app did not finish answering.
-    public var cacheable: Bool { refs > 0 && surfaces.isEmpty && !timedOut && unanswered == 0 }
+    /// read the app did not finish answering, nor one of a page that is still loading.
+    public var cacheable: Bool { refs > 0 && surfaces.isEmpty && !timedOut && unanswered == 0 && !loading }
   }
 
   /// How a walk lists elements. Without `query` or `role` it lists the pruned tree, indented; with either it lists every
@@ -1088,6 +1094,7 @@ public enum AXTree {
     var inWeb = false      // under a web area
     var webAreas = 0
     var pageURL: String? = nil
+    var loading = false
     var appleMenuPassed: String?   // a search passed the Apple menu by: its ref, for the line that says so
     var applePlace: S.Element?     // the first item of the menu bar the read starts at: the Apple menu, whatever its title
     var appleMenu: String?         // the ref of the item kept shut as the Apple menu, for `Result.appleMenu`
@@ -1322,6 +1329,7 @@ public enum AXTree {
       let outerWeb = inWeb
       if info.role == "AXWebArea" {
         inWeb = true
+        if webAreas == 0 { loading = source.isLoading(e) }
         webAreas += 1
         if pageURL == nil { pageURL = sanitizePageURL(source.url(e)) }
       }
@@ -1582,7 +1590,7 @@ public enum AXTree {
     return Result(text: end.text, refs: refs, truncated: truncated || menuTruncated || capNoted, visited: visited + menuVisited, uniqueRef: uniqueRef,
                   marks: marks, omitted: omitted + menuOmitted, omittedAtLeast: atLeast || capNoted, timedOut: timedOut, surfaces: surfaceList,
                   clipped: end.clipped, soleRef: end.sole ? lastRef : nil, offscreen: outsideTotal, unanswered: unanswered,
-                  webAreas: webAreas, pageURL: pageURL, appleMenu: appleMenu)
+                  webAreas: webAreas, pageURL: pageURL, loading: loading, appleMenu: appleMenu)
   }
 
   /// Roles that represent the whole window, page, or a multi-item collection rather than a single card/row/dialog.
@@ -1621,6 +1629,7 @@ public enum AXTree {
     var outside = 0
     var webAreas = 0
     var pageURL: String? = nil
+    var loading = false
     var under: [Above] = []
     var curClip = clip
 
@@ -1651,6 +1660,7 @@ public enum AXTree {
       if isSeparator(info) { return }
       let nextInWeb = inWeb || info.role == "AXWebArea"
       if info.role == "AXWebArea" {
+        if webAreas == 0 { loading = source.isLoading(e) }
         webAreas += 1
         if pageURL == nil { pageURL = sanitizePageURL(source.url(e)) }
       }
@@ -1835,7 +1845,7 @@ public enum AXTree {
     let uniqueRef = filtering && refs == 1 && !truncated && !timedOut ? matchRef : nil
     return Result(text: out, refs: refs, truncated: truncated, visited: visited, uniqueRef: uniqueRef,
                   marks: marks, omitted: omitted, timedOut: timedOut, clipped: 0, soleRef: nil,
-                  offscreen: outside, unanswered: unanswered, webAreas: webAreas, pageURL: pageURL)
+                  offscreen: outside, unanswered: unanswered, webAreas: webAreas, pageURL: pageURL, loading: loading)
   }
 
   /// Whether a read is kept to the web page in its window, from the request's `in` field: only `web` is a scope.

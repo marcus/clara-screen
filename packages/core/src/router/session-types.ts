@@ -597,6 +597,12 @@ export interface AxOptions extends AxTreeOptions {
    * stops listing it, and `offscreen` and `omitted` in the answer count what the read did not search.
    */
   gone?: boolean
+  /**
+   * With `waitMs`: read once the window's page says it has loaded. When the budget ends first, the answer is the last
+   * read, still marked `loading`. It knows of the page there now: not of a navigation that has yet to start, nor of
+   * what a page fetches after it has loaded, for which wait for an element.
+   */
+  loaded?: boolean
   /** Cancels a wait: once aborted the wait looks no more and is refused with `stopped`. A look in flight is not cut. */
   signal?: AbortSignal
 }
@@ -647,6 +653,8 @@ export interface AxResult {
    * shown to be absent.
    */
   noPage?: NoPage
+  /** The window's page says it is still loading, so what this read does not find may yet come. */
+  loading?: true
   /** The element `ref` names, or the one match of a query, role or exactName whose line is cut (at most 512 bytes of each of its texts). */
   element?: AxElement
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number

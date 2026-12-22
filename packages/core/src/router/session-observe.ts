@@ -265,9 +265,11 @@ export abstract class SessionObserve extends SessionWindows {
 
   /** A window's accessibility tree as text with refs; for a page, an outline of what can be acted on. */
   async ax(caller: Caller, options: AxOptions): Promise<AxResult> {
-    const { waitMs, gone, signal, ...query } = options
+    const { waitMs, gone, loaded, signal, ...query } = options
     const readQuery: AxTreeOptions = { ...query, agent: caller }
     if (gone !== undefined && typeof gone !== 'boolean') throw new ScreenRefusal('bad_request', 'gone must be a boolean')
+    if (loaded !== undefined && typeof loaded !== 'boolean') throw new ScreenRefusal('bad_request', 'loaded must be a boolean')
+    if (loaded) return this.axLoaded(caller, readQuery, waitMs, gone, signal)
     if (waitMs === undefined) {
       if (gone) throw new ScreenRefusal('bad_request', 'gone is a wait: give waitMs beside it, the time to wait for no match (0 looks once)')
       await this.authorize(caller, 'observe.ax', await this.windowInfo(query.window))
@@ -375,6 +377,35 @@ export abstract class SessionObserve extends SessionWindows {
   }
 
   /**
+   * A read held until the window's page says it has loaded. A page can load without end (an ad, a stream), so the end
+   * of the budget is no failure: the last read is the answer, and still says `loading`.
+   */
+  private async axLoaded(caller: Caller, query: AxTreeOptions, waitMs?: number, gone?: boolean, signal?: AbortSignal): Promise<AxResult> {
+    if (waitMs === undefined) throw new ScreenRefusal('bad_request', 'loaded is a wait: give waitMs beside it, the time to wait for the page (0 looks once)')
+    waitBudget(waitMs)
+    if (gone || query.menubar || query.ref) throw new ScreenRefusal('bad_request', `loaded waits for the page of a window: leave ${gone ? 'gone' : query.menubar ? 'menubar' : 'ref'} out`)
+    if (this.registry.cdpFor(query.window) && (query.window < 0 || !this.registry.ax)) throw new ScreenRefusal('bad_request', 'loaded waits on the accessibility tree of a native window, which a CDP page does not have')
+    const authorized = await this.windowInfo(query.window)
+    await this.authorize(caller, 'observe.ax', authorized)
+    const start = this.now()
+    const elapsed = () => Math.round(this.now() - start)
+    for (let reads = 1; ; reads++) {
+      if (signal?.aborted) throw cancelledWait({ window: query.window, reads: reads - 1, waitedMs: elapsed() })
+      const began = this.now()
+      if (reads > 1) {
+        const current = await this.windowInfo(query.window)
+        if (current.bundle !== authorized.bundle || current.pid !== authorized.pid || current.systemChrome !== authorized.systemChrome) throw new ScreenRefusal('no_window', 'The target window changed during the AX wait.')
+      }
+      const result = await this.readAx({ ...query, fresh: true, loaded: true })
+      const left = waitMs - elapsed()
+      // A page the app was only just asked for is on its way as well.
+      if (left > 0 && (result.loading || result.noPage?.retryable)) { await pause(Math.min(left, restAfter(this.now() - began)), signal); continue }
+      this.recordSeenRefs(caller, query.window, result.text)
+      return { ...result, reads, waitedMs: elapsed() }
+    }
+  }
+
+  /**
    * Whether a window has closed, by a fresh look past the cache. Only the helper saying there is no such window, or
    * a list of its own without it, counts. Any other refusal is thrown: it is not an answer.
    */
@@ -426,7 +457,7 @@ export abstract class SessionObserve extends SessionWindows {
       ...(reply.generation !== undefined ? { generation: reply.generation } : {}), ...(reply.uniqueRef ? { uniqueRef: reply.uniqueRef } : {}),
       // The dialog a read of the menu bar names: a caller that presses a command by its ref has it from here.
       ...(reply.blockedBy ? { blockedBy: reply.blockedBy } : {}),
-      ...(reply.url ? { url: reply.url } : {}),
+      ...(reply.url ? { url: reply.url } : {}), ...(reply.loading ? { loading: true } : {}),
     }
   }
 

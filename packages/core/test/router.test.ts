@@ -5181,12 +5181,12 @@ test('a read of a browser window without its page says why in its result, and is
 /**
  * A browser's window whose page comes and goes in what the helper reads. `run` scripts the reads that follow, one
  * entry for each and the last for every read after it: `button`, the page is in the tree and holds a `Send order`
- * button; `noPage`, the page is not in it and the helper says why. The toolbar's `Back` button is in every read.
+ * button; `loading`, the page says it is still loading; `noPage`, the page is not in it and the helper says why. The toolbar's `Back` button is in every read.
  */
 function browserRig(options: Parameters<typeof sessionFor>[0] = {}) {
   const rig = sessionFor(options)
   const toolbar = 'e2 AXButton "Back" press @6,46 34×34'
-  type Read = { button?: true; noPage?: Record<string, unknown> }
+  type Read = { button?: true; loading?: true; noPage?: Record<string, unknown> }
   let script: Read[] = [{}], at = 0
   const now = (): Read => script[Math.min(at, script.length - 1)]!
   // A read of the page alone (`in: "web"`) leaves the toolbar out, as the helper does.
@@ -5195,9 +5195,9 @@ function browserRig(options: Parameters<typeof sessionFor>[0] = {}) {
   rig.desktop.request = async (op, fields) => {
     const reply = await request(op, fields)
     if (op !== 'ax_tree') return reply
-    const { noPage } = now()
+    const { noPage, loading } = now()
     at++
-    return noPage ? { ...reply, no_page: noPage } : reply
+    return { ...reply, ...(noPage ? { no_page: noPage } : {}), ...(loading ? { loading } : {}) }
   }
   return { ...rig, toolbar, run: (reads: Read[]) => { script = reads; at = 0 } }
 }
@@ -5205,6 +5205,27 @@ function browserRig(options: Parameters<typeof sessionFor>[0] = {}) {
 const PAGE_ASKED = { reason: 'page_asked', retryable: true }
 const PAGE_HIDDEN = { reason: 'page_hidden', retryable: false, occludedBy: [NOTES] }
 const PAGE_HIDDEN_RAW = { reason: 'page_hidden', retryable: false, occluded_by: [NOTES] }
+
+test('a loaded wait reads until the page has loaded, and a page that never does is answered as it stands', async () => {
+  const { session, desktop, run } = browserRig()
+  // A helper from before the word says nothing of loading, which would read as loaded.
+  await assert.rejects(session.ax(alice, { window: MAIL, loaded: true, waitMs: 0 }), (e: any) => e.code === 'unavailable' && e.detail.reason === 'loaded_unsupported')
+  desktop.hello = { ...desktop.hello, capabilities: { ...(desktop.hello.capabilities as object), ax_loading: true } }
+  run([{ noPage: PAGE_ASKED }, { loading: true }, { loading: true, button: true }, { button: true }])
+  const loaded = await session.ax(alice, { window: MAIL, loaded: true, waitMs: 5000 })
+  assert.deepEqual([loaded.reads, loaded.refs, 'loading' in loaded, 'noPage' in loaded], [4, 2, false, false])
+  // Time is up: the last read is the answer, and says that more may come. A plain read says so too.
+  run([{ loading: true }])
+  const still = await session.ax(alice, { window: MAIL, loaded: true, waitMs: 0 })
+  assert.deepEqual([still.loading, still.reads, still.refs], [true, 1, 1])
+  assert.equal((await session.ax(alice, { window: MAIL, fresh: true })).loading, true)
+  // A page that is hidden does not come, so it is not waited for.
+  run([{ noPage: PAGE_HIDDEN_RAW }])
+  assert.equal((await session.ax(alice, { window: MAIL, loaded: true, waitMs: 5000 })).reads, 1)
+  for (const bad of [{}, { waitMs: 0, gone: true }, { waitMs: 0, ref: 'e2' }, { waitMs: 0, menubar: true }]) {
+    await assert.rejects(session.ax(alice, { window: MAIL, loaded: true, ...bad }), (e: any) => e.code === 'bad_request')
+  }
+})
 
 test('a browser window read without its page shows nothing gone: a gone wait goes on, and ends by saying why it cannot tell', async () => {
   const { session, run } = browserRig()
