@@ -1791,6 +1791,12 @@ public final class Runner<P: Platform> {
       if !named, stillSameTarget { try refuseKeysPastField(target.element, before: before, text: text, selected: target.selected, in: w, d) }
       if stillSameTarget {
         var after = platform.value(target.element)
+        // An app can be a long way behind the keys of a long text. What it has still to take in is not lost.
+        if d.typed > 0 {
+          after = try waitForRest(target.element, now: after, start: start, a, foreground, app: w.app) {
+            TypedReadback.arriving(before: before, typed: text, now: $0, selected: target.selected)
+          }
+        }
         func unchanged() -> Bool { after.map { Self.sameText($0, before) } ?? false }
         let over = TypedReadback.typedOver(before: before, typed: text, selected: target.selected)
         let mirrors = mirrorsTyping(target.element, elementInfo)
@@ -4312,6 +4318,34 @@ public final class Runner<P: Platform> {
     return nil
   }
 
+  /// Waits for an app that is still taking in the keys of a text: the field reads as if only the start of the text
+  /// had been typed (`arriving`). A web editor can take a key more slowly than the keys are sent, and was seen 600
+  /// characters behind at the end of a text of 2,000. The wait goes on while the field grows. It ends when nothing
+  /// has come for two seconds, and the caller judges what the field holds then. A field that still grows after
+  /// fifteen seconds is refused: keys are on their way, so nothing may be written or submitted on top of them.
+  private func waitForRest(_ e: P.Element, now first: String?, start: Date, _ a: ActRequest, _ foreground: Bool, app: String,
+                           arriving: (String) -> Bool) throws -> String? {
+    guard var last = first, arriving(last) else { return first }
+    let began = now()
+    var still = 0
+    for _ in 0..<150 {
+      if still >= 20 { return last }
+      if now().timeIntervalSince(began) >= 15 { break }
+      try holdTheWrite(start, a, foreground, behind: Self.stillArriving(app))
+      platform.pause(0.1)
+      guard let value = platform.value(e), value != last else { still += 1; continue }
+      last = value
+      still = 0
+      if !arriving(value) { return value }
+    }
+    throw ScreenError(.failed, Self.stillArriving(app), retryable: false,
+                      extra: ["reason": "delivery_unknown", "typed_length": Self.normalizeLineEnds(a.text ?? "").count,
+                              "actual_length": Self.normalizeLineEnds(last).count])
+  }
+  static func stillArriving(_ app: String) -> String {
+    "All the keys were sent and \(app) is still taking them in, so wait and read the field before sending anything more"
+  }
+
   /// The text control a `type` goes into, with what it held and what was selected in it before anything was sent.
   typealias TypeTarget = (element: P.Element, role: String, before: String?, selected: String?)
 
@@ -5187,6 +5221,10 @@ public final class Runner<P: Platform> {
     extra["fallback"] = repair ? "events" : nil
     // A Tab or a Return moves on from the field, so its value says nothing then.
     if movesFocus { return (plain, .unreadable) }
+    // The keys replace what the field held, so a field still taking them in holds the start of the text.
+    _ = try waitForRest(e, now: platform.value(e), start: start, a, foreground, app: w.app) {
+      TypedReadback.arriving(before: "", typed: text, now: $0, selected: nil)
+    }
     let verdict = readValue(e, info, wanted: text, since: held, looks: 10)
     if verdict == .ignored { throw unseen(afterText: true) }
     return try settle(verdict, method: plain)

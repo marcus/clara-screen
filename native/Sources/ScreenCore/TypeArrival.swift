@@ -234,6 +234,18 @@ public enum TypedReadback: Equatable {
     return (first...last).contains { at in now[at..<(at + text.count)].elementsEqual(text) }
   }
 
+  /// Whether `now` is what the field would hold if only the start of `typed` had been typed so far: at the caret,
+  /// over the selection, or in place of all it held. The rest may be on its way, or lost.
+  public static func arriving(before: String, typed: String, now: String, selected: String?) -> Bool {
+    let was = loose(before).utf16.count, text = Array(loose(typed).utf16), length = loose(now).utf16.count
+    let kept = [was, was - loose(selected ?? "").utf16.count, 0]
+    return kept.contains { left in
+      let came = length - left
+      guard came > 0, came < text.count else { return false }
+      return accounts(before: before, typed: String(decoding: text[..<came], as: UTF16.self), after: now)
+    }
+  }
+
   /// Whether keys that left a field reading as it did before can still have arrived. Only by going over a
   /// selection that already was the text. `selected` is the field's selected text as read before the keys; nil
   /// when it could not be read, and then only a field that holds exactly the text (all of it selected and typed

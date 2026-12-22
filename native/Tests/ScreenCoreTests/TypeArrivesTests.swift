@@ -1731,6 +1731,76 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertEqual(try act(.type, ref("area")) { $0.text = "abc" }["effect"] as? String, "changed")
   }
 
+  /// A field that takes the keys in more slowly than they are sent: `behind` characters are still to come when the
+  /// last key has gone, and one comes at every `every`th pause after it.
+  private func lateField(_ id: String, _ text: String, behind: Int, every: Int = 1, stopAt: Int? = nil) {
+    var sent = 0, shown = 0, pauses = 0
+    mac.onPost = { [unowned self] e in
+      guard case .key(let k) = e, k.down, k.unicode != nil else { return }
+      sent += 1
+      if sent <= text.count - behind { shown = sent; self.mac.values[id] = String(text.prefix(shown)) }
+    }
+    mac.onPause = { [unowned self] in
+      guard sent == text.count, shown < stopAt ?? text.count else { return }
+      pauses += 1
+      if pauses % every == 0 { shown += 1; self.mac.values[id] = String(text.prefix(shown)) }
+    }
+  }
+
+  func testAFieldStillTakingInTheKeysIsWaitedForAndNeverRepaired() throws {
+    let text = "the cat walks across the studio floor"
+    mac.selectionResult = .ok
+    for (id, before) in [("area", " "), ("area", ""), ("field", "")] {
+      mac.values[id] = before
+      mac.focused = id
+      lateField(id, text, behind: 25, every: 3)
+      let r = try act(.type, ref(id)) { $0.text = text }
+      XCTAssertEqual(r["effect"] as? String, "changed", id)
+      XCTAssertNil(r["repaired"], id)
+      XCTAssertEqual(mac.values[id], text, id)
+    }
+    // A set_value that goes by keys is read the same way.
+    mac.values["field"] = ""
+    lateField("field", text, behind: 25, every: 3)
+    let set = try act(.setValue, ref("field")) { $0.text = text; $0.method = .event }
+    XCTAssertEqual(set["method_used"] as? String, "event")
+    XCTAssertEqual(mac.values["field"], text)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") }, "a repair would land under the keys still to come")
+  }
+
+  func testAFieldThatStopsShortIsAMismatchAndOneStillGrowingIsNotJudged() throws {
+    let text = String(repeating: "harbour light ", count: 30)
+    mac.values["area"] = " "
+    mac.focused = "area"
+    lateField("area", text, behind: 60, stopAt: text.count - 40)
+    let short = error { try self.act(.type, self.ref("area")) { $0.text = text } }
+    XCTAssertEqual(short?.extra["reason"] as? String, "value_mismatch", "nothing came for two seconds: the rest is lost")
+    XCTAssertEqual(short?.extra["actual_length"] as? Int, text.count - 40)
+
+    mac.values["area"] = ""
+    mac.selectionResult = .ok
+    lateField("area", text, behind: 300)
+    let growing = error { try self.act(.type, self.ref("area")) { $0.text = text; $0.confirm = true } }
+    XCTAssertEqual(growing?.extra["reason"] as? String, "delivery_unknown")
+    XCTAssertEqual(growing?.retryable, false)
+    XCTAssertFalse(growing?.detail.contains("harbour") ?? true, "never the text")
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") })
+    XCTAssertFalse(mac.posted.contains { if case .key(let k) = $0 { return k.keyCode == 36 }; return false }, "nothing is submitted")
+  }
+
+  func testArrivingIsTheStartOfTheTextWhereItWasTyped() {
+    func arriving(_ before: String, _ typed: String, _ now: String, _ selected: String? = nil) -> Bool {
+      TypedReadback.arriving(before: before, typed: typed, now: now, selected: selected)
+    }
+    XCTAssertTrue(arriving("", "harbour", "harb"))
+    XCTAssertTrue(arriving(" ", "harbour", "harb"))
+    XCTAssertTrue(arriving("To: ", "harbour", "To: harb"))
+    XCTAssertTrue(arriving("a [x] b", "harbour", "a harb b", "[x]"))
+    XCTAssertFalse(arriving("", "harbour", "harbour"), "all of it is there")
+    XCTAssertFalse(arriving("", "harbour", ""), "none of it is")
+    XCTAssertFalse(arriving("", "harbour", "hrb"), "a key was lost on the way")
+  }
+
   /// A composer text area can expose a space as its empty value. Same-length character mutation during background
   /// event typing (such as space/period substitution) must fail with value_mismatch instead of returning changed.
   func testBlankWhitespaceTextAreaDetectsSameLengthMutationWithoutRepairOrSubmit() throws {
