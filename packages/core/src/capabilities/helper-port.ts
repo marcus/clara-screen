@@ -787,7 +787,7 @@ export interface AxTreeOptions {
   withinRole?: string
   inline?: boolean
   fresh?: boolean
-  /** Refuses a helper that cannot say whether a page is loading (`capabilities.ax_loading`): its silence would read as loaded. */
+  /** Refuses a helper that cannot say whether a page is loading (`capabilities.ax_loading`): the wait would spend its whole budget on it. */
   loaded?: boolean
   maxBytes?: number
   maxDepth?: number

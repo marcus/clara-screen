@@ -1151,12 +1151,12 @@ struct LiveReads<Element: Hashable> {
     guard let lists else { left(e); return false }
     return lists
   }
-  /// An element's children, none where the app did not answer.
   /// A page too busy to say whether it has loaded is not one that has.
   func isLoading(_ e: Element, loaded: Bool?, answered: Bool) -> Bool? {
     if !answered { left(e) }
     return loaded.map { !$0 }
   }
+  /// An element's children, none where the app did not answer.
   func children<Child>(_ e: Element, _ read: (elements: [Child], answered: Bool)) -> [Child] {
     if !read.answered { left(e) }
     return read.elements

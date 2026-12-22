@@ -5208,7 +5208,7 @@ const PAGE_HIDDEN_RAW = { reason: 'page_hidden', retryable: false, occluded_by: 
 
 test('a loaded wait reads until the page has loaded, and a page that never does is answered as it stands', async () => {
   const { session, desktop, run } = browserRig()
-  // A helper from before the word says nothing of loading, which would read as loaded.
+  // A helper from before the word says nothing of loading, so the wait could only run out.
   await assert.rejects(session.ax(alice, { window: MAIL, loaded: true, waitMs: 0 }), (e: any) => e.code === 'unavailable' && e.detail.reason === 'loaded_unsupported')
   desktop.hello = { ...desktop.hello, capabilities: { ...(desktop.hello.capabilities as object), ax_loading: true } }
   run([{ noPage: PAGE_ASKED }, { loading: true }, { unanswered: 1 }, { loading: false, unanswered: 1, button: true }])
