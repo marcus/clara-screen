@@ -1120,7 +1120,7 @@ test('a text that goes by keys is waited for as long as its keys may take: at 5 
     // it ends, and 6,000 are not. The helper has sent the last key by then, and the caller is told that nobody knows.
     assert.equal(await after(await begin(port.request('act', typed(5_999))), 29_996), 'answered')
     assert.equal(await after(await begin(port.request('act', typed(6_000))), 30_000), lost(30))
-    // The same text through the client: the wait is 30 s and 12 ms a character, so the answer is the helper's.
+    // The same text through the client: the wait is 30 s and 15 ms a character, so the answer is the helper's.
     assert.equal(await after(await begin(client.act(typed(6_000))), 30_001), 'answered')
     // 10,000 characters are the most the helper takes in one act.
     assert.equal(await after(await begin(client.act(typed(10_000))), 50_001), 'answered')
@@ -1129,12 +1129,12 @@ test('a text that goes by keys is waited for as long as its keys may take: at 5 
     assert.equal(await after(await begin(client.act({ act: 'set_value', window: 7, target: { ref: 'e5' }, text: 'x'.repeat(10_000), paste: false })), 50_001), 'answered')
     // A helper that does not answer is given up on once the keys have had their time, and not a millisecond before.
     const silent = await begin(client.act(typed(6_000, 'quiet')))
-    assert.equal(await after(silent, 101_999), undefined)
-    assert.equal(await after(silent, 1), lost(102))
+    assert.equal(await after(silent, 119_999), undefined)
+    assert.equal(await after(silent, 1), lost(120))
   } finally { port.close(); await helper.close() }
 })
 
-test('the wait and the lease of an act cover its keys: 12 ms a character and 60 ms more for a Tab or a Return, for an act that can type', async () => {
+test('the wait and the lease of an act cover its keys: 15 ms a character and 60 ms more for a Tab or a Return, for an act that can type', async () => {
   // A port that remembers how long each act was to be waited for. None: the wait every request has.
   class Timed extends MemoryHelper {
     waits: (number | undefined)[] = []
@@ -1154,33 +1154,33 @@ test('the wait and the lease of an act cover its keys: 12 ms a character and 60 
   // An act that types nothing has the wait it had, and nobody is asked about its lease.
   assert.deepEqual([await wait({ ...field, act: 'press' }), await wait({ ...field, act: 'keys', keys: ['cmd+a'] }), await wait({ ...field, act: 'type', text: '' }), kept], [undefined, undefined, undefined, []])
   // A text: by its length, whatever is in it, and by the Tabs and Returns in it. A line ending of two characters is one Return.
-  assert.equal(await wait({ ...field, act: 'type', text: 'Hello' }), 30_060)
-  assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(6_000), method: 'event' }), 102_000)
-  assert.equal(await wait({ ...field, act: 'type', text: 'a\tb\r\nc\n' }), 30_000 + 7 * 12 + 3 * 60)
+  assert.equal(await wait({ ...field, act: 'type', text: 'Hello' }), 30_075)
+  assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(6_000), method: 'event' }), 120_000)
+  assert.equal(await wait({ ...field, act: 'type', text: 'a\tb\r\nc\n' }), 30_000 + 7 * 15 + 3 * 60)
   // The lease is asked about before the act goes, with the time of the keys, and whether the act goes in front.
-  assert.deepEqual(kept, [['L1', 60, false, 3], ['L1', 72_000, false, 4], ['L1', 264, false, 5]])
+  assert.deepEqual(kept, [['L1', 75, false, 3], ['L1', 90_000, false, 4], ['L1', 285, false, 5]])
   kept.length = 0
-  assert.equal(await wait({ ...field, act: 'type', text: 'Hello', method: 'foreground' }), 30_060)
-  assert.deepEqual(kept, [['L1', 60, true, 6]])
+  assert.equal(await wait({ ...field, act: 'type', text: 'Hello', method: 'foreground' }), 30_075)
+  assert.deepEqual(kept, [['L1', 75, true, 6]])
   // A value can go by keys under every method but ax, the plain write, which sends none.
   for (const method of [undefined, 'auto', 'event', 'foreground'] as const) {
-    assert.equal(await wait({ ...field, act: 'set_value', text: 'x'.repeat(6_000), ...(method ? { method } : {}) }), 102_000, String(method))
+    assert.equal(await wait({ ...field, act: 'set_value', text: 'x'.repeat(6_000), ...(method ? { method } : {}) }), 120_000, String(method))
   }
   assert.equal(await wait({ ...field, act: 'set_value', text: 'x'.repeat(6_000), method: 'ax' }), undefined)
   // So does a text under it: accessibility puts it in at once.
   assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(6_000), method: 'ax' }), undefined)
   // Ten minutes of keys at most. Within the 10,000 characters the helper takes in one act, only a text of Tabs and Returns comes to that.
-  assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(10_000) }), 30_000 + 120_000)
+  assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(10_000) }), 30_000 + 150_000)
   assert.equal(await wait({ ...field, act: 'type', text: '\n'.repeat(10_000) }), 30_000 + 600_000)
   // A helper from before `paste: false` gets a value as the plain write: no key, and the wait it had.
   port.hello = { ...port.hello, capabilities: { skylight_post: true, set_value_keys: true } }
   assert.equal(await wait({ ...field, act: 'set_value', text: 'x'.repeat(6_000), paste: false }), undefined)
-  assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(6_000), paste: false }), 102_000)
+  assert.equal(await wait({ ...field, act: 'type', text: 'x'.repeat(6_000), paste: false }), 120_000)
   // A wait the caller of the client names is the wait, and an act that names no lease asks nobody.
   kept.length = 0
   assert.equal(await wait({ ...field, act: 'type', text: 'Hello' }, 1_234), 1_234)
-  assert.equal(await wait({ window: 11, act: 'type', text: 'Hello' }), 30_060)
-  assert.deepEqual(kept.map(k => k.slice(0, 3)), [['L1', 60, false]])
+  assert.equal(await wait({ window: 11, act: 'type', text: 'Hello' }), 30_075)
+  assert.deepEqual(kept.map(k => k.slice(0, 3)), [['L1', 75, false]])
   // A lease that cannot be made to last ends the act before it is sent.
   client.keepLease = async () => { throw new ScreenRefusal('not_held', 'the lease ended before the helper could grant it') }
   const acts = port.of('act').length

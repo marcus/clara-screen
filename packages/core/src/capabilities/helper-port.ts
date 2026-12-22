@@ -22,17 +22,17 @@ const REQUEST_MS = 30_000
 /** A foreground lease may wait for a person to answer the handoff prompt, which the helper gives a minute. */
 export const FOREGROUND_LEASE_MS = 65_000
 /**
- * What the keys of a typed text are given for each character, on top of the wait every request has. By its source
- * the helper types a character in 5 ms (it waits 1 ms after the key goes down and 4 ms after it comes up) and looks
- * at the window once in eight characters, which comes to about 6 ms with the app's answers. This is twice that, so
- * a busy Mac and an app that is slow to answer a look fit in it.
+ * What the keys of a typed text are given for each character, on top of the wait every request has. The helper waits
+ * 5 ms for a character and looks at the window once in eight, and a text of 2,000 characters in Safari was measured
+ * at 13 ms a character. An app that is still taking the keys in is given up to 15 s more, out of the wait every
+ * request has.
  */
-const KEY_MS = 12
+const KEY_MS = 15
 /** What a Tab or a Return is given on top: the helper waits 30 ms after one and looks where the keyboard went. */
 const FOCUS_KEY_MS = 60
 /**
  * The most that is added to a wait for keys, however long the text. The helper takes at most 10,000 characters in
- * one act, which is two minutes at KEY_MS: only a text that is mostly Tabs and Returns reaches this.
+ * one act, which is two and a half minutes at KEY_MS: only a text that is mostly Tabs and Returns reaches this.
  */
 const KEYS_MOST_MS = 10 * 60_000
 

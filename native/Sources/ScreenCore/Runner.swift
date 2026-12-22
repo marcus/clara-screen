@@ -1792,17 +1792,19 @@ public final class Runner<P: Platform> {
       if stillSameTarget {
         var after = platform.value(target.element)
         // An app can be a long way behind the keys of a long text. What it has still to take in is not lost.
-        if d.typed > 0 {
-          after = try waitForRest(target.element, now: after, start: start, a, foreground, app: w.app) {
+        func rest(_ now: String?) throws -> String? {
+          try waitForRest(target.element, now: now, start: start, a, foreground, app: w.app) {
             TypedReadback.arriving(before: before, typed: text, now: $0, selected: target.selected)
           }
         }
+        if d.typed > 0 { after = try rest(after) }
         func unchanged() -> Bool { after.map { Self.sameText($0, before) } ?? false }
         let over = TypedReadback.typedOver(before: before, typed: text, selected: target.selected)
         let mirrors = mirrorsTyping(target.element, elementInfo)
         if d.typed > 0, unchanged(), !over, mirrors {
           // A slow app gets half a second to show the keys before they count as lost.
-          after = waitForChange(target.element, from: before) ?? after
+          // The first of them to show is not all of them.
+          if let changed = waitForChange(target.element, from: before) { after = try rest(changed) }
           if unchanged() {
             // The refusal names what a look found: the element the app names as its keyboard focus now, or one it
             // named while the keys went. That is where the text may be.
@@ -5222,7 +5224,9 @@ public final class Runner<P: Platform> {
     // A Tab or a Return moves on from the field, so its value says nothing then.
     if movesFocus { return (plain, .unreadable) }
     // The keys replace what the field held, so a field still taking them in holds the start of the text.
-    _ = try waitForRest(e, now: platform.value(e), start: start, a, foreground, app: w.app) {
+    var shown = platform.value(e)
+    if let now = shown, let held, Self.sameText(now, held), !Self.sameText(now, text) { shown = waitForChange(e, from: held) }
+    _ = try waitForRest(e, now: shown, start: start, a, foreground, app: w.app) {
       TypedReadback.arriving(before: "", typed: text, now: $0, selected: nil)
     }
     let verdict = readValue(e, info, wanted: text, since: held, looks: 10)

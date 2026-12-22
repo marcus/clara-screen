@@ -96,10 +96,10 @@ test('under a target policy the lease of a long text lasts its keys too: the hel
   let before = -1
   f.change = () => { before = f.leases.length }
   await f.session.act(caller, { ...press, act: 'type', text: 'x'.repeat(6_000) })
-  // Told once when the lease was taken, and again before the act went, for the minute and the 72 s the keys may take.
+  // Told once when the lease was taken, and again before the act went, for the minute and the 90 s the keys may take.
   const terms = f.leases.map(l => Number(l.expires))
   assert.deepEqual([f.acts.length, f.approvals.length, before, terms.length], [1, 1, 1, 2])
-  assert.ok(terms[1]! - terms[0]! >= 72_000 && terms[1]! - terms[0]! < 82_000, `the second term is ${terms[1]! - terms[0]!} ms longer`)
+  assert.ok(terms[1]! - terms[0]! >= 90_000 && terms[1]! - terms[0]! < 100_000, `the second term is ${terms[1]! - terms[0]!} ms longer`)
   await f.session.close()
 })
 

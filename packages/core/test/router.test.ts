@@ -7986,16 +7986,16 @@ test('the helper is told a lease that lasts the keys of a text typed under it, a
   }
   const { desktop, session, registry, clock, told } = made()
   await session.act(alice, { ...field, act: 'type', text: 'Hello' })
-  assert.deepEqual([told, desktop.waits], [[[MAIL, 60_000]], [30_060]])
+  assert.deepEqual([told, desktop.waits], [[[MAIL, 60_000]], [30_075]])
   // 21 s of that minute are left. A short text fits in them beside the 20 s every act is sure of: nothing is told again.
   clock.now += 39_000
   await session.act(alice, { ...field, act: 'type', text: 'Hello' })
   assert.equal(told.length, 1)
-  // 6,000 characters may take 72 s, and the helper stops at the next key once its copy of a lease has run out. So
+  // 6,000 characters may take 90 s, and the helper stops at the next key once its copy of a lease has run out. So
   // it is told again before the act goes, for its minute and the keys, and the act is waited for 30 s and the keys.
   desktop.onAct = f => { assert.equal(told.length, 2, 'told before the act went'); return { method_used: f.method ?? 'auto' } }
   await session.act(alice, { ...field, act: 'type', text: 'x'.repeat(6_000) })
-  assert.deepEqual([told.slice(1), desktop.waits.at(-1)], [[[MAIL, 132_000]], 102_000])
+  assert.deepEqual([told.slice(1), desktop.waits.at(-1)], [[[MAIL, 150_000]], 120_000])
   // What it was told then stands for what comes after.
   clock.now += 30_000
   desktop.onAct = f => ({ method_used: f.method ?? 'auto' })
@@ -8011,19 +8011,19 @@ test('the helper is told a lease that lasts the keys of a text typed under it, a
   const value = made()
   value.desktop.onAct = f => ({ method_used: f.method ?? 'auto', effect: 'changed' })
   const set = await value.session.intent(alice, { verb: 'set_field', window: MAIL, target: { ref: 'e5' }, text: 'x'.repeat(4_000) })
-  assert.deepEqual([set.ok, value.desktop.acts(), value.told, value.desktop.waits], [true, ['set_value:auto'], [[MAIL, 60_000], [MAIL, 108_000]], [78_000]])
+  assert.deepEqual([set.ok, value.desktop.acts(), value.told, value.desktop.waits], [true, ['set_value:auto'], [[MAIL, 60_000], [MAIL, 120_000]], [90_000]])
   await value.session.close()
 
   // In front the act needs the foreground lease as well, so the helper is told about both. In the background it
   // needs the window's alone, and a foreground the caller holds is left as it is.
   const front = made()
   await front.session.act(alice, { ...field, act: 'type', text: 'x'.repeat(6_000), method: 'foreground' })
-  assert.deepEqual(front.told, [[MAIL, 60_000], ['foreground', 60_000], [MAIL, 132_000], ['foreground', 132_000]])
+  assert.deepEqual(front.told, [[MAIL, 60_000], ['foreground', 60_000], [MAIL, 150_000], ['foreground', 150_000]])
   await front.session.close()
   const behind = made()
   await behind.session.hold(alice, 'foreground')
   await behind.session.act(alice, { ...field, act: 'type', text: 'x'.repeat(6_000), method: 'event' })
-  assert.deepEqual(behind.told, [['foreground', 60_000], [MAIL, 60_000], [MAIL, 132_000]])
+  assert.deepEqual(behind.told, [['foreground', 60_000], [MAIL, 60_000], [MAIL, 150_000]])
   await behind.session.close()
 })
 

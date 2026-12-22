@@ -1768,6 +1768,41 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") }, "a repair would land under the keys still to come")
   }
 
+  func testAFieldThatShowsNothingAtTheFirstReadIsWaitedForToo() throws {
+    let text = "the cat walks across the studio floor"
+    mac.selectionResult = .ok
+    for (op, method) in [(ActOp.type, InputMethod.auto), (.setValue, .event)] {
+      mac.values["field"] = ""
+      mac.focused = "field"
+      lateField("field", text, behind: text.count, every: 4)
+      let r = try act(op, ref("field")) { $0.text = text; $0.method = method }
+      XCTAssertEqual(r["effect"] as? String, "changed", "\(op)")
+      XCTAssertNil(r["repaired"], "\(op)")
+      XCTAssertEqual(mac.values["field"], text, "\(op)")
+    }
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") })
+  }
+
+  func testThePersonsKeyDuringTheWaitEndsTheActWithNothingRepairedOrSubmitted() throws {
+    let text = "the cat walks across the studio floor"
+    mac.values["field"] = ""
+    mac.focused = "field"
+    mac.selectionResult = .ok
+    lateField("field", text, behind: 25)
+    let grow = mac.onPause
+    mac.onPause = { [unowned self] in
+      grow?()
+      if self.mac.values["field"]?.count == text.count - 10 {
+        _ = self.runner.leases.noteUserInput(window: 7, now: self.t0.addingTimeInterval(1), kind: "key")
+      }
+    }
+    let e = error { try self.act(.type, self.ref("field")) { $0.text = text; $0.confirm = true } }
+    XCTAssertEqual(e?.code, .userActive)
+    XCTAssertEqual(e?.retryable, false)
+    XCTAssertFalse(mac.log.contains { $0.hasPrefix("replace-selection ") })
+    XCTAssertFalse(mac.posted.contains { if case .key(let k) = $0 { return k.keyCode == 36 }; return false })
+  }
+
   func testAFieldThatStopsShortIsAMismatchAndOneStillGrowingIsNotJudged() throws {
     let text = String(repeating: "harbour light ", count: 30)
     mac.values["area"] = " "
