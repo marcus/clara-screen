@@ -143,7 +143,8 @@ Commands
                                         it, that were not read. What went may only have moved there
                                         A timeout says what is still there
                                         --loaded holds the read until the window's page has loaded, --wait-ms at most.
-                                        loading in an answer: the page is still loading, also when that time is up
+                                        loaded in its answer: it has. Without it the time ran out, or no page showed.
+                                        loading in any answer: the page is still loading
                                         --max-bytes is the budget for the text (512 to 65536)
                                         a line says the state the app reports, after disabled and focused: selected,
                                         checked (menu item), expanded or collapsed, level=2 (outline row), running (Dock)

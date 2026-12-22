@@ -89,8 +89,8 @@ public protocol AXSource {
   func countSelectedRows(_ e: Element) -> Int?
   /// The element's URL (e.g. AXURL on an AXWebArea), when available.
   func url(_ e: Element) -> String?
-  /// Whether a web area says that its page is still loading. False where it says nothing.
-  func isLoading(_ e: Element) -> Bool
+  /// Whether a web area's page is still loading, as it says itself. Nil where it says nothing.
+  func isLoading(_ e: Element) -> Bool?
 }
 
 /// Sources that read every child at once (test fakes, menus) leave these out; collections are then read whole.
@@ -101,7 +101,7 @@ public extension AXSource {
   func countRows(_ e: Element) -> Int? { nil }
   func countSelectedRows(_ e: Element) -> Int? { nil }
   func url(_ e: Element) -> String? { nil }
-  func isLoading(_ e: Element) -> Bool { false }
+  func isLoading(_ e: Element) -> Bool? { nil }
   func children(_ e: Element, from index: Int, maxCount: Int) -> [Element]? { nil }
   func visibleRows(_ e: Element) -> [Element]? { nil }
   func visibleRowPage(_ e: Element) -> AXRowPage<Element>? {
@@ -231,9 +231,10 @@ public enum AXTree {
     public var webAreas: Int = 0
     /// Sanitized URL of the first web area visited during the walk, when available (userinfo stripped).
     public var pageURL: String? = nil
-    /// The first web area visited says that its page is still loading, so more may come. What a page fetches once it
-    /// has loaded is not known here, and a page can load without end.
-    public var loading = false
+    /// Whether the page of the first web area visited is still loading, so more may come. Nil where the walk came to
+    /// no page (a skeleton asks none) or the page did not say. What a page fetches once it has loaded is not known
+    /// here, and a page can load without end.
+    public var loading: Bool?
     /// The ref of the menu bar item a read with `Options.collapseAppleMenu` kept shut as the Apple menu, by its
     /// title or by standing first in the bar: the one its listing or its closing line tells the caller to read by
     /// ref. A caller that follows a path of names holds that item to be the Apple menu whatever it is titled. Nil
@@ -241,7 +242,7 @@ public enum AXTree {
     public var appleMenu: String?
     /// A window that is still loading can have a root but no children. Never keep that miss for the cache TTL, nor a
     /// read the app did not finish answering, nor one of a page that is still loading.
-    public var cacheable: Bool { refs > 0 && surfaces.isEmpty && !timedOut && unanswered == 0 && !loading }
+    public var cacheable: Bool { refs > 0 && surfaces.isEmpty && !timedOut && unanswered == 0 && loading != true }
   }
 
   /// How a walk lists elements. Without `query` or `role` it lists the pruned tree, indented; with either it lists every
@@ -1094,7 +1095,7 @@ public enum AXTree {
     var inWeb = false      // under a web area
     var webAreas = 0
     var pageURL: String? = nil
-    var loading = false
+    var loading: Bool?, askedLoading = false
     var appleMenuPassed: String?   // a search passed the Apple menu by: its ref, for the line that says so
     var applePlace: S.Element?     // the first item of the menu bar the read starts at: the Apple menu, whatever its title
     var appleMenu: String?         // the ref of the item kept shut as the Apple menu, for `Result.appleMenu`
@@ -1329,7 +1330,7 @@ public enum AXTree {
       let outerWeb = inWeb
       if info.role == "AXWebArea" {
         inWeb = true
-        if webAreas == 0 { loading = source.isLoading(e) }
+        if !askedLoading { askedLoading = true; loading = source.isLoading(e) }
         webAreas += 1
         if pageURL == nil { pageURL = sanitizePageURL(source.url(e)) }
       }
@@ -1629,7 +1630,7 @@ public enum AXTree {
     var outside = 0
     var webAreas = 0
     var pageURL: String? = nil
-    var loading = false
+    var loading: Bool?, askedLoading = false
     var under: [Above] = []
     var curClip = clip
 
@@ -1660,7 +1661,7 @@ public enum AXTree {
       if isSeparator(info) { return }
       let nextInWeb = inWeb || info.role == "AXWebArea"
       if info.role == "AXWebArea" {
-        if webAreas == 0 { loading = source.isLoading(e) }
+        if !askedLoading { askedLoading = true; loading = source.isLoading(e) }
         webAreas += 1
         if pageURL == nil { pageURL = sanitizePageURL(source.url(e)) }
       }

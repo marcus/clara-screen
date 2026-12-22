@@ -54,6 +54,16 @@ final class LiveReadsTests: XCTestCase {
     XCTAssertEqual(reads.unanswered, 1, "an answer, yes or no, leaves nothing open")
   }
 
+  func testAPageTooBusyToSayWhetherItHasLoadedIsCounted() {
+    let reads = LiveReads<String>()
+    XCTAssertEqual(reads.isLoading("p", loaded: false, answered: true), true)
+    XCTAssertEqual(reads.isLoading("p", loaded: true, answered: true), false)
+    XCTAssertNil(reads.isLoading("p", loaded: nil, answered: true), "an app without the attribute says nothing")
+    XCTAssertEqual(reads.unanswered, 0)
+    XCTAssertNil(reads.isLoading("p", loaded: nil, answered: false))
+    XCTAssertEqual(reads.unanswered, 1)
+  }
+
   func testChildrenThatDidNotComeAreNoneAndAreCounted() {
     let reads = LiveReads<String>()
     XCTAssertEqual(reads.children("t", none), [])

@@ -499,7 +499,7 @@ export const TOOL_TABLE: readonly ToolDef[] = [
     name: 'desktop_ax',
     description: 'Read a window as lines with refs and state (selected, checked, expanded, level=N). Visible part only: offscreen counts the rest. clipped: read by ref or full. waitMs polls for a query, role or exactName match; gone waits for none. CDP pages read without refs.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['window'], properties: { window: WINDOW, query: { type: 'string' }, role: { type: 'string' }, exactName: { type: 'string' }, exact_name: { type: 'string' }, within: { type: 'string', description: 'Scope to a card, row or dialog with this text.' }, withinRole: { type: 'string' }, within_role: { type: 'string' }, wait_ms: WAIT, max_bytes: { type: 'integer' }, ref: { type: 'string' }, menubar: { type: 'boolean', description: MENUBAR }, skeleton: { type: 'boolean' }, full: { type: 'boolean' }, offscreen: { type: 'boolean' }, in: { type: 'string', enum: ['web'] }, fresh: { type: 'boolean' }, waitMs: { type: 'integer', minimum: 0, maximum: 30000 }, maxBytes: { type: 'integer' },
-      gone: { type: 'boolean', description: 'With waitMs: until no match in view.' }, loaded: { type: 'boolean', description: 'With waitMs: read once the page loaded, or at timeout.' } } },
+      gone: { type: 'boolean', description: 'With waitMs: until no match in view.' }, loaded: { type: 'boolean', description: 'With waitMs: read once the page loaded (loaded).' } } },
   },
   {
     name: 'desktop_act',
@@ -1103,7 +1103,8 @@ async function runBatch(runtime: Runtime, args: Args, cancelled?: AbortSignal): 
         }
         // A gone wait that never saw what it waited for answers all the same, and the steps after it run. The step
         // is listed: that the thing came and went is not something this wait saw.
-        if (entry.ok && isObject(result) && result.neverSeen === true) unverified.push(i)
+        // So is a loaded wait that ended before the page had loaded.
+        if (entry.ok && isObject(result) && (result.neverSeen === true || (call.tool === 'desktop_ax' && call.args.loaded === true && result.loaded !== true))) unverified.push(i)
       } catch (error) {
         if (!called && isMutation(call.tool) && error instanceof ScreenRefusal) error.sent ??= false
         entry = { tool: call.tool, ok: false, ms: Date.now() - t0, error: error instanceof ScreenRefusal ? error.toJSON() : { code: 'failed', message: error instanceof Error ? error.message : String(error) } }

@@ -5186,7 +5186,7 @@ test('a read of a browser window without its page says why in its result, and is
 function browserRig(options: Parameters<typeof sessionFor>[0] = {}) {
   const rig = sessionFor(options)
   const toolbar = 'e2 AXButton "Back" press @6,46 34×34'
-  type Read = { button?: true; loading?: true; noPage?: Record<string, unknown> }
+  type Read = { button?: true; loading?: boolean; unanswered?: number; noPage?: Record<string, unknown> }
   let script: Read[] = [{}], at = 0
   const now = (): Read => script[Math.min(at, script.length - 1)]!
   // A read of the page alone (`in: "web"`) leaves the toolbar out, as the helper does.
@@ -5195,9 +5195,9 @@ function browserRig(options: Parameters<typeof sessionFor>[0] = {}) {
   rig.desktop.request = async (op, fields) => {
     const reply = await request(op, fields)
     if (op !== 'ax_tree') return reply
-    const { noPage, loading } = now()
+    const { noPage, loading, unanswered } = now()
     at++
-    return { ...reply, ...(noPage ? { no_page: noPage } : {}), ...(loading ? { loading } : {}) }
+    return { ...reply, ...(noPage ? { no_page: noPage } : {}), ...(loading === undefined ? {} : { loading }), ...(unanswered ? { unanswered, truncated: true } : {}) }
   }
   return { ...rig, toolbar, run: (reads: Read[]) => { script = reads; at = 0 } }
 }
@@ -5211,18 +5211,26 @@ test('a loaded wait reads until the page has loaded, and a page that never does 
   // A helper from before the word says nothing of loading, which would read as loaded.
   await assert.rejects(session.ax(alice, { window: MAIL, loaded: true, waitMs: 0 }), (e: any) => e.code === 'unavailable' && e.detail.reason === 'loaded_unsupported')
   desktop.hello = { ...desktop.hello, capabilities: { ...(desktop.hello.capabilities as object), ax_loading: true } }
-  run([{ noPage: PAGE_ASKED }, { loading: true }, { loading: true, button: true }, { button: true }])
+  run([{ noPage: PAGE_ASKED }, { loading: true }, { unanswered: 1 }, { loading: false, unanswered: 1, button: true }])
   const loaded = await session.ax(alice, { window: MAIL, loaded: true, waitMs: 5000 })
-  assert.deepEqual([loaded.reads, loaded.refs, 'loading' in loaded, 'noPage' in loaded], [4, 2, false, false])
+  assert.deepEqual([loaded.loaded, loaded.reads, loaded.refs, 'loading' in loaded], [true, 4, 2, false], 'a page that did not answer is not loaded, and one that did is, whatever else was silent')
   // Time is up: the last read is the answer, and says that more may come. A plain read says so too.
   run([{ loading: true }])
   const still = await session.ax(alice, { window: MAIL, loaded: true, waitMs: 0 })
-  assert.deepEqual([still.loading, still.reads, still.refs], [true, 1, 1])
+  assert.deepEqual([still.loading, still.loaded, still.reads, still.refs], [true, undefined, 1, 1])
+  run([{ unanswered: 1 }])
+  assert.equal('loaded' in await session.ax(alice, { window: MAIL, loaded: true, waitMs: 0 }), false)
+  // Between two pages the window has none for a moment, which is not loaded: the wait goes on to the next one.
+  run([{}, { loading: true }, { loading: false }])
+  const next = await session.ax(alice, { window: MAIL, loaded: true, waitMs: 5000 })
+  assert.deepEqual([next.loaded, next.reads], [true, 3])
+  run([{ loading: true }])
   assert.equal((await session.ax(alice, { window: MAIL, fresh: true })).loading, true)
   // A page that is hidden does not come, so it is not waited for.
   run([{ noPage: PAGE_HIDDEN_RAW }])
-  assert.equal((await session.ax(alice, { window: MAIL, loaded: true, waitMs: 5000 })).reads, 1)
-  for (const bad of [{}, { waitMs: 0, gone: true }, { waitMs: 0, ref: 'e2' }, { waitMs: 0, menubar: true }]) {
+  const hidden = await session.ax(alice, { window: MAIL, loaded: true, waitMs: 5000 })
+  assert.deepEqual([hidden.reads, 'loaded' in hidden], [1, false])
+  for (const bad of [{}, { waitMs: 0, gone: true }, { waitMs: 0, ref: 'e2' }, { waitMs: 0, menubar: true }, { waitMs: 0, skeleton: true }]) {
     await assert.rejects(session.ax(alice, { window: MAIL, loaded: true, ...bad }), (e: any) => e.code === 'bad_request')
   }
 })

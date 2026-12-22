@@ -4525,6 +4525,17 @@ test('a gone wait that has not seen its match goes on looking for a second befor
   assert.ok(sent[1]! >= NEVER_SEEN_MS && sent[1]! < NEVER_SEEN_MS + 300, `the second key went out ${sent[1]} ms after the first`)
   const unlisted = await onClock(t, callTool(rt, 'desktop_batch', { steps: [key, { tool: 'desktop_windows', args: closes }, key] })) as any
   assert.deepEqual([unlisted.ok, unlisted.unverified, unlisted.results[1].result.neverSeen], [true, [1], true])
+  // A loaded wait that ends on a page still loading is listed too, and one that saw it load is not.
+  let loading = true
+  const request = helper.request.bind(helper)
+  helper.hello = { ...helper.hello, capabilities: { ...(helper.hello.capabilities as object), ax_loading: true } }
+  helper.request = async (op, fields) => op === 'ax_tree' ? { ...await request(op, fields), loading } : request(op, fields)
+  const page = { steps: [{ tool: 'desktop_ax', args: { window: 11, loaded: true, waitMs: 0 } }] }
+  const half = await callTool(rt, 'desktop_batch', page) as any
+  assert.deepEqual([half.ok, half.unverified, half.results[0].result.loading], [true, [0], true])
+  loading = false
+  const all = await callTool(rt, 'desktop_batch', page) as any
+  assert.deepEqual([all.ok, all.unverified, all.results[0].result.loaded], [true, undefined, true])
   rt.session.close()
 })
 

@@ -1105,7 +1105,11 @@ struct LiveAX: AXSource {
     if let s = v as? String { return s }
     return nil
   }
-  func isLoading(_ e: El) -> Bool { AX.attr(e.e, "AXLoaded") as? Bool == false }
+  func isLoading(_ e: El) -> Bool? {
+    var v: AnyObject?
+    let err = AXUIElementCopyAttributeValue(e.e, "AXLoaded" as CFString, &v)
+    return reads.isLoading(e, loaded: v as? Bool, answered: !AXCode.unanswered(err.rawValue))
+  }
 }
 
 /// What a live source makes of the three reads a walk asks of an element, in the order it asks them: its
@@ -1148,6 +1152,11 @@ struct LiveReads<Element: Hashable> {
     return lists
   }
   /// An element's children, none where the app did not answer.
+  /// A page too busy to say whether it has loaded is not one that has.
+  func isLoading(_ e: Element, loaded: Bool?, answered: Bool) -> Bool? {
+    if !answered { left(e) }
+    return loaded.map { !$0 }
+  }
   func children<Child>(_ e: Element, _ read: (elements: [Child], answered: Bool)) -> [Child] {
     if !read.answered { left(e) }
     return read.elements

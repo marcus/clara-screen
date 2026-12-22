@@ -598,8 +598,8 @@ export interface AxOptions extends AxTreeOptions {
    */
   gone?: boolean
   /**
-   * With `waitMs`: read once the window's page says it has loaded. When the budget ends first, the answer is the last
-   * read, still marked `loading`. It knows of the page there now: not of a navigation that has yet to start, nor of
+   * With `waitMs`: read once the window's page says it has loaded, and the answer says `loaded`. When the budget ends
+   * first, or the page is hidden, the answer is the last read without that word. It knows of the page there now: not of a navigation that has yet to start, nor of
    * what a page fetches after it has loaded, for which wait for an element.
    */
   loaded?: boolean
@@ -655,6 +655,8 @@ export interface AxResult {
   noPage?: NoPage
   /** The window's page says it is still loading, so what this read does not find may yet come. */
   loading?: true
+  /** A `loaded` wait held: the page says it has loaded. */
+  loaded?: true
   /** The element `ref` names, or the one match of a query, role or exactName whose line is cut (at most 512 bytes of each of its texts). */
   element?: AxElement
   cached?: boolean; timedOut?: boolean; reads?: number; waitedMs?: number

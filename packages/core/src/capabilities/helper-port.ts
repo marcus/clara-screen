@@ -858,8 +858,8 @@ export interface AxTreeReply {
   noPage?: NoPage
   /** Sanitized URL of the window's active web area, when available. */
   url?: string
-  /** The page in the window says that it is still loading. A helper whose hello lacks `capabilities.ax_loading` never says it. */
-  loading?: true
+  /** Whether the page in the window says that it is still loading. Left out where no page was read or it did not say, and by a helper whose hello lacks `capabilities.ax_loading`. */
+  loading?: boolean
   raw: HelperReply
 }
 export interface LeaseSetOptions {
@@ -1345,7 +1345,7 @@ export class HelperClient {
       ...(appleMenu ? { appleMenu } : {}),
       ...(noPage ? { noPage } : {}),
       ...(typeof reply.url === 'string' && reply.url ? { url: reply.url } : {}),
-      ...(reply.loading === true ? { loading: true as const } : {}),
+      ...(typeof reply.loading === 'boolean' ? { loading: reply.loading } : {}),
       raw: reply,
     }
   }

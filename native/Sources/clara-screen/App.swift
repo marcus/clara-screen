@@ -828,7 +828,7 @@ final class Helper {
     // bar, so a caller that follows a path of names keeps out of the same item whatever it is titled.
     if let appleMenu = res.appleMenu { reply["apple_menu"] = appleMenu }
     if let pageURL = res.pageURL { reply["url"] = pageURL }
-    if res.loading { reply["loading"] = true }
+    if let loading = res.loading { reply["loading"] = loading }
     reply.merge(beside()) { _, said in said }
     if let status, let statusShift {
       reply["status_items"] = status.items.count

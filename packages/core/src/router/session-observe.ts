@@ -378,12 +378,13 @@ export abstract class SessionObserve extends SessionWindows {
 
   /**
    * A read held until the window's page says it has loaded. A page can load without end (an ad, a stream), so the end
-   * of the budget is no failure: the last read is the answer, and still says `loading`.
+   * of the budget is no failure: the last read is the answer, without `loaded`.
    */
   private async axLoaded(caller: Caller, query: AxTreeOptions, waitMs?: number, gone?: boolean, signal?: AbortSignal): Promise<AxResult> {
     if (waitMs === undefined) throw new ScreenRefusal('bad_request', 'loaded is a wait: give waitMs beside it, the time to wait for the page (0 looks once)')
     waitBudget(waitMs)
-    if (gone || query.menubar || query.ref) throw new ScreenRefusal('bad_request', `loaded waits for the page of a window: leave ${gone ? 'gone' : query.menubar ? 'menubar' : 'ref'} out`)
+    const beside = gone ? 'gone' : query.menubar ? 'menubar' : query.ref ? 'ref' : query.skeleton ? 'skeleton' : undefined
+    if (beside) throw new ScreenRefusal('bad_request', `loaded waits for the page of a window: leave ${beside} out`)
     if (this.registry.cdpFor(query.window) && (query.window < 0 || !this.registry.ax)) throw new ScreenRefusal('bad_request', 'loaded waits on the accessibility tree of a native window, which a CDP page does not have')
     const authorized = await this.windowInfo(query.window)
     await this.authorize(caller, 'observe.ax', authorized)
@@ -397,9 +398,10 @@ export abstract class SessionObserve extends SessionWindows {
         if (current.bundle !== authorized.bundle || current.pid !== authorized.pid || current.systemChrome !== authorized.systemChrome) throw new ScreenRefusal('no_window', 'The target window changed during the AX wait.')
       }
       const result = await this.readAx({ ...query, fresh: true, loaded: true })
+      if (result.sheetInParentWindow) throw new ScreenRefusal('no_window', 'Read the sheet in its parent window.', { detail: { window: query.window, sheetInParentWindow: result.sheetInParentWindow } })
       const left = waitMs - elapsed()
-      // A page the app was only just asked for is on its way as well.
-      if (left > 0 && (result.loading || result.noPage?.retryable)) { await pause(Math.min(left, restAfter(this.now() - began)), signal); continue }
+      // A page that is hidden does not come. Any other that has not said it is loaded may yet say so.
+      if (left > 0 && !result.loaded && result.noPage?.retryable !== false) { await pause(Math.min(left, restAfter(this.now() - began)), signal); continue }
       this.recordSeenRefs(caller, query.window, result.text)
       return { ...result, reads, waitedMs: elapsed() }
     }
@@ -458,6 +460,8 @@ export abstract class SessionObserve extends SessionWindows {
       // The dialog a read of the menu bar names: a caller that presses a command by its ref has it from here.
       ...(reply.blockedBy ? { blockedBy: reply.blockedBy } : {}),
       ...(reply.url ? { url: reply.url } : {}), ...(reply.loading ? { loading: true } : {}),
+      // Only the page's own word counts: between two pages WebKit has none in the tree for a moment.
+      ...(options.loaded && reply.loading === false ? { loaded: true } : {}),
     }
   }
 
