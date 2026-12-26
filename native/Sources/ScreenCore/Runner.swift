@@ -1207,6 +1207,7 @@ public final class Runner<P: Platform> {
     }
     var stateBefore: AXState?
     var pendingSheetPress: (button: P.Element, owner: UInt32, sheet: UInt32, result: AXOutcome)?
+    var pendingOpen: AXOutcome?
     var axEffect: Effect?
     var targeted = false   // the action was aimed at the state read, so no change means no effect
     var acted = elementInfo   // what the action was aimed at, named in the reply
@@ -1413,6 +1414,10 @@ public final class Runner<P: Platform> {
         } else {
           try check(r, raw)
         }
+      } else if raw == "AXOpen", stateBefore != nil {
+        d.left = true
+        let r = d.went(platform.perform(element!, action: raw, timeout: 2))
+        if r == AXCode.grade(AXCode.attributeUnsupported, write: false) { pendingOpen = r } else { try check(r, raw) }
       } else {
         try perform(element!, raw, d)
       }
@@ -1746,6 +1751,16 @@ public final class Runner<P: Platform> {
         evidence.changed(press.sheet == w.id ? .windowClosed : .windows)
       } else {
         try check(press.result, "AXPress")
+      }
+    }
+    // An Open panel answers the open of a row the same way after it opened it. A folder's row is gone once its
+    // contents are listed, and a file's goes with the panel. A row that only had its list refreshed still answers,
+    // and so does a sidebar folder's, opened or not: that one stays uncertain.
+    if let pendingOpen {
+      if case .gone = platform.liveInfo(element!), !leases.userActiveSince(start) {
+        evidence.changed(platform.window(w.id) == nil ? .windowClosed : .gone)
+      } else {
+        try check(pendingOpen, "AXOpen")
       }
     }
 
