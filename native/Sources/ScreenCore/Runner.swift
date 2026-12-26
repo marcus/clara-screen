@@ -1207,7 +1207,7 @@ public final class Runner<P: Platform> {
     }
     var stateBefore: AXState?
     var pendingSheetPress: (button: P.Element, owner: UInt32, sheet: UInt32, result: AXOutcome)?
-    var pendingOpen: AXOutcome?
+    var pendingOpen: (result: AXOutcome, shown: Bool)?
     var axEffect: Effect?
     var targeted = false   // the action was aimed at the state read, so no change means no effect
     var acted = elementInfo   // what the action was aimed at, named in the reply
@@ -1415,9 +1415,10 @@ public final class Runner<P: Platform> {
           try check(r, raw)
         }
       } else if raw == "AXOpen", stateBefore != nil {
+        let shown = platform.appWindows(pid: w.pid).contains(w.id)
         d.left = true
         let r = d.went(platform.perform(element!, action: raw, timeout: 2))
-        if r == AXCode.grade(AXCode.attributeUnsupported, write: false) { pendingOpen = r } else { try check(r, raw) }
+        if r == AXCode.grade(AXCode.attributeUnsupported, write: false) { pendingOpen = (r, shown) } else { try check(r, raw) }
       } else {
         try perform(element!, raw, d)
       }
@@ -1753,15 +1754,20 @@ public final class Runner<P: Platform> {
         try check(press.result, "AXPress")
       }
     }
-    // An Open panel answers the open of a row the same way after it opened it. A folder's row is gone once its
-    // contents are listed, and a file's goes with the panel. A row that only had its list refreshed still answers,
-    // and so does a sidebar folder's, opened or not: that one stays uncertain.
-    if let pendingOpen {
-      if case .gone = platform.liveInfo(element!), !leases.userActiveSince(start) {
-        evidence.changed(platform.window(w.id) == nil ? .windowClosed : .gone)
-      } else {
-        try check(pendingOpen, "AXOpen")
+    // A row can answer its open the same way after it opened, in any app; an Open panel always does. A folder's row
+    // is gone once its contents are listed. A file's row can still answer, but its panel has left the screen. A row
+    // whose list was only refreshed answers in a window still shown, and so does a sidebar folder's, opened or not:
+    // that one stays uncertain.
+    if let open = pendingOpen {
+      func seen() -> Basis? {
+        if open.shown, !platform.appWindows(pid: w.pid).contains(w.id) { return .windowClosed }
+        if case .gone = platform.liveInfo(element!) { return .gone }
+        return nil
       }
+      var change = seen()
+      // A panel takes a moment to leave the screen.
+      for _ in 0..<5 where change == nil { platform.pause(Effect.lateLookGap); change = seen() }
+      if let change, !leases.userActiveSince(start) { evidence.changed(change) } else { try check(open.result, "AXOpen") }
     }
 
     // What the ladder's click did, from its control's state before and after.
