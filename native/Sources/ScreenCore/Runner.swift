@@ -1207,7 +1207,7 @@ public final class Runner<P: Platform> {
     }
     var stateBefore: AXState?
     var pendingSheetPress: (button: P.Element, owner: UInt32, sheet: UInt32, result: AXOutcome)?
-    var pendingOpen: (result: AXOutcome, shown: Bool)?
+    var pendingOpen: (result: AXOutcome, panel: (owner: UInt32, sheet: UInt32)?)?
     var axEffect: Effect?
     var targeted = false   // the action was aimed at the state read, so no change means no effect
     var acted = elementInfo   // what the action was aimed at, named in the reply
@@ -1266,6 +1266,13 @@ public final class Runner<P: Platform> {
     // Another window of the app that opens or closes (a sheet, a dialog, a document a double click opened) shows a
     // click or a press did something where the picture near the point and the pressed element's state do not.
     let othersBefore: Set<UInt32>? = pointerClick || pressedByRef ? platform.appWindows(pid: w.pid).subtracting([w.id]) : nil
+    // The sheet the element is in and the window that sheet is attached to, both on screen.
+    func attachedSheet() -> (owner: UInt32, sheet: UInt32)? {
+      guard targetWindows.count == 2, targetWindows.contains(w.id),
+            let other = targetWindows.first(where: { $0 != w.id }), othersBefore?.contains(other) == true,
+            let owner = platform.elementWindowID(element!), targetWindows.contains(owner) else { return nil }
+      return (owner, owner == w.id ? other : w.id)
+    }
     // A click that becomes a pointer event only after accessibility refused it is watched from then on, as any
     // pointer click is from the start.
     func watchPointer() {
@@ -1377,10 +1384,8 @@ public final class Runner<P: Platform> {
       if plan == .axPress {
         // A sheet button may be read by either window number. Identify both before the press can remove it.
         var pair: (owner: UInt32, sheet: UInt32)?
-        if elementInfo?.role == "AXButton", targetWindows.count == 2, targetWindows.contains(w.id),
-           let other = targetWindows.first(where: { $0 != w.id }), othersBefore?.contains(other) == true,
-           let owner = platform.elementWindowID(element!), targetWindows.contains(owner) {
-          pair = (owner, owner == w.id ? other : w.id)
+        if elementInfo?.role == "AXButton", let attached = attachedSheet() {
+          pair = attached
           try checkCancelled(start, a, foreground)
         }
         d.left = true
@@ -1415,10 +1420,10 @@ public final class Runner<P: Platform> {
           try check(r, raw)
         }
       } else if raw == "AXOpen", stateBefore != nil {
-        let shown = platform.appWindows(pid: w.pid).contains(w.id)
+        let panel = attachedSheet()
         d.left = true
         let r = d.went(platform.perform(element!, action: raw, timeout: 2))
-        if r == AXCode.grade(AXCode.attributeUnsupported, write: false) { pendingOpen = (r, shown) } else { try check(r, raw) }
+        if r == AXCode.grade(AXCode.attributeUnsupported, write: false) { pendingOpen = (r, panel) } else { try check(r, raw) }
       } else {
         try perform(element!, raw, d)
       }
@@ -1755,14 +1760,16 @@ public final class Runner<P: Platform> {
       }
     }
     // A row can answer its open the same way after it opened, in any app; an Open panel always does. A folder's row
-    // is gone once its contents are listed. A file's row can still answer, but its panel has left the screen. A row
-    // whose list was only refreshed answers in a window still shown, and so does a sidebar folder's, opened or not:
-    // that one stays uncertain.
+    // is gone once its contents are listed. A file's row can still answer, but its sheet has left the screen and
+    // the window under it has not: a switch of Spaces takes both. Anything else stays uncertain, a sidebar folder
+    // too, since its row answers opened or not.
     if let open = pendingOpen {
       func seen() -> Basis? {
-        if open.shown, !platform.appWindows(pid: w.pid).contains(w.id) { return .windowClosed }
         if case .gone = platform.liveInfo(element!) { return .gone }
-        return nil
+        guard let panel = open.panel else { return nil }
+        let visible = platform.appWindows(pid: w.pid)
+        guard visible.contains(panel.owner), !visible.contains(panel.sheet) else { return nil }
+        return panel.sheet == w.id ? .windowClosed : .windows
       }
       var change = seen()
       // A panel takes a moment to leave the screen.

@@ -600,44 +600,70 @@ final class EffectEvidenceRunnerTests: XCTestCase {
     }
   }
 
-  private func openRow(_ code: Int32 = AXCode.attributeUnsupported) {
+  private func openRow() {
     mac.nodes["folder"] = NodeInfo(role: "AXCell", label: "Recipes", actions: ["AXOpen"], frame: CGRect(x: 10, y: 10, width: 100, height: 20))
     mac.states["folder"] = AXState(selected: false)
-    mac.performResults["AXOpen"] = AXCode.grade(code, write: false)
+    mac.performResults["AXOpen"] = AXCode.grade(AXCode.attributeUnsupported, write: false)
   }
 
-  func testAnOpenThatReportsAnAttributeErrorIsAChangeOnceItsRowOrItsWindowIsGone() throws {
-    for file in [false, true] {
+  /// The row in a sheet, window 8, attached to the order window, 7.
+  private func openRowInSheet() {
+    openRow()
+    mac.windows[8] = WindowInfo(id: 8, pid: 200, bundle: "com.example.bakery", app: "Bakery", frame: CGRect(x: 200, y: 160, width: 300, height: 200))
+    mac.elementWindowSets["folder"] = [7, 8]
+    mac.elementWindows["folder"] = 7
+  }
+
+  func testAnOpenOfAFolderThatReportsAnAttributeErrorIsAChangeOnceItsRowIsGone() throws {
+    openRow()
+    mac.onPerform = { [unowned self] _ in
+      mac.onPause = { [unowned self] in mac.nodes["folder"] = nil; mac.states["folder"] = nil }
+    }
+    let reply = try act(.action, ref("folder")) { $0.action = "open" }
+    XCTAssertEqual(verdict(reply), "changed gone")
+    XCTAssertEqual(reply["method_used"] as? String, "ax")
+    XCTAssertEqual(mac.log.filter { $0 == "perform folder AXOpen" }.count, 1)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testAnOpenOfAFileThatReportsAnAttributeErrorIsAChangeOnceItsSheetIsGone() throws {
+    for target: UInt32 in [7, 8] {
       setUp()
-      openRow()
-      // Seen after the settle. A chosen file's row still answers: only its panel leaves the screen, a moment later.
+      openRowInSheet()
+      if target == 8 {
+        leases.clear("L")
+        try leases.set(Lease(id: "sheet", agent: Agent(name: "clara", colour: "#0a0"), window: 8, expires: t0.addingTimeInterval(60)))
+      }
+      runner.refs.observe(target, size: mac.windows[target]!.frame.size)
+      var request = ActRequest(op: .action, window: target)
+      request.target = .ref(runner.refs.ref(for: "folder", window: target)); request.action = "open"
+      request.lease = target == 7 ? "L" : "sheet"
+      // The chosen file's row still answers, and the sheet takes a moment to leave.
       mac.onPerform = { [unowned self] _ in
         var pauses = 0
-        mac.onPause = { [unowned self] in
-          pauses += 1
-          guard pauses == (file ? 4 : 1) else { return }
-          if file { mac.windows[7] = nil } else { mac.nodes["folder"] = nil; mac.states["folder"] = nil }
-        }
+        mac.onPause = { [unowned self] in pauses += 1; if pauses == 4 { mac.windows[8] = nil } }
       }
-      let reply = try act(.action, ref("folder")) { $0.action = "open" }
-      XCTAssertEqual(verdict(reply), file ? "changed window_closed" : "changed gone")
-      XCTAssertEqual(reply["method_used"] as? String, "ax")
+      XCTAssertTrue(verdict(try runner.act(request)).hasPrefix(target == 7 ? "changed windows" : "changed window_closed"))
       XCTAssertEqual(mac.log.filter { $0 == "perform folder AXOpen" }.count, 1)
       XCTAssertTrue(mac.posted.isEmpty)
     }
   }
 
   func testAnOpenThatReportsAnErrorStaysUncertainWithoutThatEvidence() {
-    for scenario in ["row alive", "unread", "user active", "user closed the window", "other error", "no state before"] {
+    for scenario in ["row alive", "unread", "user active", "user closed the sheet", "switched Spaces", "other error", "no state before"] {
       setUp()
-      openRow(scenario == "other error" ? AXCode.cannotComplete : AXCode.attributeUnsupported)
+      openRowInSheet()
+      if scenario == "other error" { mac.performResults["AXOpen"] = AXCode.grade(AXCode.cannotComplete, write: false) }
       if scenario == "no state before" { mac.unreadableStates.insert("folder") }
       mac.onPerform = { [unowned self] _ in
         if scenario.hasPrefix("user") { leases.noteUserActivity(now: t0.addingTimeInterval(0.01)) }
-        if scenario == "unread" { mac.liveReadOverride["folder"] = .unresponsive }
-        if scenario == "user closed the window" { mac.windows[7] = nil }
-        if ["row alive", "unread", "user closed the window"].contains(scenario) { return }
-        mac.nodes["folder"] = nil; mac.states["folder"] = nil
+        switch scenario {
+        case "row alive": break
+        case "unread": mac.liveReadOverride["folder"] = .unresponsive
+        case "user closed the sheet": mac.windows[8] = nil
+        case "switched Spaces": mac.windows[7] = nil; mac.windows[8] = nil
+        default: mac.nodes["folder"] = nil; mac.states["folder"] = nil
+        }
       }
       XCTAssertThrowsError(try act(.action, ref("folder")) { $0.action = "open" }, scenario) { error in
         XCTAssertEqual((error as? ScreenError)?.extra["reason"] as? String, "delivery_unknown", scenario)
