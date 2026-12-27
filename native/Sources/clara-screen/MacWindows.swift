@@ -88,10 +88,11 @@ func onMain<T>(_ f: () -> T) -> T { Thread.isMainThread ? f() : DispatchQueue.ma
 enum Windows {
   /// The app of a process. Now and then macOS answers nil for an app that is running, for up to some 30 ms. Its
   /// windows would then belong to no app: an act on them is refused, and a hidden app is not known as hidden. The
-  /// workspace's own list still has the app in that time.
+  /// workspace's own list still has the app in that time. That list changes only as the main run loop turns, so it is
+  /// asked only where the lookup has no answer.
   static func app(_ pid: pid_t, lookup: (pid_t) -> NSRunningApplication? = NSRunningApplication.init(processIdentifier:),
                   running: () -> [NSRunningApplication] = { NSWorkspace.shared.runningApplications }) -> NSRunningApplication? {
-    lookup(pid) ?? running().first { $0.processIdentifier == pid && !$0.isTerminated }
+    lookup(pid) ?? running().first { $0.processIdentifier == pid }
   }
 
   /// Looked up every time: a cache keyed by pid could give a reused pid the old app's bundle and unhide a password manager.
