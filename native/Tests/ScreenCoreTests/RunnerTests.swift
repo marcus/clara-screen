@@ -43,6 +43,8 @@ final class FakeMac: Platform {
   var behindIt: Set<UInt32> = []
   var raiseOnPost = false                     // AppKit ordering the window front on a background click
   func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> { behind ? behindIt : inFront }
+  var panelIgnores: (() -> Bool)?            // an Open panel that takes no notice of what is selected in it
+  func openPanelIgnores(_ e: String) -> Bool { panelIgnores?() ?? false }
   func isLocked() -> Bool { locked }
   var chrome: Set<UInt32> = []               // on-screen windows above the app layer
   var chromeReads = 0

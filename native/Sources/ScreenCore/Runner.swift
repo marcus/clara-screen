@@ -218,6 +218,9 @@ public protocol Platform: AnyObject {
   func isFocusedSecure(pid: Int32) -> Bool
   /// True when the element sits inside a browser's web area, where AXShowMenu opens the page's context menu.
   func isInsideWebArea(_ e: Element) -> Bool
+  /// True when the element sits in the file list of an Open panel whose own button is disabled and whose list does
+  /// not have the keyboard. Safari's panel shows a row as selected then and takes no notice of it.
+  func openPanelIgnores(_ e: Element) -> Bool
   /// Before an act looks its target up in `w`: a Chromium or Electron app is asked for its pages again when it has
   /// stopped giving them to accessibility, and the page is waited for within a bound (WebContentGate.look). Any
   /// other app is left alone. True when a page was waited for, so that the act looks at its window again.
@@ -449,6 +452,7 @@ public extension Platform {
   }
   func isFocusedSecure(pid: Int32) -> Bool { false }
   func isInsideWebArea(_ e: Element) -> Bool { false }
+  func openPanelIgnores(_ e: Element) -> Bool { false }
   func askForWebContent(in w: WindowInfo) -> Bool { false }
   func missingPage(in w: WindowInfo, settling: Bool) -> WebContent.Missing? { nil }
   func listsAttribute(_ e: Element, _ attribute: String) -> Bool { false }
@@ -1370,7 +1374,23 @@ public final class Runner<P: Platform> {
       if r.sentEvents, !foreground { methodUsed = "event" }
       for (k, v) in r.extra { extra[k] = v }
     case .axAction where semantic != nil:
-      verbAnswer = try runSemantic(semantic!, element!, elementInfo!, before: stateBefore, window: w, a, start: start, foreground: foreground, d)
+      let answer = try runSemantic(semantic!, element!, elementInfo!, before: stateBefore, window: w, a, start: start, foreground: foreground, d)
+      verbAnswer = answer
+      if semantic == .select, let element, let elementInfo, panelStillIgnores(element) {
+        guard foreground else { throw Self.panelUnfocused(w, elementInfo) }
+        try holdTheWrite(start, a, foreground, behind: "\(Self.called(elementInfo)) was selected before that, and the Open panel had not taken it")
+        methodUsed = "foreground"
+        focusReport.took = try bringForward(w, keyboard: false, d, agent: lease.agent.id, since: start)
+        // Once its list has the keyboard, the panel takes the row that is selected in it. One that then leaves its
+        // button disabled does not accept the row: a folder, or a type of file that was not asked for.
+        if !panelStillIgnores(element) {
+          verbAnswer = {
+            var r = answer()
+            if r.extra.removeValue(forKey: "already") != nil { r.effect = .changed }
+            return r
+          }
+        }
+      }
     case .axPress, .axShowMenu, .axAction:
       let raw: String
       if plan == .axPress { raw = "AXPress" } else if plan == .axShowMenu { raw = "AXShowMenu" }
@@ -4011,6 +4031,24 @@ public final class Runner<P: Platform> {
   private func droppedByWebKitFirstMouse(_ e: P.Element?, in w: WindowInfo) -> Bool {
     guard let e else { return false }
     return focusWriteTakesFront(e, in: w) == .comes
+  }
+
+  /// Whether an Open panel takes no notice of a row that was just selected in it (openPanelIgnores), after up to
+  /// half a second for its button to follow the selection.
+  private func panelStillIgnores(_ e: P.Element) -> Bool {
+    for _ in 0..<10 {
+      if !platform.openPanelIgnores(e) { return false }
+      platform.pause(0.05)
+    }
+    return platform.openPanelIgnores(e)
+  }
+
+  /// The refusal for a row that is selected in an Open panel which has not taken it. Selecting it again selects
+  /// nothing twice, so the same call may be sent in front.
+  static func panelUnfocused(_ w: WindowInfo, _ info: NodeInfo) -> ScreenError {
+    ScreenError(.needsForeground,
+                "\(called(info)) is selected, but the Open panel has not taken it: its button is still disabled, and \(w.app) can ignore a selection until the panel has been in front once. Retry with method foreground",
+                retryable: true, extra: ["reason": "panel_unfocused"])
   }
 
   /// The refusal when a background single left-click in an inactive WebKit page would fall through to pointer

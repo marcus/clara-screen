@@ -583,6 +583,32 @@ final class MacPlatform: Platform {
     }
     return false
   }
+  /// The panel, its button and its file views are told by the identifiers AppKit gives them, which are the same in
+  /// every language. The sidebar is not one of the views: a folder selected there opens, and enables nothing.
+  func openPanelIgnores(_ e: El) -> Bool {
+    func identifier(_ el: AXUIElement) -> String? { AX.attr(el, kAXIdentifierAttribute) as? String }
+    var cur: AXUIElement? = e.e
+    var inView = false, focused = false
+    var button: AXUIElement?
+    for _ in 0..<16 {
+      guard let el = cur else { return false }
+      let id = identifier(el)
+      // The button is beside the view, in the panel or in a split group on the way up to it.
+      if inView, button == nil { button = AX.children(el).first { identifier($0) == "OKButton" } }
+      if id == "open-panel" {
+        guard inView, !focused, let button else { return false }
+        return AX.attr(button, kAXEnabledAttribute) as? Bool == false
+      }
+      if !inView {
+        // A cell can say it is focused when nothing is, so only the list and what holds it are asked.
+        let role = AX.attr(el, kAXRoleAttribute) as? String
+        if [kAXOutlineRole, kAXListRole, kAXBrowserRole].contains(role) { focused = focused || AX.attr(el, kAXFocusedAttribute) as? Bool == true }
+        inView = ["ListView", "ColumnView", "IconView"].contains(id)
+      }
+      cur = AX.element(AX.attr(el, kAXParentAttribute))
+    }
+    return false
+  }
   /// The element's own list of attribute names, which a read of the value does not show.
   func listsAttribute(_ e: El, _ attribute: String) -> Bool {
     var names: CFArray?

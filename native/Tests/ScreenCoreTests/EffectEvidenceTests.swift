@@ -649,6 +649,58 @@ final class EffectEvidenceRunnerTests: XCTestCase {
     }
   }
 
+  private func fileRow(selected: Bool = false) {
+    mac.nodes["file"] = NodeInfo(role: "AXCell", label: "menu.png", actions: ["AXOpen"], frame: CGRect(x: 10, y: 10, width: 100, height: 20))
+    mac.states["file"] = AXState(selected: selected)
+  }
+
+  func testASelectionAnOpenPanelHasNotTakenAsksForTheFront() throws {
+    fileRow()
+    mac.panelIgnores = { true }
+    XCTAssertThrowsError(try act(.action, ref("file")) { $0.action = "select" }) { error in
+      let e = error as? ScreenError
+      XCTAssertEqual(e?.code, .needsForeground)
+      XCTAssertEqual(e?.retryable, true)
+      XCTAssertEqual(e?.extra["reason"] as? String, "panel_unfocused")
+    }
+    XCTAssertFalse(mac.log.contains("activate 200"))
+
+    // A panel whose button follows the selection a moment late has taken it.
+    setUp()
+    fileRow()
+    var looks = 0
+    mac.panelIgnores = { looks += 1; return looks < 4 }
+    let late = try act(.action, ref("file")) { $0.action = "select" }
+    XCTAssertEqual(late["selected"] as? Bool, true)
+    XCTAssertEqual(late["method_used"] as? String, "ax")
+  }
+
+  func testASelectInFrontBringsAnOpenPanelForwardToTakeIt() throws {
+    for already in [false, true] {
+      setUp()
+      try foregroundLease()
+      fileRow(selected: already)
+      mac.panelIgnores = { [unowned self] in mac.front != 200 }
+      let reply = try act(.action, ref("file"), lease: "F") { $0.action = "select"; $0.method = .foreground }
+      XCTAssertEqual(reply["method_used"] as? String, "foreground")
+      XCTAssertEqual(reply["effect"] as? String, "changed", "already selected: \(already)")
+      XCTAssertEqual(reply["selected"] as? Bool, true)
+      XCTAssertNil(reply["already"])
+      XCTAssertEqual(reply["took_focus"] as? Bool, true)
+      XCTAssertEqual(mac.log.filter { $0 == "activate 200" }.count, 1)
+      XCTAssertTrue(mac.posted.isEmpty, "no key and no click")
+    }
+
+    // A panel that takes selections is left where it is, by method foreground too.
+    setUp()
+    try foregroundLease()
+    fileRow()
+    mac.panelIgnores = { false }
+    let reply = try act(.action, ref("file"), lease: "F") { $0.action = "select"; $0.method = .foreground }
+    XCTAssertEqual(reply["effect"] as? String, "changed")
+    XCTAssertFalse(mac.log.contains("activate 200"))
+  }
+
   func testAnOpenThatReportsAnErrorStaysUncertainWithoutThatEvidence() {
     for scenario in ["row alive", "unread", "user active", "user closed the sheet", "switched Spaces", "other error", "no state before"] {
       setUp()
