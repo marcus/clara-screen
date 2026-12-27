@@ -1564,6 +1564,12 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertNil(wrong("", "one\ntwo", "one\r\ntwo", "AXTextArea"))
     XCTAssertEqual(wrong("", "tide low", "ide low"), .differs)
     XCTAssertEqual(wrong("", "abc@", "abc@example.test", "AXTextArea"), .differs)
+    // An editor that makes a paragraph of each line reads every line break twice, also beside what it held.
+    XCTAssertNil(wrong("", "one\ntwo", "one\n\ntwo", "AXTextArea"))
+    XCTAssertNil(wrong("\n", "one\ntwo", "one\n\ntwo", "AXTextArea"))
+    XCTAssertNil(wrong("To: ", "one\ntwo", "To: one\n\ntwo", "AXTextArea"))
+    XCTAssertEqual(wrong("", "one\ntwo\nsix", "one\n\ntwo\nsix", "AXTextArea"), .differs)
+    XCTAssertEqual(wrong("", "one\ntwo", "one\n\nto", "AXTextArea"), .differs)
     // A field that had text may not grow by more than was typed: a replacement expanded on the way.
     XCTAssertEqual(wrong("To: ", "abc@", "To: abc@example.test"), .grew(atMost: 8))
     XCTAssertEqual(wrong("To: ", "abc@", "To: abc@example.test", "AXTextArea"), .grew(atMost: 8))

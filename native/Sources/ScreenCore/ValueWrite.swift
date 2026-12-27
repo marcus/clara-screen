@@ -51,6 +51,10 @@ public enum ValueVerdict: Equatable {
     guard let after else { return .unreadable }
     if ValueMatch.same(after, wanted, role: role, subrole: subrole) { return .holds }
     guard let before else { return .other }
+    // An editor that makes a paragraph of each line reads every line break twice. Only in a field that changed: one
+    // that read so all along may hold those line breaks.
+    if role == "AXTextArea", wanted.contains(where: \.isNewline), !ValueMatch.same(after, before, role: role),
+       TypedReadback.lines(after) == TypedReadback.paragraphs(wanted) { return .holds }
     return ValueMatch.same(after, before, role: role, subrole: subrole) ? .ignored : .other
   }
 }

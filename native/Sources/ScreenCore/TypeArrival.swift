@@ -208,6 +208,8 @@ public enum TypedReadback: Equatable {
   static func lines(_ s: String) -> String {
     s.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
   }
+  /// Text as a web editor that makes a paragraph of each line reads: every line break twice.
+  static func paragraphs(_ s: String) -> String { lines(s).replacingOccurrences(of: "\n", with: "\n\n") }
   /// Text as a field may store it: line ends as \n, a no-break space as a space (a web editor keeps a trailing
   /// space that way), and case folded (a combo box completes to its own item's spelling).
   static func loose(_ s: String) -> String {
@@ -264,6 +266,7 @@ public enum TypedReadback: Equatable {
   /// area that changed and does not hold it is not taken for one that got it.
   public static func mismatch(before: String, typed: String, after: String, role: String, whole: Bool = false) -> Mismatch? {
     let was = lines(before), text = lines(typed), now = lines(after)
+    if text.contains("\n"), now != was, accounts(before: was, typed: paragraphs(text), after: now) { return nil }
     if was.isEmpty { return now == text ? nil : .differs }
     let most = was.count + text.count
     if now.count > most { return .grew(atMost: most) }

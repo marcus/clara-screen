@@ -139,6 +139,11 @@ final class ValueWriteTests: XCTestCase {
     XCTAssertEqual(verdict("0.5", "0.8", "0.80", "AXSlider"), .holds)
     XCTAssertEqual(verdict("0", "1", "true", "AXCheckBox"), .holds)
     XCTAssertEqual(verdict("0", "0", "true", "AXCheckBox"), .ignored)
+    // An editor that makes a paragraph of each line reads every line break twice.
+    XCTAssertEqual(verdict("", "one\n\ntwo\n\n\n\nfour", "one\ntwo\n\nfour", "AXTextArea"), .holds)
+    XCTAssertEqual(verdict("", "one\n\ntwo\nfour", "one\ntwo\nfour", "AXTextArea"), .other, "one of two")
+    XCTAssertEqual(verdict("one\n\ntwo", "one\n\ntwo", "one\ntwo", "AXTextArea"), .ignored, "it read so before the write")
+    XCTAssertEqual(verdict(nil, "one\n\ntwo", "one\ntwo", "AXTextArea"), .other, "it may have read so before the write")
   }
 
   func testAValueWentElsewhereOnlyWhenTheFocusedFieldGotItAndDidNotHaveIt() {

@@ -1881,7 +1881,7 @@ public final class Runner<P: Platform> {
       // Nor is a text whose paste the pasteboard held back, where its field could not be read before the keys or
       // after them: the paste it would have been is not submitted there (above), and of the keys as little is known.
       if a.op == .type, !pastedType, axEffect == nil, Self.pasteHeldBack(d) { throw Self.typedUnread(info) }
-      if axEffect == .noEffect || (a.op == .setValue && !info.secure && !Self.sameValue(platform.value(element) ?? "", a.text ?? "", role: info.role)) {
+      if axEffect == .noEffect || (a.op == .setValue && !info.secure && !holdsValue(platform.value(element) ?? "", a.text ?? "", since: stateBefore?.value, info)) {
         throw Self.notSubmitted(info, before: stateBefore?.value, now: info.secure ? nil : platform.value(element), wanted: a.text ?? "",
                                 keysWent: d.typed > 0 || pastedType || extra["fallback"] as? String == "paste",
                                 pressed: extra["focus_press"] != nil, clicked: extra["focus_click"] != nil,
@@ -4322,6 +4322,11 @@ public final class Runner<P: Platform> {
   }
   /// A value read back compared with what was written. A stepper holds a number, so "5" written and "5.0" read are
   /// the same value there; everything else compares as text.
+  /// Whether a field that now reads `now` holds the value a set_value gave it, as its write was judged.
+  private func holdsValue(_ now: String, _ wanted: String, since before: String?, _ info: NodeInfo) -> Bool {
+    Self.sameValue(now, wanted, role: info.role)
+      || ValueVerdict.judge(before: before, after: now, wanted: wanted, role: info.role, subrole: info.subrole) == .holds
+  }
   static func sameValue(_ a: String, _ b: String, role: String) -> Bool {
     if sameText(a, b) { return true }
     guard role == "AXIncrementor", let x = Double(a.trimmingCharacters(in: .whitespaces)), let y = Double(b.trimmingCharacters(in: .whitespaces)) else { return false }
