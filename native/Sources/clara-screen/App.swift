@@ -306,7 +306,7 @@ final class Helper {
     return ["window": w.listing(display: Displays.current().display(for: w.frame)?.id, front: front,
                                 heldBy: leases.holder(ofWindow: wid),
                                 panelFor: w.bundle == Stacking.openSavePanelBundle
-                                  ? Stacking.panelHost(serviceName: NSRunningApplication(processIdentifier: w.pid)?.localizedName) : nil,
+                                  ? Stacking.panelHost(serviceName: Windows.app(w.pid)?.localizedName) : nil,
                                 openedBy: w.systemChrome ? nil : ledger.mark(of: wid, pid: w.pid))]
   }
 

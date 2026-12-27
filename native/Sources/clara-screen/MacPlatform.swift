@@ -485,7 +485,7 @@ final class MacPlatform: Platform {
   }
   func isMenuBar(_ w: WindowInfo) -> Bool { StatusBar.isMenuBar(w, displays: Windows.displayFrames()) }
   func appIdentity(pid: Int32) -> (app: String, bundle: String)? {
-    guard let app = NSRunningApplication(processIdentifier: pid), !hiddenApps.contains(app.bundleIdentifier ?? "") else { return nil }
+    guard let app = Windows.app(pid), !hiddenApps.contains(app.bundleIdentifier ?? "") else { return nil }
     return (app.localizedName ?? "", app.bundleIdentifier ?? "")
   }
   func focusedPid() -> Int32? { Focus.focusedPid() }

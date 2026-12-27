@@ -250,7 +250,7 @@ enum AX {
       // A status item that says nothing of itself (Docker's, Ollama's) is at least its app's.
       if label.isEmpty, r == kAXMenuBarItemRole {
         var pid: pid_t = 0
-        if AXUIElementGetPid(e, &pid) == .success, let name = NSRunningApplication(processIdentifier: pid)?.localizedName { label = name }
+        if AXUIElementGetPid(e, &pid) == .success, let name = Windows.app(pid)?.localizedName { label = name }
       }
       var shortcut: MenuShortcut?
       if r == kAXMenuItemRole {
@@ -927,7 +927,7 @@ enum AX {
   /// read came to a page in one of its windows (`sawPage`).
   static func kind(pid: pid_t) -> Kind {
     kinds.kind(pid: pid, launch: launch(pid)) {
-      guard let app = NSRunningApplication(processIdentifier: pid) else { return AppKinds.Facts(identifier: nil, read: nil) }
+      guard let app = Windows.app(pid) else { return AppKinds.Facts(identifier: nil, read: nil) }
       let identifier = app.bundleIdentifier
       guard let bundle = app.bundleURL else { return AppKinds.Facts(identifier: identifier, read: nil) }
       return AppKinds.Facts(identifier: identifier, read: { AX.reading(bundle: bundle, identifier: identifier) })

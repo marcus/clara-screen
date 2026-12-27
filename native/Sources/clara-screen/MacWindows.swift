@@ -86,8 +86,16 @@ enum Displays {
 func onMain<T>(_ f: () -> T) -> T { Thread.isMainThread ? f() : DispatchQueue.main.sync(execute: f) }
 
 enum Windows {
+  /// The app of a process. Now and then macOS answers nil for an app that is running, for up to some 30 ms. Its
+  /// windows would then belong to no app: an act on them is refused, and a hidden app is not known as hidden. The
+  /// workspace's own list still has the app in that time.
+  static func app(_ pid: pid_t, lookup: (pid_t) -> NSRunningApplication? = NSRunningApplication.init(processIdentifier:),
+                  running: () -> [NSRunningApplication] = { NSWorkspace.shared.runningApplications }) -> NSRunningApplication? {
+    lookup(pid) ?? running().first { $0.processIdentifier == pid && !$0.isTerminated }
+  }
+
   /// Looked up every time: a cache keyed by pid could give a reused pid the old app's bundle and unhide a password manager.
-  static func bundle(_ pid: pid_t) -> String { NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "" }
+  static func bundle(_ pid: pid_t) -> String { app(pid)?.bundleIdentifier ?? "" }
 
   struct Raw { let id: UInt32; let pid: pid_t; let app: String; let title: String; let frame: CGRect; let onscreen: Bool; let layer: Int; let alpha: Double }
 
@@ -110,7 +118,7 @@ enum Windows {
 
     func app(_ pid: pid_t) -> NSRunningApplication? {
       if let known = apps[pid] { return known }
-      let a = NSRunningApplication(processIdentifier: pid)
+      let a = Windows.app(pid)
       apps[pid] = a
       return a
     }
@@ -479,7 +487,7 @@ enum Focus {
   /// Asks the app to come forward: NSRunningApplication first, then accessibility's AXFrontmost, which a background
   /// accessory helper's request reaches even when cooperative activation turns the first down.
   static func activate(_ pid: pid_t) -> Bool {
-    let ok = onMain { NSRunningApplication(processIdentifier: pid)?.activate(options: []) ?? false }
+    let ok = onMain { Windows.app(pid)?.activate(options: []) ?? false }
     // The helper's own app is asked on the main thread: a call on one's own process runs where it is made (OwnProcess).
     let front = { AXUIElementSetAttributeValue(AX.app(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue) == .success }
     let ax = pid == selfPid ? onMain(front) : front()
