@@ -1570,6 +1570,7 @@ final class TypeArrivesTests: XCTestCase {
     XCTAssertNil(wrong("To: ", "one\ntwo", "To: one\n\ntwo", "AXTextArea"))
     XCTAssertEqual(wrong("", "one\ntwo\nsix", "one\n\ntwo\nsix", "AXTextArea"), .differs)
     XCTAssertEqual(wrong("", "one\ntwo", "one\n\nto", "AXTextArea"), .differs)
+    XCTAssertEqual(wrong("", "One\nTwo", "one\n\ntwo", "AXTextArea"), .differs, "lost capitals")
     // A field that had text may not grow by more than was typed: a replacement expanded on the way.
     XCTAssertEqual(wrong("To: ", "abc@", "To: abc@example.test"), .grew(atMost: 8))
     XCTAssertEqual(wrong("To: ", "abc@", "To: abc@example.test", "AXTextArea"), .grew(atMost: 8))

@@ -18,6 +18,7 @@ Read `sent` first, then `error.detail.reason`, then `retryable`. A count in `typ
 | `focus_elsewhere` | Nothing (`retryable: true`), or one click (`focusClick: true`) | Retry with `foreground`; after a click, read first. From `foreground` too: use `method: "ax"` or `set_value`. |
 | `focus_refused` | Nothing | Click the element, then send keys with no target. For a text field, `method: "ax"` or `set_value` needs no keyboard focus. |
 | `focus_unknown` | Nothing with `retryable: true` | Send again. With counts, read and send the rest. |
+| `panel_unfocused` | The row was selected | Safari's Open panel has not taken it. Send the same `select` with `foreground`. |
 | `takes_front` | Nothing | A WebKit page behind others. Click the field and resend, or use `foreground`. Intents switch route themselves. |
 | `no_text_focus` | Nothing | The keyboard is on a browser's page frame. Name the field by ref or click in the page. |
 | `blocked` | Nothing | A dialog of the app has the keyboard. Act in `error.detail.blockedBy` first. |

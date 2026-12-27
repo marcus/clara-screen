@@ -266,8 +266,8 @@ public enum TypedReadback: Equatable {
   /// area that changed and does not hold it is not taken for one that got it.
   public static func mismatch(before: String, typed: String, after: String, role: String, whole: Bool = false) -> Mismatch? {
     let was = lines(before), text = lines(typed), now = lines(after)
+    if was.isEmpty { return now == text || now == paragraphs(text) ? nil : .differs }
     if text.contains("\n"), now != was, accounts(before: was, typed: paragraphs(text), after: now) { return nil }
-    if was.isEmpty { return now == text ? nil : .differs }
     let most = was.count + text.count
     if now.count > most { return .grew(atMost: most) }
     let blank = was.allSatisfy(\.isWhitespace)
