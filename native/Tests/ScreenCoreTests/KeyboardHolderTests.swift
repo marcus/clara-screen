@@ -112,7 +112,7 @@ final class KeyboardHolderTests: XCTestCase {
         XCTAssertEqual(e?.extra["reason"] as? String, "blocked", c.name)
         XCTAssertEqual(e?.isExpected, true, c.name)
         XCTAssertEqual(blockedBy(e), 8, c.name)
-        XCTAssertEqual(e?.detail, "window 7 is a popover of window 8 \"Harbour notes\" (Target), which has its fields and its keyboard; act in window 8 instead", c.name)
+        XCTAssertEqual(e?.detail, "window 7 is a popover of window 8 \"Harbour notes\" (Target), which has its fields and takes its keys; act in window 8 instead", c.name)
         XCTAssertFalse(raised(), c.name)
         XCTAssertTrue(mac.posted.isEmpty, c.name)
       }

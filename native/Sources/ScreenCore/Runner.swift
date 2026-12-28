@@ -1276,12 +1276,15 @@ public final class Runner<P: Platform> {
     let othersBefore: Set<UInt32>? = pointerClick || pressedByRef ? platform.appWindows(pid: w.pid).subtracting([w.id]) : nil
     // The sheet the element is in and the window that sheet is attached to, both on screen.
     func attachedSheet() -> (owner: UInt32, sheet: UInt32)? {
-      guard targetWindows.count == 2, targetWindows.contains(w.id), let othersBefore,
-            let other = targetWindows.first(where: { $0 != w.id }),
+      guard targetWindows.count == 2, let othersBefore,
             let owner = platform.elementWindowID(element!), targetWindows.contains(owner) else { return nil }
-      if othersBefore.contains(other) { return (owner, owner == w.id ? other : w.id) }
-      // A SwiftUI alert's own window is never on screen: another one draws it, and that is the one seen to close.
-      guard owner == w.id, let drawn = platform.sheetHost(element!), othersBefore.contains(drawn) else { return nil }
+      if targetWindows.contains(w.id), let other = targetWindows.first(where: { $0 != w.id }), othersBefore.contains(other) {
+        return (owner, owner == w.id ? other : w.id)
+      }
+      // A SwiftUI alert's own window is never on screen: another one draws it, and that is the one seen to close. The
+      // button is read and pressed by the number of the window it hangs from or of the one that draws it.
+      guard let drawn = platform.sheetHost(element!), drawn != owner,
+            owner == w.id && othersBefore.contains(drawn) || drawn == w.id && othersBefore.contains(owner) else { return nil }
       return (owner, drawn)
     }
     // A click that becomes a pointer event only after accessibility refused it is watched from then on, as any
@@ -6278,7 +6281,7 @@ public final class Runner<P: Platform> {
   private func popoverKeys(_ w: WindowInfo) -> ScreenError? {
     guard let id = platform.popoverHost(w), let host = platform.window(id) else { return nil }
     let b = Blocker(window: host, modal: false)
-    return ScreenError(.needsForeground, "window \(w.id) is a popover of \(b.phrase), which has its fields and its keyboard; act in window \(id) instead",
+    return ScreenError(.needsForeground, "window \(w.id) is a popover of \(b.phrase), which has its fields and takes its keys; act in window \(id) instead",
                        retryable: false, extra: ["reason": "blocked", "blocked_by": b.json])
   }
 

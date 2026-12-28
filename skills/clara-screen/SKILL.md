@@ -42,7 +42,7 @@ Use plumbing for one exact act, or when porcelain refuses. A click on words the 
 - Then `error.detail.reason`, then `retryable`. Never retry on `retryable` alone.
 - Input went: `typedChars`, `combosSent`, `delivery_unknown`, `value_mismatch`, `focus_changed`, `wrong_field`. Read, never resend blindly.
 - Went and changed nothing: `no_effect`, `still_closed`, `write_ignored`. Take the other way the message names.
-- Refused, nothing went: `disabled`, `not_settable`, `secure_field`, `covered`, `focus_refused`, `stale_ref`, `stale_shot`, `bad_request`. Change the call. `blocked`: act in the dialog in `blockedBy` first.
+- Refused, nothing went: `disabled`, `not_settable`, `secure_field`, `covered`, `focus_refused`, `stale_ref`, `stale_shot`, `bad_request`. Change the call. `blocked`: act in the window in `blockedBy`.
 - `not_sent`: check `desktop_health`.
 
 ## Blockers: stop immediately

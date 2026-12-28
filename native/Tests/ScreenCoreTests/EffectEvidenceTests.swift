@@ -602,9 +602,9 @@ final class EffectEvidenceRunnerTests: XCTestCase {
 
   /// A SwiftUI alert: its button reports window 9, which is never on screen, and window 8 draws it.
   func testAnAlertDrawnByAnotherWindowIsSeenToCloseByThatWindow() throws {
-    for closes in [true, false] {
+    for (target, closes): (UInt32, Bool) in [(7, true), (7, false), (8, true), (8, false)] {
       setUp()
-      sheetPress()
+      let request = try sheetRequest(target)
       mac.elementWindowSets["bake"] = [7, 9]
       mac.sheetHostID = 8
       mac.onPerform = { [unowned self] _ in
@@ -612,9 +612,9 @@ final class EffectEvidenceRunnerTests: XCTestCase {
         mac.nodes["bake"] = nil
       }
       if closes {
-        XCTAssertEqual(verdict(try act(.click, ref("bake"))), "changed windows")
+        XCTAssertEqual(verdict(try runner.act(request)), target == 7 ? "changed windows" : "changed window_closed")
       } else {
-        XCTAssertThrowsError(try act(.click, ref("bake"))) { error in
+        XCTAssertThrowsError(try runner.act(request)) { error in
           XCTAssertEqual((error as? ScreenError)?.extra["reason"] as? String, "delivery_unknown")
         }
       }
