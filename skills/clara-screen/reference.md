@@ -21,7 +21,7 @@ Read `sent` first, then `error.detail.reason`, then `retryable`. A count in `typ
 | `panel_unfocused` | The row was selected | Safari's Open panel has not taken it. Send the same `select` with `foreground`. |
 | `takes_front` | Nothing | A WebKit page behind others. Click the field and resend, or use `foreground`. Intents switch route themselves. |
 | `no_text_focus` | Nothing | The keyboard is on a browser's page frame. Name the field by ref or click in the page. |
-| `blocked` | Nothing | A dialog of the app has the keyboard. Act in `error.detail.blockedBy` first. |
+| `blocked` | Nothing | A dialog of the app has the keyboard, or the window is a popover, whose fields are read and typed into through its host. Act in `error.detail.blockedBy`. |
 | `covered` | Nothing | `detail.cover` names what is on top. Click it if meant, or scroll clear. |
 | `offscreen`, `out_of_view` | Nothing | `scroll_to` first, or press through AX. `out_of_view` gives a ref you can still use. |
 | `target_ambiguous`, `target_not_found`, `target_unknown` | Nothing | Pick from `candidates` by ref, read the window, or (`target_unknown`) ask again. |

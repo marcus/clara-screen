@@ -100,6 +100,25 @@ final class KeyboardHolderTests: XCTestCase {
     }
   }
 
+  /// Window 7 is a popover of window 8, which keeps the keyboard in front too. Nothing is raised for it: a raise can
+  /// close the popover.
+  func testKeysForAPopoversOwnWindowAreSentToItsHost() throws {
+    for method in [InputMethod.auto, .foreground] {
+      for c in keyActs(method) {
+        setUp(); mac.windows[8] = notes; mac.keyWindow = 8; mac.raiseTakesKey = false; mac.popoverHosts = [7: 8]
+        let e = refusal(c.run)
+        XCTAssertEqual(e?.code, .needsForeground, c.name)
+        XCTAssertEqual(e?.retryable, false, c.name)
+        XCTAssertEqual(e?.extra["reason"] as? String, "blocked", c.name)
+        XCTAssertEqual(e?.isExpected, true, c.name)
+        XCTAssertEqual(blockedBy(e), 8, c.name)
+        XCTAssertEqual(e?.detail, "window 7 is a popover of window 8 \"Harbour notes\" (Target), which has its fields and its keyboard; act in window 8 instead", c.name)
+        XCTAssertFalse(raised(), c.name)
+        XCTAssertTrue(mac.posted.isEmpty, c.name)
+      }
+    }
+  }
+
   /// The same windows with method foreground. A window that takes the keyboard when it is raised gets its keys. One
   /// that does not is told which window kept the keyboard, and that the same call may work the next time: a second
   /// document may give it up then, which a dialog does not.

@@ -214,6 +214,7 @@ final class MacPlatform: Platform {
     }
     return Set(found.compactMap { $0 })
   }
+  func popoverHost(_ w: WindowInfo) -> UInt32? { AX.sheetParent(of: w, popoverOnly: true) }
   func sheetHost(_ e: El) -> UInt32? {
     guard case .element(let surface) = surface(of: e) else { return nil }
     return AX.sheetHost(surface)

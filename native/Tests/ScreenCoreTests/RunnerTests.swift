@@ -437,6 +437,8 @@ final class FakeMac: Platform {
   var elementWindowSets: [String: Set<UInt32>] = [:]
   var sheetHostID: UInt32?
   var sheetHostReads = 0
+  var popoverHosts: [UInt32: UInt32] = [:]
+  func popoverHost(_ w: WindowInfo) -> UInt32? { popoverHosts[w.id] }
   func sheetHost(_ e: String) -> UInt32? { sheetHostReads += 1; return sheetHostID }
   var attachedDialogs: [String: Set<UInt32>] = [:]
   var attachedDialogReads = 0

@@ -600,6 +600,29 @@ final class EffectEvidenceRunnerTests: XCTestCase {
     }
   }
 
+  /// A SwiftUI alert: its button reports window 9, which is never on screen, and window 8 draws it.
+  func testAnAlertDrawnByAnotherWindowIsSeenToCloseByThatWindow() throws {
+    for closes in [true, false] {
+      setUp()
+      sheetPress()
+      mac.elementWindowSets["bake"] = [7, 9]
+      mac.sheetHostID = 8
+      mac.onPerform = { [unowned self] _ in
+        if closes { mac.windows[8] = nil }
+        mac.nodes["bake"] = nil
+      }
+      if closes {
+        XCTAssertEqual(verdict(try act(.click, ref("bake"))), "changed windows")
+      } else {
+        XCTAssertThrowsError(try act(.click, ref("bake"))) { error in
+          XCTAssertEqual((error as? ScreenError)?.extra["reason"] as? String, "delivery_unknown")
+        }
+      }
+      XCTAssertEqual(mac.log.filter { $0 == "perform bake AXPress" }.count, 1)
+      XCTAssertTrue(mac.posted.isEmpty)
+    }
+  }
+
   private func openRow() {
     mac.nodes["folder"] = NodeInfo(role: "AXCell", label: "Recipes", actions: ["AXOpen"], frame: CGRect(x: 10, y: 10, width: 100, height: 20))
     mac.states["folder"] = AXState(selected: false)

@@ -293,6 +293,9 @@ public protocol Platform: AnyObject {
   /// Whether `e` sits inside a child-window dialog currently attached inside `w`'s own live accessibility tree
   /// (such as Chromium's JS alert/confirm/prompt dialogs). Only called when normal window-ID checks disagree.
   func attachedDialogIn(_ e: Element, host w: WindowInfo) -> Bool
+  /// The window a popover's own window hangs from; nil for any other window. Only asked when its app's keyboard is
+  /// in another window.
+  func popoverHost(_ w: WindowInfo) -> UInt32?
   /// The app's focused element, for telling whether a click by point moved the keyboard focus; nil when unknown.
   func focusedElement(pid: Int32) -> Element?
   /// The app's own windows on screen (ordinary ones, sheets, floating panels and dialogs), for telling whether an
@@ -473,6 +476,7 @@ public extension Platform {
   func elementWindowID(_ e: Element) -> UInt32? { nil }
   func elementWindowIDs(_ e: Element) -> Set<UInt32> { elementWindowID(e).map { [$0] } ?? [] }
   func sheetHost(_ e: Element) -> UInt32? { nil }
+  func popoverHost(_ w: WindowInfo) -> UInt32? { nil }
   func attachedDialogIn(_ e: Element, host w: WindowInfo) -> Bool { false }
   func focusedElement(pid: Int32) -> Element? { nil }
   func focusReading(pid: Int32) -> FocusReading<Element> { focusedElement(pid: pid).map(FocusReading.named) ?? .nothing }
@@ -1272,10 +1276,13 @@ public final class Runner<P: Platform> {
     let othersBefore: Set<UInt32>? = pointerClick || pressedByRef ? platform.appWindows(pid: w.pid).subtracting([w.id]) : nil
     // The sheet the element is in and the window that sheet is attached to, both on screen.
     func attachedSheet() -> (owner: UInt32, sheet: UInt32)? {
-      guard targetWindows.count == 2, targetWindows.contains(w.id),
-            let other = targetWindows.first(where: { $0 != w.id }), othersBefore?.contains(other) == true,
+      guard targetWindows.count == 2, targetWindows.contains(w.id), let othersBefore,
+            let other = targetWindows.first(where: { $0 != w.id }),
             let owner = platform.elementWindowID(element!), targetWindows.contains(owner) else { return nil }
-      return (owner, owner == w.id ? other : w.id)
+      if othersBefore.contains(other) { return (owner, owner == w.id ? other : w.id) }
+      // A SwiftUI alert's own window is never on screen: another one draws it, and that is the one seen to close.
+      guard owner == w.id, let drawn = platform.sheetHost(element!), othersBefore.contains(drawn) else { return nil }
+      return (owner, drawn)
     }
     // A click that becomes a pointer event only after accessibility refused it is watched from then on, as any
     // pointer click is from the start.
@@ -2301,6 +2308,7 @@ public final class Runner<P: Platform> {
     let elsewhere = keysElsewhere(w, dialogs: keyboard)
     if let dialog = elsewhere.dialog { throw Self.keysBehindDialog(dialog, w, inFront: true) }
     let keyBefore = elsewhere.keyWindow   // the window of this app that has the keyboard now, when it is another one
+    if keyboard, keyBefore != nil, let refused = popoverKeys(w) { throw refused }
     func arrived() -> Bool {
       if panel { return isFront(w, keyboard: keyboard) }
       return platform.focusedPid() == w.pid && (!keyboard || otherKeyWindow(w) == nil)
@@ -6260,8 +6268,18 @@ public final class Runner<P: Platform> {
         let way = b.panel ? "; act in window \(b.window.id) instead" : ", so keys would go there; retry with method foreground, or act in window \(b.window.id)"
         throw ScreenError(.needsForeground, "\(b.phrase) has the keyboard, not window \(w.id)" + way, extra: ["blocked_by": b.json])
       }
+      if let refused = popoverKeys(w) { throw refused }
       throw ScreenError(.needsForeground, "\(w.app)'s key window is another window, so keys would go there; retry with method foreground")
     }
+  }
+
+  /// The refusal for keys aimed at a popover's own window. Its host keeps the keyboard however often the popover is
+  /// raised, and has the popover's fields in its tree, so the way on is the host and never the front.
+  private func popoverKeys(_ w: WindowInfo) -> ScreenError? {
+    guard let id = platform.popoverHost(w), let host = platform.window(id) else { return nil }
+    let b = Blocker(window: host, modal: false)
+    return ScreenError(.needsForeground, "window \(w.id) is a popover of \(b.phrase), which has its fields and its keyboard; act in window \(id) instead",
+                       retryable: false, extra: ["reason": "blocked", "blocked_by": b.json])
   }
 
   /// Whether a refusal of checkKeyWindow names a modal window of the app (`blocked`). A click in a field behind one
