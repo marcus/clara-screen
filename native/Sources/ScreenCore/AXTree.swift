@@ -2124,13 +2124,29 @@ public enum AXTree {
     canvasRoles.contains(role) && inPage() && !listsURL()
   }
 
+  static let combinedRoles: Set<String> = ["AXStaticText", "AXHeading", "AXButton"]
+
+  /// Whether an element outside a page stands for several controls drawn inside it, such as a SwiftUI stack combined
+  /// into one element (`accessibilityElement(children: .combine)`). Its buttons are left only as named actions, with
+  /// no frames, and its press is the first of them or nothing, whichever one the point is on. An ordinary button
+  /// with a named action of its own reads the same and takes a pointer event as well. AppKit gives every toolbar
+  /// button such actions ("Move next", "Remove from Toolbar"), so a button in a toolbar keeps its press.
+  public static func isCombined(_ info: NodeInfo, inPage: @autoclosure () -> Bool, inToolbar: @autoclosure () -> Bool) -> Bool {
+    combinedRoles.contains(info.role) && info.actions.contains("AXPress") && info.actions.contains { $0.hasPrefix("Name:") }
+      && !inToolbar() && !inPage()
+  }
+
   /// A right click picks an element only with `showMenu` (method ax): AXShowMenu opened a modal context menu that
   /// stole focus in TextEdit, while a window-targeted right-click event works in the background. `canvas` says
-  /// whether a candidate is a page's canvas (isCanvas), which is never pressed for a point on it.
+  /// whether a candidate is a page's canvas (isCanvas), which is never pressed for a point on it. `combined` says
+  /// whether one stands for several controls (isCombined): the point says which, so nothing is picked there, not
+  /// the row or the button around it either.
   public static func pick(_ candidates: [(info: NodeInfo, selectable: Bool, focusable: Bool)], right: Bool, showMenu: Bool = false,
-                          canvas: (Int) -> Bool = { _ in false }) -> (index: Int, how: PointPick)? {
+                          canvas: (Int) -> Bool = { _ in false },
+                          combined: (Int) -> Bool = { _ in false }) -> (index: Int, how: PointPick)? {
     if right, !showMenu { return nil }
     for (i, c) in candidates.enumerated() where c.info.enabled {
+      if !right, combined(i) { return nil }
       if right, c.info.actions.contains("AXShowMenu") { return (i, .showMenu) }
       if !right, c.info.actions.contains("AXPress"), !containerRoles.contains(c.info.role),
          !canvas(i) { return (i, .press) }

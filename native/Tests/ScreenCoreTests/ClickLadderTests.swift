@@ -2113,6 +2113,58 @@ final class ClickLadderRunnerTests: XCTestCase {
     XCTAssertEqual(r["picked"] as? String, "image \"Seating plan\"")
   }
 
+  // MARK: a click by point on several controls combined into one element
+
+  /// A chat message whose buttons SwiftUI combined into one element in a list row, and a click at one of them.
+  private func message(role: String = "AXStaticText", named: [String] = ["Name:Profile", "Name:0:03", "Name:Open Thread"],
+                       _ edit: (inout ActRequest) -> Void = { _ in }) -> ActRequest {
+    let info = NodeInfo(role: role, label: "Robin, a message", actions: ["AXPress"] + named, frame: CGRect(x: 380, y: 200, width: 300, height: 180))
+    let row = NodeInfo(role: "AXRow", frame: CGRect(x: 380, y: 200, width: 300, height: 180))
+    mac.nodes["message"] = info
+    mac.nodes["row"] = row
+    mac.parents["message"] = "row"
+    mac.candidates = [("message", info, false, false, 7), ("row", row, true, false, 7)]
+    var a = ActRequest(op: .click, window: 7); a.lease = "L"
+    a.target = .point(CGPoint(x: 400, y: 200))
+    edit(&a)
+    return a
+  }
+  private var downs: [CGPoint] { mac.posted.compactMap { if case .mouse(.down, _, let global, _, _, _) = $0 { return global }; return nil } }
+
+  func testAPointOnCombinedControlsGoesAsAPointerEventAtThatPoint() throws {
+    for role in ["AXStaticText", "AXHeading", "AXButton"] {
+      mac.posted = []
+      let r = try runner.act(message(role: role))
+      XCTAssertTrue(presses.isEmpty, "a press is the first control, whichever was meant")
+      XCTAssertEqual(downs, [CGPoint(x: 500, y: 300)], role)
+      XCTAssertEqual(r["method_used"] as? String, "event")
+      XCTAssertNil(r["picked"], "nor is the row around it selected")
+    }
+  }
+
+  func testMethodAxRefusesAPointOnCombinedControls() {
+    let e = error { try self.runner.act(self.message { $0.method = .ax }) }
+    XCTAssertEqual(e?.code, .failed)
+    XCTAssertEqual(e?.extra["reason"] as? String, "unsupported_action")
+    XCTAssertTrue(presses.isEmpty)
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
+  func testAPointOnAnOrdinaryControlIsStillPressed() throws {
+    // No named action, a role that is one control, a toolbar button with the actions AppKit gives it, and a page.
+    let toolbar = message(role: "AXButton", named: ["Name:Move next", "Name:Remove from Toolbar"])
+    mac.nodes["bar"] = NodeInfo(role: "AXToolbar")
+    mac.parents["message"] = "bar"
+    _ = try runner.act(toolbar)
+    _ = try runner.act(message(named: []))
+    _ = try runner.act(message(role: "AXRadioButton", named: ["Name:close tab"]))
+    let page = message()
+    mac.webArea.insert("message")
+    _ = try runner.act(page)
+    XCTAssertEqual(presses, Array(repeating: "perform message AXPress", count: 4))
+    XCTAssertTrue(mac.posted.isEmpty)
+  }
+
   // MARK: WebKit first-mouse gating on the pointer rung
 
   func testAWebKitPageBehindSkipsThePointerRungAsFirstMouse() throws {

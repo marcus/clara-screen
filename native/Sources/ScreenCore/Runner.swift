@@ -1583,6 +1583,10 @@ public final class Runner<P: Platform> {
                                     canvas: { i in
                                       AXTree.isCanvas(role: cands[i].info.role, inPage: self.platform.isInsideWebArea(cands[i].element),
                                                       listsURL: self.platform.listsAttribute(cands[i].element, "AXURL"))
+                                    },
+                                    combined: { i in
+                                      AXTree.isCombined(cands[i].info, inPage: self.platform.isInsideWebArea(cands[i].element),
+                                                        inToolbar: self.isInToolbar(cands[i].element))
                                     }) {
         let e = cands[i].element
         if a.expectedFacts != nil, platform.policyHit(w, at: p)?.element != e {
@@ -3472,6 +3476,17 @@ public final class Runner<P: Platform> {
   /// What accessibility has under a point in this window, or in no window that could be read.
   private func under(_ point: CGPoint, _ w: WindowInfo) -> [Candidate] {
     platform.pickCandidates(pid: w.pid, at: point).filter { $0.window == nil || $0.window == w.id }
+  }
+
+  /// Whether an element sits in a window's toolbar, at most six levels down.
+  private func isInToolbar(_ element: P.Element) -> Bool {
+    var above = platform.parent(element)
+    for _ in 0..<6 {
+      guard let e = above, let role = platform.box(e)?.role, role != "AXWindow" else { return false }
+      if role == "AXToolbar" { return true }
+      above = platform.parent(e)
+    }
+    return false
   }
 
   /// What a pointer click at the middle of a ref inside web content would land on in the ref's place: the first of
