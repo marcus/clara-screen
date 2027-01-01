@@ -57,7 +57,7 @@ final class NoAxWindowTests: XCTestCase {
 
   func testAnAppThatDidNotAnswerIsNotOneWithoutAnAccessibilityWindow() {
     let busy = WindowInfo(id: 77, pid: 300, bundle: "com.example.Busy", app: "Busy", frame: CGRect(x: 0, y: 0, width: 200, height: 100), onscreen: true)
-    for (operation, undone) in [(NoAxOperation.read, "could not be read"), (.frame, "was not changed"), (.manage("close"), "was not changed")] {
+    for (operation, undone) in [(NoAxOperation.read, "could not be read"), (.frame, "could not be changed"), (.manage("close"), "could not be changed")] {
       let wire = Wire.failure(1, ScreenError.noAxWindow(busy, for: operation, answered: false))
       XCTAssertEqual(wire["error"] as? String, "no_window")
       XCTAssertEqual(wire["reason"] as? String, "app_not_answering")

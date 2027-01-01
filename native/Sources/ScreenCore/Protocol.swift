@@ -78,7 +78,7 @@ extension ScreenError {
     let state = w.onscreen ? "visible" : "listed"
     if !answered {
       extra["reason"] = "app_not_answering"
-      let undone = switch operation { case .read: "could not be read"; case .frame, .manage: "was not changed" }
+      let undone = switch operation { case .read: "could not be read"; case .frame, .manage: "could not be changed" }
       return ScreenError(.noWindow, "\(w.app) is not answering accessibility, so window \(w.id) \(undone). It is still \(state): the app may be busy, so try again in a moment, or look at it (its frame is in this reply)",
                          retryable: true, extra: extra)
     }
