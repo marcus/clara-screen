@@ -800,12 +800,22 @@ enum AX {
   }
 
   /// Liveness checks require an exact window number. Reads may also accept a unique frame or title.
-  static func window(pid: pid_t, id: UInt32) -> AXUIElement? {
-    findWindow(pid: pid, id: id, matching: nil)
+  static func window(pid: pid_t, id: UInt32) -> AXUIElement? { windowRead(pid: pid, id: id).element }
+
+  static func window(_ w: WindowInfo) -> AXUIElement? { windowRead(w).element }
+
+  /// As `window`, with whether the app answered where none was found. One too busy to say (AXCode.hung) may have the
+  /// window all the same, so a refusal can tell it from an app that has no accessibility window.
+  static func windowRead(pid: pid_t, id: UInt32) -> (element: AXUIElement?, answered: Bool) {
+    var answered = true
+    let found = findWindow(pid: pid, id: id, matching: nil, answered: &answered)
+    return (found, found != nil || answered)
   }
 
-  static func window(_ w: WindowInfo) -> AXUIElement? {
-    findWindow(pid: w.pid, id: w.id, matching: w.systemChrome ? nil : w)
+  static func windowRead(_ w: WindowInfo) -> (element: AXUIElement?, answered: Bool) {
+    var answered = true
+    let found = findWindow(pid: w.pid, id: w.id, matching: w.systemChrome ? nil : w, answered: &answered)
+    return (found, found != nil || answered)
   }
 
   private static let roleAttrs = [kAXRoleAttribute, kAXSubroleAttribute]
@@ -851,19 +861,33 @@ enum AX {
     )
   }
 
-  private static func findWindow(pid: pid_t, id: UInt32, matching w: WindowInfo?) -> AXUIElement? {
+  /// `answered` turns false when the app was too busy to say what windows it has, or what they hold.
+  private static func findWindow(pid: pid_t, id: UInt32, matching w: WindowInfo?, answered: inout Bool) -> AXUIElement? {
     let a = app(pid)
-    let wins = attr(a, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    func ask(_ name: String) -> AnyObject? {
+      var v: AnyObject?
+      let asked = Date()
+      let err = AXUIElementCopyAttributeValue(a, name as CFString, &v)
+      if AXCode.hung(err.rawValue, after: -asked.timeIntervalSinceNow) { answered = false }
+      return err == .success ? v : nil
+    }
+    func kids(_ e: AXUIElement) -> [AXUIElement] {
+      let asked = Date()
+      let read = childrenRead(e)
+      if !read.answered, AXCode.hung(AXCode.cannotComplete, after: -asked.timeIntervalSinceNow) { answered = false }
+      return read.elements
+    }
+    let wins = ask(kAXWindowsAttribute) as? [AXUIElement] ?? []
     if let direct = wins.first(where: { windowID($0) == id }) { return direct }
     // Main and focused windows can be absent from AXWindows on another Space or in full screen.
     // Follows vercel-labs/agent-desktop (Apache-2.0), tree/application_windows.rs.
-    let extra = [kAXFocusedWindowAttribute, kAXMainWindowAttribute].compactMap { element(attr(a, $0)) }
+    let extra = [kAXFocusedWindowAttribute, kAXMainWindowAttribute].compactMap { element(ask($0)) }
     if let direct = extra.first(where: { windowID($0) == id }) { return direct }
     let roots = (extra + wins.prefix(32)).map(El.init)
     let search = WindowMatch.hierarchy(roots: roots, target: id, number: { windowID($0.e) },
       sheets: { (attr($0.e, "AXSheets") as? [AXUIElement] ?? []).prefix(8).map(El.init) },
-      children: { children($0.e).prefix(48).map(El.init) }, isWindow: isWindow, scanChildren: w != nil,
-      applicationWindows: { children(a).prefix(48).map(El.init).filter(isWindow) })
+      children: { kids($0.e).prefix(48).map(El.init) }, isWindow: isWindow, scanChildren: w != nil,
+      applicationWindows: { kids(a).prefix(48).map(El.init).filter(isWindow) })
     if let direct = search.exact { return direct.e }
     guard let w, !search.candidates.isEmpty else { return nil }
     let found = search.candidates.map(\.e)

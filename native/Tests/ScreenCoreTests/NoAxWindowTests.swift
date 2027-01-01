@@ -55,6 +55,29 @@ final class NoAxWindowTests: XCTestCase {
     XCTAssertNil(missingWire["fallback"])
   }
 
+  func testAnAppThatDidNotAnswerIsNotOneWithoutAnAccessibilityWindow() {
+    let busy = WindowInfo(id: 77, pid: 300, bundle: "com.example.Busy", app: "Busy", frame: CGRect(x: 0, y: 0, width: 200, height: 100), onscreen: true)
+    for (operation, undone) in [(NoAxOperation.read, "could not be read"), (.frame, "was not changed"), (.manage("close"), "was not changed")] {
+      let wire = Wire.failure(1, ScreenError.noAxWindow(busy, for: operation, answered: false))
+      XCTAssertEqual(wire["error"] as? String, "no_window")
+      XCTAssertEqual(wire["reason"] as? String, "app_not_answering")
+      XCTAssertEqual(wire["retryable"] as? Bool, true)
+      XCTAssertEqual(wire["fallback"] as? String, "look")
+      XCTAssertNotNil(wire["frame"])
+      let detail = wire["detail"] as? String ?? ""
+      XCTAssertTrue(detail.contains("is not answering") && detail.contains(undone), detail)
+      XCTAssertFalse(detail.contains("exposes no accessibility window"), detail)
+    }
+  }
+
+  func testOnlyASlowNonAnswerIsABusyApp() {
+    XCTAssertTrue(AXCode.hung(AXCode.cannotComplete, after: 2))
+    // A process with no accessibility says cannotComplete at once, and any other error is an answer.
+    XCTAssertFalse(AXCode.hung(AXCode.cannotComplete, after: 0.01))
+    XCTAssertFalse(AXCode.hung(AXCode.attributeUnsupported, after: 2))
+    XCTAssertFalse(AXCode.hung(AXCode.success, after: 2))
+  }
+
   func testListedOffscreenAndSystemChromeNoAxMessages() {
     let unlisted = WindowInfo(
       id: 77,

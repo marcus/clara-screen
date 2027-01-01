@@ -346,7 +346,7 @@ A close that leaves the window open is `ok: false`, exit status 1 on the command
 
 | Refusal | When |
 | --- | --- |
-| `no_window` | The window is gone, or it is visible/listed on screen without an accessibility window (in which case `error.detail.reason` is `no_ax_window`, `retryable` is `false`, `fallback` is `look`, and `frame` is included) |
+| `no_window` | The window is gone, or it is visible/listed on screen without an accessibility window (in which case `error.detail.reason` is `no_ax_window`, `retryable` is `false`, `fallback` is `look`, and `frame` is included). An app that did not answer in time is refused the same way with `reason` `app_not_answering` and `retryable` `true`: the window may well be readable a moment later |
 | `unavailable` | The window has no close button, or the app refused the change. The message says which, and `error.detail.helperCode` is `failed` |
 | `busy` | Another caller of this session still holds the window’s lease after the lease wait |
 | `hidden_app`, `look_only` | Policy hides the app, or lets callers look at it only |

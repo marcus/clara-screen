@@ -236,9 +236,8 @@ final class Helper {
       let id = try r.require(r.windowID("window"), "window")
       defer { invalidate(id) }
       return try runner.windowFrame(r, displays: Displays.current(offMain: true), cocoaVisibleFrames: Displays.visibleFrames()) { w, change in
-        guard let el = AX.window(pid: w.pid, id: w.id) else {
-          throw ScreenError.noAxWindow(w, for: .frame)
-        }
+        let found = AX.windowRead(pid: w.pid, id: w.id)
+        guard let el = found.element else { throw ScreenError.noAxWindow(w, for: .frame, answered: found.answered) }
         let attr: String, value: AXValue?
         switch change {
         case .position(var point): attr = kAXPositionAttribute; value = AXValueCreate(.cgPoint, &point)
@@ -681,6 +680,7 @@ final class Helper {
     let wantsPage = !wantsMenubar && !w.systemChrome
     let web = AX.askForWebContent(w, awaitPage: wantsPage)
     let root: AXUIElement?
+    var answered = true
     if let ref {
       let e = try refs.resolve(ref, window: wid)
       guard AX.info(e.e) != nil else {
@@ -690,8 +690,10 @@ final class Helper {
       root = e.e
     } else if menubar {
       root = AX.menuBar(pid: w.pid)
-    } else {
+    } else if w.systemChrome {
       root = AX.root(window: w)
+    } else {
+      (root, answered) = AX.windowRead(w)
     }
     // The menu bar's own window belongs to the window server, which has no accessibility tree: its status items are
     // read from the processes that own them (StatusItems), and each app's menus through that app.
@@ -713,7 +715,7 @@ final class Helper {
         return hint
       }
       if !menubar {
-        throw ScreenError.noAxWindow(w, for: .read)
+        throw ScreenError.noAxWindow(w, for: .read, answered: answered)
       }
       throw ScreenError(.noWindow, "\(w.app) exposes no accessibility menu bar for \(wid)")
     }
@@ -877,7 +879,8 @@ final class Helper {
     _ = try leases.check(lease: r.string("lease"), window: wid, foreground: false, now: Date())
     // By its number alone, as window_frame finds it. A frame or title match is enough to read a window, and here
     // could close another one of the same app.
-    guard let el = AX.window(pid: w.pid, id: w.id) else { throw ScreenError.noAxWindow(w, for: .manage(action)) }
+    let found = AX.windowRead(pid: w.pid, id: w.id)
+    guard let el = found.element else { throw ScreenError.noAxWindow(w, for: .manage(action), answered: found.answered) }
     let focusBefore = Focus.focusedPid()
     func set(_ attr: String, _ v: CFTypeRef) throws {
       let err = AXUIElementSetAttributeValue(el, attr as CFString, v)

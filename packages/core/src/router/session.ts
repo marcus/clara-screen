@@ -106,7 +106,7 @@ export class DesktopSession extends SessionNotes {
       let tree
       try { tree = await this.ax(caller, { window: id, fresh: true }) }
       catch (error) {
-        if (!(error instanceof ScreenRefusal && error.detail?.reason === 'no_ax_window')) throw error
+        if (!(error instanceof ScreenRefusal && (error.detail?.reason === 'no_ax_window' || error.detail?.reason === 'app_not_answering'))) throw error
       }
       if (tree?.truncated) throw new ScreenRefusal('inconclusive', 'the button list is incomplete', { detail: { reason: 'label_ambiguous' } })
       let found: ReturnType<typeof IntentRouter.consentButton> | undefined

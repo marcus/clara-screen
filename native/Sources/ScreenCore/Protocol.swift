@@ -63,8 +63,9 @@ public enum NoAxOperation: Sendable {
 extension ScreenError {
   /// Refusal for a window that exists in the window server but exposes no accessibility window or elements.
   /// Distinguishes a visible or listed no-AX window (`reason: "no_ax_window"`, `fallback: "look"`, frame included)
-  /// from a missing window (`window <id> is gone`).
-  public static func noAxWindow(_ w: WindowInfo, for operation: NoAxOperation) -> ScreenError {
+  /// from a missing window (`window <id> is gone`). `answered` false: the app did not say what windows it has, so
+  /// this one may well have one, and the same call may find it (`reason: "app_not_answering"`).
+  public static func noAxWindow(_ w: WindowInfo, for operation: NoAxOperation, answered: Bool = true) -> ScreenError {
     var extra: JSON = [
       "reason": "no_ax_window",
       "window": Int(w.id),
@@ -75,6 +76,12 @@ extension ScreenError {
     ]
     if w.systemChrome { extra["system_chrome"] = true }
     let state = w.onscreen ? "visible" : "listed"
+    if !answered {
+      extra["reason"] = "app_not_answering"
+      let undone = switch operation { case .read: "could not be read"; case .frame, .manage: "was not changed" }
+      return ScreenError(.noWindow, "\(w.app) is not answering accessibility, so window \(w.id) \(undone). It is still \(state): the app may be busy, so try again in a moment, or look at it (its frame is in this reply)",
+                         retryable: true, extra: extra)
+    }
     let detail: String
     switch operation {
     case .read:

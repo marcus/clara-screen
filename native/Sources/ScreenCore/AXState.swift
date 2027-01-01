@@ -29,6 +29,10 @@ public enum AXCode {
   /// asked for may well be there. Any other error is an answer: the element is gone, or has no such attribute.
   public static func unanswered(_ code: Int32) -> Bool { code == cannotComplete }
 
+  /// Whether the app is there and was too busy to answer a read that took `seconds`. A process with no accessibility
+  /// at all comes back with cannotComplete too, within milliseconds, and asking it again gets the same.
+  public static func hung(_ code: Int32, after seconds: TimeInterval) -> Bool { unanswered(code) && seconds >= 0.25 }
+
   /// Whether the app has answered an action that was performed. `code` is what the call came back with, nil while
   /// it has not come back. A call that came back as cannotComplete was not answered in the time a call is given,
   /// and the app may act on it yet. Any other error is an answer: the app is not holding the action.

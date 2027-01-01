@@ -17549,6 +17549,17 @@ test('consent presses a tree button through a covering window, reads pixels only
   await assert.rejects(session.consent(alice, { action: 'accept' }), (e: unknown) => e instanceof ScreenRefusal && e.detail?.reason === 'point_obstructed'
     && /pressed through covering windows/.test(e.message))
   assert.deepEqual([desktop.of('read_text').length, desktop.of('act').length], [1, 0])
+  // No tree, or an app too busy to give one: the pixels are read then too.
+  const answering = desktop.request
+  for (const [i, reason] of ['no_ax_window', 'app_not_answering'].entries()) {
+    desktop.request = async (op, fields, ms) => {
+      if (op === 'ax_tree') throw refusalFromHelper({ ok: false, error: 'no_window', reason, retryable: reason === 'app_not_answering', detail: 'no tree' })
+      return answering(op, fields, ms)
+    }
+    await assert.rejects(session.consent(alice, { action: 'accept' }), (e: unknown) => e instanceof ScreenRefusal && e.detail?.reason === 'point_obstructed')
+    assert.equal(desktop.of('read_text').length, i + 2)
+  }
+  desktop.request = answering
   // A button the tree names is pressed through the window over it.
   desktop.tree = 'e1 button "Allow" press @10,80 100×30'
   desktop.onAct = f => { assert.deepEqual(f.target, { ref: 'e1' }); desktop.windows.splice(1, 1); return { method_used: 'ax', effect: 'changed', input_sent: true } }
