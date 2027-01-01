@@ -315,10 +315,11 @@ public protocol Platform: AnyObject {
   /// Windows in front of `w` that can take its input, front to back: the same app's other on-screen windows, and Open
   /// and Save panels (which run in AppKit's XPC service) that overlap it.
   func blockers(_ w: WindowInfo) -> [Blocker]
-  /// The sheets, dialogs and alerts open over `w`, in the order found: those attached to it, and those its app draws
-  /// inside it with no window of their own, as Safari does its prompts. Never a dialog of a web page's own making.
-  /// A read that takes too long answers with none.
-  func openDialogs(_ w: WindowInfo) -> [Element]
+  /// The first sheet, dialog or alert found open over `w` that `skip` does not pass over: one attached to it, or one
+  /// its app draws inside it with no window of its own, as Safari does its prompts. Never a dialog of a web page's own
+  /// making. Nil as well where none was found within a quarter of a second, however long the app takes to answer:
+  /// `skip` counts toward that, and may be called on another thread.
+  func openDialog(over w: WindowInfo, skip: @escaping (Element, NodeInfo) -> Bool) -> (element: Element, info: NodeInfo)?
   /// On-screen windows above the app layer (system chrome, its panels, pop-up menus), for telling whether an action
   /// on system chrome opened or closed one.
   func chromeWindows() -> Set<UInt32>
@@ -492,7 +493,7 @@ public extension Platform {
   func selectWholeText(_ e: Element) -> Bool { false }
   func pointerWindow(at global: CGPoint) -> WindowInfo? { topWindow(at: global) }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
-  func openDialogs(_ w: WindowInfo) -> [Element] { [] }
+  func openDialog(over w: WindowInfo, skip: @escaping (Element, NodeInfo) -> Bool) -> (element: Element, info: NodeInfo)? { nil }
   func chromeWindows() -> Set<UInt32> { [] }
   func appWindows(pid: Int32) -> Set<UInt32> { [] }
   func keyboardFocusPid() -> Int32? { focusedPid() }
@@ -2234,17 +2235,18 @@ public final class Runner<P: Platform> {
     // press reaches what is behind it all the same, so the reply is the one place that says so. Asked after what can
     // raise one. Not said of the dialog the act was aimed into: whoever sent that knows of it.
     if d.sent, !w.systemChrome, [.click, .press, .action, .keys].contains(a.op) || a.confirm, platform.window(w.id) != nil {
-      for dialog in platform.openDialogs(w) {
-        guard let info = platform.info(dialog) else { continue }
+      let aimed = actedOn, aimedFrame = acted?.frame
+      let open = platform.openDialog(over: w) { [self] dialog, info in
         // Where the frames say that the element is outside, its parents are not asked: a page that shows an alert
-        // answers nothing until the alert is gone, and each read of it then waits out its time.
-        let apart = acted?.frame.flatMap { f in info.frame.map { !$0.intersects(f) } } ?? false
-        if !apart, let actedOn, isInside(actedOn, dialog, levels: 24) { continue }
-        var open: JSON = ["ref": refs.ref(for: dialog, window: w.id, info: info), "role": AXTree.shortRole(info.role)]
-        let label = AXTree.clean(AXTree.displayLabel(info), 200)
-        if !label.isEmpty { open["label"] = label }
-        reply["open_dialog"] = open
-        break
+        // answers nothing until the alert is gone.
+        if let aimedFrame, let frame = info.frame, !frame.intersects(aimedFrame) { return false }
+        return aimed.map { isInside($0, dialog, levels: 24) } ?? false
+      }
+      if let open {
+        var said: JSON = ["ref": refs.ref(for: open.element, window: w.id, info: open.info), "role": AXTree.shortRole(open.info.role)]
+        let label = AXTree.clean(AXTree.displayLabel(open.info), 200)
+        if !label.isEmpty { said["label"] = label }
+        reply["open_dialog"] = said
       }
     }
     // A menu holds the whole desktop's keyboard while it is up, whichever app stays in front: that is focus taken

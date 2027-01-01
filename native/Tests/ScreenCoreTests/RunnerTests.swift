@@ -49,7 +49,11 @@ final class FakeMac: Platform {
   var chrome: Set<UInt32> = []               // on-screen windows above the app layer
   var chromeReads = 0
   var dialogs: [String] = []                 // open over the target, in its tree
-  func openDialogs(_ w: WindowInfo) -> [String] { log.append("dialogs?"); return dialogs }
+  func openDialog(over w: WindowInfo, skip: @escaping (String, NodeInfo) -> Bool) -> (element: String, info: NodeInfo)? {
+    log.append("dialogs?")
+    for d in dialogs { if let info = nodes[d], !skip(d, info) { return (d, info) } }
+    return nil
+  }
   func chromeWindows() -> Set<UInt32> { chromeReads += 1; return chrome }
   func isHidden(bundle: String) -> Bool { hidden.contains(bundle) }
   func info(_ e: String) -> NodeInfo? { nodes[e] }
@@ -712,6 +716,20 @@ final class RunnerTests: XCTestCase {
     let same = mac.nodes["ok"]!.frame
     mac.nodes["ask"]!.frame = same
     XCTAssertNil(try act(.click, ref("ok"))["open_dialog"])
+  }
+
+  func testABoundedLookIsLeftBehindWhenItsTimeIsUpAndKeepsWhatItFound() {
+    let look = BoundedLook<String>(), held = DispatchSemaphore(value: 0), ended = expectation(description: "the work ended")
+    let start = Date()
+    XCTAssertNil(look.first(pid: 1, timeout: 0.05) { _, _ in held.wait(); ended.fulfill() })
+    XCTAssertNil(look.first(pid: 1, timeout: 5) { _, found in found("second") }, "one look at a process at a time")
+    XCTAssertEqual(look.first(pid: 2, timeout: 5) { _, found in found("other"); found("later") }, "other")
+    // Handed over as it is found: the work goes on, and nobody waits for it.
+    let rest = DispatchSemaphore(value: 0)
+    XCTAssertEqual(look.first(pid: 3, timeout: 5) { _, found in found("sheet"); rest.wait() }, "sheet")
+    XCTAssertLessThan(Date().timeIntervalSince(start), 4, "no look waited out its work or its time")
+    rest.signal(); held.signal()
+    wait(for: [ended], timeout: 5)
   }
 
   func testAScrollIsNotHeldUpByALookForADialog() throws {

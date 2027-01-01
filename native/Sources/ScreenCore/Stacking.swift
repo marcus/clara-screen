@@ -151,6 +151,32 @@ public final class SheetParentLookup {
   }
 }
 
+/// A look into an app for one thing, which never holds its caller up for longer than `timeout`. A single read of an app
+/// that is busy can outlast that many times over, so the work runs on a thread of its own and is left behind when the
+/// time is up. What it finds is handed over as it is found, whatever the rest of the work still has to read. One look
+/// per process at a time, also after the time was up: an app that does not answer is not asked by more and more threads.
+public final class BoundedLook<Value> {
+  private let lock = NSLock()
+  private var looking = Set<Int32>()
+  public init() {}
+
+  public func first(pid: Int32, timeout: TimeInterval, _ work: @escaping (_ deadline: DispatchTime, _ found: @escaping (Value) -> Void) -> Void) -> Value? {
+    guard lock.withLock({ looking.insert(pid).inserted }) else { return nil }
+    let deadline = DispatchTime.now() + timeout, done = DispatchSemaphore(value: 0)
+    var value: Value?
+    DispatchQueue.global(qos: .userInitiated).async { [self] in
+      work(deadline) { v in
+        self.lock.withLock { if value == nil { value = v } }
+        done.signal()
+      }
+      _ = lock.withLock { looking.remove(pid) }
+      done.signal()
+    }
+    _ = done.wait(timeout: deadline)
+    return lock.withLock { value }
+  }
+}
+
 /// A window in front of a target that can take its input: one of the same app's windows, or an Open or Save panel.
 /// `modal`: one of the app's own windows at the modal-panel layer or marked AXModal, which takes all the app's input.
 /// An Open or Save panel is never `modal` here: whether it took an input depends on where the input went.

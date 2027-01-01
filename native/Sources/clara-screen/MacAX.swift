@@ -445,17 +445,26 @@ enum AX {
     return false
   }
 
+  private static let dialogFree: Set<String> = [kAXToolbarRole, kAXTableRole, kAXOutlineRole, kAXListRole, kAXBrowserRole, kAXGridRole, "AXCollection"]
+
   /// What is open over `window` and belongs to it alone: attached sheets, dialogs and alerts the window owns, popovers
   /// in its tree, and its open menu. An app window counts only when its own id or the id of the window its sheet
   /// chain hangs from is `window.id`; a popover or sheet counts when it is found inside this window's own tree, or
   /// that same id check passes. Another window's sheet, or a free-standing alert of the same app, is never listed.
+  /// `found` is told each one as it is found, and ends the read by answering true. A read with it leaves out what is
+  /// inside lists, tables and toolbars, which hold most of a large window and no dialog.
   static func openSurfaces(window: WindowInfo, root knownRoot: AXUIElement? = nil, sheetDeadline: DispatchTime? = nil,
-                           searchInsideSheets: Bool = false) -> [AXUIElement] {
+                           searchInsideSheets: Bool = false, found: ((AXUIElement) -> Bool)? = nil) -> [AXUIElement] {
     guard let root = knownRoot ?? AX.window(window) else { return sheetDeadline == nil ? openMenu(window: window).map { [$0] } ?? [] : [] }
     if let sheetDeadline, DispatchTime.now() >= sheetDeadline { return [] }
     var out: [AXUIElement] = []
     var seen: Set<El> = [El(e: root)]
-    func add(_ e: AXUIElement) { if seen.insert(El(e: e)).inserted { out.append(e) } }
+    var ended = false
+    func add(_ e: AXUIElement) {
+      guard !ended, seen.insert(El(e: e)).inserted else { return }
+      out.append(e)
+      if let found, found(e) { ended = true }
+    }
     func surfaceInfo(_ e: AXUIElement) -> (role: String, subrole: String) {
       (attr(e, kAXRoleAttribute) as? String ?? "", attr(e, kAXSubroleAttribute) as? String ?? "")
     }
@@ -473,7 +482,7 @@ enum AX {
     // Sheets, dialogs and popovers inside the window's own tree, a few levels deep and outside web content.
     var queue: [(AXUIElement, Int)] = [(root, 0)]
     var visited = 0
-    while !queue.isEmpty, visited < 200 {
+    while !ended, !queue.isEmpty, visited < 200 {
       if let sheetDeadline, DispatchTime.now() >= sheetDeadline { return [] }
       let (e, d) = queue.removeFirst(); visited += 1
       if !CFEqual(e, root), isOverlay(e) {
@@ -485,7 +494,7 @@ enum AX {
         guard searchInsideSheets, seen.contains(El(e: e)), surfaceInfo(e).role == kAXSheetRole else { continue }
       }
       let r = surfaceInfo(e).role
-      if r == "AXWebArea" || r == kAXMenuRole || d >= 6 { continue }
+      if r == "AXWebArea" || r == kAXMenuRole || d >= 6 || (found != nil && dialogFree.contains(r)) { continue }
       let room = 200 - visited - queue.count
       guard room > 0 else { continue }
       if !searchInsideSheets {
