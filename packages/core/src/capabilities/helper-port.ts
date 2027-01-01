@@ -14,7 +14,7 @@ import { ScreenRefusal } from '../types.ts'
 import type { Caller, DisplayInfo, Frame, ScreenErrorCode, Size, WindowInfo } from '../types.ts'
 import { noteSent } from './sent.ts'
 import { ACT_EFFECTS, clamp, KEYBOARD_AFTER, RoiPressGuard } from './types.ts'
-import type { ActEffect, ActRequest, ActResult, ActTiming, BlockedBy, CaptureRect, Choice, KeyboardAfter, MouseButton, MouseState, VlaSurface, VlaSurfaceView } from './types.ts'
+import type { ActEffect, ActRequest, ActResult, ActTiming, BlockedBy, CaptureRect, Choice, KeyboardAfter, MouseButton, MouseState, OpenDialog, VlaSurface, VlaSurfaceView } from './types.ts'
 
 export const HELPER_SOCKET = join(homedir(), 'Library/Application Support/Clara Screen/screen.sock')
 export const HELPER_PROTOCOL_VERSION = 1
@@ -215,6 +215,14 @@ const blockedByOf = (raw: unknown): BlockedBy | undefined => {
     ...(typeof b.bundle === 'string' ? { bundle: b.bundle } : {}),
   }
   return Object.keys(out).length ? out : undefined
+}
+
+/** A dialog the helper saw open over the window. Nothing without a ref to read it by. */
+const openDialogOf = (raw: unknown): OpenDialog | undefined => {
+  if (!raw || typeof raw !== 'object') return undefined
+  const { ref, role, label } = raw as Record<string, unknown>
+  if (typeof ref !== 'string') return undefined
+  return { ref, ...(typeof role === 'string' ? { role } : {}), ...(typeof label === 'string' ? { label } : {}) }
 }
 
 /** Why a read has no page in it, from the helper's `no_page`; undefined when it says none or names no reason. */
@@ -1434,6 +1442,7 @@ export class HelperClient {
     const sent = typeof reply.input_sent === 'boolean' ? reply.input_sent as boolean : undefined
     if (sent ?? !(reply.already === true || (request.act === 'focus' && request.target === undefined))) noteSent()
     const blockedBy = blockedByOf(reply.blocked_by)
+    const openDialog = openDialogOf(reply.open_dialog)
     const nums = (v: unknown): number[] | undefined => Array.isArray(v) && v.length && v.every(n => typeof n === 'number') ? v as number[] : undefined
     const chromeOpened = nums(reply.chrome_opened)
     const chromeClosed = nums(reply.chrome_closed)
@@ -1477,6 +1486,7 @@ export class HelperClient {
       ...(KEYBOARD_AFTER.includes(reply.keyboard) ? { keyboard: reply.keyboard as KeyboardAfter } : {}),
       ...(reply.focus_unread === true ? { focusUnread: true } : {}),
       ...(blockedBy ? { blockedBy } : {}),
+      ...(openDialog ? { openDialog } : {}),
       ...(reply.acted && typeof reply.acted === 'object' ? { acted: { role: reply.acted.role, label: reply.acted.label, ...(reply.acted.secure === true ? { secure: true } : {}) } } : {}),
       ...(tried ? { tried } : {}),
       ...(reply.still_closed === true ? { stillClosed: true } : {}),

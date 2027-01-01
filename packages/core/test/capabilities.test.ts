@@ -693,7 +693,7 @@ test('the client names the ops, maps the replies and carries hidden bundles on e
     if (op === 'capture') return { path: '/tmp/x.jpg', size: { width: 1600, height: 1200 }, scale: 2, frame: { x: 1, y: 2, width: 800, height: 600 }, window: 11, generation: 4, bytes: 9 }
     if (op === 'ax_tree') return { text: 'e1 AXButton "Save"\n', refs: 1, generation: 4, truncated: false, window: 11, unique_ref: 'e1' }
     if (op === 'read_text') return { window: 11, rect: { x: 10, y: 20, width: 300, height: 40 }, scale: 2, generation: 4, ms: 31, lines: [['Harbour', 20, 30, 64, 16, 1], ['07:40', 120, 30, 40, 16, 0.5, 'more'], ['Pier 2', 20, 50], [7, 1, 2, 3, 4, 1], ['Quay', 20, '70', 30, 16, 1], ['Mole', 20, 90, 40, 16]] }
-    if (op === 'act') return { method_used: 'ax', generation: 5, took_focus: false, effect: 'changed', chrome_opened: [61477], acted: { role: 'button', label: 'Save' }, blocked_by: { window: 3, title: 'Replace?', app: 'Mail' } }
+    if (op === 'act') return { method_used: 'ax', generation: 5, took_focus: false, effect: 'changed', chrome_opened: [61477], acted: { role: 'button', label: 'Save' }, blocked_by: { window: 3, title: 'Replace?', app: 'Mail' }, open_dialog: { ref: 'e9', role: 'group', label: 'Allow downloads?' } }
     return {}
   })
   const client = new HelperClient(port)
@@ -720,6 +720,7 @@ test('the client names the ops, maps the replies and carries hidden bundles on e
 
   const acted = await client.act({ act: 'click', window: 11, lease: 'L1', target: { ref: 'e1' }, method: 'event', settleMs: 50 })
   assert.deepEqual([acted.methodUsed, acted.generation, acted.tookFocus, acted.effect, acted.chromeOpened, acted.acted, acted.blockedBy], ['ax', 5, false, 'changed', [61477], { role: 'button', label: 'Save' }, { window: 3, title: 'Replace?', app: 'Mail' }])
+  assert.deepEqual(acted.openDialog, { ref: 'e9', role: 'group', label: 'Allow downloads?' })
   assert.deepEqual(port.of('act')[0], { act: 'click', window: 11, lease: 'L1', target: { ref: 'e1' }, method: 'event', settle_ms: 50, hidden_bundles: ['com.1password.1password'] })
   assert.deepEqual((await client.act({ act: 'focus', window: 11, lease: 'L1', target: { ref: 'e2' } })).acted, { role: 'textField', label: '', secure: true }, 'the mark of a password field reaches the caller')
 

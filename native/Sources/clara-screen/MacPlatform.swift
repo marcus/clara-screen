@@ -51,6 +51,9 @@ final class MacPlatform: Platform {
   func pointerWindow(at p: CGPoint) -> WindowInfo? { Windows.top(at: p, includingChrome: true) }
   func overlapping(_ w: WindowInfo, behind: Bool) -> Set<UInt32> { Windows.overlapping(w, behind: behind) }
   func blockers(_ w: WindowInfo) -> [Blocker] { Windows.blockers(w) }
+  func openDialogs(_ w: WindowInfo) -> [El] {
+    AX.openSurfaces(window: w, sheetDeadline: .now() + 0.25).map(El.init).filter { AX.info($0.e).map(AXTree.isDialog) == true }
+  }
   func chromeWindows() -> Set<UInt32> { Windows.chromeWindows() }
   func appWindows(pid: Int32) -> Set<UInt32> { Windows.appWindows(pid: pid) }
   func keyboardFocusPid() -> Int32? { Focus.keyboardPid() }

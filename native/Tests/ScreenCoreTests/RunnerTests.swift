@@ -48,6 +48,8 @@ final class FakeMac: Platform {
   func isLocked() -> Bool { locked }
   var chrome: Set<UInt32> = []               // on-screen windows above the app layer
   var chromeReads = 0
+  var dialogs: [String] = []                 // open over the target, in its tree
+  func openDialogs(_ w: WindowInfo) -> [String] { log.append("dialogs?"); return dialogs }
   func chromeWindows() -> Set<UInt32> { chromeReads += 1; return chrome }
   func isHidden(bundle: String) -> Bool { hidden.contains(bundle) }
   func info(_ e: String) -> NodeInfo? { nodes[e] }
@@ -672,6 +674,52 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(mac.log.contains("perform ok AXPress"))
     XCTAssertTrue(mac.posted.isEmpty, "no events, so nothing touches the pointer")
     XCTAssertEqual(r["took_focus"] as? Bool, false)
+  }
+
+  /// Safari draws its question whether a site may download inside the window: no window comes, and the press that
+  /// raised it reads as any other that changed its button.
+  func testAClickNamesTheDialogThatIsOpenOverItsWindowAfterwards() throws {
+    mac.nodes["ask"] = NodeInfo(role: "AXGroup", subrole: "AXDialog", label: "Do you want to allow downloads on “harbour.example”?")
+    mac.nodes["allow"] = NodeInfo(role: "AXButton", label: "Allow", actions: ["AXPress"], frame: mac.nodes["ok"]!.frame)
+    mac.parents["allow"] = "ask"
+    mac.onPress = { [unowned self] e in if e == "ok" { mac.dialogs = ["ask"] } }
+    let raised = try act(.click, ref("ok"))
+    let open = try XCTUnwrap(raised["open_dialog"] as? JSON)
+    XCTAssertEqual(open["ref"] as? String, runner.refs.ref(for: "ask", window: 7))
+    XCTAssertEqual(open["role"] as? String, AXTree.shortRole("AXGroup"))
+    XCTAssertEqual(open["label"] as? String, "Do you want to allow downloads on “harbour.example”?")
+    XCTAssertNil(raised["blocked_by"], "it took nothing from the click that raised it")
+
+    // It was there already: a press behind it goes through, and is told all the same.
+    XCTAssertNotNil(try act(.click, ref("ok"))["open_dialog"])
+    // Aimed into the dialog: whoever sent that knows of it.
+    XCTAssertNil(try act(.click, ref("allow"))["open_dialog"])
+    // A second one over it is another matter.
+    mac.nodes["sure"] = NodeInfo(role: "AXSheet")
+    mac.dialogs = ["ask", "sure"]
+    XCTAssertEqual((try act(.click, ref("allow"))["open_dialog"] as? JSON)?["role"] as? String, AXTree.shortRole("AXSheet"))
+    // Closed again, and this press raises none.
+    mac.onPress = nil
+    mac.dialogs = []
+    XCTAssertNil(try act(.click, ref("ok"))["open_dialog"])
+  }
+
+  func testTheParentsOfAnElementOutsideTheDialogAreNotAsked() throws {
+    mac.nodes["ask"] = NodeInfo(role: "AXGroup", subrole: "AXDialog", label: "hello", frame: CGRect(x: 400, y: 300, width: 200, height: 80))
+    mac.parents["ok"] = "ask"   // what a walk up would find, so that a walk shows
+    mac.dialogs = ["ask"]
+    XCTAssertNotNil(try act(.click, ref("ok"))["open_dialog"])
+    let same = mac.nodes["ok"]!.frame
+    mac.nodes["ask"]!.frame = same
+    XCTAssertNil(try act(.click, ref("ok"))["open_dialog"])
+  }
+
+  func testAScrollIsNotHeldUpByALookForADialog() throws {
+    mac.nodes["ask"] = NodeInfo(role: "AXSheet", label: "Save?")
+    mac.dialogs = ["ask"]
+    mac.log = []
+    XCTAssertNil(try act(.scroll, .point(CGPoint(x: 50, y: 50))) { $0.dy = 10 }["open_dialog"])
+    XCTAssertFalse(mac.log.contains("dialogs?"))
   }
 
   func testRefusals() throws {

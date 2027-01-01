@@ -18,7 +18,7 @@ test('an answer for a caller that is not given the tree keeps what names nothing
     reason: 'no_text_focus', methodUsed: 'ax_menu', generation: 7, tookFocus: false, targetAlreadyFront: true, effect: 'changed', focusRestored: false,
     focusNote: 'the app came forward after its act\'s time, so it was left in front', focusClick: true, focusConfirmed: false, caretAtEnd: true,
     chromeOpened: [92], chromeClosed: [93], blockedBy: { window: 12, title: 'Notes', app: 'Notes', bundle: 'com.example.notes' },
-    acted: { role: 'button', label: 'Save the draft to Harbour Office', labelLeft: 40 },
+    acted: { role: 'button', label: 'Save the draft to Harbour Office', labelLeft: 40 }, openDialog: { ref: 'e9', role: 'sheet', label: 'Harbour Office wants to download' },
     tried: [{ method: 'ax', result: 'no_change', delivered: true }, { method: 'ax_focus_key', result: 'not_in_front' }],
     stillClosed: true, basis: ['state', 'label'], choice: { chosen: 'Upper deck', valueAfter: 'Upper deck', verified: true, delivery: 'ax_press' },
     raised: true, windowTitle: 'Inbox', columnHeader: true, sortDirection: 'ascending', confirmed: 'return', titleAtConfirm: 'Inbox',
@@ -43,6 +43,8 @@ test('an answer for a caller that is not given the tree keeps what names nothing
   const { acted: _acted, choice: _choice, menuItem: _item, menuItems: _items, matchedMenu: _menu, picked: _picked, raw: _raw, dialog: _dialog, answered: _answered, ...stays } = answer
   assert.deepEqual(held, {
     ...stays,
+    // That a dialog is open over the window stays, with the ref to read it by. What it says goes.
+    openDialog: { ref: 'e9' },
     // The dialog the page shows, and the one the act answered, are told by their kind, with the caller's own answer.
     dialog: { type: 'alert', axWithheld: WORD }, answered: { type: 'confirm', accepted: true, axWithheld: WORD },
     raw: { id: 4, ok: true, method_used: 'ax_menu', effect: 'changed', verified: true, delivery: 'ax_press', window_title: 'Inbox', focus_note: 'the app came forward', basis: ['state', 'label'], blocked_by: { window: 12, title: 'Notes' } },

@@ -58,6 +58,8 @@ On any `blocker` (also `error.detail.blocker`), permission prompt (`tcc_modal`),
 
 ## Know what changed
 
+`openDialog` on an act's reply: a sheet, dialog or alert is open over the window, by `ref` and `label`. Read it with `desktop_ax` and that `ref` before acting behind it. One that asks for a permission (a browser's downloads, camera or location prompt) is the user's to answer: stop and tell them.
+
 `changed: true` on an act, intent or batch returns `appeared` (with refs), `gone`, `updated`, `windows` and `focus` since your last full `desktop_ax` read. Empty lists are no proof.
 
 ## Dropdowns, menus and state

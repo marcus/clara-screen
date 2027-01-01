@@ -315,6 +315,10 @@ public protocol Platform: AnyObject {
   /// Windows in front of `w` that can take its input, front to back: the same app's other on-screen windows, and Open
   /// and Save panels (which run in AppKit's XPC service) that overlap it.
   func blockers(_ w: WindowInfo) -> [Blocker]
+  /// The sheets, dialogs and alerts open over `w`, in the order found: those attached to it, and those its app draws
+  /// inside it with no window of their own, as Safari does its prompts. Never a dialog of a web page's own making.
+  /// A read that takes too long answers with none.
+  func openDialogs(_ w: WindowInfo) -> [Element]
   /// On-screen windows above the app layer (system chrome, its panels, pop-up menus), for telling whether an action
   /// on system chrome opened or closed one.
   func chromeWindows() -> Set<UInt32>
@@ -488,6 +492,7 @@ public extension Platform {
   func selectWholeText(_ e: Element) -> Bool { false }
   func pointerWindow(at global: CGPoint) -> WindowInfo? { topWindow(at: global) }
   func blockers(_ w: WindowInfo) -> [Blocker] { [] }
+  func openDialogs(_ w: WindowInfo) -> [Element] { [] }
   func chromeWindows() -> Set<UInt32> { [] }
   func appWindows(pid: Int32) -> Set<UInt32> { [] }
   func keyboardFocusPid() -> Int32? { focusedPid() }
@@ -2223,6 +2228,24 @@ public final class Runner<P: Platform> {
     // Prefer the actual intercepting window. Otherwise the prompt itself is still blocking progress.
     if reply["reason"] as? String == "consent_unreachable", reply["blocked_by"] == nil {
       reply["blocked_by"] = ["window": Int(w.id), "app": w.app, "bundle": w.bundle] as JSON
+    }
+    // A dialog open over the window now, whether this act raised it or it was there: the next step is in it, or is a
+    // person's to take. A dialog can be drawn inside the window, where no window list shows it, and an accessibility
+    // press reaches what is behind it all the same, so the reply is the one place that says so. Asked after what can
+    // raise one. Not said of the dialog the act was aimed into: whoever sent that knows of it.
+    if d.sent, !w.systemChrome, [.click, .press, .action, .keys].contains(a.op) || a.confirm, platform.window(w.id) != nil {
+      for dialog in platform.openDialogs(w) {
+        guard let info = platform.info(dialog) else { continue }
+        // Where the frames say that the element is outside, its parents are not asked: a page that shows an alert
+        // answers nothing until the alert is gone, and each read of it then waits out its time.
+        let apart = acted?.frame.flatMap { f in info.frame.map { !$0.intersects(f) } } ?? false
+        if !apart, let actedOn, isInside(actedOn, dialog, levels: 24) { continue }
+        var open: JSON = ["ref": refs.ref(for: dialog, window: w.id, info: info), "role": AXTree.shortRole(info.role)]
+        let label = AXTree.clean(AXTree.displayLabel(info), 200)
+        if !label.isEmpty { open["label"] = label }
+        reply["open_dialog"] = open
+        break
+      }
     }
     // A menu holds the whole desktop's keyboard while it is up, whichever app stays in front: that is focus taken
     // too, and given back only once the menu is closed.

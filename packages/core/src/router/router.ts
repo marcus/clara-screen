@@ -1149,6 +1149,7 @@ export class IntentRouter {
       ...(result.focusedAtConfirm === true ? { focusedAtConfirm: true } : {}),
       ...(result.optionAtConfirm === true ? { optionAtConfirm: true } : {}),
       ...(result.confirmOption ? { confirmOption: result.confirmOption } : {}),
+      ...(result.openDialog ? { openDialog: result.openDialog } : {}),
       ...(result.chromeOpened ? { chromeOpened: result.chromeOpened } : {}),
       ...(result.chromeClosed ? { chromeClosed: result.chromeClosed } : {}),
       ...(result.contextMenu !== undefined ? { contextMenu: result.contextMenu } : {}),

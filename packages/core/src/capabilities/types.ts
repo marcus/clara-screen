@@ -205,6 +205,9 @@ export interface ActRequest {
 
 export interface BlockedBy { window?: number; title?: string; app?: string; bundle?: string }
 
+/** A dialog open over a window, by its ref in that window. */
+export interface OpenDialog { ref: string; role?: string; label?: string }
+
 export type ActEffect = 'changed' | 'no_effect' | 'unknown'
 export const ACT_EFFECTS: readonly ActEffect[] = ['changed', 'no_effect', 'unknown']
 
@@ -342,6 +345,14 @@ export interface ActResult {
   focusUnread?: boolean
   /** A window in front that took the input instead. */
   blockedBy?: BlockedBy
+  /**
+   * A sheet, dialog or alert open over the window once a click, a press, a named action, keys or a confirm had gone,
+   * such as a browser's question whether a site may download. The act may have raised it, or it was there before.
+   * `ref` is in the same window, and `label` is what the dialog is called, often its question. Not said of a dialog
+   * the act was aimed into. One that asks for a permission is a person's to answer. Absent where none was found in
+   * time, and from a helper from before this field.
+   */
+  openDialog?: OpenDialog
   /**
    * The element the act was aimed at: the ref, the element a click by point was pressed on, or the element under
    * the point when the click went there as a pointer event. `secure` marks a password field, which the helper
